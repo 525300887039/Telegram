@@ -1,4 +1,6 @@
 apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 
 repositories {
     mavenCentral()
@@ -16,6 +18,8 @@ configurations.all {
 
 dependencies {
     implementation project(':TMessagesProj')
+    debugImplementation 'androidx.compose.material3:material3:1.5.0-alpha01'
+    debugImplementation 'androidx.compose.foundation:foundation:1.8.1'
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
     implementation files('../TMessagesProj/libs/libgsaverification-client.aar')
 }
@@ -173,6 +177,7 @@ android {
     defaultConfig {
         minSdkVersion 21
         targetSdkVersion 36
+        testInstrumentationRunner 'org.telegram.debug.ReadOnlyDialogsCheck'
         versionName APP_VERSION_NAME
         ndkVersion "27.2.12479018"
 
@@ -189,7 +194,10 @@ android {
         }
     }
 
+    kotlinOptions { jvmTarget = '1.8' }
+
     buildFeatures {
+        compose = true
         buildConfig = true
     }
     namespace 'org.telegram.messenger.regular'

@@ -1,0 +1,14 @@
+scroll 0 before: Alpha 000, query= aLpHa , unread=true, containers=[android.view.View]
+scroll 0 after: Alpha 000, query= aLpHa , unread=true
+scroll 1 before: Alpha 000, query= aLpHa , unread=true, containers=[android.view.View]
+scroll 1 after: Alpha 000, query= aLpHa , unread=true
+scroll 2 before: Alpha 000, query= aLpHa , unread=true, containers=[android.view.View]
+scroll 2 after: Alpha 000, query= aLpHa , unread=true
+scroll 3 before: Alpha 000, query= aLpHa , unread=true, containers=[android.view.View]
+scroll 3 after: Alpha 000, query= aLpHa , unread=true
+FAIL java.lang.IllegalStateException: List did not scroll
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:90)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:31)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2597)
+
+

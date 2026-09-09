@@ -1,0 +1,30 @@
+F/libc    ( 1171): Fatal signal 11 (SIGSEGV), code 1, fault addr 0x14 in tid 2705 (NPDecoder-CL)
+I/DEBUG   ( 1164): *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+I/DEBUG   ( 1164): Build fingerprint: 'generic_x86_64/sdk_phone_x86_64/generic_x86_64:5.0.2/LSY66K/4174711:eng/test-keys'
+I/DEBUG   ( 1164): Revision: '0'
+I/DEBUG   ( 1164): ABI: 'x86'
+I/DEBUG   ( 1164): pid: 1171, tid: 2705, name: NPDecoder-CL  >>> /system/bin/mediaserver <<<
+I/DEBUG   ( 1164): signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x14
+I/DEBUG   ( 1164):     eax f4027000  ebx f4077ea8  ecx 0001c200  edx 00000014
+I/DEBUG   ( 1164):     esi f432b180  edi f3400000
+I/DEBUG   ( 1164):     xcs 00000023  xds 0000002b  xes 0000002b  xfs 00000000  xss 0000002b
+I/DEBUG   ( 1164):     eip f766db47  ebp 0000003c  esp f49ff8f8  flags 00010202
+I/DEBUG   ( 1164): 
+I/DEBUG   ( 1164): backtrace:
+I/DEBUG   ( 1164):     #00 pc 00016b47  /system/lib/libc.so (memcpy+55)
+I/DEBUG   ( 1164):     #01 pc 00002a3c  /system/lib/libOpenglSystemCommon.so (goldfish_dma_write(goldfish_dma_context*, void*, unsigned int)+44)
+I/DEBUG   ( 1164):     #02 pc 00003823  /system/lib/libOpenglSystemCommon.so (ExtendedRCEncoderContext::lockAndWriteDma(void*, unsigned int)+67)
+I/DEBUG   ( 1164):     #03 pc 00005d2d  /system/lib/lib_renderControl_enc.so
+I/DEBUG   ( 1164):     #04 pc 000031d4  /system/lib/hw/gralloc.ranchu.so
+I/DEBUG   ( 1164):     #05 pc 00009ca1  /system/lib/libui.so (android::GraphicBufferMapper::unlock(native_handle const*)+49)
+I/DEBUG   ( 1164):     #06 pc 000edee5  /system/lib/libstagefright.so (android::SoftwareRenderer::render(void const*, unsigned int, long long, void*, android::sp<android::AMessage> const&)+485)
+I/DEBUG   ( 1164):     #07 pc 000b5d75  /system/lib/libstagefright.so (android::MediaCodec::onReleaseOutputBuffer(android::sp<android::AMessage> const&)+501)
+I/DEBUG   ( 1164):     #08 pc 000b751a  /system/lib/libstagefright.so (android::MediaCodec::onMessageReceived(android::sp<android::AMessage> const&)+378)
+I/DEBUG   ( 1164):     #09 pc 0000e039  /system/lib/libstagefright_foundation.so (android::ALooperRoster::deliverMessage(android::sp<android::AMessage> const&)+345)
+I/DEBUG   ( 1164):     #10 pc 0000d3d0  /system/lib/libstagefright_foundation.so (android::ALooper::loop()+256)
+I/DEBUG   ( 1164):     #11 pc 0000d4ed  /system/lib/libstagefright_foundation.so (android::ALooper::LooperThread::threadLoop()+29)
+I/DEBUG   ( 1164):     #12 pc 000169de  /system/lib/libutils.so (android::Thread::_threadLoop(void*)+398)
+I/DEBUG   ( 1164):     #13 pc 000160fa  /system/lib/libutils.so (thread_data_t::trampoline(thread_data_t const*)+122)
+I/DEBUG   ( 1164):     #14 pc 00020b48  /system/lib/libc.so (__pthread_start(void*)+56)
+I/DEBUG   ( 1164):     #15 pc 0001bfa9  /system/lib/libc.so (__start_thread+25)
+I/DEBUG   ( 1164):     #16 pc 00012b96  /system/lib/libc.so (__bionic_clone+70)

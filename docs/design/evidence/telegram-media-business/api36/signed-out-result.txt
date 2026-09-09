@@ -1,0 +1,1 @@
+PASS API36: signed-out real-list empty state, read-only title and demo isolation. Authenticated dialogs NOT tested.

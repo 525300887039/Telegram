@@ -1,0 +1,8 @@
+FAIL java.lang.IllegalArgumentException: 附件已移除或变化，请重新选择。
+	at org.telegram.debug.ChatAttachmentsKt.validateAttachment(ChatAttachments.kt:73)
+	at org.telegram.debug.MediaTransferCheckKt.checkMediaTransferRestore(MediaTransferCheck.kt:175)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:99)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:53)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2597)
+
+

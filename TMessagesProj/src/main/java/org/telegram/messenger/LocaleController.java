@@ -1374,7 +1374,7 @@ public class LocaleController {
             }
             changingConfiguration = true;
             Locale.setDefault(currentLocale);
-            android.content.res.Configuration config = new android.content.res.Configuration();
+            Configuration config = new Configuration(ApplicationLoader.applicationContext.getResources().getConfiguration());
             config.locale = currentLocale;
             ApplicationLoader.applicationContext.getResources().updateConfiguration(config, ApplicationLoader.applicationContext.getResources().getDisplayMetrics());
             changingConfiguration = false;
@@ -3177,7 +3177,7 @@ public class LocaleController {
                         }
                         changingConfiguration = true;
                         Locale.setDefault(currentLocale);
-                        Configuration config = new Configuration();
+                        Configuration config = new Configuration(ApplicationLoader.applicationContext.getResources().getConfiguration());
                         config.locale = currentLocale;
                         ApplicationLoader.applicationContext.getResources().updateConfiguration(config, ApplicationLoader.applicationContext.getResources().getDisplayMetrics());
                         changingConfiguration = false;

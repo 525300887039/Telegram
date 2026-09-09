@@ -1,0 +1,51 @@
+已启动脚本，输出文件为 C:\Users\no525\AppData\Local\Temp\tg-build-expressive.log
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/8.11.1/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+Warning: SDK processing. This version only understands SDK XML versions up to 3 but an SDK XML file of version 4 was encountered. This can happen if you use versions of Android Studio and the command-line tools that were released at different times.
+> Task :expressive:preBuild UP-TO-DATE
+> Task :expressive:preDebugBuild UP-TO-DATE
+> Task :expressive:mergeDebugNativeDebugMetadata NO-SOURCE
+> Task :expressive:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :expressive:checkDebugAarMetadata UP-TO-DATE
+> Task :expressive:generateDebugResValues UP-TO-DATE
+> Task :expressive:mapDebugSourceSetPaths UP-TO-DATE
+> Task :expressive:generateDebugResources UP-TO-DATE
+> Task :expressive:mergeDebugResources UP-TO-DATE
+> Task :expressive:packageDebugResources UP-TO-DATE
+> Task :expressive:parseDebugLocalResources UP-TO-DATE
+> Task :expressive:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :expressive:extractDeepLinksDebug UP-TO-DATE
+> Task :expressive:processDebugMainManifest UP-TO-DATE
+> Task :expressive:processDebugManifest UP-TO-DATE
+> Task :expressive:processDebugManifestForPackage UP-TO-DATE
+> Task :expressive:processDebugResources UP-TO-DATE
+> Task :expressive:javaPreCompileDebug UP-TO-DATE
+> Task :expressive:mergeDebugShaders UP-TO-DATE
+> Task :expressive:compileDebugShaders NO-SOURCE
+> Task :expressive:generateDebugAssets UP-TO-DATE
+> Task :expressive:mergeDebugAssets UP-TO-DATE
+> Task :expressive:compressDebugAssets UP-TO-DATE
+> Task :expressive:checkDebugDuplicateClasses UP-TO-DATE
+> Task :expressive:desugarDebugFileDependencies UP-TO-DATE
+> Task :expressive:mergeExtDexDebug UP-TO-DATE
+> Task :expressive:mergeLibDexDebug UP-TO-DATE
+> Task :expressive:mergeDebugJniLibFolders UP-TO-DATE
+> Task :expressive:mergeDebugNativeLibs UP-TO-DATE
+> Task :expressive:stripDebugDebugSymbols UP-TO-DATE
+> Task :expressive:validateSigningDebug UP-TO-DATE
+> Task :expressive:writeDebugAppMetadata UP-TO-DATE
+> Task :expressive:writeDebugSigningConfigVersions UP-TO-DATE
+> Task :expressive:compileDebugKotlin
+> Task :expressive:compileDebugJavaWithJavac NO-SOURCE
+> Task :expressive:processDebugJavaRes UP-TO-DATE
+> Task :expressive:mergeDebugJavaResource UP-TO-DATE
+> Task :expressive:dexBuilderDebug
+> Task :expressive:mergeProjectDexDebug
+> Task :expressive:packageDebug
+> Task :expressive:createDebugApkListingFileRedirect UP-TO-DATE
+> Task :expressive:assembleDebug
+
+BUILD SUCCESSFUL in 21s
+34 actionable tasks: 4 executed, 30 up-to-date
+PROBE_BUILD_COMPLETE
+已停止脚本，输出文件为 C:\Users\no525\AppData\Local\Temp\tg-build-expressive.log

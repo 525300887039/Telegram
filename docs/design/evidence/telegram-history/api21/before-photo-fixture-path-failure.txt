@@ -1,0 +1,17 @@
+History: keyset ordering, ties, cross-dialog/topic replies and protected previews
+FAIL java.lang.IllegalStateException: Check failed.
+	at org.telegram.debug.CachedHistoryCheckKt$checkCachedHistory$10.invokeSuspend(CachedHistoryCheck.kt:152)
+	at kotlin.coroutines.jvm.internal.BaseContinuationImpl.resumeWith(ContinuationImpl.kt:33)
+	at kotlinx.coroutines.DispatchedTask.run(DispatchedTask.kt:104)
+	at kotlinx.coroutines.EventLoopImplBase.processNextEvent(EventLoop.common.kt:277)
+	at kotlinx.coroutines.BlockingCoroutine.joinBlocking(Builders.kt:95)
+	at kotlinx.coroutines.BuildersKt__BuildersKt.runBlocking(Builders.kt:69)
+	at kotlinx.coroutines.BuildersKt.runBlocking(Unknown Source)
+	at kotlinx.coroutines.BuildersKt__BuildersKt.runBlocking$default(Builders.kt:48)
+	at kotlinx.coroutines.BuildersKt.runBlocking$default(Unknown Source)
+	at org.telegram.debug.CachedHistoryCheckKt.checkCachedHistory(CachedHistoryCheck.kt:147)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:89)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:46)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:1837)
+
+

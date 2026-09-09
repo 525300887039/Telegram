@@ -1,0 +1,15 @@
+Performing Push Install
+	pkg: /data/local/tmp/app.apk
+Success
+
+Performing Push Install
+	pkg: /data/local/tmp/TMessagesProj_App-afat-debug-androidTest.apk
+Success
+
+PASS API21 cached chat fixture; isolated fixtures, no real send.
+PASS API21 cached chat restore; isolated fixtures, no real send.
+PASS API21 cached chat history; isolated fixtures, no real send.
+PASS API21 cached chat business; isolated fixtures, no real send. VIDEO PLAYBACK BLOCKED (not passed).
+PASS API21 cached chat transfers; isolated fixtures, no real send.
+PASS API21 cached chat transfer-restore; isolated fixtures, no real send.
+FINAL PARTIAL API21: non-video checks passed; video playback BLOCKED by emulator mediaserver crash

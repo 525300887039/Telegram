@@ -1,0 +1,7 @@
+FAIL java.lang.IllegalStateException: Host did not follow Telegram RTL
+	at org.telegram.debug.ReadOnlyDialogsCheck.runLayoutChecks(ReadOnlyDialogsCheck.kt:225)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:82)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:45)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2597)
+
+

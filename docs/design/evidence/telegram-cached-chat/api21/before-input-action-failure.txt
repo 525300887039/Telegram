@@ -1,0 +1,10 @@
+Chat: local SQLite reader
+Chat: chat UI, topics and local drafts
+FAIL java.lang.IllegalStateException: Timed out: oversize draft rejected visibly; first row=null, nodes=[null/android.view.View checked=false selected=false, null/android.view.View checked=false selected=false, null/android.view.View checked=true selected=false, null/android.view.View checked=false selected=false, null/android.view.View checked=false selected=false, null/android.view.View checked=false selected=false, main draft/android.widget.EditText checked=false selected=false]
+	at org.telegram.debug.ReadOnlyDialogsCheck.await$TMessagesProj_App_afatDebugAndroidTest(ReadOnlyDialogsCheck.kt:342)
+	at org.telegram.debug.CachedChatCheckKt.checkCachedChat(CachedChatCheck.kt:190)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:87)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:46)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:1837)
+
+

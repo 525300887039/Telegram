@@ -1,0 +1,2 @@
+PASS 200% ltr layout: host navigation mirrored, composer visible above IME, long read-only names and unread badges contained. Synthetic direction/rows; screenshots require visual review.
+

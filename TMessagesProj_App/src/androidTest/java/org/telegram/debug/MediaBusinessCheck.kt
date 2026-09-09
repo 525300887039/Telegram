@@ -1,0 +1,232 @@
+package org.telegram.debug
+
+import android.app.Activity
+import android.content.Context
+import android.graphics.Bitmap
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.*
+import org.telegram.messenger.UserConfig
+import org.telegram.tgnet.TLRPC
+import java.io.File
+
+/** No real account, draft storage, sender or networking. Uses the production action and viewer components. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
+    fun progress(text: String) = sendStatus(0, Bundle().apply { putString("stream", "Business: $text\n") })
+    val key = ChatKey(DialogAccount(0, 101, 77), -77)
+    val prefs = targetContext.getSharedPreferences("expressive-business-check", Context.MODE_PRIVATE)
+    prefs.edit().clear().commit()
+    val store = ChatDraftStore(prefs)
+    val originalAccount = UserConfig.selectedAccount
+    val folder = File(targetContext.cacheDir, "expressive-media-check").apply { mkdirs() }
+    val image = File(folder, "sample.png")
+    val video = File(folder, "sample.mp4")
+    context.assets.open("expressive-local-video.mp4").use { input -> video.outputStream().use { input.copyTo(it) } }
+    val bitmap = Bitmap.createBitmap(640, 400, Bitmap.Config.ARGB_8888)
+    bitmap.eraseColor(android.graphics.Color.rgb(103, 80, 164))
+    image.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }; bitmap.recycle()
+    val imageBytes = image.readBytes()
+    val rotatedFile = File(folder, "rotated.jpg")
+    val rotatedSource = Bitmap.createBitmap(200, 100, Bitmap.Config.ARGB_8888)
+    rotatedFile.outputStream().use { rotatedSource.compress(Bitmap.CompressFormat.JPEG, 95, it) }; rotatedSource.recycle()
+    android.media.ExifInterface(rotatedFile.absolutePath).apply {
+        setAttribute(android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_ROTATE_90.toString()); saveAttributes()
+    }
+    val oriented = checkNotNull(decodeCachedImage(rotatedFile))
+    check(oriented.width == 100 && oriented.height == 200); oriented.recycle()
+    var native = NativeDraft("原生草稿 👋", 0, "v1")
+    var restriction: String? = null
+    var sends = 0
+    var retries = 0
+    var rejectBeforeDispatch = false
+    val business = ChatBusiness({ native }, { restriction }, { submitted, token, expected ->
+        check(token.isNotEmpty() && submitted.submission == token && expected == native)
+        if (rejectBeforeDispatch) throw NotSubmitted("回复源不可用")
+        sends++
+    }, { retries++ })
+    val owner = object : LifecycleOwner {
+        val registry = LifecycleRegistry(this)
+        override val lifecycle: Lifecycle get() = registry
+    }
+    runOnMainSync { owner.registry.currentState = Lifecycle.State.CREATED }
+    fun capture(name: String) {
+        settle()
+        val shot = checkNotNull(uiAutomation.takeScreenshot())
+        File(targetContext.filesDir, "business-$name.png").outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }; shot.recycle()
+    }
+    try {
+        progress("draft snapshot, conflict, permission, handoff persistence and duplicate prevention")
+        val nativeTl = TLRPC.TL_draftMessage().apply { message = "native"; date = 5 }
+        val snapshot = nativeDraftSnapshot(nativeTl)
+        check(snapshot.text == "native" && snapshot.simple && snapshot.token.isNotBlank())
+        nativeTl.entities.add(TLRPC.TL_messageEntityBold().apply { offset = 0; length = 2 })
+        check(!nativeDraftSnapshot(nativeTl).simple)
+        check(mergeNativeDraft(LocalChatDraft("本机"), native).text == "本机\n\n原生草稿 👋")
+        check(runCatching { mergeNativeDraft(LocalChatDraft("本机", 5), native.copy(replyId = 9)) }.isFailure)
+        check(runCatching { mergeNativeDraft(LocalChatDraft("x".repeat(4096)), native) }.isFailure)
+        check(runCatching { mergeNativeDraft(LocalChatDraft(), native.copy(simple = false)) }.isFailure)
+        check(nativeSendRestriction(key) != null) { "Signed-out identity was allowed to send" }
+        val plain = textSendParams(key, LocalChatDraft("text"), null, null, "probe")
+        check(plain.peer == -77L && plain.message == "text" && plain.notify && !plain.searchLinks && plain.replyToMsg == null && plain.scheduleDate == 0)
+        check(plain.params["expressive_submission"] == "probe")
+        val top = TLRPC.TL_messageService().apply { id = 10; action = TLRPC.TL_messageActionTopicCreate().apply { title = "话题" }; peer_id = TLRPC.TL_peerChannel().apply { channel_id = 77 } }
+        val reply = TLRPC.TL_message().apply { id = 11; message = "reply"; peer_id = top.peer_id }
+        val threaded = textSendParams(key.copy(topicId = 10), LocalChatDraft("reply", 11), reply, top, "probe2")
+        check(threaded.replyToTopMsg.isTopicMainMessage && threaded.replyToTopMsg.id == 10 && threaded.replyToMsg.id == 11)
+        check(runCatching { textSendParams(key.copy(topicId = 20), LocalChatDraft("bad"), null, top, "probe") }.isFailure)
+        check(runCatching { textSendParams(key, LocalChatDraft("bad", 19), reply, null, "probe") }.isFailure)
+        runBlocking {
+            val draft = LocalChatDraft("原生草稿 👋")
+            store.write(key, draft)
+            restriction = "权限已撤销"
+            check(runCatching { submitChatDraft(key, native, draft, store, business) }.isFailure)
+            restriction = null
+            check(runCatching { submitChatDraft(key, native.copy(token = "old"), draft, store, business) }.isFailure)
+            check(runCatching { submitChatDraft(key, native, draft.copy(text = "conflict"), store, business) }.isFailure)
+            check(sends == 0 && store.read(key).submission.isEmpty())
+            rejectBeforeDispatch = true
+            check(runCatching { submitChatDraft(key, native, draft, store, business) }.isFailure)
+            check(store.read(key) == draft && sends == 0)
+            rejectBeforeDispatch = false
+            val submitted = submitChatDraft(key, native, draft, store, business)
+            check(sends == 1 && submitted.text == draft.text && submitted.submission.isNotBlank())
+            check(runCatching { submitChatDraft(key, native, draft, store, business) }.isFailure && sends == 1)
+            val reopened = ChatDraftStore(prefs)
+            check(reopened.read(key) == submitted)
+            check(reopened.nextDraft(key).text.isEmpty())
+            check(prefs.all.keys.any { it.contains(":sent:${submitted.submission}") })
+            check(store.read(key.copy(account = key.account.copy(loginTime = 88))) == LocalChatDraft())
+        }
+        sends = 0; prefs.edit().clear().commit()
+        progress("same UI: native draft import, cancel, stale confirmation, send once and original-message retry")
+        val failed = CachedMessage(-5, "失败样本", 1700000000, true, true,
+            source = TLRPC.TL_message().apply { params = hashMapOf("expressive_submission" to "fixture") }, sendState = 2)
+        runOnMainSync {
+            checkNotNull(composeView(activity.window.decorView)).setContent {
+                MaterialExpressiveTheme {
+                    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+                        CachedChatBody(key, Result.success(listOf(failed)), store, business = business, onRefresh = {})
+                    }
+                }
+            }
+        }
+        await("native draft entry") { has("原生草稿") }
+        progress("open native draft")
+        tap("原生草稿"); await("native text preview") { has("原生草稿 👋") }
+        tap("复制到本机"); await("native copied locally") { searchText() == "原生草稿 👋" }
+        check(native.token == "v1")
+        uiAutomation.serviceInfo = uiAutomation.serviceInfo.apply { flags = flags or android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS }
+        check(nodes().first { it.className == "android.widget.EditText" }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        await("business keyboard visible") { uiAutomation.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
+        settle()
+        val keyboard = android.graphics.Rect().also { uiAutomation.windows.first { window -> window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }.getBoundsInScreen(it) }
+        for (node in nodes().filter { it.className == "android.widget.EditText" || it.text?.toString() == "发送文字…" }) {
+            val bounds = android.graphics.Rect().also { node.getBoundsInScreen(it) }
+            check(bounds.height() > 0 && bounds.bottom <= keyboard.top) { "Business action hidden by keyboard: $bounds / $keyboard" }
+        }
+        capture("keyboard")
+        sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        await("business keyboard hidden") { uiAutomation.windows.none { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
+        check(store.read(key).text == native.text)
+        progress("cancel send review")
+        tap("发送文字…"); await("send review") { has("确认发送") }
+        tap("取消"); check(sends == 0)
+        progress("reject stale native draft")
+        tap("发送文字…"); await("second review") { has("确认发送") }
+        native = native.copy(token = "v2")
+        tap("确认发送"); await("stale native draft rejected") { has("原生草稿已变化，请重新核对。") }
+        check(sends == 0 && store.read(key).submission.isEmpty())
+        progress("submit once")
+        tap("发送文字…"); await("final review") { has("确认发送") }
+        capture("send-review")
+        tap("确认发送"); await("submission recorded and review closed") { store.read(key).submission.isNotEmpty() && !has("确认发送") && has("保留提交副本，写新草稿") }
+        check(sends == 1 && store.read(key).text == native.text)
+        capture("submitted")
+        tap("保留提交副本，写新草稿"); await("new draft blank") { searchText().isEmpty() }
+        tap("提交副本"); await("archived copy visible") { has("原生草稿 👋") }
+        tap("关闭"); await("archive dialog closed") { !has("关闭") }
+        tap("重试原消息"); await("same original retry callback") { retries == 1 }
+        check(sends == 1)
+        progress("viewer: image zoom, album navigation, video prepare/seek/pause, lifecycle, missing/corrupt file retry")
+        val source = TLRPC.TL_message().apply { grouped_id = 7; message = "相册说明" }
+        val rows = listOf(
+            CachedMessage(1, "相册说明", 1, false, true, source = source, media = CachedMedia("图片", "相册图片 1", file = image, image = image)),
+            CachedMessage(2, "相册说明", 2, false, true, source = source, media = CachedMedia("视频", "本机视频 2", file = video)),
+            CachedMessage(3, "other", 3, false, true, media = CachedMedia("图片", "other", file = image, image = image))
+        )
+        check(viewerItems(rows, 1).map { it.id } == listOf(1, 2))
+        check(viewerItems(rows, 3).size == 1 && viewerItems(rows, 99).isEmpty())
+        var opened by mutableStateOf(true)
+        var hostActive by mutableStateOf(true)
+        runOnMainSync {
+            owner.registry.currentState = Lifecycle.State.RESUMED
+            checkNotNull(composeView(activity.window.decorView)).setContent {
+                CompositionLocalProvider(LocalLifecycleOwner provides owner, LocalChatMediaActive provides hostActive) {
+                    MaterialExpressiveTheme {
+                        Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                            Text("查看器已返回，草稿仍在")
+                            TextButton(onClick = { opened = true }) { Text("重开查看器") }
+                            if (opened) LocalMediaViewer(rows, 1) { opened = false }
+                        }
+                    }
+                }
+            }
+        }
+        await("full image") { nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
+        tap("放大"); await("zoom button") { has("2×") }
+        tap("适合屏幕"); await("zoom reset") { has("1×") }
+        capture("image")
+        tap("下一项"); await("local video") { has("播放本机视频") }
+        if (!skipVideoForEmulator) {
+        tap("播放本机视频"); await("video starts") { has("暂停播放") }
+        tap("暂停播放"); await("video pauses") { has("继续播放") }
+        val slider = nodes().first { it.contentDescription?.toString() == "播放进度" }
+        val beforeSeek = slider.rangeInfo.current
+        check(slider.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) { "Cannot seek with accessible slider" }
+        await("seek changed playback position") { nodes().firstOrNull { it.contentDescription?.toString() == "播放进度" }?.rangeInfo?.current?.let { it > beforeSeek } == true }
+        settle(); capture("video")
+        tap("继续播放"); await("video resumes") { has("暂停播放") }
+        runOnMainSync { owner.registry.currentState = Lifecycle.State.STARTED }
+        await("lifecycle pause") { has("继续播放") }
+        runOnMainSync { owner.registry.currentState = Lifecycle.State.RESUMED }
+        check(!has("暂停播放"))
+        video.delete()
+        tap("继续播放"); await("missing video retry") { has("重试播放") }
+        context.assets.open("expressive-local-video.mp4").use { input -> video.outputStream().use { input.copyTo(it) } }
+        tap("重试播放"); await("restored video plays") { has("暂停播放") }
+        } else {
+            progress("BLOCKED API21 video playback: mediaserver goldfish_dma_write SIGSEGV; explicit test-only skip, see saved native crash evidence")
+            capture("video")
+        }
+        tap("上一项"); await("return to image") { has("相册图片 1") }
+        sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        await("back closes viewer only") { !has("关闭查看器") && has("查看器已返回，草稿仍在") }
+        image.writeBytes(byteArrayOf(1, 2, 3))
+        tap("重开查看器"); await("corrupt image retry") { has("重新读取图片") }
+        capture("missing")
+        image.writeBytes(imageBytes)
+        tap("重新读取图片"); await("restored image") { nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
+        runOnMainSync { hostActive = false }
+        await("host fragment pause closes viewer") { !has("关闭查看器") && has("查看器已返回，草稿仍在") }
+        check(UserConfig.selectedAccount == originalAccount)
+        store.retainAccounts(emptyList()); check(prefs.all.isEmpty())
+        progress("PASS: ${if (skipVideoForEmulator) "image viewer (video BLOCKED)" else "file-only viewer"} and isolated business callbacks; real server sending NOT executed")
+    } catch (error: Exception) {
+        capture("failure")
+        throw error
+    } finally {
+        runOnMainSync { owner.registry.currentState = Lifecycle.State.DESTROYED; checkNotNull(composeView(activity.window.decorView)).setContent { Text("检查完成") } }
+        store.flush(); prefs.edit().clear().commit()
+        folder.listFiles()?.forEach { it.delete() }; folder.delete()
+    }
+}

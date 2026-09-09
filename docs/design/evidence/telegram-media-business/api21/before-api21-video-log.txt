@@ -1,0 +1,11 @@
+--------- beginning of system
+--------- beginning of main
+E/MediaPlayer( 3924): Should have subtitle controller already set
+E/ACodec  ( 1168): [OMX.google.h264.decoder] storeMetaDataInBuffers failed w/ err -2147483648
+E/ACodec  ( 1168): [OMX.google.h264.decoder] ERROR(0x80001001)
+E/ACodec  ( 1168): signalError(omxError 0x80001001, internalError -2147483648)
+E/MediaCodec( 1168): Codec reported err 0x80001001, actionCode 0, while in state 6
+E/MediaPlayer( 3924): error (1, -38)
+E/MediaPlayer( 3924): error (1, -38)
+E/MediaPlayer( 3924): Error (1,-38)
+W/MediaPlayer( 3924): mediaplayer went away with unhandled events

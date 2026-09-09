@@ -1,0 +1,20 @@
+FAIL java.lang.IllegalArgumentException: Targeted input event injection from pid 3554 was not directed at a window owned by uid 10152.
+	at android.os.Parcel.createExceptionOrNull(Parcel.java:3344)
+	at android.os.Parcel.createException(Parcel.java:3324)
+	at android.os.Parcel.readException(Parcel.java:3307)
+	at android.os.Parcel.readException(Parcel.java:3249)
+	at android.hardware.input.IInputManager$Stub$Proxy.injectInputEventToTarget(IInputManager.java:1812)
+	at android.hardware.input.InputManagerGlobal.injectInputEvent(InputManagerGlobal.java:1698)
+	at android.app.Instrumentation.syncInputTransactionsAndInjectEventIntoSelf(Instrumentation.java:1298)
+	at android.app.Instrumentation.sendPointerSync(Instrumentation.java:1283)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:152)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:46)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2597)
+Caused by: android.os.RemoteException: Remote stack trace:
+	at com.android.server.input.InputManagerService.injectInputEventToTarget(InputManagerService.java:1027)
+	at android.hardware.input.IInputManager$Stub.onTransact(IInputManager.java:846)
+	at android.os.Binder.execTransactInternal(Binder.java:1421)
+	at android.os.Binder.execTransact(Binder.java:1365)
+
+
+

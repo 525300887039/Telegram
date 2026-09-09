@@ -1,0 +1,7 @@
+FAIL java.lang.IllegalStateException: Timed out: account scroll restored
+	at org.telegram.debug.ReadOnlyDialogsCheck.await(ReadOnlyDialogsCheck.kt:176)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:93)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:30)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2597)
+
+

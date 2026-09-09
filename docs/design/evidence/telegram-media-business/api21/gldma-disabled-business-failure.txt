@@ -1,0 +1,15 @@
+Business: draft snapshot, conflict, permission, handoff persistence and duplicate prevention
+Business: same UI: native draft import, cancel, stale confirmation, send once and original-message retry
+Business: open native draft
+Business: cancel send review
+Business: reject stale native draft
+Business: submit once
+Business: viewer: image zoom, album navigation, video prepare/seek/pause, lifecycle, missing/corrupt file retry
+FAIL java.lang.IllegalStateException: Timed out: video starts; first row=null, nodes=[null/android.view.View checked=false selected=false, null/android.view.View checked=false selected=false, null/android.view.View checked=false selected=false, null/android.view.View checked=false selected=false]
+	at org.telegram.debug.ReadOnlyDialogsCheck.await$TMessagesProj_App_afatDebugAndroidTest(ReadOnlyDialogsCheck.kt:347)
+	at org.telegram.debug.MediaBusinessCheckKt.checkMediaBusiness(MediaBusinessCheck.kt:168)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:90)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:46)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:1837)
+
+

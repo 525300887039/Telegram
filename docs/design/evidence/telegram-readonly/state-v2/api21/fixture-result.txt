@@ -1,0 +1,8 @@
+Performing Push Install
+	pkg: /data/local/tmp/app.apk
+Success
+Performing Push Install
+	pkg: /data/local/tmp/TMessagesProj_App-afat-debug-androidTest.apk
+Success
+PASS fixture UI: per-account query/filter/scroll, tab restore, stable row keys, unread updates, duplicate names, logout cleanup and slot reuse. No authenticated-data validation.
+

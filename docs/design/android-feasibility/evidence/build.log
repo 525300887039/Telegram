@@ -1,0 +1,25 @@
+﻿**********************
+Windows PowerShell 脚本开始
+开始时间: 20260907222124
+用户名: DESKTOP-CRUPR6P\no525
+RunAs 用户: DESKTOP-CRUPR6P\no525
+配置名称: 
+计算机: DESKTOP-CRUPR6P (Microsoft Windows NT 10.0.26200.0)
+主机应用程序: C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:/Users/no525/AppData/Local/Temp/tg-build-probe.ps1
+进程 ID: 11616
+PSVersion: 5.1.26100.9168
+PSEdition: Desktop
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1.26100.9168
+BuildVersion: 10.0.26100.9168
+CLRVersion: 4.0.30319.42000
+WSManStackVersion: 3.0
+PSRemotingProtocolVersion: 2.3
+SerializationVersion: 1.1.0.1
+**********************
+已启动脚本，输出文件为 C:\Users\no525\AppData\Local\Temp\tg-build-probe.log
+
+PROBE_BUILD_COMPLETE
+**********************
+Windows PowerShell 脚本结束
+结束时间: 20260907222135
+**********************

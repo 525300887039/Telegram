@@ -1,0 +1,4 @@
+Business: draft snapshot, conflict, permission, handoff persistence and duplicate prevention
+Business: same UI: native draft import, cancel, stale confirmation, send once and original-message retry
+INSTRUMENTATION_RESULT: shortMsg=Process crashed.
+INSTRUMENTATION_CODE: 0

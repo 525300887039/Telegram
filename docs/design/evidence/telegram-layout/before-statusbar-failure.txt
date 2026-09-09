@@ -1,0 +1,8 @@
+FAIL java.lang.IllegalStateException: Outside screen Rect(0, 24 - 320, 592): Rect(16, 22 - 70, 60)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runLayoutChecks$contained(ReadOnlyDialogsCheck.kt:210)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runLayoutChecks(ReadOnlyDialogsCheck.kt:222)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:81)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:44)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2597)
+
+

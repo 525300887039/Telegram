@@ -1,0 +1,5 @@
+Business: draft snapshot, conflict, permission, handoff persistence and duplicate prevention
+Business: same UI: native draft import, cancel, stale confirmation, send once and original-message retry
+INSTRUMENTATION_RESULT: shortMsg=java.lang.IllegalStateException
+INSTRUMENTATION_RESULT: longMsg=java.lang.IllegalStateException: State must be at least 'CREATED' to be moved to 'DESTROYED' in component org.telegram.debug.MediaBusinessCheckKt$checkMediaBusiness$owner$1@7f9e613
+INSTRUMENTATION_CODE: 0

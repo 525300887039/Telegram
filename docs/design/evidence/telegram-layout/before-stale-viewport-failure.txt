@@ -1,0 +1,20 @@
+Layout: loading configuration
+Layout: starting host
+Layout: debug page
+Layout: actual signed-out source
+Layout: study closed
+Layout: study reopened
+Layout: demo row
+Layout: composer
+Layout: IME visible
+Layout: IME hidden
+Layout: back at list
+Layout: mixed-script fixture
+FAIL java.lang.IllegalStateException: Outside screen Rect(0, 24 - 320, 346): Rect(28, 310 - 214, 352)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runLayoutChecks$contained(ReadOnlyDialogsCheck.kt:221)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runLayoutChecks(ReadOnlyDialogsCheck.kt:273)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:91)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:45)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2597)
+
+

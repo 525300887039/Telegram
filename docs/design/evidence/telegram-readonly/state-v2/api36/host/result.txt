@@ -1,0 +1,1 @@
+PASS API36: Telegram BaseFragment debug page, local reply/draft, keyboard-back retains chat, close exits study, reopen restores draft/reply, local send clears reply. No login or real send. Theme and keyboard screenshots require visual review.

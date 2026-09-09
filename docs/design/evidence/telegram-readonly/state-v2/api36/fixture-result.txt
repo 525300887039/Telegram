@@ -1,0 +1,2 @@
+PASS fixture UI: per-account query/filter/scroll, tab restore, stable row keys, unread updates, duplicate names, logout cleanup and slot reuse. No authenticated-data validation.
+

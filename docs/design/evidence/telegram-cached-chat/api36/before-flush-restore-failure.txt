@@ -1,0 +1,7 @@
+FAIL java.lang.IllegalStateException: Draft did not survive process restart
+	at org.telegram.debug.CachedChatCheckKt.checkCachedChat(CachedChatCheck.kt:33)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:87)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:46)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2597)
+
+

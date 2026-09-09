@@ -1,0 +1,13 @@
+--------- beginning of main
+--------- beginning of system
+E/MediaPlayer( 4399): Should have subtitle controller already set
+E/ACodec  ( 1168): [OMX.google.h264.decoder] storeMetaDataInBuffers failed w/ err -2147483648
+W/MediaPlayer( 4399): info/warning (3, 0)
+--------- beginning of crash
+E/MediaPlayer( 4399): error (100, 0)
+E/MediaPlayer( 4399): Error (100,0)
+E/MediaPlayer( 4399): Should have subtitle controller already set
+E/ACodec  ( 4508): [OMX.google.h264.decoder] storeMetaDataInBuffers failed w/ err -2147483648
+W/MediaPlayer( 4399): info/warning (3, 0)
+E/MediaPlayer( 4399): error (100, 0)
+E/MediaPlayer( 4399): Error (100,0)

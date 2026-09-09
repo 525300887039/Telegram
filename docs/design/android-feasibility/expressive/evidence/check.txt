@@ -1,0 +1,1 @@
+PASS API32 Compose launch; unread filter; chat/reply; draft and reply survive process restart; send clears reply and persisted draft; navigation retains in-memory message; theme persists. No API21/36 or production integration claim.

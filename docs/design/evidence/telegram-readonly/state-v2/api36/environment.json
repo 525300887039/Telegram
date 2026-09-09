@@ -1,0 +1,9 @@
+{
+  "serial": "emulator-5582",
+  "api": "36",
+  "fingerprint": "Android/sdk_phone64_x86_64/emu64x:16/BE2A.250530.026.D1/13818094:userdebug/test-keys",
+  "size": "Physical size: 320x640",
+  "density": "Physical density: 160",
+  "fontScale": "1.0",
+  "ime": "com.android.inputmethod.latin/.LatinIME"
+}

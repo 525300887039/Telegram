@@ -1542,6 +1542,22 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                 return false;
             }
         }
+        // The implementation and Compose dependencies exist only in the app debug source set.
+        if (BuildConfig.DEBUG && "org.telegram.messenger.DEBUG_EXPRESSIVE".equals(action)) {
+            intent.setAction(null);
+            BaseFragment current = getLastFragment();
+            if (current != null && current.getClass().getName().equals("org.telegram.debug.ExpressiveDebugFragment")) {
+                return true;
+            }
+            try {
+                BaseFragment study = (BaseFragment) Class.forName("org.telegram.debug.ExpressiveDebugFragment")
+                        .getDeclaredConstructor().newInstance();
+                presentFragment(study);
+            } catch (ReflectiveOperationException e) {
+                FileLog.e(e);
+            }
+            return true;
+        }
         boolean pushOpened = false;
         long push_user_id = 0;
         long push_chat_id = 0;

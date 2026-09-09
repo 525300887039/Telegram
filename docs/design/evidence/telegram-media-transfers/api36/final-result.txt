@@ -1,0 +1,9 @@
+Performing Streamed Install
+Success
+
+Performing Streamed Install
+Success
+
+PASS API36 cached chat transfers; isolated fixtures, no real send.
+PASS API36 cached chat transfer-restore; isolated fixtures, no real send.
+FINAL TRANSFERS PASS API36: no actual transport; prior API21 video playback remains BLOCKED

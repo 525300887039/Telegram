@@ -1,0 +1,19 @@
+--------- beginning of crash
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: FATAL EXCEPTION: main
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: Process: org.telegram.messenger.beta, PID: 5158
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: java.lang.IllegalStateException: State must be at least 'CREATED' to be moved to 'DESTROYED' in component org.telegram.debug.MediaBusinessCheckKt$checkMediaBusiness$owner$1@8416b8c
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at androidx.lifecycle.LifecycleRegistryKt.checkLifecycleStateTransition(LifecycleRegistry.kt:92)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at androidx.lifecycle.LifecycleRegistry.moveToState(LifecycleRegistry.jvm.kt:126)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at androidx.lifecycle.LifecycleRegistry.setCurrentState(LifecycleRegistry.jvm.kt:102)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at org.telegram.debug.MediaBusinessCheckKt.checkMediaBusiness$lambda$53(MediaBusinessCheck.kt:179)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at org.telegram.debug.MediaBusinessCheckKt.$r8$lambda$dOhkK8v4xYlg58MZPCptbiZ4tWk(Unknown Source:0)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at org.telegram.debug.MediaBusinessCheckKt$$ExternalSyntheticLambda15.run(D8$$SyntheticClass:0)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at android.app.Instrumentation$SyncRunnable.run(Instrumentation.java:2616)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at android.os.Handler.handleCallback(Handler.java:995)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at android.os.Handler.dispatchMessage(Handler.java:103)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at android.os.Looper.loopOnce(Looper.java:248)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at android.os.Looper.loop(Looper.java:338)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at android.app.ActivityThread.main(ActivityThread.java:9067)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at java.lang.reflect.Method.invoke(Native Method)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:593)
+09-08 16:14:59.627  5158  5158 E AndroidRuntime: 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:932)

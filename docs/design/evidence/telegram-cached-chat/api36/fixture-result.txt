@@ -1,0 +1,5 @@
+Chat: local SQLite reader
+Chat: chat UI, topics and local drafts
+Chat: fixture-only state saved for fresh-process restore check
+PASS cached chat fixture: isolated database/fixtures and local drafts. No authenticated-data or server-send validation.
+

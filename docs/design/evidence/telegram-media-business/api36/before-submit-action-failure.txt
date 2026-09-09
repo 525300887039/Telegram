@@ -1,0 +1,14 @@
+Business: draft snapshot, conflict, permission, handoff persistence and duplicate prevention
+Business: same UI: native draft import, cancel, stale confirmation, send once and original-message retry
+Business: open native draft
+Business: cancel send review
+Business: reject stale native draft
+Business: submit once
+FAIL java.util.NoSuchElementException: Collection contains no element matching the predicate.
+	at org.telegram.debug.ReadOnlyDialogsCheck.tap$TMessagesProj_App_afatDebugAndroidTest(ReadOnlyDialogsCheck.kt:395)
+	at org.telegram.debug.MediaBusinessCheckKt.checkMediaBusiness(MediaBusinessCheck.kt:125)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:90)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:46)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2597)
+
+

@@ -1,0 +1,21 @@
+--------- beginning of system
+--------- beginning of main
+--------- beginning of crash
+E/AndroidRuntime( 2997): FATAL EXCEPTION: main
+E/AndroidRuntime( 2997): Process: org.telegram.messenger.beta, PID: 2997
+E/AndroidRuntime( 2997): java.lang.IllegalStateException: State must be at least 'CREATED' to be moved to 'DESTROYED' in component org.telegram.debug.MediaBusinessCheckKt$checkMediaBusiness$owner$1@7f9e613
+E/AndroidRuntime( 2997): 	at androidx.lifecycle.LifecycleRegistryKt.checkLifecycleStateTransition(LifecycleRegistry.kt:92)
+E/AndroidRuntime( 2997): 	at androidx.lifecycle.LifecycleRegistry.moveToState(LifecycleRegistry.jvm.kt:126)
+E/AndroidRuntime( 2997): 	at androidx.lifecycle.LifecycleRegistry.setCurrentState(LifecycleRegistry.jvm.kt:102)
+E/AndroidRuntime( 2997): 	at org.telegram.debug.MediaBusinessCheckKt.checkMediaBusiness$lambda$53(MediaBusinessCheck.kt:179)
+E/AndroidRuntime( 2997): 	at org.telegram.debug.MediaBusinessCheckKt.$r8$lambda$dOhkK8v4xYlg58MZPCptbiZ4tWk(MediaBusinessCheck.kt)
+E/AndroidRuntime( 2997): 	at org.telegram.debug.MediaBusinessCheckKt$$ExternalSyntheticLambda15.run(D8$$SyntheticClass:0)
+E/AndroidRuntime( 2997): 	at android.app.Instrumentation$SyncRunnable.run(Instrumentation.java:1855)
+E/AndroidRuntime( 2997): 	at android.os.Handler.handleCallback(Handler.java:739)
+E/AndroidRuntime( 2997): 	at android.os.Handler.dispatchMessage(Handler.java:95)
+E/AndroidRuntime( 2997): 	at android.os.Looper.loop(Looper.java:135)
+E/AndroidRuntime( 2997): 	at android.app.ActivityThread.main(ActivityThread.java:5221)
+E/AndroidRuntime( 2997): 	at java.lang.reflect.Method.invoke(Native Method)
+E/AndroidRuntime( 2997): 	at java.lang.reflect.Method.invoke(Method.java:372)
+E/AndroidRuntime( 2997): 	at com.android.internal.os.ZygoteInit$MethodAndArgsCaller.run(ZygoteInit.java:899)
+E/AndroidRuntime( 2997): 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:694)

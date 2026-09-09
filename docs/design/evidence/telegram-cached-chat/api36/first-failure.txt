@@ -1,0 +1,10 @@
+Chat: local SQLite reader
+Chat: chat UI, topics and local drafts
+FAIL java.lang.IllegalStateException: Timed out: cache navigation row; first row=null, nodes=[Copy/android.widget.TextView checked=false selected=false, OK/android.widget.TextView checked=false selected=false]
+	at org.telegram.debug.ReadOnlyDialogsCheck.await$TMessagesProj_App_afatDebugAndroidTest(ReadOnlyDialogsCheck.kt:342)
+	at org.telegram.debug.CachedChatCheckKt.checkCachedChat(CachedChatCheck.kt:125)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:87)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:46)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2597)
+
+

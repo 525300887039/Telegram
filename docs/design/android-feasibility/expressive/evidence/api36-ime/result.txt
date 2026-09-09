@@ -1,0 +1,1 @@
+PASS API 36: foreground Expressive study, exact final persisted draft "你好\n你". Keyboard visibility, composition steps and back sequence are separately documented manual checks.

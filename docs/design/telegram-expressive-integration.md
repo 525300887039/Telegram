@@ -1,5 +1,7 @@
 # Telegram debug 内部 Expressive 首轮接入
 
+后续：[桌面启动与新版导航](telegram-launcher-navigation.md) 已接入普通桌面登录后的真实列表。下述专用 Intent 继续保留用于演示与历史检查，属于本阶段入口记录。
+
 状态：首轮 debug 接入构建与 API36 本地演示检查通过；用户随后授权继续。本文保留首轮记录，后续已增加 [真实会话只读入口](telegram-readonly-dialogs.md)，并在 API21/API36 完成同组件测试数据回归。用户已通过当前阶段，真实账号验证移至后续真机，不再等待模拟器登录。
 
 ## 接入范围

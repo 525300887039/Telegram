@@ -48,7 +48,7 @@ internal class ChatBusiness(
     val mediaPermission: (String) -> String? = { permission() }
 )
 
-internal fun nativeSendRestriction(key: ChatKey, kind: String? = null): String? {
+internal fun nativeSendRestriction(key: ChatKey, kind: String? = null, metadata: PermissionMetadata? = null): String? {
     if (!key.account.isCurrent()) return "账号已退出或重新登录，请重新打开会话。"
     if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) return "请先解锁 Telegram。"
     if (UserConfig.selectedAccount != key.account.slot) return "请先在 Telegram 主界面切换到此账号，再发送。"
@@ -56,17 +56,18 @@ internal fun nativeSendRestriction(key: ChatKey, kind: String? = null): String? 
     if (!DialogObject.isUserDialog(key.dialogId) && !DialogObject.isChatDialog(key.dialogId)) return "此会话暂不支持发送。"
     if (controller.blockePeers.indexOfKey(key.dialogId) >= 0) return "此会话已被屏蔽，请在原会话处理。"
     if (key.dialogId > 0) {
-        val user = controller.getUser(key.dialogId) ?: return "用户资料尚未加载，请先打开原会话。"
+        val user = controller.getUser(key.dialogId) ?: return "用户资料尚未加载。"
         if (UserObject.isDeleted(user) || user is TLRPC.TL_userEmpty) return "用户已不可用。"
-        val full = controller.getUserFull(key.dialogId)
-        if (key.dialogId != key.account.userId && full == null) return "发送权限资料尚未加载，请先打开原会话。"
-        if (full?.blocked == true) return "此用户已被屏蔽，请在原会话处理。"
+        val full = metadata?.userFull ?: controller.getUserFull(key.dialogId)
+        if (key.dialogId != key.account.userId && full == null) return "发送权限资料尚未加载。"
+        userFullRestriction(full, controller.getUserFull(key.dialogId), UserConfig.getInstance(key.account.slot).isPremium)?.let { return it }
         if ((full?.contact_require_premium == true || user.contact_require_premium) && !UserConfig.getInstance(key.account.slot).isPremium)
             return "此用户限制了消息接收，请在原会话处理。"
         if (user.bot && key.topicId != 0L) return "此机器人话题请在原会话发送。"
     } else {
         val chat = controller.getChat(-key.dialogId) ?: return "群组资料尚未加载。"
-        val full = controller.getChatFull(chat.id) ?: return "发送权限资料尚未加载，请先打开原会话。"
+        val full = controller.getChatFull(chat.id) ?: return "发送权限资料尚未加载。"
+        if (full.blocked) return "此会话已被屏蔽，请在原会话处理。"
         if (ChatObject.isNotInChat(chat) || !ChatObject.canSendMessages(chat) || !(when (kind) {
                 "图片" -> ChatObject.canSendPhoto(chat)
                 "视频" -> ChatObject.canSendVideo(chat)
@@ -91,17 +92,29 @@ internal fun nativeSendRestriction(key: ChatKey, kind: String? = null): String? 
     return null
 }
 
-internal fun nativeChatBusiness(key: ChatKey): ChatBusiness {
+/** Neither a stale controller snapshot nor a local fallback may relax the other's restrictions. */
+internal fun userFullRestriction(fetched: TLRPC.UserFull?, current: TLRPC.UserFull?, premium: Boolean): String? {
+    val snapshots = listOfNotNull(fetched, current)
+    if (snapshots.any { it.blocked }) return "此用户已被屏蔽，请在原会话处理。"
+    if (!premium && snapshots.any { it.contact_require_premium }) return "此用户限制了消息接收，请在原会话处理。"
+    if (snapshots.any { it.send_paid_messages_stars > 0 }) return "此会话需要付费确认，请在原会话发送。"
+    return null
+}
+
+internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = null, permissions: ChatPermissions? = null): ChatBusiness {
     val controller = MessagesController.getInstance(key.account.slot)
     val data = MediaDataController.getInstance(key.account.slot)
     fun sendAsId(): Long {
         val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
         return if (chat != null) ChatObject.getSendAsPeerId(chat, controller.getChatFull(chat.id), true) else key.account.userId
     }
-    fun checkCurrent(kind: String? = null) { check(Looper.myLooper() == Looper.getMainLooper()); check(nativeSendRestriction(key, kind) == null) { nativeSendRestriction(key, kind).orEmpty() } }
+    fun restriction(kind: String? = null): String? =
+        if (permissions != null && !permissions.ready) "发送权限资料尚未就绪。"
+        else nativeSendRestriction(key, kind, metadata)
+    fun checkCurrent(kind: String? = null) { check(Looper.myLooper() == Looper.getMainLooper()); check(restriction(kind) == null) { restriction(kind).orEmpty() } }
     return ChatBusiness(
         readDraft = { check(key.account.isCurrent()) { "账号已变化。" }; nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) },
-        permission = { nativeSendRestriction(key) },
+        permission = { restriction() },
         send = { draft, token, expected ->
             val params = try {
             checkCurrent(draft.attachment?.kind)
@@ -139,7 +152,7 @@ internal fun nativeChatBusiness(key: ChatKey): ChatBusiness {
             check(source.message == message.source?.message && source.random_id != 0L) { "重试信息不足，请在原会话重试。" }
             check(SendMessagesHelper.getInstance(key.account.slot).retrySendMessage(MessageObject(key.account.slot, source, false, false), false, 0)) { "无法重试，请在原会话处理。" }
         },
-        mediaPermission = { nativeSendRestriction(key, it) },
+        mediaPermission = { restriction(it) },
         destination = {
             val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
             val recipient = DialogObject.getDialogTitle(chat ?: controller.getUser(key.dialogId))

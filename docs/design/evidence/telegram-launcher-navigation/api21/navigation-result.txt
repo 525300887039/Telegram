@@ -1,0 +1,6 @@
+Navigation: actual MAIN/LAUNCHER signed-out startup retains Intro/Login, no demo
+Navigation: external VIEW intent blocks automatic home; ordinary launcher re-enables it (no real deeplink target)
+Navigation: synthetic activated/locked/visited routing inputs; actual stack deduplicated and home defaults real source
+Navigation: native navigation and back preserve new home; upper destination blocks routing; login/passcode/account-switch end-to-end NOT tested
+PASS cached chat navigation: isolated database/fixtures and local drafts. No authenticated-data or server-send validation.
+

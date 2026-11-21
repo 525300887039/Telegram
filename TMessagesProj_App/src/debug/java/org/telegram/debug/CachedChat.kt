@@ -73,7 +73,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             NotificationCenter.topicsDidLoaded, NotificationCenter.updateInterfaces, NotificationCenter.updateMessageMedia,
             NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed, NotificationCenter.messageReceivedByServer,
             NotificationCenter.messageSendError, NotificationCenter.chatInfoDidLoad, NotificationCenter.userInfoDidLoad,
-            NotificationCenter.blockedUsersDidLoad)
+            NotificationCenter.blockedUsersDidLoad, NotificationCenter.channelRightsUpdated)
         val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> generation++ }
         events.forEach { center.addObserver(observer, it) }
         onDispose { events.forEach { center.removeObserver(observer, it) } }
@@ -93,13 +93,19 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     key(target) {
         val history = remember(target) { CachedHistory { query -> loadCachedMessages(target, query) } }
         val scope = rememberCoroutineScope()
+        val metadata = remember(target) { PermissionMetadata() }
+        val permissions = remember(target) { ChatPermissions({ permissionIdentityValid(target) }) { loadPermissionMetadata(target, metadata) } }
+        val mediaActive = LocalChatMediaActive.current
+        LaunchedEffect(target, mediaActive) { if (mediaActive && !permissions.ready) permissions.load() }
+        DisposableEffect(permissions) { onDispose { permissions.close() } }
+        PermissionStatus(permissions)
         LaunchedEffect(generation) {
             if (history.initialized) history.refresh() else history.open(runCatching { store.read(target).anchor }.getOrDefault(0))
         }
         CachedChatBody(target, if (!history.initialized && history.failure == null) null else history.failure?.let { Result.failure(it) } ?: Result.success(history.messages), store,
             loading = history.loading, hasOlder = history.hasOlder, hasNewer = history.hasNewer,
             onOlder = { scope.launch { history.older() } }, onNewer = { scope.launch { history.newer() } },
-            onRetry = { scope.launch { history.retry() } }, onLatest = { scope.launch { history.open() } }, business = remember(target) { nativeChatBusiness(target) }, onRefresh = { generation++ })
+            onRetry = { scope.launch { history.retry() } }, onLatest = { scope.launch { history.open() } }, business = remember(target) { nativeChatBusiness(target, metadata, permissions) }, onRefresh = { generation++ })
     }
 }
 

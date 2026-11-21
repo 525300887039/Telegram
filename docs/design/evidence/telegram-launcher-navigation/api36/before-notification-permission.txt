@@ -1,0 +1,12 @@
+Navigation: actual MAIN/LAUNCHER signed-out startup retains Intro/Login, no demo
+Navigation: external VIEW intent blocks automatic home; ordinary launcher re-enables it (no real deeplink target)
+Navigation: synthetic activated/locked/visited routing inputs; actual stack deduplicated and home defaults real source
+Navigation: return failure stack=[LoginActivity, ExpressiveDebugFragment]; nodes=Allow Telegram Beta to send you notifications? | ALLOW | DON’T ALLOW
+FAIL java.lang.IllegalStateException: Timed out: native back returns new home
+	at org.telegram.debug.ReadOnlyDialogsCheck.await$TMessagesProj_App_afatDebugAndroidTest(ReadOnlyDialogsCheck.kt:361)
+	at org.telegram.debug.LauncherNavigationCheckKt.checkLauncherNavigation(LauncherNavigationCheck.kt:86)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:87)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:53)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2597)
+
+

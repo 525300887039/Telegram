@@ -1,0 +1,8 @@
+Performing Streamed Install
+Success
+
+Performing Streamed Install
+Success
+
+PASS API36 cached chat navigation; isolated fixtures, no real send.
+FINAL NAVIGATION PASS API36; actual signed-out, synthetic activated routing; no authenticated end-to-end

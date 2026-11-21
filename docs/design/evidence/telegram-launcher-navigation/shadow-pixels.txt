@@ -1,0 +1,4 @@
+mdpi: decoded RGBA bytes identical; 80 bytes
+hdpi: decoded RGBA bytes identical; 240 bytes
+xhdpi: decoded RGBA bytes identical; 480 bytes
+xxhdpi: decoded RGBA bytes identical; 1200 bytes

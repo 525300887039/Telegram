@@ -1,0 +1,13 @@
+FAIL java.lang.NullPointerException: Attempt to invoke interface method 'boolean java.util.List.isEmpty()' on a null object reference
+	at org.telegram.ui.ActionBar.ActionBarLayout.getLastFragment(ActionBarLayout.java:1728)
+	at org.telegram.ui.LaunchActivity.getLastFragment(LaunchActivity.java:8782)
+	at org.telegram.debug.LauncherNavigationCheckKt.checkLauncherNavigation$lambda$5(LauncherNavigationCheck.kt:35)
+	at org.telegram.debug.LauncherNavigationCheckKt.$r8$lambda$K0K-e4yGakoAn2HQMxKqL11uusc(Unknown Source:0)
+	at org.telegram.debug.LauncherNavigationCheckKt$$ExternalSyntheticLambda0.invoke(D8$$SyntheticClass:0)
+	at org.telegram.debug.ReadOnlyDialogsCheck.await$TMessagesProj_App_afatDebugAndroidTest(ReadOnlyDialogsCheck.kt:358)
+	at org.telegram.debug.LauncherNavigationCheckKt.checkLauncherNavigation(LauncherNavigationCheck.kt:35)
+	at org.telegram.debug.ReadOnlyDialogsCheck.runChecks(ReadOnlyDialogsCheck.kt:87)
+	at org.telegram.debug.ReadOnlyDialogsCheck.onStart(ReadOnlyDialogsCheck.kt:53)
+	at android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2597)
+
+

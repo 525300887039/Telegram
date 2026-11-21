@@ -1,0 +1,19 @@
+Performing Streamed Install
+Success
+
+Performing Streamed Install
+Success
+
+PASS API36 cached chat navigation; isolated fixtures, no real send.
+PASS API36 cached chat fixture; isolated fixtures, no real send.
+PASS API36 cached chat restore; isolated fixtures, no real send.
+PASS API36: Telegram BaseFragment debug page, local reply/draft, keyboard-back retains chat, close exits study, reopen restores draft/reply, local send clears reply. No login or real send. Theme and keyboard screenshots require visual review.
+Starting: Intent { act=android.intent.action.MAIN cat=[android.intent.category.LAUNCHER] cmp=org.telegram.messenger.beta/org.telegram.ui.LaunchActivity }
+Status: ok
+LaunchState: COLD
+Activity: org.telegram.messenger.beta/org.telegram.ui.LaunchActivity
+TotalTime: 4878
+WaitTime: 4882
+Complete
+
+FINAL PASS API36: actual signed-out launcher and synthetic navigation; authenticated login/passcode NOT tested

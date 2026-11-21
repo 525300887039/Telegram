@@ -1,0 +1,13 @@
+Performing Streamed Install
+Success
+
+Performing Streamed Install
+Success
+
+PASS API36 cached chat permissions; isolated fixtures, no real send.
+PASS API36 cached chat fixture; isolated fixtures, no real send.
+PASS API36 cached chat restore; isolated fixtures, no real send.
+PASS API36 cached chat business; isolated fixtures, no real send.
+PASS API36 cached chat transfers; isolated fixtures, no real send.
+PASS API36 cached chat transfer-restore; isolated fixtures, no real send.
+FINAL PERMISSIONS PASS API36; isolated metadata state and prior draft/business/transfer regressions; API21 video remains BLOCKED

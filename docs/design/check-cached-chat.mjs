@@ -3,7 +3,7 @@ import {closeSync, mkdirSync, openSync, readFileSync, writeFileSync} from 'node:
 import assert from 'node:assert/strict';
 const [adb, serial, evidenceDir, phaseArg] = process.argv.slice(2);
 const phases = phaseArg ? phaseArg.split(',') : ['fixture', 'restore', 'history', 'business', 'transfers', 'transfer-restore'];
-assert.ok(phases.every(phase => ['fixture', 'restore', 'history', 'business', 'transfers', 'transfer-restore'].includes(phase)));
+assert.ok(phases.every(phase => ['fixture', 'restore', 'history', 'business', 'transfers', 'transfer-restore', 'navigation', 'permissions'].includes(phase)));
 if (!adb || !serial || !evidenceDir) throw Error('Usage: node check-cached-chat.mjs adb serial evidence-directory-url (signed-out task device)');
 const pkg = 'org.telegram.messenger.beta';
 const run = (...args) => execFileSync(adb, ['-s', serial, ...args], {encoding: 'utf8', timeout: 20000});
@@ -17,7 +17,11 @@ const videoSkip = process.env.TG_API21_SKIP_VIDEO === 'known-api21-gldma-blocker
 assert.ok(!videoSkip || environment.api === '21');
 environment.videoPlayback = videoSkip ? 'BLOCKED: known API21 mediaserver goldfish_dma_write crash; video checks skipped explicitly' : 'required';
 writeFileSync(new URL('environment.json', dir), JSON.stringify(environment, null, 2) + '\n');
+const notificationPermission = phases.includes('navigation') && Number(environment.api) >= 33
+    ? sh('dumpsys', 'package', pkg).split('\n').find(line => line.includes('android.permission.POST_NOTIFICATIONS: granted=')) : null;
+if (notificationPermission) writeFileSync(new URL('notification-permission-before.txt', dir), notificationPermission.trim() + '\n');
 try {
+    if (notificationPermission) sh('pm', 'grant', pkg, 'android.permission.POST_NOTIFICATIONS');
     sh('svc', 'wifi', 'disable'); sh('svc', 'data', 'disable');
     for (const phase of phases) {
         sh('am', 'force-stop', pkg);
@@ -28,6 +32,9 @@ try {
         const result = readFileSync(path, 'utf8');
         assert.match(result, new RegExp('PASS cached chat ' + phase + ':'));
         assert.doesNotMatch(result, /FAIL/);
+        if (phase === 'navigation') for (const name of ['signed-out', 'home', 'native']) {
+            writeFileSync(new URL('navigation-' + name + '.png', dir), execFileSync(adb, ['-s', serial, 'exec-out', 'run-as', pkg, 'cat', 'files/navigation-' + name + '.png']));
+        }
         if (phase === 'fixture') for (const [source, name] of [['cached-chat.png', 'chat.png'], ['cached-chat-keyboard.png', 'keyboard.png']]) {
             writeFileSync(new URL(name, dir), execFileSync(adb, ['-s', serial, 'exec-out', 'run-as', pkg, 'cat', 'files/' + source]));
         }
@@ -43,8 +50,15 @@ try {
         console.log(`PASS API${environment.api} cached chat ${phase}; isolated fixtures, no real send.${videoSkip && phase === 'business' ? ' VIDEO PLAYBACK BLOCKED (not passed).' : ''}`);
     }
 } finally {
+    if (notificationPermission) {
+        sh('pm', notificationPermission.includes('granted=true') ? 'grant' : 'revoke', pkg, 'android.permission.POST_NOTIFICATIONS');
+        for (const [flag, token] of [['user-set', 'USER_SET'], ['user-fixed', 'USER_FIXED']])
+            sh('pm', notificationPermission.includes(token) ? 'set-permission-flags' : 'clear-permission-flags', pkg, 'android.permission.POST_NOTIFICATIONS', flag);
+        writeFileSync(new URL('notification-permission-after.txt', dir), sh('dumpsys', 'package', pkg).split('\n').find(line => line.includes('android.permission.POST_NOTIFICATIONS: granted=')).trim() + '\n');
+    }
     sh('svc', 'wifi', environment.wifi === '1' ? 'enable' : 'disable');
     sh('svc', 'data', environment.data === '1' ? 'enable' : 'disable');
     sh('am', 'force-stop', pkg);
-    sh('am', 'start', '-W', '-n', pkg + '/org.telegram.ui.LaunchActivity', '-a', 'org.telegram.messenger.DEBUG_EXPRESSIVE');
+    if (phases.includes('navigation')) sh('am', 'start', '-W', '-n', pkg + '/org.telegram.ui.LaunchActivity', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER');
+    else sh('am', 'start', '-W', '-n', pkg + '/org.telegram.ui.LaunchActivity', '-a', 'org.telegram.messenger.DEBUG_EXPRESSIVE');
 }

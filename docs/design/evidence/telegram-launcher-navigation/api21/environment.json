@@ -1,0 +1,10 @@
+{
+  "serial": "emulator-5580",
+  "api": "21",
+  "size": "Physical size: 320x640",
+  "density": "Physical density: 160",
+  "fontScale": "1.0",
+  "wifi": "0",
+  "data": "1",
+  "videoPlayback": "required"
+}

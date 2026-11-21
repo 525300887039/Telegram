@@ -31,7 +31,7 @@ import kotlinx.coroutines.launch
 import org.telegram.messenger.LocaleController
 
 /** Debug-only study with an isolated local chat demo and a read-only controller view. */
-class ExpressiveDebugFragment : BaseFragment() {
+class ExpressiveDebugFragment @JvmOverloads constructor(internal val launcherHome: Boolean = false) : BaseFragment() {
     private val prefs by lazy { parentActivity.getSharedPreferences("expressive_debug_study", Context.MODE_PRIVATE) }
     private var inChat by mutableStateOf(false)
     private var cachedChat by mutableStateOf<ChatSelection?>(null)
@@ -89,6 +89,10 @@ class ExpressiveDebugFragment : BaseFragment() {
             if (invoked) { inChat = false; cachedChat = null }
             return false
         }
+        if (launcherHome) {
+            if (invoked) parentActivity?.moveTaskToBack(true)
+            return false
+        }
         return true
     }
     override fun onResume() {
@@ -119,7 +123,7 @@ class ExpressiveDebugFragment : BaseFragment() {
         var reply by rememberSaveable { mutableStateOf(prefs.getBoolean("reply", false)) }
         // ponytail: bounded local study history; real integration must use Telegram message storage.
         var sent by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-        var realDialogs by rememberSaveable { mutableStateOf(false) }
+        var realDialogs by rememberSaveable { mutableStateOf(launcherHome) }
         var unread by rememberSaveable { mutableStateOf(false) }
         var query by rememberSaveable { mutableStateOf("") }
         val listState = rememberLazyListState()
@@ -139,12 +143,14 @@ class ExpressiveDebugFragment : BaseFragment() {
                     if (Build.VERSION.SDK_INT < 23) WindowInsets.systemBars else WindowInsets.navigationBars
                 ) else Modifier,
                 topBar={ TopAppBar(title={ Column { Text(reading?.name ?: if(inChat) "林晓" else "消息", fontWeight=FontWeight.Bold, maxLines=1, overflow=TextOverflow.Ellipsis); Text(if(reading != null) "本机缓存 · 确认后发送" else if(inChat) "本地演示" else if(realDialogs) "Expressive · 本机会话列表" else "Expressive · 本地测试数据", style=MaterialTheme.typography.labelMedium, maxLines=1, overflow=TextOverflow.Ellipsis) } },
-                    navigationIcon={TextButton(onClick={if(inConversation) { org.telegram.messenger.AndroidUtilities.hideKeyboard(compose); inChat=false; cachedChat=null } else finishFragment()}) {Text(if(inConversation) "返回" else "关闭")}},
+                    navigationIcon={TextButton(onClick={if(inConversation) { org.telegram.messenger.AndroidUtilities.hideKeyboard(compose); inChat=false; cachedChat=null } else if (launcherHome) ExpressiveLauncher.openNative(this@ExpressiveDebugFragment) else finishFragment()}) {Text(if(inConversation) "返回" else if (launcherHome) "原版功能" else "关闭")}},
                     actions={TextButton(onClick={dark=!dark;prefs.edit().putBoolean("dark",dark).apply()}){Text(if(dark) "浅色" else "深色")}}) },
                 bottomBar = {
                     if (!inConversation) NavigationBar {
                         listOf("消息", "联系人", "设置").forEach { label ->
-                            NavigationBarItem(selected=label=="消息", onClick={}, enabled=label=="消息",
+                            NavigationBarItem(selected=label=="消息", onClick={
+                                if (label != "消息") presentFragment(if (label == "联系人") org.telegram.ui.ContactsActivity(android.os.Bundle()) else org.telegram.ui.SettingsActivity())
+                            }, enabled=launcherHome || label=="消息",
                                 icon={Text(if(label=="消息") "●" else "○")}, label={Text(label)})
                         }
                     }
@@ -152,7 +158,7 @@ class ExpressiveDebugFragment : BaseFragment() {
                 containerColor=MaterialTheme.colorScheme.background
             ) { padding ->
                 Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
-                    if(!inConversation) {
+                    if(!inConversation && !launcherHome) {
                         Row {
                             TextButton(onClick={realDialogs=false}) {Text("演示")}
                             TextButton(onClick={realDialogs=true}) {Text("真实会话")}

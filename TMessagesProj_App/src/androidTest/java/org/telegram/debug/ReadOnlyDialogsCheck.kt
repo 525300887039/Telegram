@@ -83,6 +83,11 @@ class ReadOnlyDialogsCheck : Instrumentation() {
             check(targetContext.resources.configuration.fontScale == 2f) { "Set the test device font_scale to 2.0" }
         }
         if (layoutCheck != null) sendStatus(0, Bundle().apply { putString("stream", "Layout: starting host\n") })
+        if (chatCheck == "navigation") {
+            checkLauncherNavigation()
+            check(UserConfig.selectedAccount == selectedBefore)
+            return
+        }
         val activity = startActivitySync(Intent("org.telegram.messenger.DEBUG_EXPRESSIVE")
             .setClassName(targetContext.packageName, "org.telegram.ui.LaunchActivity")
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -97,6 +102,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
                 "business" -> checkMediaBusiness(activity)
                 "transfers" -> checkMediaTransfers(activity)
                 "transfer-restore" -> checkMediaTransferRestore()
+                "permissions" -> checkChatPermissions()
                 else -> error("Unknown chat check")
             }
             check(UserConfig.selectedAccount == selectedBefore)

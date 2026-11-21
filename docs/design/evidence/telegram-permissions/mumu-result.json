@@ -1,0 +1,16 @@
+{
+  "api": 32,
+  "width": 1440,
+  "height": 2560,
+  "density": 360,
+  "installedSha256": "a162a43fae04ec598339fdf1059b87a86963f109c0f5143c747181789756c93c",
+  "validation": "Actual logged-in UI; main APK replacement only, no Instrumentation",
+  "before": "Same real conversation showed missing full permission metadata",
+  "after": "Same conversation opened directly in Expressive, missing metadata restriction removed",
+  "additional": "Second conversation metadata loaded; third conversation retains actual no-text-send restriction",
+  "sentMessages": 0,
+  "draftEdits": 0,
+  "explicitMediaDownloads": 0,
+  "telegramFatalEntries": 0,
+  "finalState": "Existing account retained; Expressive home; private screenshots/XML/logs remain in local Temp"
+}

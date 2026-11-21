@@ -2,6 +2,8 @@
 
 状态：按本计划分批推进。HTML v0.1–v0.5、独立 Android 样例和 Telegram debug 只读接入已形成阶段交付；用户已通过当前只读阶段，账号验证转后续真机，不再等待模拟器登录。当前进度与证据见 [核心方向记录](core-directions.md)及 [只读接入记录](telegram-readonly-dialogs.md)。Figma 原生回填、功能细项审计、后续业务接入和完整适配仍待完成。
 
+最新启动接入：[桌面启动与新版导航](telegram-launcher-navigation.md) 已构建，普通桌面登录后进入新版真实列表，保留原生登录与未重构功能入口；对应模拟器与合成检查范围见记录。
+
 主方案：Figma Design + Figma AI Agent + Google 官方 Material 3 Design Kit（含 Expressive 更新）。
 
 ## 1. 已确定的目标与工作假设
@@ -282,3 +284,5 @@ Agent 自述使用了 144 个实例、37 个独立组件及 53 个变量；这�
 - Material Android 的 Compose 方向与 Views 支持范围：https://m3.material.io/blog/material-is-compose-first
 
 本轮已完成计划、项目类型核实、模块级功能框架、Figma 两个工作文件、六页结构、任务书入稿、官方库连接与组件测试页生成，并完成部分人工结构和视觉检查。尚未发布自有共享库、完成全量功能审计或正式产品设计，也未运行 Android 构建或验证业务功能。
+
+- 新版聊天权限资料自动加载已完成：缺少完整用户/群组/话题资料时自行请求，20秒超时与显式重试，发送前限制与提交保护保留。API21/API36隔离回归及已登录MuMu同会话前后验证完成；新包与范围见 [权限加载记录](telegram-permissions.md)。未执行真实发送或主动媒体下载。

@@ -276,6 +276,21 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         checkUnreadCount(true);
 
         showAccountChangeHint();
+        openExpressiveHome(false);
+    }
+
+    /** Optional app-debug navigation; other variants keep their native home. */
+    public void openExpressiveHome(boolean fromLauncher) {
+        if (!BuildConfig.DEBUG) return;
+        try {
+            Class.forName("org.telegram.debug.ExpressiveLauncher")
+                .getMethod("onHomeResumed", MainTabsActivity.class, boolean.class)
+                .invoke(null, this, fromLauncher);
+        } catch (ClassNotFoundException ignored) {
+            // The app-debug implementation is deliberately absent from other variants.
+        } catch (ReflectiveOperationException e) {
+            org.telegram.messenger.FileLog.e(e);
+        }
     }
 
     private void checkContactsTabBadge() {

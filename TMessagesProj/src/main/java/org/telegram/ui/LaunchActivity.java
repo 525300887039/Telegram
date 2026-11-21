@@ -1183,6 +1183,13 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         return frameLayout;
     }
 
+    private boolean expressiveHomeAllowed = true;
+    public static boolean isExpressiveHomeAllowed(BaseFragment home) {
+        return instance != null && instance.expressiveHomeAllowed && getLastFragment() == home
+            && (instance.layersActionBarLayout == null || instance.layersActionBarLayout.getFragmentStack().isEmpty())
+            && (instance.rightActionBarLayout == null || instance.rightActionBarLayout.getFragmentStack().isEmpty());
+    }
+
     private boolean switchingAccount;
     public void switchToAccount(int account, boolean removeAll) {
         switchToAccount(account, removeAll, obj -> new MainTabsActivity());
@@ -1475,6 +1482,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                 }
                 rightActionBarLayout.getView().setVisibility(View.VISIBLE);
             }
+            if (getLastFragment() instanceof MainTabsActivity) {
+                ((MainTabsActivity) getLastFragment()).openExpressiveHome(false);
+            }
             NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.passcodeDismissed, view);
             try {
                 NotificationsController.getInstance(UserConfig.selectedAccount).showNotifications();
@@ -1503,6 +1513,8 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
 
     @SuppressLint("Range")
     private boolean handleIntent(Intent intent, boolean isNew, boolean restore, boolean fromPassword, Browser.Progress progress, boolean rebuildFragments, boolean openedTelegram) {
+        expressiveHomeAllowed = intent == null || (intent.getData() == null
+            && (intent.getAction() == null || Intent.ACTION_MAIN.equals(intent.getAction())));
         if (GiftInfoBottomSheet.handleIntent(intent, progress)) {
             return true;
         }
@@ -3356,6 +3368,10 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             GroupCallActivity.groupCallInstance.dismiss();
         }
 
+        if (Intent.ACTION_MAIN.equals(action) && intent.hasCategory(Intent.CATEGORY_LAUNCHER)
+                && intent.getData() == null && !pushOpened && getLastFragment() instanceof MainTabsActivity) {
+            ((MainTabsActivity) getLastFragment()).openExpressiveHome(true);
+        }
         intent.setAction(null);
         return pushOpened;
     }

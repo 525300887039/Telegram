@@ -1,0 +1,4 @@
+First launcher build: BUILD FAILED in 4m 52s.
+:TMessagesProj_App:compileAfatDebugKotlin
+ExpressiveLauncher.kt: Cannot access 'androidx.fragment.app.FragmentActivity' which is a supertype of 'org.telegram.ui.LaunchActivity'. Check your module classpath for missing or conflicting dependencies.
+The app module does not expose the host's implementation dependency on the compile classpath. A static host boundary still required the FragmentActivity type in Kotlin. Explicit debugImplementation of the host's existing androidx.fragment:fragment:1.5.7 exposes it to compilation; no version upgrade or release dependency change. This records earlier build failures, not final verification.

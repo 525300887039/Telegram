@@ -20,6 +20,8 @@ dependencies {
     implementation project(':TMessagesProj')
     debugImplementation 'androidx.compose.material3:material3:1.5.0-alpha01'
     debugImplementation 'androidx.compose.foundation:foundation:1.8.1'
+    // Expose the host's already-resolved FragmentActivity type to debug Kotlin navigation.
+    debugImplementation 'androidx.fragment:fragment:1.5.7'
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
     implementation files('../TMessagesProj/libs/libgsaverification-client.aar')
 }

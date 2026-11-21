@@ -1,0 +1,18 @@
+--------- beginning of system
+--------- beginning of crash
+E/AndroidRuntime( 3528): FATAL EXCEPTION: main
+E/AndroidRuntime( 3528): Process: org.telegram.messenger.beta, PID: 3528
+E/AndroidRuntime( 3528): java.lang.NullPointerException: Attempt to invoke virtual method 'boolean android.graphics.drawable.Drawable.canApplyTheme()' on a null object reference
+E/AndroidRuntime( 3528): 	at android.content.res.Resources.getDrawable(Resources.java:725)
+E/AndroidRuntime( 3528): 	at org.telegram.ui.ActionBar.Theme.createChatResources(Theme.java:8317)
+E/AndroidRuntime( 3528): 	at org.telegram.ui.DialogsActivity.lambda$createView$4(DialogsActivity.java:3216)
+E/AndroidRuntime( 3528): 	at org.telegram.ui.DialogsActivity$$ExternalSyntheticLambda11.run(D8$$SyntheticClass:0)
+E/AndroidRuntime( 3528): 	at android.os.Handler.handleCallback(Handler.java:739)
+E/AndroidRuntime( 3528): 	at android.os.Handler.dispatchMessage(Handler.java:95)
+E/AndroidRuntime( 3528): 	at android.os.Looper.loop(Looper.java:135)
+E/AndroidRuntime( 3528): 	at android.app.ActivityThread.main(ActivityThread.java:5221)
+E/AndroidRuntime( 3528): 	at java.lang.reflect.Method.invoke(Native Method)
+E/AndroidRuntime( 3528): 	at java.lang.reflect.Method.invoke(Method.java:372)
+E/AndroidRuntime( 3528): 	at com.android.internal.os.ZygoteInit$MethodAndArgsCaller.run(ZygoteInit.java:899)
+E/AndroidRuntime( 3528): 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:694)
+--------- beginning of main

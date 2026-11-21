@@ -9,12 +9,14 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
@@ -57,32 +59,44 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
     val row = items.getOrNull(index)
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false,
         securePolicy = if (protectedChat || items.any { it.source?.noforwards == true }) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit)) {
-        Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().systemBarsPadding().padding(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("本机媒体", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                    TextButton(onClick = onClose) { Text("关闭查看器") }
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("本机媒体", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                        FilledTonalButton(onClick = onClose, shape = RoundedCornerShape(16.dp), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
+                            Icon(ExpressiveIcons.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("关闭查看器")
+                        }
+                    }
                 }
                 if (row == null) Text("消息已移除，请返回聊天。") else key(row.id) {
                     val media = checkNotNull(row.media)
-                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(media.title, style = MaterialTheme.typography.titleMedium)
                         val image = if (media.kind == "图片") media.file else if (media.kind == "文件") media.image else null
                         if (image != null) ZoomableLocalImage(image)
                         else if (media.kind in listOf("视频", "语音", "音频") && media.file != null)
                             LocalPlayback(media.file, video = media.kind == "视频")
-                        else if (media.file == null) Text("文件未在本机缓存，请返回聊天下载后重试。")
-                        else Text("此文件暂不支持内置预览。")
-                        if (media.detail.isNotBlank()) Text(media.detail, style = MaterialTheme.typography.bodySmall)
-                        if (!row.source?.message.isNullOrBlank()) Text(row.text)
+                        else if (media.file == null) Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+                            Text("文件未在本机缓存，请返回聊天下载后重试。", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        else Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+                            Text("此文件暂不支持内置预览。", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (media.detail.isNotBlank()) Text(media.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (!row.source?.message.isNullOrBlank()) Text(row.text, style = MaterialTheme.typography.bodyLarge)
                     }
-                    if (items.size > 1) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween) {
-                        TextButton(onClick = { current = items[index - 1].id }, enabled = index > 0) { Text("上一项") }
-                        Text("${index + 1} / ${items.size}")
-                        TextButton(onClick = { current = items[index + 1].id }, enabled = index < items.lastIndex) { Text("下一项") }
+                    if (items.size > 1) Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween) {
+                            TextButton(onClick = { current = items[index - 1].id }, enabled = index > 0) { Text("上一项") }
+                            Text("${index + 1} / ${items.size}", style = MaterialTheme.typography.labelLarge)
+                            TextButton(onClick = { current = items[index + 1].id }, enabled = index < items.lastIndex) { Text("下一项") }
+                        }
                     }
-                    if ((row.source?.grouped_id ?: 0) != 0L) Text("相册仅包含已加载的缓存消息", style = MaterialTheme.typography.labelSmall)
+                    if ((row.source?.grouped_id ?: 0) != 0L) Text("相册仅包含已加载的缓存消息", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
@@ -99,21 +113,25 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
     }
     val bitmap = result?.getOrNull()
     if (bitmap != null) {
-        Box(Modifier.fillMaxWidth().heightIn(min = 200.dp, max = 460.dp).aspectRatio(1f).clipToBounds()
-            .pointerInput(Unit) { detectTransformGestures { _, pan, zoom, _ ->
-                scale = (scale * zoom).coerceIn(1f, 5f)
-                val x = size.width * (scale - 1) / 2f
-                val y = size.height * (scale - 1) / 2f
-                offset = Offset((offset.x + pan.x).coerceIn(-x, x), (offset.y + pan.y).coerceIn(-y, y))
-            } }, contentAlignment = Alignment.Center) {
-            Image(bitmap.asImageBitmap(), "全屏本机图片", Modifier.fillMaxSize().graphicsLayer {
-                scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y
-            }, contentScale = ContentScale.Fit)
+        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLowest, modifier = Modifier.fillMaxWidth()) {
+            Box(Modifier.fillMaxWidth().heightIn(min = 200.dp, max = 460.dp).aspectRatio(1f).clip(RoundedCornerShape(20.dp)).clipToBounds()
+                .pointerInput(Unit) { detectTransformGestures { _, pan, zoom, _ ->
+                    scale = (scale * zoom).coerceIn(1f, 5f)
+                    val x = size.width * (scale - 1) / 2f
+                    val y = size.height * (scale - 1) / 2f
+                    offset = Offset((offset.x + pan.x).coerceIn(-x, x), (offset.y + pan.y).coerceIn(-y, y))
+                } }, contentAlignment = Alignment.Center) {
+                Image(bitmap.asImageBitmap(), "全屏本机图片", Modifier.fillMaxSize().graphicsLayer {
+                    scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y
+                }, contentScale = ContentScale.Fit)
+            }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { scale = (scale + 1).coerceAtMost(5f) }) { Text("放大") }
-            TextButton(onClick = { scale = 1f; offset = Offset.Zero }) { Text("适合屏幕") }
-            Text("${scale.toInt()}×")
+        Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+            Row(Modifier.padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = { scale = (scale + 1).coerceAtMost(5f) }) { Text("放大") }
+                TextButton(onClick = { scale = 1f; offset = Offset.Zero }) { Text("适合屏幕") }
+                Text("${scale.toInt()}×", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(horizontal = 8.dp))
+            }
         }
     } else if (result == null) Text("正在读取图片…")
     else {
@@ -178,7 +196,7 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
             valueRange = 0f..duration.coerceAtLeast(1).toFloat(), modifier = Modifier.semantics { contentDescription = "播放进度" })
         Text("${playbackTime(progress)} / ${playbackTime(duration)}", style = MaterialTheme.typography.labelSmall)
     }
-    TextButton(enabled = active && !preparing && (!video || holder != null), onClick = {
+    FilledTonalButton(enabled = active && !preparing && (!video || holder != null), shape = RoundedCornerShape(16.dp), onClick = {
         if (playing) { pause(); audio.abandonAudioFocus(focus) }
         else if (prepared) play()
         else {
@@ -201,7 +219,11 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                 java.io.FileInputStream(file).use { created.setDataSource(it.fd) }; created.prepareAsync()
             } catch (_: Exception) { release(); error = "无法读取本机文件，恢复后重试"; audio.abandonAudioFocus(focus) }
         }
-    }) { Text(if (preparing) "准备播放…" else if (error != null) "重试播放" else if (playing) "暂停播放" else if (prepared) "继续播放" else if (video) "播放本机视频" else "播放本机音频") }
+    }) {
+        Icon(if (playing) ExpressiveIcons.Pause else ExpressiveIcons.Play, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(if (preparing) "准备播放…" else if (error != null) "重试播放" else if (playing) "暂停播放" else if (prepared) "继续播放" else if (video) "播放本机视频" else "播放本机音频")
+    }
 }
 
 private fun playbackTime(ms: Int): String = String.format(Locale.ROOT, "%d:%02d", ms / 60000, ms / 1000 % 60)

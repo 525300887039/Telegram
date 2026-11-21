@@ -1,26 +1,37 @@
 package org.telegram.debug
 
 import android.content.SharedPreferences
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.telegram.messenger.*
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 
-internal data class ChatSelection(val account: DialogAccount, val dialogId: Long, val name: String)
+internal data class ChatSelection(
+    val account: DialogAccount,
+    val dialogId: Long,
+    val name: String,
+    val kind: PeerKind = PeerKind.User,
+    val avatarFile: File? = null
+)
 internal data class ChatKey(val account: DialogAccount, val dialogId: Long, val topicId: Long = 0) {
     val storageKey: String get() = "${account.key}:$dialogId:$topicId"
 }
@@ -166,64 +177,226 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         }
     }
     viewer?.let { LocalMediaViewer(messages, it, protectedChat = MessagesController.getInstance(target.account.slot).getChat(-target.dialogId)?.noforwards == true) { viewer = null } }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("本机缓存 · ${messages.size} 条", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall)
-        if (onLatest != null && hasNewer) TextButton(onClick = { positionRestored = false; save(draft.copy(anchor = 0, offset = 0)); onLatest() }, enabled = !loading) { Text("最新消息") }
-        TextButton(onClick = onRefresh, enabled = !loading) { Text("刷新缓存") }
+    Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "本机缓存 · ${messages.size} 条",
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (onLatest != null && hasNewer) {
+                TextButton(
+                    onClick = { positionRestored = false; save(draft.copy(anchor = 0, offset = 0)); onLatest() },
+                    enabled = !loading,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("最新消息") }
+            }
+            TextButton(
+                onClick = onRefresh,
+                enabled = !loading,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+            ) {
+                Icon(ExpressiveIcons.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("刷新缓存")
+            }
+        }
     }
     if (result == null || loading) LinearProgressIndicator(Modifier.fillMaxWidth())
     if (result?.isFailure == true) {
-        Text("缓存读取失败，请重试；草稿仍保留。", Modifier.padding(horizontal = 12.dp))
-        TextButton(onClick = onRetry) { Text("重试加载") }
+        Surface(
+            color = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("缓存读取失败，请重试；草稿仍保留。", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = onRetry) { Text("重试加载") }
+            }
+        }
     }
-    LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = position, reverseLayout = true,
-        contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (hasNewer) item("newer") { TextButton(onClick = onNewer, enabled = !loading) { Text("加载较新缓存") } }
-        if (result?.isSuccess == true && messages.isEmpty()) item { Text("本机暂无消息缓存，可返回原会话加载。") }
-        items(messages, key = { it.id }) { message ->
-            if (message.olderGap) Text("部分消息未缓存，可在原会话加载", Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.labelSmall)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = if (message.service) Arrangement.Center else if (message.mine) Arrangement.End else Arrangement.Start) {
-                Surface(shape = MaterialTheme.shapes.large,
-                    color = if (message.service) MaterialTheme.colorScheme.surfaceContainer else if (message.mine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.widthIn(max = 320.dp)) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (message.sender.isNotEmpty() && !message.service) Text(message.sender, style = MaterialTheme.typography.labelMedium)
-                        CachedMessageContent(message, onOpenMedia = { viewer = message.id }, audioEnabled = viewer == null)
-                        if (business != null) NativeMessageTransfer(target, message, onRefresh)
-                        if (message.mine) Text(when (message.sendState) {
-                            MessageObject.MESSAGE_SEND_STATE_SENDING -> "发送中"
-                            MessageObject.MESSAGE_SEND_STATE_SEND_ERROR -> "发送失败"
-                            else -> if (message.id > 0) "已发送" else "等待发送状态"
-                        }, style = MaterialTheme.typography.labelSmall)
-                        if (business != null && message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR &&
-                            message.source?.params?.containsKey("expressive_submission") == true) TextButton(enabled = retrying == null, onClick = {
-                            retrying = message.id
-                            scope.launch {
-                                runCatching { business.retry(message) }.onFailure { actionError = it.message }
-                                retrying = null; onRefresh()
+    Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            state = position,
+            reverseLayout = true,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (hasNewer) item("newer") {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    FilledTonalButton(onClick = onNewer, enabled = !loading, shape = RoundedCornerShape(18.dp)) { Text("加载较新缓存") }
+                }
+            }
+            if (result?.isSuccess == true && messages.isEmpty()) item {
+                Column(
+                    Modifier.fillMaxWidth().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(ExpressiveIcons.Chat, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
+                    Text("本机暂无消息缓存，可返回原会话加载。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            items(messages, key = { it.id }) { message ->
+                if (message.olderGap) {
+                    Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
+                        Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                            Text("部分消息未缓存，可在原会话加载", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = if (message.service) Arrangement.Center else if (message.mine) Arrangement.End else Arrangement.Start
+                ) {
+                    val bubbleShape = when {
+                        message.service -> RoundedCornerShape(16.dp)
+                        message.mine -> RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
+                        else -> RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 6.dp, bottomEnd = 22.dp)
+                    }
+                    val bubbleColor = when {
+                        message.service -> MaterialTheme.colorScheme.surfaceContainerHigh
+                        message.mine -> MaterialTheme.colorScheme.primaryContainer
+                        else -> MaterialTheme.colorScheme.surface
+                    }
+                    val bubbleInk = when {
+                        message.service -> MaterialTheme.colorScheme.onSurfaceVariant
+                        message.mine -> MaterialTheme.colorScheme.onPrimaryContainer
+                        else -> MaterialTheme.colorScheme.onSurface
+                    }
+                    Surface(
+                        shape = bubbleShape,
+                        color = bubbleColor,
+                        contentColor = bubbleInk,
+                        modifier = Modifier.widthIn(max = 320.dp)
+                    ) {
+                        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (message.sender.isNotEmpty() && !message.service && !message.mine) {
+                                Text(message.sender, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                             }
-                        }) { Text("重试原消息") }
-                        Text(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(message.date * 1000L)) + if (message.edited) " · 已编辑" else "", style = MaterialTheme.typography.labelSmall)
-                        if (message.replyable) TextButton(enabled = draft.submission.isEmpty(), onClick = { save(draft.copy(replyId = message.id)) }) { Text("回复到草稿") }
+                            CachedMessageContent(message, onOpenMedia = { viewer = message.id }, audioEnabled = viewer == null)
+                            if (business != null) NativeMessageTransfer(target, message, onRefresh)
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(message.date * 1000L)) + if (message.edited) " · 已编辑" else "",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = bubbleInk.copy(alpha = 0.68f)
+                                    )
+                                    if (message.mine) {
+                                        Text(
+                                            when (message.sendState) {
+                                                MessageObject.MESSAGE_SEND_STATE_SENDING -> "发送中"
+                                                MessageObject.MESSAGE_SEND_STATE_SEND_ERROR -> "发送失败"
+                                                else -> if (message.id > 0) "已发送" else "等待发送状态"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) MaterialTheme.colorScheme.error else bubbleInk.copy(alpha = 0.72f),
+                                            fontWeight = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) FontWeight.SemiBold else FontWeight.Medium
+                                        )
+                                    }
+                                }
+                                if (message.replyable) {
+                                    TextButton(
+                                        enabled = draft.submission.isEmpty(),
+                                        onClick = { save(draft.copy(replyId = message.id)) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.heightIn(min = 32.dp)
+                                    ) {
+                                        Icon(ExpressiveIcons.Reply, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(3.dp))
+                                        Text("回复到草稿", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                            if (business != null && message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR &&
+                                message.source?.params?.containsKey("expressive_submission") == true) {
+                                FilledTonalButton(
+                                    enabled = retrying == null,
+                                    onClick = {
+                                        retrying = message.id
+                                        scope.launch {
+                                            runCatching { business.retry(message) }.onFailure { actionError = it.message }
+                                            retrying = null; onRefresh()
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                ) { Text("重试原消息") }
+                            }
+                        }
+                    }
+                }
+            }
+            if (messages.isNotEmpty()) item("older") {
+                Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
+                    if (hasOlder) FilledTonalButton(onClick = onOlder, enabled = !loading, shape = RoundedCornerShape(18.dp)) { Text("加载更早缓存") }
+                    else Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                        Text("已到本机缓存起点 · 可能存在未缓存的消息", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
         }
-        if (messages.isNotEmpty()) item("older") {
-            if (hasOlder) TextButton(onClick = onOlder, enabled = !loading) { Text("加载更早缓存") }
-            else Text("已到本机缓存起点 · 可能存在未缓存的消息", style = MaterialTheme.typography.labelSmall)
+    }
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        tonalElevation = 2.dp
+    ) {
+        Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 4.dp)) {
+            if (draft.replyId != 0) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.width(3.dp).height(26.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.primary))
+                        Spacer(Modifier.width(8.dp))
+                        val source = messages.firstOrNull { it.id == draft.replyId }
+                        Text(
+                            if (source == null || !source.replyable) "回复源不在当前缓存" else "回复：${source.text}",
+                            Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        TextButton(enabled = draft.submission.isEmpty(), onClick = { save(draft.copy(replyId = 0)) }) { Text("取消回复") }
+                    }
+                }
+            }
+            if (store.writeFailed) TextButton(onClick = { store.flush() }, modifier = Modifier.padding(horizontal = 12.dp)) { Text("草稿保存失败，点此重试") }
+            actionError?.let { Text(it, Modifier.padding(horizontal = 12.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            if (business != null) NativeChatActions(target, draft, store, business, ::save, onRefresh)
+            else Text("本机草稿 · 不发送或同步", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            OutlinedTextField(
+                value = draft.text,
+                onValueChange = { tooLong = it.length > 4096; if (!tooLong) save(draft.copy(text = it)) },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                placeholder = { Text(if (draft.attachment != null) "添加媒体说明…" else "写点什么…") },
+                enabled = draft.submission.isEmpty(),
+                maxLines = 3,
+                shape = RoundedCornerShape(26.dp),
+                isError = tooLong,
+                supportingText = if (tooLong) ({ Text("草稿最多 4096 字符，原内容已保留") }) else null,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                )
+            )
         }
     }
-    if (draft.replyId != 0) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        val source = messages.firstOrNull { it.id == draft.replyId }
-        Text(if (source == null || !source.replyable) "回复源不在当前缓存" else "回复：${source.text}", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        TextButton(enabled = draft.submission.isEmpty(), onClick = { save(draft.copy(replyId = 0)) }) { Text("取消回复") }
-    }
-    if (store.writeFailed) TextButton(onClick = { store.flush() }) { Text("草稿保存失败，点此重试") }
-    actionError?.let { Text(it, Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.error) }
-    if (business != null) NativeChatActions(target, draft, store, business, ::save, onRefresh)
-    Text(if (business == null) "本机草稿 · 不发送或同步" else "编辑自动存本机 · 确认后发送", Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelSmall)
-    OutlinedTextField(draft.text, { tooLong = it.length > 4096; if (!tooLong) save(draft.copy(text = it)) },
-        modifier = Modifier.fillMaxWidth().padding(12.dp), placeholder = { Text("写下本机草稿…") },
-        enabled = draft.submission.isEmpty(), maxLines = 3, isError = tooLong, supportingText = { if (tooLong) Text("草稿最多 4096 字符，原内容已保留") })
 }

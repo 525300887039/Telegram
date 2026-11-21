@@ -133,3 +133,4 @@
 - 当前 Education 不支持 Design Agent。以上内容可作为手工设计规格，或未来在符合条件的团队内作为 Agent 输入。已创建 HTML 可点击原型；Figma 原型与 Android 验证尚未完成。
 
 - 新版聊天权限资料自动加载已完成：缺少完整用户/群组/话题资料时自行请求，20秒超时与显式重试，发送前限制与提交保护保留。API21/API36隔离回归及已登录MuMu同会话前后验证完成；新包与范围见 [权限加载记录](telegram-permissions.md)。未执行真实发送或主动媒体下载。
+- 路线 B Expressive 视觉与交互精修已完成：新增 `ExpressiveDesign.kt`（API 31+ 动态取色、M3 Expressive 回退调色板、纯 Compose 矢量图标、本地缓存头像）、补齐只读会话列表摘要/时间/置顶/静音展示，并统一升级导航栏、不对称气泡、媒体卡片、圆角输入托盘、进度条与查看器；API 35 全套 12 项隔离回归（含 200% 字号 LTR/RTL）通过，详见 [UI 精修记录](telegram-ui-polish.md)。

@@ -4,9 +4,11 @@ import android.os.Looper
 import android.util.Base64
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -214,20 +216,56 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
     val restriction = if (draft.attachment == null) business.permission() else business.mediaPermission(draft.attachment.kind)
     AttachmentActions(key, draft, onDraft)
     LaunchedEffect(active) { if (!active) { panel = false; confirm = null; copies = null } }
-    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        TextButton(onClick = { runCatching { business.readDraft() }.onSuccess { snapshot = it; panel = true }.onFailure { error = it.message } }) { Text("原生草稿") }
-        TextButton(onClick = { runCatching { store.submittedCopies(key) }.onSuccess { copies = it }.onFailure { error = it.message } }) { Text("提交副本") }
-        FilledTonalButton(enabled = restriction == null && (draft.text.isNotBlank() || draft.attachment != null) && draft.submission.isEmpty() && !busy, onClick = {
-            runCatching { check(restriction == null) { restriction.orEmpty() }; business.readDraft() }
-                .onSuccess { confirm = it }.onFailure { error = it.message }
-        }) { Text(if (draft.attachment == null) "发送文字…" else "发送附件…") }
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(
+                onClick = { runCatching { business.readDraft() }.onSuccess { snapshot = it; panel = true }.onFailure { error = it.message } },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            ) { Text("原生草稿") }
+            TextButton(
+                onClick = { runCatching { store.submittedCopies(key) }.onSuccess { copies = it }.onFailure { error = it.message } },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            ) { Text("提交副本") }
+        }
+        Button(
+            enabled = restriction == null && (draft.text.isNotBlank() || draft.attachment != null) && draft.submission.isEmpty() && !busy,
+            onClick = {
+                runCatching { check(restriction == null) { restriction.orEmpty() }; business.readDraft() }
+                    .onSuccess { confirm = it }.onFailure { error = it.message }
+            },
+            shape = RoundedCornerShape(18.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+        ) {
+            Icon(ExpressiveIcons.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(if (draft.attachment == null) "发送文字…" else "发送附件…")
+        }
     }
     if (draft.submission.isNotEmpty()) {
-        Text("已记录本次提交，请刷新核对消息状态；失败时从原消息重试。", Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)
-        TextButton(onClick = { runCatching { store.nextDraft(key) }.onSuccess(onDraft).onFailure { error = it.message } }) { Text("保留提交副本，写新草稿") }
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
+        ) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                Text("已记录本次提交，请刷新核对消息状态；失败时从原消息重试。", style = MaterialTheme.typography.bodySmall)
+                TextButton(
+                    onClick = { runCatching { store.nextDraft(key) }.onSuccess(onDraft).onFailure { error = it.message } },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                ) { Text("保留提交副本，写新草稿") }
+            }
+        }
     }
-    restriction?.let { Text(it, Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall) }
-    error?.let { Text(it, Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.error) }
+    restriction?.let {
+        Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    error?.let {
+        Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+    }
     copies?.let { saved -> AlertDialog(onDismissRequest = { copies = null }, title = { Text("提交副本") }, text = {
         Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
             Text("${saved.size} 份历史副本，仅供核对；发送结果请以会话消息状态为准。")

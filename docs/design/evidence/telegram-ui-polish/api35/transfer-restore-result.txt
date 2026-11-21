@@ -1,0 +1,3 @@
+Transfers: fresh process restored attachment bytes, caption and submission lock; duplicate handoff rejected
+PASS cached chat transfer-restore: isolated database/fixtures and local drafts. No authenticated-data or server-send validation.
+

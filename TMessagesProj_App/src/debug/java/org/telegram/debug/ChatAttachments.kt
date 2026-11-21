@@ -6,10 +6,13 @@ import android.net.Uri
 import android.media.MediaMetadataRetriever
 import android.provider.OpenableColumns
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import org.json.JSONObject
@@ -124,30 +127,65 @@ internal suspend fun attachmentSendParams(context: Context, key: ChatKey, draft:
     var selecting by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf(false) }
-    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-        listOf("图片", "视频", "文件").forEach { kind -> TextButton(enabled = !selecting && draft.submission.isEmpty(), onClick = {
-            selecting = true; error = null
-            scope.launch {
-                try {
-                    val uri = picker(kind)
-                    if (uri != null) {
-                        val attachment = importAttachment(context, key, uri, kind)
-                        if (current.submission.isNotEmpty()) { File(attachment.path).delete(); error("草稿已提交，所选附件未加入。") }
-                        onDraft(current.copy(attachment = attachment))
-                        preview = true
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        listOf(
+            "图片" to ExpressiveIcons.Image,
+            "视频" to ExpressiveIcons.Video,
+            "文件" to ExpressiveIcons.File
+        ).forEach { (kind, icon) ->
+            FilledTonalButton(
+                enabled = !selecting && draft.submission.isEmpty(),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.heightIn(min = 36.dp),
+                onClick = {
+                    selecting = true; error = null
+                    scope.launch {
+                        try {
+                            val uri = picker(kind)
+                            if (uri != null) {
+                                val attachment = importAttachment(context, key, uri, kind)
+                                if (current.submission.isNotEmpty()) { File(attachment.path).delete(); error("草稿已提交，所选附件未加入。") }
+                                onDraft(current.copy(attachment = attachment))
+                                preview = true
+                            }
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (failure: Exception) { error = failure.message }
+                        finally { selecting = false }
                     }
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (failure: Exception) { error = failure.message }
-                finally { selecting = false }
+                }
+            ) {
+                Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("选择$kind", style = MaterialTheme.typography.labelMedium)
             }
-        }) { Text("选择$kind") } }
+        }
     }
-    if (selecting) Text("正在读取所选文件…", Modifier.padding(horizontal = 12.dp))
-    error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 12.dp)) }
+    if (selecting) Text("正在读取所选文件…", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall) }
     draft.attachment?.let { attachment ->
-        Row(Modifier.padding(horizontal = 12.dp)) {
-            TextButton(onClick = { preview = true }, modifier = Modifier.weight(1f)) { Text("预览：${attachment.name}", maxLines = 1) }
-            TextButton(enabled = draft.submission.isEmpty(), onClick = { onDraft(draft.copy(attachment = null)) }) { Text("移除附件") }
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                val icon = when (attachment.kind) {
+                    "图片" -> ExpressiveIcons.Image
+                    "视频" -> ExpressiveIcons.Video
+                    else -> ExpressiveIcons.File
+                }
+                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                TextButton(onClick = { preview = true }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
+                    Text("预览：${attachment.name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                TextButton(enabled = draft.submission.isEmpty(), onClick = { onDraft(draft.copy(attachment = null)) }) { Text("移除附件") }
+            }
         }
         if (preview) LocalMediaViewer(listOf(CachedMessage(1, draft.text, 0, true, false, media = attachment.media())), 1) { preview = false }
     }

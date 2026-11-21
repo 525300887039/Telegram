@@ -1,8 +1,10 @@
 package org.telegram.debug
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
@@ -127,9 +129,25 @@ internal suspend fun loadPermissionMetadata(key: ChatKey, metadata: PermissionMe
 
 @Composable internal fun PermissionStatus(permissions: ChatPermissions) {
     val scope = rememberCoroutineScope()
-    if (permissions.loading) Text("正在加载发送权限…", Modifier.padding(horizontal = 12.dp))
+    if (permissions.loading) {
+        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
+            Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                Text("正在加载发送权限…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
     permissions.error?.let {
-        Text(it, Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.error)
-        TextButton(onClick = { scope.launch { permissions.load() } }) { Text("重试加载权限") }
+        Surface(
+            color = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(it, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { scope.launch { permissions.load() } }) { Text("重试加载权限") }
+            }
+        }
     }
 }

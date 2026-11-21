@@ -2,10 +2,14 @@ package org.telegram.debug
 
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -168,16 +172,24 @@ internal fun cachedRichText(text: String, entities: List<TLRPC.MessageEntity>, a
 }
 
 @Composable internal fun CachedMessageContent(message: CachedMessage, onOpenMedia: (() -> Unit)? = null, audioEnabled: Boolean = true) {
-    if (message.forwarded.isNotBlank()) Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
-    if (message.replyPreview.isNotBlank()) Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.small) {
-        Text("回复：${message.replyPreview}", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    if (message.forwarded.isNotBlank()) {
+        Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+    }
+    if (message.replyPreview.isNotBlank()) {
+        Surface(color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.width(3.dp).height(24.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.primary))
+                Spacer(Modifier.width(8.dp))
+                Text("回复：${message.replyPreview}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
     }
     message.media?.let { CachedMediaContent(it, onOpenMedia, audioEnabled) }
     val accent = MaterialTheme.colorScheme.primary
     val text = remember(message.text, message.source, accent) {
         cachedRichText(message.text, if (message.service) emptyList() else message.source?.entities.orEmpty(), accent)
     }
-    if (message.media == null || !message.source?.message.isNullOrBlank()) Text(text)
+    if (message.media == null || !message.source?.message.isNullOrBlank()) Text(text, style = MaterialTheme.typography.bodyLarge)
 }
 
 internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphics.Bitmap? {
@@ -199,24 +211,63 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
 }
 
 @Composable internal fun CachedMediaContent(media: CachedMedia, onOpen: (() -> Unit)? = null, audioEnabled: Boolean = true) {
-    Text(media.title, style = MaterialTheme.typography.titleSmall)
-    if (media.image != null) {
-        var attempt by remember(media.image) { mutableIntStateOf(0) }
-        val result by produceState<Result<android.graphics.Bitmap?>?>(null, media.image, media.imageStamp, attempt) {
-            value = null
-            value = withContext(Dispatchers.IO) { runCatching { decodeCachedImage(media.image) } }
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val icon = when (media.kind) {
+                    "图片" -> ExpressiveIcons.Image
+                    "视频" -> ExpressiveIcons.Video
+                    else -> ExpressiveIcons.File
+                }
+                Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                    Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
+                        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(16.dp))
+                    }
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(media.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (media.detail.isNotBlank()) {
+                        Text(media.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+            if (media.image != null) {
+                var attempt by remember(media.image) { mutableIntStateOf(0) }
+                val result by produceState<Result<android.graphics.Bitmap?>?>(null, media.image, media.imageStamp, attempt) {
+                    value = null
+                    value = withContext(Dispatchers.IO) { runCatching { decodeCachedImage(media.image) } }
+                }
+                val bitmap = result?.getOrNull()
+                if (bitmap != null) {
+                    Image(
+                        bitmap.asImageBitmap(),
+                        contentDescription = media.title,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp).clip(RoundedCornerShape(12.dp)),
+                        contentScale = ContentScale.Fit
+                    )
+                } else if (result == null) {
+                    Text("正在读取图片…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    TextButton(onClick = { attempt++ }) { Text("图片缓存不可用，点击重试") }
+                }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                if (media.kind in listOf("图片", "文件", "语音", "音频", "视频")) {
+                    Text(
+                        if (media.file == null) "未下载到本机" else "本机文件",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (onOpen != null && media.kind in listOf("图片", "文件", "视频", "语音", "音频")) {
+                    TextButton(onClick = onOpen, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) { Text("打开本机媒体") }
+                }
+            }
+            if (audioEnabled && (media.kind == "语音" || media.kind == "音频")) media.file?.let { LocalPlayback(it) }
         }
-        val bitmap = result?.getOrNull()
-        if (bitmap != null) Image(bitmap.asImageBitmap(), contentDescription = media.title,
-            modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp), contentScale = ContentScale.Fit)
-        else if (result == null) Text("正在读取图片…", style = MaterialTheme.typography.bodySmall)
-        else TextButton(onClick = { attempt++ }) { Text("图片缓存不可用，点击重试") }
     }
-    if (media.detail.isNotBlank()) Text(media.detail, style = MaterialTheme.typography.bodySmall)
-    if (media.kind in listOf("图片", "文件", "语音", "音频", "视频")) {
-        Text(if (media.file == null) "未下载到本机" else "本机文件", style = MaterialTheme.typography.labelSmall)
-    }
-    if (onOpen != null && media.kind in listOf("图片", "文件", "视频", "语音", "音频"))
-        TextButton(onClick = onOpen) { Text("打开本机媒体") }
-    if (audioEnabled && (media.kind == "语音" || media.kind == "音频")) media.file?.let { LocalPlayback(it) }
 }

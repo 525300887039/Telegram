@@ -1,9 +1,13 @@
 package org.telegram.debug
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLObject
@@ -84,12 +88,40 @@ internal fun uploadPath(message: TLRPC.Message, account: Int): String = if (mess
         }
     }
     if (state.running) {
-        if (state.fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-        else LinearProgressIndicator(progress = { state.fraction.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-        Text((if (upload) "上传中" else "下载中") + (state.fraction?.let { " ${(it * 100).toInt()}%" } ?: " · 等待进度"))
-        TextButton(enabled = !busy, onClick = { if (upload) confirm = true else action(true) }) { Text(if (upload) "取消本次发送" else "取消下载") }
-    } else if (!upload) TextButton(enabled = !busy, onClick = { action(false) }) { Text("下载 / 重试下载") }
-    (error ?: state.error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (state.fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)))
+                else LinearProgressIndicator(progress = { state.fraction.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        (if (upload) "上传中" else "下载中") + (state.fraction?.let { " ${(it * 100).toInt()}%" } ?: " · 等待进度"),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { if (upload) confirm = true else action(true) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) { Text(if (upload) "取消本次发送" else "取消下载") }
+                }
+            }
+        }
+    } else if (!upload) {
+        FilledTonalButton(
+            enabled = !busy,
+            onClick = { action(false) },
+            shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            Icon(ExpressiveIcons.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("下载 / 重试下载")
+        }
+    }
+    (error ?: state.error)?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     if (confirm) AlertDialog(onDismissRequest = { if (!busy) confirm = false }, title = { Text("取消本次发送？") }, text = {
         Text("停止原生上传并移除待发消息。本机提交副本保留；已交付服务器的消息可能无法取消，请刷新核对。")
     }, confirmButton = { TextButton(enabled = !busy, onClick = { action(true) }) { Text("确认取消发送") } },

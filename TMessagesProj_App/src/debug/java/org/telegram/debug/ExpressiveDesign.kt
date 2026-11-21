@@ -1,0 +1,376 @@
+package org.telegram.debug
+
+import android.graphics.Bitmap
+import android.os.Build
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.telegram.messenger.FileLoader
+import org.telegram.tgnet.TLObject
+import org.telegram.tgnet.TLRPC
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlin.math.abs
+
+internal enum class PeerKind { User, Group, Channel, Self }
+
+internal val ExpressiveLightColors = lightColorScheme(
+    primary = Color(0xFF6750A4),
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFFEADDFF),
+    onPrimaryContainer = Color(0xFF21005D),
+    secondary = Color(0xFF625B71),
+    onSecondary = Color(0xFFFFFFFF),
+    secondaryContainer = Color(0xFFE8DEF8),
+    onSecondaryContainer = Color(0xFF1D192B),
+    tertiary = Color(0xFF7D5260),
+    onTertiary = Color(0xFFFFFFFF),
+    tertiaryContainer = Color(0xFFFFD8E4),
+    onTertiaryContainer = Color(0xFF31111D),
+    background = Color(0xFFFDF7FF),
+    onBackground = Color(0xFF1D1B20),
+    surface = Color(0xFFFDF7FF),
+    onSurface = Color(0xFF1D1B20),
+    surfaceVariant = Color(0xFFE7E0EC),
+    onSurfaceVariant = Color(0xFF49454F),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF7F2FA),
+    surfaceContainer = Color(0xFFF3EDF7),
+    surfaceContainerHigh = Color(0xFFECE6F0),
+    surfaceContainerHighest = Color(0xFFE6E0E9),
+    outline = Color(0xFF79747E),
+    outlineVariant = Color(0xFFCAC4D0),
+    error = Color(0xFFB3261E),
+    onError = Color(0xFFFFFFFF),
+    errorContainer = Color(0xFFF9DEDC),
+    onErrorContainer = Color(0xFF410E0B)
+)
+
+internal val ExpressiveDarkColors = darkColorScheme(
+    primary = Color(0xFFD0BCFF),
+    onPrimary = Color(0xFF381E72),
+    primaryContainer = Color(0xFF4F378B),
+    onPrimaryContainer = Color(0xFFEADDFF),
+    secondary = Color(0xFFCCC2DC),
+    onSecondary = Color(0xFF332D41),
+    secondaryContainer = Color(0xFF4A4458),
+    onSecondaryContainer = Color(0xFFE8DEF8),
+    tertiary = Color(0xFFEFB8C8),
+    onTertiary = Color(0xFF492532),
+    tertiaryContainer = Color(0xFF633B48),
+    onTertiaryContainer = Color(0xFFFFD8E4),
+    background = Color(0xFF141218),
+    onBackground = Color(0xFFE6E0E9),
+    surface = Color(0xFF141218),
+    onSurface = Color(0xFFE6E0E9),
+    surfaceVariant = Color(0xFF49454F),
+    onSurfaceVariant = Color(0xFFCAC4D0),
+    surfaceContainerLowest = Color(0xFF0F0D13),
+    surfaceContainerLow = Color(0xFF1D1B20),
+    surfaceContainer = Color(0xFF211F26),
+    surfaceContainerHigh = Color(0xFF2B2930),
+    surfaceContainerHighest = Color(0xFF36343B),
+    outline = Color(0xFF938F99),
+    outlineVariant = Color(0xFF49454F),
+    error = Color(0xFFFFB4AB),
+    onError = Color(0xFF690005),
+    errorContainer = Color(0xFF601410),
+    onErrorContainer = Color(0xFFFFDAD6)
+)
+
+internal val ExpressiveShapes = Shapes(
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(14.dp),
+    medium = RoundedCornerShape(20.dp),
+    large = RoundedCornerShape(24.dp),
+    extraLarge = RoundedCornerShape(28.dp)
+)
+
+internal val ExpressiveTypography = Typography(
+    headlineSmall = TextStyle(fontSize = 24.sp, lineHeight = 32.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp),
+    titleLarge = TextStyle(fontSize = 21.sp, lineHeight = 28.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.2).sp),
+    titleMedium = TextStyle(fontSize = 16.sp, lineHeight = 23.sp, fontWeight = FontWeight.SemiBold),
+    titleSmall = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold),
+    bodyLarge = TextStyle(fontSize = 15.sp, lineHeight = 24.sp, fontWeight = FontWeight.Normal),
+    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 21.sp, fontWeight = FontWeight.Normal),
+    bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 18.sp, fontWeight = FontWeight.Normal),
+    labelLarge = TextStyle(fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium),
+    labelMedium = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium),
+    labelSmall = TextStyle(fontSize = 11.sp, lineHeight = 15.sp, fontWeight = FontWeight.Medium)
+)
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun ExpressiveTheme(dark: Boolean, dynamicColor: Boolean = true, content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val scheme = when {
+        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+            if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        dark -> ExpressiveDarkColors
+        else -> ExpressiveLightColors
+    }
+    MaterialExpressiveTheme(colorScheme = scheme, shapes = ExpressiveShapes, typography = ExpressiveTypography, content = content)
+}
+
+internal fun localAvatarFile(account: Int, peer: TLObject?): File? {
+    val small = when (peer) {
+        is TLRPC.User -> peer.photo?.photo_small
+        is TLRPC.Chat -> peer.photo?.photo_small
+        else -> null
+    } ?: return null
+    val loader = FileLoader.getInstance(account)
+    return runCatching { loader.getPathToAttach(small, true) }.getOrNull()?.takeIf { it.isFile && it.length() > 0 }
+}
+
+internal fun formatDialogTime(epochSeconds: Int): String {
+    if (epochSeconds <= 0) return ""
+    val target = Calendar.getInstance().apply { timeInMillis = epochSeconds * 1000L }
+    val now = Calendar.getInstance()
+    val sameYear = target.get(Calendar.YEAR) == now.get(Calendar.YEAR)
+    val sameDay = sameYear && target.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR)
+    if (sameDay) return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(epochSeconds * 1000L))
+    val yesterday = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+    if (target.get(Calendar.YEAR) == yesterday.get(Calendar.YEAR) &&
+        target.get(Calendar.DAY_OF_YEAR) == yesterday.get(Calendar.DAY_OF_YEAR)) return "昨天"
+    return SimpleDateFormat(if (sameYear) "M月d日" else "yyyy/M/d", Locale.getDefault()).format(Date(epochSeconds * 1000L))
+}
+
+@Composable
+internal fun ExpressiveAvatar(
+    name: String,
+    dialogId: Long,
+    kind: PeerKind = PeerKind.User,
+    avatarFile: File? = null,
+    size: Dp = 46.dp
+) {
+    val shape = when (kind) {
+        PeerKind.Channel -> RoundedCornerShape(topStart = 18.dp, topEnd = 10.dp, bottomEnd = 18.dp, bottomStart = 10.dp)
+        PeerKind.Group -> RoundedCornerShape(16.dp)
+        PeerKind.Self -> RoundedCornerShape(16.dp)
+        PeerKind.User -> CircleShape
+    }
+    val colors = MaterialTheme.colorScheme
+    val palettes = listOf(
+        colors.primaryContainer to colors.onPrimaryContainer,
+        colors.secondaryContainer to colors.onSecondaryContainer,
+        colors.tertiaryContainer to colors.onTertiaryContainer
+    )
+    val (bg, fg) = if (kind == PeerKind.Self) colors.primaryContainer to colors.onPrimaryContainer
+    else palettes[(abs(dialogId) % palettes.size).toInt()]
+    val bitmap by produceState<Bitmap?>(null, avatarFile, avatarFile?.lastModified()) {
+        value = if (avatarFile == null) null else withContext(Dispatchers.IO) { runCatching { decodeCachedImage(avatarFile, 256) }.getOrNull() }
+    }
+    Box(Modifier.size(size).clip(shape).background(bg).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+        if (bitmap != null) {
+            Image(bitmap!!.asImageBitmap(), contentDescription = null, modifier = Modifier.size(size), contentScale = ContentScale.Crop)
+        } else when (kind) {
+            PeerKind.Self -> Icon(ExpressiveIcons.Bookmark, contentDescription = null, tint = fg, modifier = Modifier.size(size * 0.48f))
+            PeerKind.Channel -> Icon(ExpressiveIcons.Channel, contentDescription = null, tint = fg, modifier = Modifier.size(size * 0.48f))
+            else -> {
+                val glyph = name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+                Text(glyph, color = fg, style = if (size >= 44.dp) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+}
+
+internal object ExpressiveIcons {
+    private fun stroke(name: String, block: ImageVector.Builder.() -> Unit): ImageVector =
+        ImageVector.Builder(name = name, defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
+            .apply(block).build()
+
+    private fun ImageVector.Builder.linePath(vararg segments: androidx.compose.ui.graphics.vector.PathBuilder.() -> Unit) {
+        segments.forEach { build ->
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+                pathBuilder = build
+            )
+        }
+    }
+
+    val Chat: ImageVector by lazy {
+        stroke("Chat") {
+            linePath({
+                moveTo(4f, 5f); lineTo(20f, 5f); lineTo(20f, 16f); lineTo(9f, 16f); lineTo(4f, 20f); close()
+            })
+        }
+    }
+    val Contacts: ImageVector by lazy {
+        stroke("Contacts") {
+            linePath(
+                { moveTo(12f, 4f); arcTo(3.5f, 3.5f, 0f, true, true, 11.99f, 4f); close() },
+                { moveTo(5f, 20f); curveTo(5f, 15.8f, 19f, 15.8f, 19f, 20f) }
+            )
+        }
+    }
+    val Settings: ImageVector by lazy {
+        stroke("Settings") {
+            linePath(
+                { moveTo(4f, 7f); lineTo(20f, 7f) },
+                { moveTo(4f, 17f); lineTo(20f, 17f) },
+                { moveTo(9f, 4.5f); lineTo(9f, 9.5f) },
+                { moveTo(15f, 14.5f); lineTo(15f, 19.5f) }
+            )
+        }
+    }
+    val Search: ImageVector by lazy {
+        stroke("Search") {
+            linePath(
+                { moveTo(11f, 3.5f); arcTo(7.5f, 7.5f, 0f, true, true, 10.99f, 3.5f); close() },
+                { moveTo(20.5f, 20.5f); lineTo(16.4f, 16.4f) }
+            )
+        }
+    }
+    val Back: ImageVector by lazy {
+        stroke("Back") {
+            linePath(
+                { moveTo(19f, 12f); lineTo(5f, 12f) },
+                { moveTo(11f, 6f); lineTo(5f, 12f); lineTo(11f, 18f) }
+            )
+        }
+    }
+    val Close: ImageVector by lazy {
+        stroke("Close") {
+            linePath(
+                { moveTo(6f, 6f); lineTo(18f, 18f) },
+                { moveTo(18f, 6f); lineTo(6f, 18f) }
+            )
+        }
+    }
+    val Check: ImageVector by lazy {
+        stroke("Check") {
+            linePath({ moveTo(5f, 12.5f); lineTo(9.5f, 17f); lineTo(19f, 7f) })
+        }
+    }
+    val Send: ImageVector by lazy {
+        stroke("Send") {
+            linePath(
+                { moveTo(4f, 4.5f); lineTo(20.5f, 12f); lineTo(4f, 19.5f); lineTo(7f, 12f); close() },
+                { moveTo(7f, 12f); lineTo(14.5f, 12f) }
+            )
+        }
+    }
+    val Reply: ImageVector by lazy {
+        stroke("Reply") {
+            linePath(
+                { moveTo(9f, 6f); lineTo(4f, 11f); lineTo(9f, 16f) },
+                { moveTo(4f, 11f); lineTo(13.5f, 11f); curveTo(18f, 11f, 20f, 13.5f, 20f, 18f) }
+            )
+        }
+    }
+    val Image: ImageVector by lazy {
+        stroke("Image") {
+            linePath(
+                { moveTo(4f, 5f); lineTo(20f, 5f); lineTo(20f, 19f); lineTo(4f, 19f); close() },
+                { moveTo(4f, 16f); lineTo(9.5f, 11f); lineTo(14f, 15f); lineTo(17f, 12.5f); lineTo(20f, 15.5f) }
+            )
+        }
+    }
+    val Video: ImageVector by lazy {
+        stroke("Video") {
+            linePath(
+                { moveTo(3.5f, 6.5f); lineTo(15.5f, 6.5f); lineTo(15.5f, 17.5f); lineTo(3.5f, 17.5f); close() },
+                { moveTo(15.5f, 10.5f); lineTo(20.5f, 7.5f); lineTo(20.5f, 16.5f); lineTo(15.5f, 13.5f) }
+            )
+        }
+    }
+    val File: ImageVector by lazy {
+        stroke("File") {
+            linePath(
+                { moveTo(6f, 3.5f); lineTo(14f, 3.5f); lineTo(18.5f, 8f); lineTo(18.5f, 20.5f); lineTo(6f, 20.5f); close() },
+                { moveTo(14f, 3.5f); lineTo(14f, 8f); lineTo(18.5f, 8f) }
+            )
+        }
+    }
+    val Bookmark: ImageVector by lazy {
+        stroke("Bookmark") {
+            linePath({ moveTo(6f, 4f); lineTo(18f, 4f); lineTo(18f, 20f); lineTo(12f, 16f); lineTo(6f, 20f); close() })
+        }
+    }
+    val Channel: ImageVector by lazy {
+        stroke("Channel") {
+            linePath(
+                { moveTo(4f, 5f); lineTo(10.5f, 5f); lineTo(12f, 6.8f); lineTo(13.5f, 5f); lineTo(20f, 5f); lineTo(20f, 18.5f); lineTo(13.5f, 18.5f); lineTo(12f, 20f); lineTo(10.5f, 18.5f); lineTo(4f, 18.5f); close() },
+                { moveTo(12f, 6.8f); lineTo(12f, 19.5f) }
+            )
+        }
+    }
+    val Pin: ImageVector by lazy {
+        stroke("Pin") {
+            linePath(
+                { moveTo(8f, 4f); lineTo(16f, 4f); lineTo(15f, 11f); lineTo(18f, 14f); lineTo(6f, 14f); lineTo(9f, 11f); close() },
+                { moveTo(12f, 14f); lineTo(12f, 20.5f) }
+            )
+        }
+    }
+    val Mute: ImageVector by lazy {
+        stroke("Mute") {
+            linePath(
+                { moveTo(4f, 9.5f); lineTo(8f, 9.5f); lineTo(13f, 5.5f); lineTo(13f, 18.5f); lineTo(8f, 14.5f); lineTo(4f, 14.5f); close() },
+                { moveTo(16.5f, 9.5f); lineTo(21f, 14f) },
+                { moveTo(21f, 9.5f); lineTo(16.5f, 14f) }
+            )
+        }
+    }
+    val Refresh: ImageVector by lazy {
+        stroke("Refresh") {
+            linePath(
+                { moveTo(19f, 12f); arcTo(7f, 7f, 0f, true, true, 17f, 7f) },
+                { moveTo(17f, 3.5f); lineTo(17f, 7.5f); lineTo(13f, 7.5f) }
+            )
+        }
+    }
+    val Download: ImageVector by lazy {
+        stroke("Download") {
+            linePath(
+                { moveTo(12f, 4f); lineTo(12f, 15f) },
+                { moveTo(7.5f, 11f); lineTo(12f, 15.5f); lineTo(16.5f, 11f) },
+                { moveTo(5f, 19.5f); lineTo(19f, 19.5f) }
+            )
+        }
+    }
+    val Play: ImageVector by lazy {
+        stroke("Play") {
+            linePath({ moveTo(7f, 5f); lineTo(19f, 12f); lineTo(7f, 19f); close() })
+        }
+    }
+    val Pause: ImageVector by lazy {
+        stroke("Pause") {
+            linePath(
+                { moveTo(7.5f, 5.5f); lineTo(7.5f, 18.5f) },
+                { moveTo(16.5f, 5.5f); lineTo(16.5f, 18.5f) }
+            )
+        }
+    }
+}

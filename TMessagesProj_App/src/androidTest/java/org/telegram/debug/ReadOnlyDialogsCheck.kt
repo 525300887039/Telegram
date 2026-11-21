@@ -103,6 +103,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
                 "transfers" -> checkMediaTransfers(activity)
                 "transfer-restore" -> checkMediaTransferRestore()
                 "permissions" -> checkChatPermissions()
+                "route-a" -> checkRouteA(activity)
                 else -> error("Unknown chat check")
             }
             check(UserConfig.selectedAccount == selectedBefore)

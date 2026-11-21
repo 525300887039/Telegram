@@ -15,6 +15,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -101,22 +102,72 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     }
     TopicSelector(topics, topicId) { topicId = it }
     val target = ChatKey(account, selection.dialogId, topicId)
+    val context = LocalContext.current
     key(target) {
         val history = remember(target) { CachedHistory { query -> loadCachedMessages(target, query) } }
         val scope = rememberCoroutineScope()
         val metadata = remember(target) { PermissionMetadata() }
         val permissions = remember(target) { ChatPermissions({ permissionIdentityValid(target) }) { loadPermissionMetadata(target, metadata) } }
+        val cloudHistory = remember(target) {
+            CloudHistoryLoader({ permissionIdentityValid(target) }) { offsetId, limit ->
+                fetchNativeCloudHistory(target, offsetId, limit)
+            }
+        }
+        val messageActions = remember(target) { nativeChatMessageActions(target, context) }
         val mediaActive = LocalChatMediaActive.current
         LaunchedEffect(target, mediaActive) { if (mediaActive && !permissions.ready) permissions.load() }
         DisposableEffect(permissions) { onDispose { permissions.close() } }
+        DisposableEffect(cloudHistory) { onDispose { cloudHistory.close() } }
         PermissionStatus(permissions)
+        CloudHistoryStatus(cloudHistory) {
+            scope.launch {
+                if (cloudHistory.retry()) history.refresh()
+            }
+        }
         LaunchedEffect(generation) {
             if (history.initialized) history.refresh() else history.open(runCatching { store.read(target).anchor }.getOrDefault(0))
         }
-        CachedChatBody(target, if (!history.initialized && history.failure == null) null else history.failure?.let { Result.failure(it) } ?: Result.success(history.messages), store,
-            loading = history.loading, hasOlder = history.hasOlder, hasNewer = history.hasNewer,
-            onOlder = { scope.launch { history.older() } }, onNewer = { scope.launch { history.newer() } },
-            onRetry = { scope.launch { history.retry() } }, onLatest = { scope.launch { history.open() } }, business = remember(target) { nativeChatBusiness(target, metadata, permissions) }, onRefresh = { generation++ })
+        // Automatically pull one read-only cloud page when a real chat has sparse local cache.
+        LaunchedEffect(target, mediaActive, history.initialized, history.loading, history.messages.size, history.hasOlder) {
+            if (mediaActive && history.initialized && !history.loading && !cloudHistory.autoLoaded && !cloudHistory.loading &&
+                history.messages.size < 15 && !history.hasOlder && permissionIdentityValid(target)) {
+                if (cloudHistory.load(0, 30, markAuto = true)) history.refresh()
+            }
+        }
+        val (unreadCount, unreadMark) = remember(target, generation) { nativeDialogUnreadState(target) }
+        CachedChatBody(
+            target,
+            if (!history.initialized && history.failure == null) null else history.failure?.let { Result.failure(it) } ?: Result.success(history.messages),
+            store,
+            loading = history.loading || cloudHistory.loading,
+            hasOlder = history.hasOlder,
+            hasNewer = history.hasNewer,
+            onOlder = { scope.launch { history.older() } },
+            onNewer = { scope.launch { history.newer() } },
+            onRetry = { scope.launch { history.retry() } },
+            onLatest = { scope.launch { history.open() } },
+            business = remember(target) { nativeChatBusiness(target, metadata, permissions) },
+            cloudHistory = cloudHistory,
+            onLoadCloudLatest = {
+                scope.launch {
+                    if (cloudHistory.load(0, 30)) history.refresh()
+                }
+            },
+            onLoadCloudOlder = { offsetId ->
+                scope.launch {
+                    if (cloudHistory.load(offsetId, 30)) history.refresh()
+                }
+            },
+            unreadCount = unreadCount,
+            unreadMark = unreadMark,
+            onMarkRead = {
+                val newest = history.messages.firstOrNull { it.id > 0 }
+                nativeMarkDialogAsRead(target, newest?.id ?: 0, newest?.date ?: 0)
+                generation++
+            },
+            messageActions = messageActions,
+            onRefresh = { generation++ }
+        )
     }
 }
 
@@ -133,7 +184,15 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     target: ChatKey, result: Result<List<CachedMessage>>?, store: ChatDraftStore,
     loading: Boolean = false, hasOlder: Boolean = false, hasNewer: Boolean = false,
     onOlder: () -> Unit = {}, onNewer: () -> Unit = {}, onRetry: () -> Unit = {}, onLatest: (() -> Unit)? = null,
-    position: LazyListState = remember(target) { LazyListState() }, business: ChatBusiness? = null, onRefresh: () -> Unit
+    position: LazyListState = remember(target) { LazyListState() }, business: ChatBusiness? = null,
+    cloudHistory: CloudHistoryLoader? = null,
+    onLoadCloudLatest: (() -> Unit)? = null,
+    onLoadCloudOlder: ((Int) -> Unit)? = null,
+    unreadCount: Int = 0,
+    unreadMark: Boolean = false,
+    onMarkRead: (() -> Unit)? = null,
+    messageActions: ChatMessageActions? = null,
+    onRefresh: () -> Unit
 ) {
     val restored = remember(target) { runCatching { store.read(target) } }
     if (restored.isFailure) {
@@ -147,6 +206,8 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     val scope = rememberCoroutineScope()
     var retrying by remember(target) { mutableStateOf<Int?>(null) }
     var actionError by remember(target) { mutableStateOf<String?>(null) }
+    var feedback by remember(target) { mutableStateOf<String?>(null) }
+    var actionTarget by remember(target) { mutableStateOf<CachedMessage?>(null) }
     fun save(next: LocalChatDraft) { store.write(target, next); draft = next }
     var lastMessages by remember(target) { mutableStateOf(emptyList<CachedMessage>()) }
     val messages = result?.getOrNull() ?: lastMessages
@@ -177,29 +238,86 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         }
     }
     viewer?.let { LocalMediaViewer(messages, it, protectedChat = MessagesController.getInstance(target.account.slot).getChat(-target.dialogId)?.noforwards == true) { viewer = null } }
+    if (messageActions != null) {
+        MessageActionDialogs(
+            selectedMessage = actionTarget,
+            actions = messageActions,
+            canReply = draft.submission.isEmpty(),
+            onReply = { save(draft.copy(replyId = it.id)) },
+            onFeedback = { feedback = it; actionError = null },
+            onRefresh = onRefresh,
+            onDismiss = { actionTarget = null }
+        )
+    }
     Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "本机缓存 · ${messages.size} 条",
-                Modifier.weight(1f),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            if (onLatest != null && hasNewer) {
-                TextButton(
-                    onClick = { positionRestored = false; save(draft.copy(anchor = 0, offset = 0)); onLatest() },
-                    enabled = !loading,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                ) { Text("最新消息") }
+        FlowRow(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "本机缓存 · ${messages.size} 条",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if ((unreadCount > 0 || unreadMark) && onMarkRead != null) {
+                    TextButton(
+                        onClick = {
+                            runCatching { onMarkRead() }
+                                .onSuccess { feedback = "已标记为已读"; actionError = null }
+                                .onFailure { actionError = it.message }
+                        },
+                        enabled = !loading,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Icon(ExpressiveIcons.DoneAll, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (unreadCount > 0) "标为已读 ($unreadCount)" else "标为已读")
+                    }
+                }
             }
-            TextButton(
-                onClick = onRefresh,
-                enabled = !loading,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-            ) {
-                Icon(ExpressiveIcons.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("刷新缓存")
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (onLatest != null && hasNewer) {
+                    TextButton(
+                        onClick = { positionRestored = false; save(draft.copy(anchor = 0, offset = 0)); onLatest() },
+                        enabled = !loading,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) { Text("最新消息") }
+                }
+                if (onLoadCloudLatest != null) {
+                    TextButton(
+                        onClick = onLoadCloudLatest,
+                        enabled = !loading && cloudHistory?.loading != true,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Icon(ExpressiveIcons.Cloud, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("拉取云端")
+                    }
+                }
+                TextButton(
+                    onClick = onRefresh,
+                    enabled = !loading,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Icon(ExpressiveIcons.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("刷新缓存")
+                }
+            }
+        }
+    }
+    feedback?.let { note ->
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(note, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { feedback = null }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("知道了") }
             }
         }
     }
@@ -237,14 +355,42 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(ExpressiveIcons.Chat, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
-                    Text("本机暂无消息缓存，可返回原会话加载。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        if (onLoadCloudLatest != null) "本机暂无消息缓存，可直接从云端拉取。" else "本机暂无消息缓存，可返回原会话加载。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (onLoadCloudLatest != null) {
+                        FilledTonalButton(
+                            onClick = onLoadCloudLatest,
+                            enabled = !loading && cloudHistory?.loading != true,
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Icon(ExpressiveIcons.Cloud, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("从云端拉取消息")
+                        }
+                    }
                 }
             }
             items(messages, key = { it.id }) { message ->
                 if (message.olderGap) {
                     Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
-                        Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                            Text("部分消息未缓存，可在原会话加载", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (onLoadCloudOlder != null && message.id > 0) {
+                            FilledTonalButton(
+                                onClick = { onLoadCloudOlder(message.id) },
+                                enabled = !loading && cloudHistory?.loading != true,
+                                shape = RoundedCornerShape(16.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
+                                Icon(ExpressiveIcons.Cloud, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("部分消息未缓存 · 拉取缺失历史", style = MaterialTheme.typography.labelSmall)
+                            }
+                        } else {
+                            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                                Text("部分消息未缓存，可在原会话加载", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
                     }
                 }
@@ -279,16 +425,17 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                             }
                             CachedMessageContent(message, onOpenMedia = { viewer = message.id }, audioEnabled = viewer == null)
                             if (business != null) NativeMessageTransfer(target, message, onRefresh)
-                            Row(
+                            FlowRow(
                                 Modifier.fillMaxWidth().padding(top = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalArrangement = Arrangement.Center
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(
                                         DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(message.date * 1000L)) + if (message.edited) " · 已编辑" else "",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = bubbleInk.copy(alpha = 0.68f)
+                                        color = bubbleInk.copy(alpha = 0.68f),
+                                        maxLines = 1
                                     )
                                     if (message.mine) {
                                         Text(
@@ -299,20 +446,33 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                                             },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) MaterialTheme.colorScheme.error else bubbleInk.copy(alpha = 0.72f),
-                                            fontWeight = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) FontWeight.SemiBold else FontWeight.Medium
+                                            fontWeight = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1
                                         )
                                     }
                                 }
-                                if (message.replyable) {
-                                    TextButton(
-                                        enabled = draft.submission.isEmpty(),
-                                        onClick = { save(draft.copy(replyId = message.id)) },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                        modifier = Modifier.heightIn(min = 32.dp)
-                                    ) {
-                                        Icon(ExpressiveIcons.Reply, contentDescription = null, modifier = Modifier.size(14.dp))
-                                        Spacer(Modifier.width(3.dp))
-                                        Text("回复到草稿", style = MaterialTheme.typography.labelSmall)
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    if (message.replyable) {
+                                        TextButton(
+                                            enabled = draft.submission.isEmpty(),
+                                            onClick = { save(draft.copy(replyId = message.id)) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                            modifier = Modifier.heightIn(min = 32.dp)
+                                        ) {
+                                            Icon(ExpressiveIcons.Reply, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text("回复到草稿", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                    if (messageActions != null && !message.service) {
+                                        TextButton(
+                                            onClick = { actionTarget = message },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                            modifier = Modifier.heightIn(min = 32.dp)
+                                        ) {
+                                            Icon(ExpressiveIcons.MoreVert, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Text("操作", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                                        }
                                     }
                                 }
                             }
@@ -340,10 +500,29 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                 }
             }
             if (messages.isNotEmpty()) item("older") {
+                val oldestPositiveId = messages.lastOrNull { it.id > 0 }?.id ?: 0
                 Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
-                    if (hasOlder) FilledTonalButton(onClick = onOlder, enabled = !loading, shape = RoundedCornerShape(18.dp)) { Text("加载更早缓存") }
-                    else Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                        Text("已到本机缓存起点 · 可能存在未缓存的消息", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (hasOlder) {
+                        FilledTonalButton(onClick = onOlder, enabled = !loading, shape = RoundedCornerShape(18.dp)) { Text("加载更早缓存") }
+                    } else if (onLoadCloudOlder != null && oldestPositiveId > 0 && cloudHistory?.exhausted != true) {
+                        FilledTonalButton(
+                            onClick = { onLoadCloudOlder(oldestPositiveId) },
+                            enabled = !loading && cloudHistory?.loading != true,
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Icon(ExpressiveIcons.Cloud, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("加载更早云端消息")
+                        }
+                    } else {
+                        Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                            Text(
+                                if (cloudHistory?.exhausted == true) "已加载全部云端历史" else "已到本机缓存起点 · 可能存在未缓存的消息",
+                                Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }

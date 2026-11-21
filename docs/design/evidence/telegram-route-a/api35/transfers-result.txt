@@ -1,0 +1,7 @@
+Transfers: content URI import, type validation, private scope, durable attachment, photo/video/document parameters
+Transfers: download selection excludes protected/ephemeral/unavailable sources, largest full photo selected
+Transfers: same UI: choose image, preview, remove, picker cancellation, explicit confirmation, no duplicate handoff
+Transfers: same transfer controls: start once, progress, cancel, network failure, retry, upload cancel review
+Transfers: PASS: photo/video/file import and parameters, persisted media handoff, explicit transfer UI; no real upload/download/send
+PASS cached chat transfers: isolated database/fixtures and local drafts. No authenticated-data or server-send validation.
+

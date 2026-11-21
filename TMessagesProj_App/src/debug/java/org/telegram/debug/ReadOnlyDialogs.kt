@@ -30,7 +30,7 @@ import java.io.File
     DisposableEffect(Unit) {
         val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> generation++ }
         val events = intArrayOf(NotificationCenter.dialogsNeedReload, NotificationCenter.updateInterfaces,
-            NotificationCenter.mainUserInfoChanged, NotificationCenter.appDidLogout)
+            NotificationCenter.mainUserInfoChanged, NotificationCenter.appDidLogout, NotificationCenter.dialogFiltersUpdated)
         for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) for (e in events) NotificationCenter.getInstance(a).addObserver(observer, e)
         onDispose { for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) for (e in events) NotificationCenter.getInstance(a).removeObserver(observer, e) }
     }
@@ -42,9 +42,50 @@ import java.io.File
     LaunchedEffect(accounts) { drafts?.retainAccounts(accounts) }
     // Keep the holder alive while the demo is visible, including logout invalidation.
     ReadOnlyDialogAccounts(visible, accounts, UserConfig.selectedAccount) { selected ->
-        val rows = remember(selected, generation) {
-            val controller = MessagesController.getInstance(selected.slot)
-            controller.getDialogs(0).filter { DialogObject.isUserDialog(it.id) || DialogObject.isChatDialog(it.id) }.map { d ->
+        var selectedFolderId by rememberSaveable { mutableIntStateOf(0) }
+        val controller = MessagesController.getInstance(selected.slot)
+        val accountInstance = AccountInstance.getInstance(selected.slot)
+        val mainDialogs = remember(selected, generation) {
+            controller.getDialogs(0).filter { DialogObject.isUserDialog(it.id) || DialogObject.isChatDialog(it.id) }
+        }
+        val archivedDialogs = remember(selected, generation) {
+            controller.getDialogs(1).filter { DialogObject.isUserDialog(it.id) || DialogObject.isChatDialog(it.id) }
+        }
+        val folders = remember(selected, generation) {
+            buildList {
+                val allUnread = mainDialogs.count { it.unread_count > 0 || it.unread_mark }
+                add(DialogFolder(0, "全部", allUnread))
+                val combined = (mainDialogs + archivedDialogs).distinctBy { it.id }
+                controller.dialogFilters
+                    .filter { !it.isDefault() && !it.name.isNullOrBlank() }
+                    .sortedBy { it.order }
+                    .forEach { filter ->
+                        val count = combined.count { d ->
+                            (d.unread_count > 0 || d.unread_mark) &&
+                                runCatching { filter.includesDialog(accountInstance, d.id, d) }.getOrDefault(false)
+                        }
+                        add(DialogFolder(filter.id, filter.name.orEmpty(), count))
+                    }
+                if (archivedDialogs.isNotEmpty()) {
+                    val archiveUnread = archivedDialogs.count { it.unread_count > 0 || it.unread_mark }
+                    add(DialogFolder(ARCHIVE_FOLDER_ID, "归档", archiveUnread, isArchive = true))
+                }
+            }
+        }
+        val activeFolderId = if (folders.any { it.id == selectedFolderId }) selectedFolderId else 0
+        SideEffect { if (activeFolderId != selectedFolderId) selectedFolderId = activeFolderId }
+        val rows = remember(selected, generation, activeFolderId) {
+            val sourceDialogs = when (activeFolderId) {
+                0 -> mainDialogs
+                ARCHIVE_FOLDER_ID -> archivedDialogs
+                else -> {
+                    val filter = controller.dialogFilters.firstOrNull { !it.isDefault() && it.id == activeFolderId }
+                    if (filter == null) mainDialogs else (mainDialogs + archivedDialogs).distinctBy { it.id }.filter { d ->
+                        runCatching { filter.includesDialog(accountInstance, d.id, d) }.getOrDefault(false)
+                    }
+                }
+            }
+            sourceDialogs.map { d ->
                 val user = if (DialogObject.isUserDialog(d.id)) controller.getUser(d.id) else null
                 val chat = if (user == null) controller.getChat(-d.id) else null
                 val peer = user ?: chat
@@ -63,9 +104,24 @@ import java.io.File
                 DialogRow(d.id, title, d.unread_count, d.unread_mark, preview, time, d.pinned, muted, kind, avatar)
             }
         }
-        ReadOnlyDialogRows(rows, onOpen = onOpen?.let { open -> { row -> open(selected, row) } })
+        ReadOnlyDialogRows(
+            rows = rows,
+            folders = folders,
+            selectedFolderId = activeFolderId,
+            onSelectFolder = { selectedFolderId = it },
+            onOpen = onOpen?.let { open -> { row -> open(selected, row) } }
+        )
     }
 }
+
+internal const val ARCHIVE_FOLDER_ID = -1
+
+internal data class DialogFolder(
+    val id: Int,
+    val title: String,
+    val unreadCount: Int = 0,
+    val isArchive: Boolean = false
+)
 
 private fun formatDialogPreview(message: TLRPC.Message): String {
     val safe = cachedMessage(message, message.id, message.date, message.out, message.ttl_period)
@@ -141,7 +197,14 @@ internal data class DialogRow(
     holder.SaveableStateProvider(selected.key) { content(selected) }
 }
 
-@Composable internal fun ReadOnlyDialogRows(rows: List<DialogRow>, position: LazyListState = rememberLazyListState(), onOpen: ((DialogRow) -> Unit)? = null) {
+@Composable internal fun ReadOnlyDialogRows(
+    rows: List<DialogRow>,
+    position: LazyListState = rememberLazyListState(),
+    onOpen: ((DialogRow) -> Unit)? = null,
+    folders: List<DialogFolder> = emptyList(),
+    selectedFolderId: Int = 0,
+    onSelectFolder: (Int) -> Unit = {}
+) {
     var query by rememberSaveable { mutableStateOf("") }
     var unread by rememberSaveable { mutableStateOf(false) }
     OutlinedTextField(
@@ -164,6 +227,33 @@ internal data class DialogRow(
             unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
         )
     )
+    if (folders.size > 1) {
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            folders.forEach { folder ->
+                val selected = folder.id == selectedFolderId
+                FilterChip(
+                    selected = selected,
+                    onClick = { onSelectFolder(folder.id) },
+                    label = {
+                        Text(
+                            if (folder.unreadCount > 0) "${folder.title} · ${folder.unreadCount}" else folder.title,
+                            maxLines = 1
+                        )
+                    },
+                    leadingIcon = if (folder.isArchive) ({
+                        Icon(ExpressiveIcons.Archive, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }) else if (selected) ({
+                        Icon(ExpressiveIcons.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }) else null,
+                    shape = RoundedCornerShape(16.dp)
+                )
+            }
+        }
+    }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,

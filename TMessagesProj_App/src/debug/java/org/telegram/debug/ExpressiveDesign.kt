@@ -373,4 +373,74 @@ internal object ExpressiveIcons {
             )
         }
     }
+    val Cloud: ImageVector by lazy {
+        stroke("Cloud") {
+            linePath(
+                { moveTo(7f, 18f); lineTo(17.5f, 18f); curveTo(20f, 18f, 21f, 15.8f, 20.5f, 13.8f); curveTo(20f, 11.8f, 18.2f, 11f, 17f, 11f); curveTo(16.6f, 7.6f, 13.6f, 5.5f, 10.5f, 6.2f); curveTo(8.2f, 6.7f, 6.7f, 8.6f, 6.5f, 10.8f); curveTo(4.3f, 11.1f, 3f, 12.9f, 3.3f, 15f); curveTo(3.6f, 16.8f, 5.1f, 18f, 7f, 18f) },
+                { moveTo(12f, 10.5f); lineTo(12f, 15.5f) },
+                { moveTo(9.8f, 13.5f); lineTo(12f, 15.7f); lineTo(14.2f, 13.5f) }
+            )
+        }
+    }
+    val DoneAll: ImageVector by lazy {
+        stroke("DoneAll") {
+            linePath(
+                { moveTo(3f, 12.5f); lineTo(7.2f, 16.7f); lineTo(15.5f, 7.5f) },
+                { moveTo(9.5f, 16.7f); lineTo(11.2f, 16.7f); lineTo(20.5f, 7.5f) }
+            )
+        }
+    }
+    val MoreVert: ImageVector by lazy {
+        stroke("MoreVert") {
+            linePath(
+                { moveTo(12f, 5.5f); lineTo(12f, 6.5f) },
+                { moveTo(12f, 11.5f); lineTo(12f, 12.5f) },
+                { moveTo(12f, 17.5f); lineTo(12f, 18.5f) }
+            )
+        }
+    }
+    val Copy: ImageVector by lazy {
+        stroke("Copy") {
+            linePath(
+                { moveTo(9f, 9f); lineTo(19f, 9f); lineTo(19f, 20f); lineTo(9f, 20f); close() },
+                { moveTo(15f, 9f); lineTo(15f, 5f); lineTo(5f, 5f); lineTo(5f, 16f); lineTo(9f, 16f) }
+            )
+        }
+    }
+    val Edit: ImageVector by lazy {
+        stroke("Edit") {
+            linePath(
+                { moveTo(4f, 20f); lineTo(8.5f, 19f); lineTo(19f, 8.5f); lineTo(15.5f, 5f); lineTo(5f, 15.5f); close() },
+                { moveTo(13.5f, 7f); lineTo(17f, 10.5f) }
+            )
+        }
+    }
+    val Delete: ImageVector by lazy {
+        stroke("Delete") {
+            linePath(
+                { moveTo(5f, 7f); lineTo(19f, 7f) },
+                { moveTo(9f, 7f); lineTo(9.5f, 4.5f); lineTo(14.5f, 4.5f); lineTo(15f, 7f) },
+                { moveTo(7f, 7f); lineTo(8f, 19.5f); lineTo(16f, 19.5f); lineTo(17f, 7f) },
+                { moveTo(10.5f, 10.5f); lineTo(10.5f, 16f) },
+                { moveTo(13.5f, 10.5f); lineTo(13.5f, 16f) }
+            )
+        }
+    }
+    val Forward: ImageVector by lazy {
+        stroke("Forward") {
+            linePath(
+                { moveTo(15f, 6f); lineTo(20f, 11f); lineTo(15f, 16f) },
+                { moveTo(20f, 11f); lineTo(10.5f, 11f); curveTo(6f, 11f, 4f, 13.5f, 4f, 18f) }
+            )
+        }
+    }
+    val Archive: ImageVector by lazy {
+        stroke("Archive") {
+            linePath(
+                { moveTo(4f, 5f); lineTo(20f, 5f); lineTo(20f, 9f); lineTo(4f, 9f); close() },
+                { moveTo(5.5f, 9f); lineTo(5.5f, 19.5f); lineTo(18.5f, 19.5f); lineTo(18.5f, 9f) },
+                { moveTo(9.5f, 13f); lineTo(14.5f, 13f) }
+            )
+        }
+    }
 }

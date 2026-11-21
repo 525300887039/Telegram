@@ -3,7 +3,7 @@ import {closeSync, mkdirSync, openSync, readFileSync, writeFileSync} from 'node:
 import assert from 'node:assert/strict';
 const [adb, serial, evidenceDir, phaseArg] = process.argv.slice(2);
 const phases = phaseArg ? phaseArg.split(',') : ['fixture', 'restore', 'history', 'business', 'transfers', 'transfer-restore'];
-assert.ok(phases.every(phase => ['fixture', 'restore', 'history', 'business', 'transfers', 'transfer-restore', 'navigation', 'permissions'].includes(phase)));
+assert.ok(phases.every(phase => ['fixture', 'restore', 'history', 'business', 'transfers', 'transfer-restore', 'navigation', 'permissions', 'route-a'].includes(phase)));
 if (!adb || !serial || !evidenceDir) throw Error('Usage: node check-cached-chat.mjs adb serial evidence-directory-url (signed-out task device)');
 const pkg = 'org.telegram.messenger.beta';
 const run = (...args) => execFileSync(adb, ['-s', serial, ...args], {encoding: 'utf8', timeout: 20000});
@@ -46,6 +46,9 @@ try {
         }
         if (phase === 'transfers') for (const name of ['preview', 'confirm', 'download', 'upload']) {
             writeFileSync(new URL('transfer-' + name + '.png', dir), execFileSync(adb, ['-s', serial, 'exec-out', 'run-as', pkg, 'cat', 'files/transfer-' + name + '.png']));
+        }
+        if (phase === 'route-a') for (const name of ['folders', 'cloud-chat', 'actions', 'edit', 'forward', 'delete']) {
+            writeFileSync(new URL('route-a-' + name + '.png', dir), execFileSync(adb, ['-s', serial, 'exec-out', 'run-as', pkg, 'cat', 'files/route-a-' + name + '.png']));
         }
         console.log(`PASS API${environment.api} cached chat ${phase}; isolated fixtures, no real send.${videoSkip && phase === 'business' ? ' VIDEO PLAYBACK BLOCKED (not passed).' : ''}`);
     }

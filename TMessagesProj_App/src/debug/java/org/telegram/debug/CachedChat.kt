@@ -1,7 +1,9 @@
 package org.telegram.debug
 
 import android.content.SharedPreferences
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -208,10 +210,32 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     var actionError by remember(target) { mutableStateOf<String?>(null) }
     var feedback by remember(target) { mutableStateOf<String?>(null) }
     var actionTarget by remember(target) { mutableStateOf<CachedMessage?>(null) }
+    var searchOpen by rememberSaveable(target) { mutableStateOf(false) }
+    var searchQuery by rememberSaveable(target) { mutableStateOf("") }
+    var matchCursor by remember(target, searchQuery) { mutableIntStateOf(0) }
     fun save(next: LocalChatDraft) { store.write(target, next); draft = next }
     var lastMessages by remember(target) { mutableStateOf(emptyList<CachedMessage>()) }
     val messages = result?.getOrNull() ?: lastMessages
     SideEffect { if (result?.isSuccess == true) lastMessages = messages }
+    val searchMatches = remember(messages, searchOpen, searchQuery) {
+        val needle = searchQuery.trim()
+        if (!searchOpen || needle.isEmpty()) emptyList()
+        else messages.mapIndexedNotNull { idx, msg ->
+            val hit = msg.text.contains(needle, ignoreCase = true) ||
+                msg.sender.contains(needle, ignoreCase = true) ||
+                msg.forwarded.contains(needle, ignoreCase = true) ||
+                msg.replyPreview.contains(needle, ignoreCase = true) ||
+                (msg.media?.title?.contains(needle, ignoreCase = true) == true)
+            if (hit) idx else null
+        }
+    }
+    val focusedMatchIndex = searchMatches.getOrNull(matchCursor.coerceIn(0, (searchMatches.size - 1).coerceAtLeast(0)))
+    val focusedMatchId = focusedMatchIndex?.let { messages.getOrNull(it)?.id }
+    LaunchedEffect(searchOpen, searchQuery, focusedMatchIndex) {
+        if (searchOpen && focusedMatchIndex != null) {
+            position.animateScrollToItem(focusedMatchIndex + if (hasNewer) 1 else 0)
+        }
+    }
     var positionRestored by remember(target) { mutableStateOf(false) }
     LaunchedEffect(result) {
         if (!positionRestored && result?.isSuccess == true && messages.isNotEmpty()) {
@@ -285,6 +309,19 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) { Text("最新消息") }
                 }
+                if (onLoadCloudLatest != null || messageActions != null) {
+                    TextButton(
+                        onClick = {
+                            searchOpen = !searchOpen
+                            if (!searchOpen) searchQuery = ""
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Icon(ExpressiveIcons.Search, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (searchOpen) "收起搜索" else "搜索")
+                    }
+                }
                 if (onLoadCloudLatest != null) {
                     TextButton(
                         onClick = onLoadCloudLatest,
@@ -304,6 +341,48 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                     Icon(ExpressiveIcons.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("刷新缓存")
+                }
+            }
+        }
+    }
+    if (searchOpen) {
+        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it; matchCursor = 0 },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    shape = RoundedCornerShape(24.dp),
+                    leadingIcon = { Icon(ExpressiveIcons.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    trailingIcon = {
+                        IconButton(onClick = { searchQuery = ""; searchOpen = false }) {
+                            Icon(ExpressiveIcons.Close, contentDescription = "关闭搜索", modifier = Modifier.size(18.dp))
+                        }
+                    },
+                    placeholder = { Text("搜索本会话已加载消息…") }
+                )
+                if (searchQuery.isNotBlank()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(
+                            if (searchMatches.isEmpty()) "无匹配消息"
+                            else "命中 ${matchCursor.coerceIn(0, searchMatches.lastIndex) + 1} / ${searchMatches.size}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(
+                                enabled = searchMatches.size > 1,
+                                onClick = { matchCursor = (matchCursor + 1) % searchMatches.size },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            ) { Text("更早一条") }
+                            TextButton(
+                                enabled = searchMatches.size > 1,
+                                onClick = { matchCursor = (matchCursor - 1 + searchMatches.size) % searchMatches.size },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            ) { Text("较新一条") }
+                        }
+                    }
                 }
             }
         }
@@ -417,6 +496,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                         shape = bubbleShape,
                         color = bubbleColor,
                         contentColor = bubbleInk,
+                        border = if (focusedMatchId == message.id) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
                         modifier = Modifier.widthIn(max = 320.dp)
                     ) {
                         Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -425,6 +505,40 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                             }
                             CachedMessageContent(message, onOpenMedia = { viewer = message.id }, audioEnabled = viewer == null)
                             if (business != null) NativeMessageTransfer(target, message, onRefresh)
+                            if (message.reactions.isNotEmpty()) {
+                                FlowRow(
+                                    Modifier.fillMaxWidth().padding(top = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    val canReact = messageActions?.canReact?.invoke(message) == true
+                                    message.reactions.forEach { chip ->
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = if (chip.chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            contentColor = if (chip.chosen) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                            modifier = if (!canReact) Modifier else Modifier.clickable {
+                                                scope.launch {
+                                                    runCatching { messageActions.toggleReaction(message, chip.emoji) }
+                                                        .onSuccess {
+                                                            feedback = if (chip.chosen) "已取消 ${chip.emoji} 反应" else "已添加 ${chip.emoji} 反应"
+                                                            actionError = null
+                                                            onRefresh()
+                                                        }
+                                                        .onFailure { actionError = it.message }
+                                                }
+                                            }
+                                        ) {
+                                            Text(
+                                                "${chip.emoji} ${chip.count}",
+                                                Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             FlowRow(
                                 Modifier.fillMaxWidth().padding(top = 2.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,

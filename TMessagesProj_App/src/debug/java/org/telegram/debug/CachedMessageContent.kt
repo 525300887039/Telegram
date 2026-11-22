@@ -29,12 +29,20 @@ import java.io.File
 import java.net.URI
 import java.util.Locale
 
+internal data class MessageReactionChip(val emoji: String, val count: Int, val chosen: Boolean = false)
 internal data class CachedMessage(val id: Int, val text: String, val date: Int, val mine: Boolean, val replyable: Boolean,
     val senderId: Long = 0, val sender: String = "", val source: TLRPC.Message? = null,
     val replyPreview: String = "", val forwarded: String = "", val edited: Boolean = false,
-    val service: Boolean = false, val media: CachedMedia? = null, val olderGap: Boolean = false, val sendState: Int = 0)
+    val service: Boolean = false, val media: CachedMedia? = null, val olderGap: Boolean = false, val sendState: Int = 0,
+    val reactions: List<MessageReactionChip> = emptyList())
 internal data class CachedMedia(val kind: String, val title: String, val detail: String = "", val file: File? = null, val image: File? = null,
     val imageStamp: Long = image?.lastModified() ?: 0)
+
+internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip> =
+    message.reactions?.results.orEmpty().mapNotNull { rc ->
+        val emoji = (rc.reaction as? TLRPC.TL_reactionEmoji)?.emoticon?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        if (rc.count <= 0) null else MessageReactionChip(emoji, rc.count, rc.chosen)
+    }
 
 internal fun cachedMessage(message: TLRPC.Message, id: Int, date: Int, mine: Boolean, ttl: Int): CachedMessage {
     val hidden = when {
@@ -55,7 +63,8 @@ internal fun cachedMessage(message: TLRPC.Message, id: Int, date: Int, mine: Boo
     }
     return CachedMessage(id, hidden ?: message.message.orEmpty().ifBlank { if (service) "服务消息" else fallback }, date, mine,
         hidden == null && !service, DialogObject.getPeerDialogId(message.from_id), source = if (hidden == null) message else null,
-        edited = hidden == null && message.edit_date > 0 && !message.edit_hide, service = service, sendState = message.send_state)
+        edited = hidden == null && message.edit_date > 0 && !message.edit_hide, service = service, sendState = message.send_state,
+        reactions = if (hidden == null && !service) extractReactions(message) else emptyList())
 }
 
 internal fun enrichCachedMessage(row: CachedMessage, account: Int): CachedMessage {

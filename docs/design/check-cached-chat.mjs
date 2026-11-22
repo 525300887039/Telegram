@@ -47,7 +47,7 @@ try {
         if (phase === 'transfers') for (const name of ['preview', 'confirm', 'download', 'upload']) {
             writeFileSync(new URL('transfer-' + name + '.png', dir), execFileSync(adb, ['-s', serial, 'exec-out', 'run-as', pkg, 'cat', 'files/transfer-' + name + '.png']));
         }
-        if (phase === 'route-a') for (const name of ['folders', 'cloud-chat', 'actions', 'edit', 'forward', 'delete']) {
+        if (phase === 'route-a') for (const name of ['folders', 'cloud-chat', 'actions', 'edit', 'forward', 'reactions', 'search', 'delete']) {
             writeFileSync(new URL('route-a-' + name + '.png', dir), execFileSync(adb, ['-s', serial, 'exec-out', 'run-as', pkg, 'cat', 'files/route-a-' + name + '.png']));
         }
         console.log(`PASS API${environment.api} cached chat ${phase}; isolated fixtures, no real send.${videoSkip && phase === 'business' ? ' VIDEO PLAYBACK BLOCKED (not passed).' : ''}`);

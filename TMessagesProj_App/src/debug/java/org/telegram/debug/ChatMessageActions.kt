@@ -41,12 +41,17 @@ internal data class ForwardTarget(
     val avatarFile: File? = null
 )
 
-/** Callbacks isolate clipboard, edit, delete and forward actions for both live accounts and offline tests. */
+internal val DEFAULT_QUICK_REACTIONS = listOf("👍", "❤️", "🔥", "😂", "🎉", "👏")
+
+/** Callbacks isolate clipboard, reactions, edit, delete and forward actions for both live accounts and offline tests. */
 internal class ChatMessageActions(
     val canEdit: (CachedMessage) -> Boolean = { false },
     val canDelete: (CachedMessage) -> Boolean = { false },
     val canDeleteForAll: (CachedMessage) -> Boolean = { false },
     val canForward: (CachedMessage) -> Boolean = { false },
+    val canReact: (CachedMessage) -> Boolean = { false },
+    val quickReactions: () -> List<String> = { DEFAULT_QUICK_REACTIONS },
+    val toggleReaction: suspend (CachedMessage, String) -> Unit = { _, _ -> error("不支持表情反应") },
     val copyText: (CachedMessage) -> Unit = {},
     val editMessage: suspend (CachedMessage, String) -> Unit = { _, _ -> error("不支持编辑") },
     val deleteMessage: suspend (CachedMessage, Boolean) -> Unit = { _, _ -> error("不支持删除") },
@@ -125,6 +130,61 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             message.id > 0 && !message.service && source != null &&
                 chat?.noforwards != true &&
                 runCatching { MessageObject(key.account.slot, source, false, false).canForwardMessage() }.getOrDefault(false)
+        },
+        canReact = { message ->
+            val chat = currentChat()
+            val full = chat?.let { controller.getChatFull(it.id) }
+            message.id > 0 && !message.service && message.source != null && message.sendState == 0 &&
+                full?.available_reactions !is TLRPC.TL_chatReactionsNone
+        },
+        quickReactions = {
+            val chat = currentChat()
+            val available = chat?.let { controller.getChatFull(it.id)?.available_reactions }
+            val allowed = (available as? TLRPC.TL_chatReactionsSome)?.reactions
+                ?.mapNotNull { (it as? TLRPC.TL_reactionEmoji)?.emoticon?.takeIf { e -> e.isNotBlank() } }
+                ?.take(6)
+            if (!allowed.isNullOrEmpty()) allowed else DEFAULT_QUICK_REACTIONS
+        },
+        toggleReaction = { message, emoji ->
+            checkActiveAccount()
+            val fresh = loadCachedMessages(key, CacheQuery(anchorId = message.id, limit = 1)).firstOrNull { it.id == message.id }
+            checkActiveAccount()
+            val source = fresh?.source ?: error("原消息已不可用，请刷新。")
+            val peer = controller.getInputPeer(key.dialogId)
+            check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
+            val alreadyChosen = source.reactions?.results.orEmpty().any { rc ->
+                rc.chosen && (rc.reaction as? TLRPC.TL_reactionEmoji)?.emoticon == emoji
+            }
+            val req = TLRPC.TL_messages_sendReaction().apply {
+                this.peer = peer
+                this.msg_id = source.id
+                this.flags = this.flags or TLObject.FLAG_0
+                if (!alreadyChosen) {
+                    this.add_to_recent = true
+                    this.reaction.add(TLRPC.TL_reactionEmoji().apply { emoticon = emoji })
+                }
+            }
+            val updates = suspendCancellableCoroutine<TLRPC.Updates> { continuation ->
+                if (!permissionIdentityValid(key)) { continuation.cancel(); return@suspendCancellableCoroutine }
+                val manager = ConnectionsManager.getInstance(key.account.slot)
+                val reqId = manager.sendRequest(req, { response, error ->
+                    AndroidUtilities.runOnUIThread {
+                        if (continuation.isActive) {
+                            if (!permissionIdentityValid(key)) continuation.cancel()
+                            else if (error != null || response !is TLRPC.Updates) {
+                                val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                                continuation.resumeWithException(IllegalStateException("表情反应发送失败$detail，请重试。"))
+                            } else {
+                                continuation.resume(response)
+                            }
+                        }
+                    }
+                })
+                continuation.invokeOnCancellation { manager.cancelRequest(reqId, true) }
+            }
+            currentCoroutineContext().ensureActive()
+            checkActiveAccount()
+            controller.processUpdates(updates, false)
         },
         copyText = { message ->
             val content = message.source?.message?.takeIf { it.isNotBlank() } ?: message.text
@@ -284,6 +344,47 @@ internal fun MessageActionDialogs(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                        if (actions.canReact(msg)) {
+                            val quick = remember(msg) { actions.quickReactions() }
+                            val chosenSet = remember(msg.reactions) { msg.reactions.filter { it.chosen }.map { it.emoji }.toSet() }
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
+                            ) {
+                                quick.forEach { emoji ->
+                                    val chosen = emoji in chosenSet
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = if (chosen) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                                        modifier = Modifier.clickable(enabled = !busy) {
+                                            busy = true; dialogError = null
+                                            scope.launch {
+                                                try {
+                                                    actions.toggleReaction(msg, emoji)
+                                                    onFeedback(if (chosen) "已取消 $emoji 反应" else "已添加 $emoji 反应")
+                                                    busy = false
+                                                    modal = null
+                                                    onDismiss()
+                                                    onRefresh()
+                                                } catch (cancelled: CancellationException) {
+                                                    busy = false
+                                                    throw cancelled
+                                                } catch (failure: Exception) {
+                                                    busy = false
+                                                    dialogError = failure.message ?: "反应操作失败，请重试。"
+                                                }
+                                            }
+                                        }
+                                    ) {
+                                        Text(
+                                            emoji,
+                                            Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            style = MaterialTheme.typography.titleMedium
+                                        )
+                                    }
+                                }
+                            }
                         }
                         if (hasCopyableText) {
                             ActionSheetItem(ExpressiveIcons.Copy, "复制文字") {

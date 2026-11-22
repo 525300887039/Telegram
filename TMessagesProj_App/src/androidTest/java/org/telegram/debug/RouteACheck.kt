@@ -141,6 +141,7 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
     var editedTo: Pair<Int, String>? = null
     var deletedSpec: Pair<Int, Boolean>? = null
     var forwardedTo: Pair<Int, Long>? = null
+    val reactedOps = mutableListOf<Pair<Int, String>>()
     val cloudLoader = CloudHistoryLoader({ true }) { offset, _ ->
         cloudOffsets.add(offset)
         if (failCloud) { failCloud = false; error("模拟云端网络异常") }
@@ -166,6 +167,22 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         canDelete = { it.id > 0 },
         canDeleteForAll = { true },
         canForward = { it.id > 0 && !it.service },
+        canReact = { it.id > 0 && !it.service },
+        toggleReaction = { msg, emoji ->
+            reactedOps.add(msg.id to emoji)
+            messages = messages.map { row ->
+                if (row.id != msg.id) row else {
+                    val existing = row.reactions.firstOrNull { it.emoji == emoji }
+                    val updated = when {
+                        existing == null -> row.reactions + MessageReactionChip(emoji, 1, chosen = true)
+                        existing.chosen && existing.count <= 1 -> row.reactions.filterNot { it.emoji == emoji }
+                        existing.chosen -> row.reactions.map { if (it.emoji == emoji) it.copy(count = it.count - 1, chosen = false) else it }
+                        else -> row.reactions.map { if (it.emoji == emoji) it.copy(count = it.count + 1, chosen = true) else it }
+                    }
+                    row.copy(reactions = updated)
+                }
+            }
+        },
         copyText = { copyTextToClipboard(targetContext, it.text) },
         editMessage = { msg, text ->
             editedTo = msg.id to text.trim()
@@ -303,6 +320,38 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         tap("确认转发")
         await("forward executed") { forwardedTo == (20 to 101L) && has("已转发到 收藏消息") }
         tap("知道了")
+
+        // Quick Reaction: add via action menu, verify chip rendered on bubble, then toggle off by tapping bubble chip
+        val opButtonsReact = nodes().filter { it.text?.toString() == "操作" }.sortedByDescending {
+            val r = android.graphics.Rect(); it.getBoundsInScreen(r); r.top
+        }
+        var reactOp = opButtonsReact[1]
+        while (!reactOp.isClickable) reactOp = checkNotNull(reactOp.parent)
+        check(reactOp.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+        settle()
+        await("quick reaction bar visible") { has("👍") && has("❤️") }
+        tap("🔥")
+        await("reaction chip added") { reactedOps.lastOrNull() == (20 to "🔥") && has("🔥 1") && has("已添加 🔥 反应") }
+        capture("reactions")
+        tap("知道了")
+        tap("🔥 1")
+        await("reaction chip toggled off") { reactedOps.size == 2 && !has("🔥 1") && has("已取消 🔥 反应") }
+        tap("知道了")
+
+        // In-chat search: open search bar, match multiple messages, navigate older match, then close
+        tap("搜索")
+        await("in-chat search open") { has("收起搜索") }
+        val searchBox = nodes().first { it.className == "android.widget.EditText" }
+        check(searchBox.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+            putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "消息")
+        }))
+        settle()
+        await("in-chat search matches") { has("命中 1 / 4") && has("更早一条") }
+        tap("更早一条")
+        await("in-chat search navigated") { has("命中 2 / 4") }
+        capture("search")
+        tap("收起搜索")
+        await("in-chat search closed") { has("搜索") && !has("更早一条") }
 
         // Re-open menu on #20 -> Delete
         val opButtons4 = nodes().filter { it.text?.toString() == "操作" }.sortedByDescending {

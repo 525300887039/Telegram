@@ -14,7 +14,6 @@ import static org.telegram.messenger.MessagesController.LOAD_BACKWARD;
 import static org.telegram.messenger.MessagesController.LOAD_FORWARD;
 import static org.telegram.messenger.MessagesController.LOAD_FROM_UNREAD;
 
-import android.appwidget.AppWidgetManager;
 import android.content.SharedPreferences;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -10053,31 +10052,7 @@ public class MessagesStorage extends BaseController {
     }
 
     private void updateWidgets(ArrayList<Long> dids) {
-        if (dids.isEmpty()) {
-            return;
-        }
-        try {
-            ArrayList<Integer> widgetIds = null;
-            SQLiteCursor cursor = database.queryFinalized(String.format(Locale.US, "SELECT DISTINCT id FROM shortcut_widget WHERE did IN(%s,-1)", TextUtils.join(",", dids)));
-            while (cursor.next()) {
-                if (widgetIds == null) {
-                    widgetIds = new ArrayList<>();
-                }
-                widgetIds.add(cursor.intValue(0));
-            }
-            cursor.dispose();
-            if (widgetIds != null) {
-                ArrayList<Integer> widgetIdsFinal = widgetIds;
-                AndroidUtilities.runOnUIThread(() -> {
-                    AppWidgetManager appWidgetManager = AppWidgetManager.getInstance(ApplicationLoader.applicationContext);
-                    for (int i = 0; i < widgetIdsFinal.size(); i++) {
-                        appWidgetManager.notifyAppWidgetViewDataChanged(widgetIdsFinal.get(i), R.id.list_view);
-                    }
-                });
-            }
-        } catch (Exception e) {
-            checkSQLException(e);
-        }
+        // Home-screen widgets were removed in standalone Expressive; shortcut_widget schema kept for DB compatibility.
     }
 
     public void putWidgetDialogs(int widgetId, ArrayList<TopicKey> dids) {

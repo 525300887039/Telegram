@@ -28,7 +28,8 @@ internal fun nativeDraftSnapshot(draft: TLRPC.DraftMessage?): NativeDraft {
     val reply = draft.reply_to
     return NativeDraft(draft.message.orEmpty(), reply?.reply_to_msg_id ?: 0, token,
         draft.entities.isEmpty() && draft.rich_message == null && draft.suggested_post == null && draft.effect == 0L &&
-            (reply == null || reply is TLRPC.TL_inputReplyToMessage && reply.reply_to_peer_id == null &&
+            (reply == null || reply is TLRPC.TL_inputReplyToMessage &&
+                (reply.reply_to_peer_id == null || reply.reply_to_peer_id is TLRPC.TL_inputPeerEmpty) &&
                 reply.quote_text.isNullOrEmpty() && reply.quote_entities.isNullOrEmpty() && reply.monoforum_peer_id == null))
 }
 
@@ -223,7 +224,11 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                 // Never overwrite rich-text / quote / effect native drafts.
                 if (existing.simple && (existing.text != text || existing.replyId != replyId)) {
                     val replyMsg = if (replyId > 0) {
-                        TLRPC.TL_message().apply { id = replyId }
+                        TLRPC.TL_message().apply {
+                            id = replyId
+                            dialog_id = key.dialogId
+                            peer_id = controller.getPeer(key.dialogId)
+                        }
                     } else null
                     runCatching {
                         data.saveDraft(key.dialogId, key.topicId.toInt(), text, null, replyMsg, false, 0L)
@@ -275,7 +280,7 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
 }
 
 @Composable internal fun NativeChatActions(key: ChatKey, draft: LocalChatDraft, store: ChatDraftStore, business: ChatBusiness,
-    onDraft: (LocalChatDraft) -> Unit, onRefresh: () -> Unit) {
+    onDraft: (LocalChatDraft) -> Unit, onRefresh: () -> Unit, onSendReviewChange: (Boolean) -> Unit = {}) {
     val scope = rememberCoroutineScope()
     var panel by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<NativeDraft?>(null) }
@@ -286,6 +291,8 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
     val active = LocalChatMediaActive.current
     val attachments = draft.allAttachments
     val restriction = if (attachments.isEmpty()) business.permission() else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
+    LaunchedEffect(confirm != null || busy) { onSendReviewChange(confirm != null || busy) }
+    DisposableEffect(Unit) { onDispose { onSendReviewChange(false) } }
     AttachmentActions(key, draft, onDraft)
     ChatVoiceRecorderBar(
         key = key,
@@ -312,8 +319,12 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
         Button(
             enabled = restriction == null && (draft.text.isNotBlank() || attachments.isNotEmpty()) && draft.submission.isEmpty() && !busy,
             onClick = {
-                runCatching { check(restriction == null) { restriction.orEmpty() }; business.readDraft() }
-                    .onSuccess { confirm = it }.onFailure { error = it.message }
+                runCatching {
+                    check(restriction == null) { restriction.orEmpty() }
+                    business.syncNativeDraft?.invoke(draft.text, draft.replyId)
+                    business.readDraft()
+                }
+                    .onSuccess { confirm = it; error = null }.onFailure { error = it.message }
             },
             shape = RoundedCornerShape(18.dp),
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)

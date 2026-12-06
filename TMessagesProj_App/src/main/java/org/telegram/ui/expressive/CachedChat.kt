@@ -358,13 +358,14 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     var highlightMessageId by remember(target) { mutableStateOf<Int?>(null) }
     var pendingJumpId by remember(target) { mutableStateOf<Int?>(null) }
     var emojiPanelOpen by remember(target) { mutableStateOf(false) }
+    var sendReviewActive by remember(target) { mutableStateOf(false) }
     fun save(next: LocalChatDraft) { store.write(target, next); draft = next }
 
     // Debounced native draft sync (1.5s) and flush on dispose (respects non-simple native draft guard).
     val latestDraft by rememberUpdatedState(draft)
     val latestBusiness by rememberUpdatedState(business)
-    LaunchedEffect(draft.text, draft.replyId, draft.submission, business) {
-        if (business?.syncNativeDraft != null && draft.submission.isEmpty()) {
+    LaunchedEffect(draft.text, draft.replyId, draft.submission, business, sendReviewActive) {
+        if (business?.syncNativeDraft != null && draft.submission.isEmpty() && !sendReviewActive) {
             delay(1500)
             business.syncNativeDraft.invoke(draft.text, draft.replyId)
         }
@@ -404,11 +405,14 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     val messages = result?.getOrNull() ?: lastMessages
     SideEffect { if (result?.isSuccess == true) lastMessages = messages }
 
-    // Auto-scroll to bottom when new message arrives and user is already at bottom
+    // Auto-scroll to bottom when new message arrives and user is already at bottom (or just sent a message)
     var prevTopId by remember(target) { mutableIntStateOf(0) }
     LaunchedEffect(messages.firstOrNull()?.id) {
-        val topId = messages.firstOrNull()?.id ?: 0
-        if (prevTopId != 0 && topId != 0 && topId != prevTopId && !hasNewer && position.firstVisibleItemIndex == 0) {
+        val top = messages.firstOrNull()
+        val topId = top?.id ?: 0
+        if (prevTopId != 0 && topId != 0 && topId != prevTopId && !hasNewer &&
+            (position.firstVisibleItemIndex <= 1 || top?.mine == true)
+        ) {
             position.animateScrollToItem(0)
         }
         prevTopId = topId
@@ -1221,7 +1225,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             if (store.writeFailed) TextButton(onClick = { store.flush() }, modifier = Modifier.padding(horizontal = 12.dp)) { Text("草稿保存失败，点此重试") }
             if (tooLong) Text("草稿最多 4096 字符，原内容已保留", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             actionError?.let { Text(it, Modifier.padding(horizontal = 12.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-            if (business != null) NativeChatActions(target, draft, store, business, ::save, onRefresh)
+            if (business != null) NativeChatActions(target, draft, store, business, ::save, onRefresh, onSendReviewChange = { sendReviewActive = it })
             else Text("本机草稿 · 不发送或同步", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             OutlinedTextField(
                 value = draft.text,

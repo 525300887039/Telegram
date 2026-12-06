@@ -3,7 +3,7 @@ import {closeSync, mkdirSync, openSync, readFileSync, writeFileSync} from 'node:
 import assert from 'node:assert/strict';
 const [adb, serial, evidenceDir, phaseArg] = process.argv.slice(2);
 const phases = phaseArg ? phaseArg.split(',') : ['fixture', 'restore', 'history', 'business', 'transfers', 'transfer-restore'];
-assert.ok(phases.every(phase => ['fixture', 'restore', 'history', 'business', 'transfers', 'transfer-restore', 'navigation', 'permissions', 'route-a'].includes(phase)));
+assert.ok(phases.every(phase => ['fixture', 'restore', 'history', 'business', 'transfers', 'transfer-restore', 'navigation', 'permissions', 'route-a', 'daily', 'screens'].includes(phase)));
 if (!adb || !serial || !evidenceDir) throw Error('Usage: node check-cached-chat.mjs adb serial evidence-directory-url (signed-out task device)');
 const pkg = 'org.telegram.messenger.beta';
 const run = (...args) => execFileSync(adb, ['-s', serial, ...args], {encoding: 'utf8', timeout: 20000});
@@ -49,6 +49,12 @@ try {
         }
         if (phase === 'route-a') for (const name of ['folders', 'cloud-chat', 'actions', 'edit', 'forward', 'reactions', 'search', 'delete']) {
             writeFileSync(new URL('route-a-' + name + '.png', dir), execFileSync(adb, ['-s', serial, 'exec-out', 'run-as', pkg, 'cat', 'files/route-a-' + name + '.png']));
+        }
+        if (phase === 'daily') for (const name of ['global-search', 'global-offline', 'chat-features', 'multi-select']) {
+            writeFileSync(new URL('daily-' + name + '.png', dir), execFileSync(adb, ['-s', serial, 'exec-out', 'run-as', pkg, 'cat', 'files/daily-' + name + '.png']));
+        }
+        if (phase === 'screens') for (const name of ['profile', 'management', 'contacts', 'settings']) {
+            writeFileSync(new URL('screens-' + name + '.png', dir), execFileSync(adb, ['-s', serial, 'exec-out', 'run-as', pkg, 'cat', 'files/screens-' + name + '.png']));
         }
         console.log(`PASS API${environment.api} cached chat ${phase}; isolated fixtures, no real send.${videoSkip && phase === 'business' ? ' VIDEO PLAYBACK BLOCKED (not passed).' : ''}`);
     }

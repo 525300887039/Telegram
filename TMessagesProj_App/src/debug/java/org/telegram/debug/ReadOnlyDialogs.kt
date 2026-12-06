@@ -1,6 +1,9 @@
 package org.telegram.debug
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -8,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,12 +24,21 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
 import java.io.File
 
 /** Reads the already-loaded controller snapshot; optional navigation opens only our cache reader. */
-@Composable internal fun ReadOnlyDialogs(visible: Boolean, drafts: ChatDraftStore? = null, onOpen: ((DialogAccount, DialogRow) -> Unit)? = null) {
+@Composable internal fun ReadOnlyDialogs(
+    visible: Boolean,
+    drafts: ChatDraftStore? = null,
+    onMultiSelectChanged: ((Boolean) -> Unit)? = null,
+    onOpenWithAnchor: ((DialogAccount, DialogRow, Int) -> Unit)? = null,
+    onOpen: ((DialogAccount, DialogRow) -> Unit)? = null
+) {
     var generation by remember { mutableIntStateOf(0) }
     DisposableEffect(Unit) {
         val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> generation++ }
@@ -101,15 +114,22 @@ import java.io.File
                 val time = formatDialogTime(latest?.date ?: d.last_message_date)
                 val muted = runCatching { controller.isDialogMuted(d.id, 0) }.getOrDefault(false)
                 val avatar = if (kind == PeerKind.Self) null else localAvatarFile(selected.slot, peer)
-                DialogRow(d.id, title, d.unread_count, d.unread_mark, preview, time, d.pinned, muted, kind, avatar)
+                DialogRow(d.id, title, d.unread_count, d.unread_mark, preview, time, d.pinned, muted, kind, avatar, archived = d.folder_id == 1)
             }
         }
+        val dialogActions = remember(selected) { nativeDialogListActions(selected) }
+        val globalSearch = remember(selected) { nativeGlobalSearchProvider(selected) }
         ReadOnlyDialogRows(
             rows = rows,
             folders = folders,
             selectedFolderId = activeFolderId,
             onSelectFolder = { selectedFolderId = it },
-            onOpen = onOpen?.let { open -> { row -> open(selected, row) } }
+            onOpen = onOpen?.let { open -> { row -> open(selected, row) } },
+            actions = dialogActions,
+            globalSearch = globalSearch,
+            onOpenGlobalMessage = onOpenWithAnchor?.let { openAnchor -> { row, msgId -> openAnchor(selected, row, msgId) } },
+            onMultiSelectChanged = onMultiSelectChanged,
+            onRefresh = { generation++ }
         )
     }
 }
@@ -143,7 +163,8 @@ internal data class DialogRow(
     val pinned: Boolean = false,
     val muted: Boolean = false,
     val kind: PeerKind = PeerKind.User,
-    val avatarFile: File? = null
+    val avatarFile: File? = null,
+    val archived: Boolean = false
 )
 
 @Composable internal fun ReadOnlyDialogAccounts(
@@ -197,16 +218,313 @@ internal data class DialogRow(
     holder.SaveableStateProvider(selected.key) { content(selected) }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun ReadOnlyDialogRows(
     rows: List<DialogRow>,
     position: LazyListState = rememberLazyListState(),
     onOpen: ((DialogRow) -> Unit)? = null,
     folders: List<DialogFolder> = emptyList(),
     selectedFolderId: Int = 0,
-    onSelectFolder: (Int) -> Unit = {}
+    onSelectFolder: (Int) -> Unit = {},
+    actions: DialogListActions? = null,
+    globalSearch: GlobalSearchProvider? = null,
+    onOpenGlobalMessage: ((DialogRow, Int) -> Unit)? = null,
+    onMultiSelectChanged: ((Boolean) -> Unit)? = null,
+    onRefresh: () -> Unit = {}
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var unread by rememberSaveable { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var actionFeedback by remember { mutableStateOf<String?>(null) }
+    var actionError by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var deleteConfirm by remember { mutableStateOf<Pair<List<DialogRow>, Boolean>?>(null) } // rows to onlyHistory
+    var deleteRevoke by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    // Global cloud search state
+    var searchTab by rememberSaveable { mutableStateOf(GlobalSearchTab.Messages) }
+    var globalPeers by remember { mutableStateOf<List<GlobalSearchPeer>>(emptyList()) }
+    var globalMessages by remember { mutableStateOf<List<GlobalSearchMessage>>(emptyList()) }
+    var globalNextCursor by remember { mutableStateOf<GlobalMessageCursor?>(null) }
+    var globalReachedEnd by remember { mutableStateOf(true) }
+    var globalLoading by remember { mutableStateOf(false) }
+    var globalLoadingMore by remember { mutableStateOf(false) }
+    var globalError by remember { mutableStateOf<String?>(null) }
+    var globalOffline by remember { mutableStateOf(false) }
+    var globalSearchEpoch by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(selectedFolderId) {
+        selectedIds = emptySet()
+    }
+    LaunchedEffect(rows) {
+        if (selectedIds.isNotEmpty()) {
+            val valid = rows.map { it.id }.toSet()
+            selectedIds = selectedIds.intersect(valid)
+        }
+    }
+    LaunchedEffect(selectedIds.isNotEmpty()) {
+        onMultiSelectChanged?.invoke(selectedIds.isNotEmpty())
+    }
+    DisposableEffect(Unit) {
+        onDispose { onMultiSelectChanged?.invoke(false) }
+    }
+
+    val trimmedQuery = query.trim()
+    LaunchedEffect(trimmedQuery, searchTab, globalSearch, globalSearchEpoch) {
+        if (globalSearch == null || trimmedQuery.length < 2) {
+            globalPeers = emptyList()
+            globalMessages = emptyList()
+            globalNextCursor = null
+            globalReachedEnd = true
+            globalLoading = false
+            globalError = null
+            globalOffline = false
+            return@LaunchedEffect
+        }
+        delay(350)
+        if (!globalSearch.isOnline()) {
+            globalOffline = true
+            globalPeers = emptyList()
+            globalMessages = emptyList()
+            globalNextCursor = null
+            globalReachedEnd = true
+            globalLoading = false
+            globalError = null
+            return@LaunchedEffect
+        }
+        globalOffline = false
+        globalLoading = true
+        globalError = null
+        try {
+            val peers = globalSearch.searchPeers(trimmedQuery)
+            val page = globalSearch.searchMessages(trimmedQuery, searchTab, null)
+            globalPeers = peers
+            globalMessages = page.items
+            globalNextCursor = page.nextCursor
+            globalReachedEnd = page.reachedEnd
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            globalError = failure.message ?: "云端搜索失败，请重试。"
+        } finally {
+            globalLoading = false
+        }
+    }
+
+    val selectedRows = remember(rows, selectedIds) { rows.filter { it.id in selectedIds } }
+    val multiSelectMode = actions != null && selectedIds.isNotEmpty()
+
+    if (multiSelectMode && actions != null) {
+        val allPinned = selectedRows.isNotEmpty() && selectedRows.all { it.pinned }
+        val allMuted = selectedRows.isNotEmpty() && selectedRows.all { it.muted }
+        val anyUnread = selectedRows.any { it.count > 0 || it.marked }
+        val archivable = selectedRows.filter { it.kind != PeerKind.Self }
+        val allArchived = archivable.isNotEmpty() && archivable.all { it.archived || selectedFolderId == ARCHIVE_FOLDER_ID }
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("已选 ${selectedRows.size} 个会话", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    TextButton(enabled = !busy, onClick = { selectedIds = emptySet() }) { Text("取消选择") }
+                }
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        enabled = !busy && selectedRows.isNotEmpty(),
+                        onClick = {
+                            busy = true; actionError = null
+                            scope.launch {
+                                try {
+                                    selectedRows.forEach { actions.pin(it.id, !allPinned) }
+                                    actionFeedback = if (allPinned) "已取消置顶" else "已置顶所选会话"
+                                    selectedIds = emptySet()
+                                    onRefresh()
+                                } catch (c: CancellationException) { throw c }
+                                catch (e: Exception) { actionError = e.message }
+                                finally { busy = false }
+                            }
+                        }
+                    ) {
+                        Icon(if (allPinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (allPinned) "取消置顶" else "置顶")
+                    }
+                    TextButton(
+                        enabled = !busy && selectedRows.isNotEmpty(),
+                        onClick = {
+                            busy = true; actionError = null
+                            scope.launch {
+                                try {
+                                    selectedRows.forEach { actions.mute(it.id, !allMuted) }
+                                    actionFeedback = if (allMuted) "已取消静音" else "已静音所选会话"
+                                    selectedIds = emptySet()
+                                    onRefresh()
+                                } catch (c: CancellationException) { throw c }
+                                catch (e: Exception) { actionError = e.message }
+                                finally { busy = false }
+                            }
+                        }
+                    ) {
+                        Icon(if (allMuted) ExpressiveIcons.Unmute else ExpressiveIcons.Mute, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (allMuted) "取消静音" else "静音")
+                    }
+                    if (archivable.isNotEmpty()) {
+                        TextButton(
+                            enabled = !busy,
+                            onClick = {
+                                busy = true; actionError = null
+                                scope.launch {
+                                    try {
+                                        actions.archive(archivable.map { it.id }, !allArchived)
+                                        actionFeedback = if (allArchived) "已移出归档" else "已归档所选会话"
+                                        selectedIds = emptySet()
+                                        onRefresh()
+                                    } catch (c: CancellationException) { throw c }
+                                    catch (e: Exception) { actionError = e.message }
+                                    finally { busy = false }
+                                }
+                            }
+                        ) {
+                            Icon(ExpressiveIcons.Archive, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (allArchived) "移出归档" else "归档")
+                        }
+                    }
+                    TextButton(
+                        enabled = !busy && selectedRows.isNotEmpty(),
+                        onClick = {
+                            busy = true; actionError = null
+                            scope.launch {
+                                try {
+                                    actions.markRead(selectedRows.map { it.id }, anyUnread)
+                                    actionFeedback = if (anyUnread) "已标为已读" else "已标为未读"
+                                    selectedIds = emptySet()
+                                    onRefresh()
+                                } catch (c: CancellationException) { throw c }
+                                catch (e: Exception) { actionError = e.message }
+                                finally { busy = false }
+                            }
+                        }
+                    ) {
+                        Icon(if (anyUnread) ExpressiveIcons.DoneAll else ExpressiveIcons.MarkUnread, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (anyUnread) "标为已读" else "标为未读")
+                    }
+                    TextButton(
+                        enabled = !busy && selectedRows.isNotEmpty(),
+                        onClick = { deleteRevoke = false; deleteConfirm = selectedRows to true }
+                    ) {
+                        Icon(ExpressiveIcons.Clear, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("清空记录")
+                    }
+                    TextButton(
+                        enabled = !busy && selectedRows.isNotEmpty(),
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        onClick = { deleteRevoke = false; deleteConfirm = selectedRows to false }
+                    ) {
+                        Icon(ExpressiveIcons.Delete, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("删除")
+                    }
+                }
+            }
+        }
+    }
+
+    deleteConfirm?.let { (targets, onlyHistory) ->
+        val hasUser = targets.any { it.kind == PeerKind.User }
+        val hasGroupOrChannel = targets.any { it.kind == PeerKind.Group || it.kind == PeerKind.Channel }
+        AlertDialog(
+            onDismissRequest = { if (!busy) deleteConfirm = null },
+            shape = RoundedCornerShape(28.dp),
+            title = {
+                Text(
+                    if (onlyHistory) "清空聊天记录" else if (hasGroupOrChannel && !hasUser) "退出并删除会话" else "删除会话",
+                    color = MaterialTheme.colorScheme.error
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val names = targets.take(3).joinToString("、") { it.name } + if (targets.size > 3) " 等 ${targets.size} 个会话" else ""
+                    Text(
+                        if (onlyHistory) "确认清空「$names」的聊天记录？此操作不可撤销。"
+                        else if (hasGroupOrChannel) "确认删除「$names」？其中群组或频道将同步退出。"
+                        else "确认删除「$names」？此操作不可撤销。"
+                    )
+                    if (hasUser) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().clickable { deleteRevoke = !deleteRevoke }
+                        ) {
+                            Checkbox(checked = deleteRevoke, onCheckedChange = { deleteRevoke = it })
+                            Text("同时为对方删除", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !busy,
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError),
+                    onClick = {
+                        busy = true; actionError = null
+                        scope.launch {
+                            try {
+                                targets.forEach { actions?.delete?.invoke(it.id, onlyHistory, deleteRevoke && it.kind == PeerKind.User) }
+                                actionFeedback = if (onlyHistory) "已清空所选聊天记录" else "已删除所选会话"
+                                selectedIds = emptySet()
+                                deleteConfirm = null
+                                onRefresh()
+                            } catch (c: CancellationException) { throw c }
+                            catch (e: Exception) { actionError = e.message; deleteConfirm = null }
+                            finally { busy = false }
+                        }
+                    }
+                ) { Text(if (onlyHistory) "确认清空" else "确认删除") }
+            },
+            dismissButton = {
+                TextButton(enabled = !busy, onClick = { deleteConfirm = null }) { Text("取消") }
+            }
+        )
+    }
+
+    actionFeedback?.let { note ->
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
+        ) {
+            Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(note, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { actionFeedback = null }) { Text("知道了") }
+            }
+        }
+    }
+    actionError?.let { err ->
+        Surface(
+            color = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
+        ) {
+            Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { actionError = null }) { Text("关闭") }
+            }
+        }
+    }
+
     OutlinedTextField(
         value = query,
         onValueChange = { query = it },
@@ -278,15 +596,26 @@ internal data class DialogRow(
     }
     val filtered = rows.filter {
         (!unread || it.count > 0 || it.marked) &&
-            (query.isBlank() || it.name.contains(query.trim(), ignoreCase = true) || it.preview.contains(query.trim(), ignoreCase = true))
+            (trimmedQuery.isEmpty() || it.name.contains(trimmedQuery, ignoreCase = true) || it.preview.contains(trimmedQuery, ignoreCase = true))
     }
+    val showGlobalSection = globalSearch != null && trimmedQuery.length >= 2
     LazyColumn(
         state = position,
         modifier = Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        if (filtered.isEmpty()) item("empty") {
+        if (showGlobalSection && filtered.isNotEmpty()) {
+            item("section-local") {
+                Text(
+                    "本机会话命中 (${filtered.size})",
+                    Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+        if (filtered.isEmpty() && !showGlobalSection) item("empty") {
             Column(
                 Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 32.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -306,19 +635,54 @@ internal data class DialogRow(
             }
         }
         items(filtered, key = { it.id }) { row ->
-            val cardColor = if (row.pinned) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.surfaceContainerLow
+            val isSelected = row.id in selectedIds
+            val cardColor = when {
+                isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                row.pinned -> MaterialTheme.colorScheme.surfaceContainer
+                else -> MaterialTheme.colorScheme.surfaceContainerLow
+            }
+            val clickModifier = if (actions != null) {
+                Modifier.combinedClickable(
+                    onClickLabel = if (multiSelectMode) "切换选中" else "阅读本机缓存",
+                    onLongClickLabel = "多选会话",
+                    onLongClick = {
+                        selectedIds = if (isSelected) selectedIds - row.id else selectedIds + row.id
+                    },
+                    onClick = {
+                        if (multiSelectMode) {
+                            selectedIds = if (isSelected) selectedIds - row.id else selectedIds + row.id
+                        } else {
+                            onOpen?.invoke(row)
+                        }
+                    }
+                )
+            } else if (onOpen != null) {
+                Modifier.clickable(onClickLabel = "阅读本机缓存") { onOpen(row) }
+            } else Modifier
             Surface(
                 shape = RoundedCornerShape(22.dp),
                 color = cardColor,
-                modifier = Modifier.fillMaxWidth().then(
-                    if (onOpen == null) Modifier else Modifier.clickable(onClickLabel = "阅读本机缓存") { onOpen(row) }
-                )
+                border = if (isSelected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+                modifier = Modifier.fillMaxWidth().then(clickModifier)
             ) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    if (multiSelectMode) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
+                            modifier = Modifier.size(22.dp)
+                        ) {
+                            if (isSelected) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(ExpressiveIcons.Check, contentDescription = "已选中", tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(14.dp))
+                                }
+                            }
+                        }
+                    }
                     ExpressiveAvatar(row.name, row.id, row.kind, row.avatarFile, size = 46.dp)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -364,6 +728,178 @@ internal data class DialogRow(
                             containerColor = if (row.muted) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.primary,
                             modifier = Modifier.semantics { contentDescription = "已标为未读" }
                         )
+                    }
+                }
+            }
+        }
+        if (showGlobalSection) {
+            if (globalOffline) {
+                item("global-offline") {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("离线状态 · 仅展示本机会话", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(onClick = { globalSearchEpoch++ }) { Text("重试") }
+                        }
+                    }
+                }
+            } else {
+                if (globalLoading) {
+                    item("global-loading") {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("正在搜索云端联系人与消息…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+                globalError?.let { err ->
+                    item("global-error") {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = { globalSearchEpoch++ }) { Text("重试") }
+                            }
+                        }
+                    }
+                }
+                if (globalPeers.isNotEmpty()) {
+                    item("section-peers") {
+                        Text(
+                            "全局联系人与公开频道 (${globalPeers.size})",
+                            Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    items(globalPeers, key = { "peer:${it.dialogId}" }) { peer ->
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                onOpen?.invoke(peer.toDialogRow())
+                            }
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                ExpressiveAvatar(peer.name, peer.dialogId, peer.kind, peer.avatarFile, size = 40.dp)
+                                Column(Modifier.weight(1f)) {
+                                    Text(peer.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (peer.subtitle.isNotBlank()) {
+                                        Text(peer.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                item("section-cloud-messages") {
+                    Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "云端消息命中 (${globalMessages.size})",
+                            Modifier.padding(horizontal = 8.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            GlobalSearchTab.entries.forEach { tab ->
+                                FilterChip(
+                                    selected = searchTab == tab,
+                                    onClick = { searchTab = tab },
+                                    label = { Text(tab.label) },
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                if (!globalLoading && globalError == null && globalMessages.isEmpty()) {
+                    item("global-messages-empty") {
+                        Text(
+                            "云端暂无匹配的${searchTab.label}",
+                            Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                items(globalMessages, key = { "gmsg:${it.dialogId}:${it.messageId}" }) { hit ->
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            val row = hit.toDialogRow()
+                            if (onOpenGlobalMessage != null) onOpenGlobalMessage(row, hit.messageId)
+                            else onOpen?.invoke(row)
+                        }
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            ExpressiveAvatar(hit.dialogName, hit.dialogId, hit.kind, hit.avatarFile, size = 40.dp)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(hit.dialogName, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (hit.time.isNotEmpty()) {
+                                        Text(hit.time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                Text(hit.snippet, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+                if (!globalReachedEnd && globalNextCursor != null) {
+                    item("global-load-more") {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                            FilledTonalButton(
+                                enabled = !globalLoadingMore,
+                                onClick = {
+                                    val cursor = globalNextCursor ?: return@FilledTonalButton
+                                    globalLoadingMore = true
+                                    scope.launch {
+                                        try {
+                                            val page = globalSearch.searchMessages(trimmedQuery, searchTab, cursor)
+                                            globalMessages = (globalMessages + page.items).distinctBy { it.dialogId to it.messageId }
+                                            globalNextCursor = page.nextCursor
+                                            globalReachedEnd = page.reachedEnd
+                                        } catch (c: CancellationException) { throw c }
+                                        catch (e: Exception) { globalError = e.message }
+                                        finally { globalLoadingMore = false }
+                                    }
+                                },
+                                shape = RoundedCornerShape(16.dp)
+                            ) {
+                                Text(if (globalLoadingMore) "正在加载…" else "加载更多云端结果")
+                            }
+                        }
                     }
                 }
             }

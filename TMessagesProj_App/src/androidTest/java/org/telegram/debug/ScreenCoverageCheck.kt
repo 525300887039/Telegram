@@ -1,0 +1,294 @@
+package org.telegram.debug
+
+import android.app.Activity
+import android.graphics.Bitmap
+import android.os.Bundle
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import org.telegram.messenger.SharedConfig
+import java.io.File
+
+/**
+ * Isolated Stage 2 (Screen Coverage Expansion) regression check (signed-out device, zero real requests or SharedConfig mutations):
+ * 1. Unified ExpressiveNavState stack push/pop/popToChatOrOpen/clearForAccountChange.
+ * 2. ExpressiveProfileScreen with SharedMediaRepository counts, tabs, error-retry, and anchor jump.
+ * 3. GroupManagementScreen role & 4-permission driven rendering, member mute confirm, request approve/fail-preserve, topic rename/close.
+ * 4. ExpressiveContactsBody search/sort/open & ExpressiveSettingsScreen theme/enhancements/privacy panel (offline fixture only).
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
+    fun progress(text: String) = sendStatus(0, Bundle().apply { putString("stream", "Screens: $text\n") })
+    fun capture(name: String) {
+        settle()
+        val shot = checkNotNull(uiAutomation.takeScreenshot())
+        File(targetContext.filesDir, "screens-$name.png").outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        shot.recycle()
+    }
+    fun scrollDown() {
+        val scrollable = nodes().firstOrNull { it.isScrollable } ?: return
+        scrollable.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+        settle()
+    }
+
+    progress("Unified navigation stack push/pop/account-change")
+    val account = DialogAccount(0, 701, 42)
+    val sel = ChatSelection(account, -2001L, "研发协作话题群", PeerKind.Group)
+    val nav = ExpressiveNavState()
+    check(nav.current == ExpressiveDestination.Home && !nav.canPop)
+    nav.openChat(sel)
+    check(nav.current is ExpressiveDestination.Chat && nav.canPop)
+    nav.push(ExpressiveDestination.Profile(sel))
+    nav.push(ExpressiveDestination.GroupManagement(sel, ManageSection.Topics))
+    check(nav.backStack.size == 4 && nav.current is ExpressiveDestination.GroupManagement)
+    check(nav.pop() && nav.current is ExpressiveDestination.Profile)
+    nav.popToChatOrOpen(sel, initialAnchorId = 555, autoOpenSearch = true)
+    val restoredChat = nav.current as ExpressiveDestination.Chat
+    check(restoredChat.initialAnchorId == 555 && restoredChat.autoOpenSearch && nav.backStack.size == 2)
+    nav.homeTab = HomeTab.Settings
+    nav.clearForAccountChange()
+    check(nav.current == ExpressiveDestination.Home && nav.homeTab == HomeTab.Chats && !nav.canPop)
+
+    progress("Profile screen and SharedMediaRepository")
+    var muteToggled = false
+    var manageOpened = false
+    var jumpedMessageId = 0
+    var filesShouldFail = true
+    val profileSnapshot = ProfileSnapshot(
+        selection = sel,
+        statusText = "128 位成员 · 14 人在线",
+        badge = "话题群",
+        username = "@dev_forum",
+        about = "Telegram Expressive 设计与工程讨论群",
+        inviteLink = "https://t.me/+expressive_demo",
+        linkedChatId = -2002L,
+        linkedChatTitle = "发布公告频道",
+        canManageGroup = true,
+        isBroadcastChannel = true
+    )
+    val profileActions = ProfileActions(
+        toggleMute = { muteToggled = it },
+        openGroupManagement = { manageOpened = true },
+        jumpToMessage = { jumpedMessageId = it }
+    )
+    val sharedRepo = SharedMediaRepository(
+        loadCounts = { mapOf(SharedMediaTab.Media to 3, SharedMediaTab.Files to 1, SharedMediaTab.Links to 2) },
+        loadPage = { tab, _, _ ->
+            when (tab) {
+                SharedMediaTab.Media -> SharedMediaPage(
+                    items = listOf(SharedMediaItem(401, tab, "设计评审截图.png", "1.2 MB · 10:12")),
+                    reachedEnd = true
+                )
+                SharedMediaTab.Files -> {
+                    if (filesShouldFail) error("模拟网络抖动，请重试")
+                    SharedMediaPage(
+                        items = listOf(SharedMediaItem(402, tab, "roadmap-v2.pdf", "860 KB · 昨天")),
+                        reachedEnd = true
+                    )
+                }
+                else -> SharedMediaPage(items = emptyList(), reachedEnd = true)
+            }
+        }
+    )
+    runOnMainSync {
+        checkNotNull(composeView(activity.window.decorView)).setContent {
+            ExpressiveTheme(dark = false, dynamicColor = false) {
+                Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                    ExpressiveProfileScreen(profileSnapshot, profileActions, sharedRepo)
+                }
+            }
+        }
+    }
+    await("profile mounted with shared media") {
+        has("研发协作话题群") && has("群管理") && has("设计评审截图.png")
+    }
+    capture("profile")
+    tap("静音")
+    await("mute updated") { muteToggled && has("取消静音") }
+    tap("群管理")
+    await("group management callback") { manageOpened }
+    if (!has("定位")) scrollDown()
+    await("shared media jump visible") { has("定位") }
+    tap("定位")
+    await("shared media jump") { jumpedMessageId == 401 }
+    tap("文件 · 1")
+    await("shared media error shown") { has("模拟网络抖动，请重试") }
+    filesShouldFail = false
+    tap("重试")
+    await("shared media retry succeeded") { has("roadmap-v2.pdf") }
+
+    progress("Group, Request, and Topic management state machine")
+    var rolePerms by mutableStateOf(
+        ManagePermissions(
+            role = ManageRole.Owner,
+            canBlockUsers = true,
+            canAddUsers = true,
+            canManageTopics = true,
+            canPost = true,
+            isForum = true
+        )
+    )
+    var restrictedUserId = 0L
+    var failApproveOnce = true
+    var approvedUserId = 0L
+    var topicList = mutableListOf(
+        ManagedTopic(10L, "版本发布", pinned = false, closed = false, unreadCount = 3),
+        ManagedTopic(11L, "设计反馈", pinned = true, closed = false, unreadCount = 0)
+    )
+    val mgmtProvider = GroupManagementProvider(
+        permissions = { rolePerms },
+        loadMembers = { filter, _ ->
+            val all = listOf(
+                ManagedMember(1L, "林晓", "普通成员", ManageRole.Member, restricted = false),
+                ManagedMember(2L, "陈越", "管理员", ManageRole.Admin, restricted = false)
+            )
+            when (filter) {
+                MemberFilter.Admins -> all.filter { it.role != ManageRole.Member }
+                MemberFilter.Restricted -> all.filter { it.restricted }
+                MemberFilter.All -> all
+            }
+        },
+        editMemberRestriction = { uid, _, _ -> restrictedUserId = uid },
+        loadJoinRequests = {
+            listOf(JoinRequestRow(88L, "新同学王明", "想参与 Android Expressive 测试", 1_700_000_100))
+        },
+        handleJoinRequest = { uid, approve ->
+            if (failApproveOnce) {
+                failApproveOnce = false
+                error("模拟审批超时，已保留申请")
+            }
+            if (approve) approvedUserId = uid
+        },
+        loadTopics = { topicList.toList() },
+        renameTopic = { id, title ->
+            val idx = topicList.indexOfFirst { it.id == id }
+            if (idx >= 0) topicList[idx] = topicList[idx].copy(title = title)
+        },
+        toggleTopicClosed = { id, closed ->
+            val idx = topicList.indexOfFirst { it.id == id }
+            if (idx >= 0) topicList[idx] = topicList[idx].copy(closed = closed)
+        },
+        toggleTopicPinned = { id, pinned ->
+            val idx = topicList.indexOfFirst { it.id == id }
+            if (idx >= 0) topicList[idx] = topicList[idx].copy(pinned = pinned)
+        }
+    )
+    runOnMainSync {
+        checkNotNull(composeView(activity.window.decorView)).setContent {
+            ExpressiveTheme(dark = false, dynamicColor = false) {
+                Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                    GroupManagementScreen(sel, mgmtProvider)
+                }
+            }
+        }
+    }
+    await("members section ready") { has("林晓") && has("管理") }
+    capture("management")
+    tap("管理")
+    await("member action sheet") { has("禁言 1 小时") }
+    tap("禁言 1 小时")
+    await("mute confirm") { has("确认执行") }
+    tap("确认执行")
+    await("member muted") { restrictedUserId == 1L }
+
+    tap("加入申请")
+    await("join request loaded") { has("新同学王明") }
+    tap("同意")
+    await("request failure preserves item") { has("模拟审批超时，已保留申请") && has("新同学王明") }
+    tap("同意")
+    await("request approved and removed") { approvedUserId == 88L && !has("新同学王明") }
+
+    tap("话题")
+    await("topics loaded") { has("版本发布") && has("关闭话题") }
+    tap("关闭话题")
+    await("topic closed badge") { has("已关闭") && has("重新开放") }
+
+    // Switch role to read-only Member -> management actions must hide
+    runOnMainSync {
+        rolePerms = ManagePermissions(role = ManageRole.Member, isForum = true)
+    }
+    await("member read-only hides topic controls") { !has("关闭话题") && !has("重新开放") }
+
+    progress("Expressive Contacts search & sort")
+    var openedContactId = 0L
+    val fixtureContacts = listOf(
+        ContactRow(101L, "林晓", "linxiao", "13800138000", "在线", lastSeenOrder = 100),
+        ContactRow(102L, "陈越", "chenyue", "13900139000", "2 小时前上线", lastSeenOrder = 50),
+        ContactRow(103L, "Alice", "alice_dev", "", "昨天上线", lastSeenOrder = 10)
+    )
+    runOnMainSync {
+        checkNotNull(composeView(activity.window.decorView)).setContent {
+            ExpressiveTheme(dark = false, dynamicColor = false) {
+                Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                    ExpressiveContactsBody(
+                        contacts = fixtureContacts,
+                        onOpenContact = { openedContactId = it.userId }
+                    )
+                }
+            }
+        }
+    }
+    await("contacts mounted") { has("林晓") && has("陈越") && has("Alice") }
+    capture("contacts")
+    tap("按姓名首字母")
+    settle()
+    search("alice")
+    await("contact filtered") { has("Alice") && !has("林晓") }
+    tap("Alice")
+    await("contact opened") { openedContactId == 103L }
+
+    progress("Expressive Settings theme & fork enhancement switches (isolated fixture)")
+    var settingsState by mutableStateOf(
+        ExpressiveSettingsState(
+            accounts = listOf(
+                SettingsAccountInfo(0, 701L, "测试账号一", "+86 13800138000", "@tester1", "Expressive 测试号", active = true),
+                SettingsAccountInfo(1, 702L, "测试账号二", "+86 13900139000", "@tester2", active = false)
+            ),
+            themeMode = ExpressiveThemeMode.Light,
+            dynamicColor = true,
+            showDynamicColorOption = true,
+            adFreeEnabled = false,
+            downloadSpeedBoostMode = SharedConfig.DOWNLOAD_SPEED_BOOST_NONE,
+            antiDeleteEnabled = false
+        )
+    )
+    var openedNativeSetting = ""
+    runOnMainSync {
+        checkNotNull(composeView(activity.window.decorView)).setContent {
+            ExpressiveTheme(dark = settingsState.themeMode == ExpressiveThemeMode.Dark, dynamicColor = false) {
+                Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                    ExpressiveSettingsScreen(
+                        state = settingsState,
+                        callbacks = ExpressiveSettingsCallbacks(
+                            onSetThemeMode = { settingsState = settingsState.copy(themeMode = it) },
+                            onSetDynamicColor = { settingsState = settingsState.copy(dynamicColor = it) },
+                            onSetAdFree = { settingsState = settingsState.copy(adFreeEnabled = it) },
+                            onSetDownloadBoost = { settingsState = settingsState.copy(downloadSpeedBoostMode = it) },
+                            onSetAntiDelete = { settingsState = settingsState.copy(antiDeleteEnabled = it) },
+                            onOpenNativeSetting = { openedNativeSetting = it }
+                        )
+                    )
+                }
+            }
+        }
+    }
+    await("settings mounted") { has("测试账号一") && has("Expressive 界面偏好") }
+    capture("settings")
+    if (!has("去广告模式")) scrollDown()
+    await("enhancements visible") { has("本分支增强功能") && has("去广告模式") }
+    tap("去广告模式")
+    await("ad-free toggled in fixture") { settingsState.adFreeEnabled }
+    if (!has("极速")) scrollDown()
+    tap("极速")
+    await("download boost updated") { settingsState.downloadSpeedBoostMode == SharedConfig.DOWNLOAD_SPEED_BOOST_EXTREME }
+    if (!has("展开")) scrollDown()
+    tap("展开")
+    if (!has("防撤回（保留已删消息）")) scrollDown()
+    await("privacy panel expanded") { has("防撤回（保留已删消息）") }
+    tap("防撤回（保留已删消息）")
+    await("anti-delete toggled in fixture") { settingsState.antiDeleteEnabled }
+    check(openedNativeSetting.isEmpty())
+}

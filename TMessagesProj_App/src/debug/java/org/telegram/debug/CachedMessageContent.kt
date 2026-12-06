@@ -3,6 +3,7 @@ package org.telegram.debug
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -29,12 +30,24 @@ import java.io.File
 import java.net.URI
 import java.util.Locale
 
+internal sealed interface MessageEntityClick {
+    data class Url(val url: String) : MessageEntityClick
+    data class Username(val username: String) : MessageEntityClick
+    data class Hashtag(val tag: String) : MessageEntityClick
+    data class BotCommand(val command: String) : MessageEntityClick
+}
+
 internal data class MessageReactionChip(val emoji: String, val count: Int, val chosen: Boolean = false)
 internal data class CachedMessage(val id: Int, val text: String, val date: Int, val mine: Boolean, val replyable: Boolean,
     val senderId: Long = 0, val sender: String = "", val source: TLRPC.Message? = null,
     val replyPreview: String = "", val forwarded: String = "", val edited: Boolean = false,
     val service: Boolean = false, val media: CachedMedia? = null, val olderGap: Boolean = false, val sendState: Int = 0,
-    val reactions: List<MessageReactionChip> = emptyList())
+    val reactions: List<MessageReactionChip> = emptyList(),
+    val replyToMsgId: Int = 0,
+    val antiDeleted: Boolean = false,
+    val hasComments: Boolean = false,
+    val commentsCount: Int = 0,
+    val commentsChannelId: Long = 0L)
 internal data class CachedMedia(val kind: String, val title: String, val detail: String = "", val file: File? = null, val image: File? = null,
     val imageStamp: Long = image?.lastModified() ?: 0)
 
@@ -61,10 +74,16 @@ internal fun cachedMessage(message: TLRPC.Message, id: Int, date: Int, mine: Boo
         is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaGeoLive, is TLRPC.TL_messageMediaVenue -> "位置"
         else -> "媒体消息，请在原会话查看"
     }
+    val replies = if (hidden == null && !service) message.replies else null
+    val hasComments = replies != null && replies.comments && replies.channel_id != 0L
     return CachedMessage(id, hidden ?: message.message.orEmpty().ifBlank { if (service) "服务消息" else fallback }, date, mine,
         hidden == null && !service, DialogObject.getPeerDialogId(message.from_id), source = if (hidden == null) message else null,
         edited = hidden == null && message.edit_date > 0 && !message.edit_hide, service = service, sendState = message.send_state,
-        reactions = if (hidden == null && !service) extractReactions(message) else emptyList())
+        reactions = if (hidden == null && !service) extractReactions(message) else emptyList(),
+        replyToMsgId = if (hidden == null) (message.reply_to?.reply_to_msg_id ?: 0) else 0,
+        hasComments = hasComments,
+        commentsCount = if (hasComments) replies!!.replies else 0,
+        commentsChannelId = if (hasComments) -replies!!.channel_id else 0L)
 }
 
 internal fun enrichCachedMessage(row: CachedMessage, account: Int): CachedMessage {
@@ -148,7 +167,12 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
 }
 
 /** Telegram entity offsets are UTF-16, just like Kotlin/Compose; malformed ranges remain plain text. */
-internal fun cachedRichText(text: String, entities: List<TLRPC.MessageEntity>, accent: Color): AnnotatedString = buildAnnotatedString {
+internal fun cachedRichText(
+    text: String,
+    entities: List<TLRPC.MessageEntity>,
+    accent: Color,
+    onEntityClick: ((MessageEntityClick) -> Unit)? = null
+): AnnotatedString = buildAnnotatedString {
     append(text)
     for (entity in entities) {
         val start = entity.offset
@@ -170,22 +194,60 @@ internal fun cachedRichText(text: String, entities: List<TLRPC.MessageEntity>, a
             else -> null
         }
         if (style != null) addStyle(style, start, stop)
-        if (entity is TLRPC.TL_messageEntityUrl || entity is TLRPC.TL_messageEntityTextUrl) {
-            val url = if (entity is TLRPC.TL_messageEntityTextUrl) entity.url else text.substring(start, stop)
-            val uri = runCatching { URI(url) }.getOrNull()
-            if (uri?.scheme?.lowercase(Locale.ROOT) in listOf("http", "https") && !uri?.host.isNullOrBlank()) {
-                addLink(LinkAnnotation.Url(url), start, stop)
+        when (entity) {
+            is TLRPC.TL_messageEntityUrl, is TLRPC.TL_messageEntityTextUrl -> {
+                val url = if (entity is TLRPC.TL_messageEntityTextUrl) entity.url else text.substring(start, stop)
+                val uri = runCatching { URI(url) }.getOrNull()
+                if (uri?.scheme?.lowercase(Locale.ROOT) in listOf("http", "https") && !uri?.host.isNullOrBlank()) {
+                    if (onEntityClick != null) {
+                        addLink(LinkAnnotation.Clickable("url:$url") { onEntityClick(MessageEntityClick.Url(url)) }, start, stop)
+                    } else {
+                        addLink(LinkAnnotation.Url(url), start, stop)
+                    }
+                }
+            }
+            is TLRPC.TL_messageEntityMention -> if (onEntityClick != null) {
+                val username = text.substring(start, stop).removePrefix("@").trim()
+                if (username.isNotEmpty()) {
+                    addLink(LinkAnnotation.Clickable("mention:$username") { onEntityClick(MessageEntityClick.Username(username)) }, start, stop)
+                }
+            }
+            is TLRPC.TL_messageEntityHashtag -> if (onEntityClick != null) {
+                val tag = text.substring(start, stop).trim()
+                if (tag.isNotEmpty()) {
+                    addLink(LinkAnnotation.Clickable("hashtag:$tag") { onEntityClick(MessageEntityClick.Hashtag(tag)) }, start, stop)
+                }
+            }
+            is TLRPC.TL_messageEntityBotCommand -> if (onEntityClick != null) {
+                val cmd = text.substring(start, stop).trim()
+                if (cmd.isNotEmpty()) {
+                    addLink(LinkAnnotation.Clickable("command:$cmd") { onEntityClick(MessageEntityClick.BotCommand(cmd)) }, start, stop)
+                }
             }
         }
     }
 }
 
-@Composable internal fun CachedMessageContent(message: CachedMessage, onOpenMedia: (() -> Unit)? = null, audioEnabled: Boolean = true) {
+@Composable internal fun CachedMessageContent(
+    message: CachedMessage,
+    onOpenMedia: (() -> Unit)? = null,
+    audioEnabled: Boolean = true,
+    onClickReply: ((Int) -> Unit)? = null,
+    onEntityClick: ((MessageEntityClick) -> Unit)? = null
+) {
     if (message.forwarded.isNotBlank()) {
         Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
     }
     if (message.replyPreview.isNotBlank()) {
-        Surface(color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().then(
+                if (message.replyToMsgId > 0 && onClickReply != null) {
+                    Modifier.clickable(onClickLabel = "跳转到原消息") { onClickReply(message.replyToMsgId) }
+                } else Modifier
+            )
+        ) {
             Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.width(3.dp).height(24.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.primary))
                 Spacer(Modifier.width(8.dp))
@@ -195,8 +257,8 @@ internal fun cachedRichText(text: String, entities: List<TLRPC.MessageEntity>, a
     }
     message.media?.let { CachedMediaContent(it, onOpenMedia, audioEnabled) }
     val accent = MaterialTheme.colorScheme.primary
-    val text = remember(message.text, message.source, accent) {
-        cachedRichText(message.text, if (message.service) emptyList() else message.source?.entities.orEmpty(), accent)
+    val text = remember(message.text, message.source, accent, onEntityClick) {
+        cachedRichText(message.text, if (message.service) emptyList() else message.source?.entities.orEmpty(), accent, onEntityClick)
     }
     if (message.media == null || !message.source?.message.isNullOrBlank()) Text(text, style = MaterialTheme.typography.bodyLarge)
 }

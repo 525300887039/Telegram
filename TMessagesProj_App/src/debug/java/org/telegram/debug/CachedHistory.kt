@@ -106,7 +106,19 @@ internal suspend fun loadCachedMessages(key: ChatKey, query: CacheQuery = CacheQ
         if (!continuation.isActive) return@postRunnable
         val result = runCatching {
             check(key.account.isCurrent()) { "Account changed" }
-            readCachedMessages(storage.database, key, query).map { row -> row.copy(media = row.source?.let { cachedMedia(it, key.account.slot) }) }
+            val rows = readCachedMessages(storage.database, key, query).map { row -> row.copy(media = row.source?.let { cachedMedia(it, key.account.slot) }) }
+            if (SharedConfig.antiDeleteEnabled && rows.isNotEmpty()) {
+                val archivedIds = runCatching {
+                    val archive = LocalMessageArchive.getInstance(key.account.slot)
+                    val maxId = rows.maxOfOrNull { it.id } ?: 0
+                    val loaded = ArrayList(rows.mapNotNull { it.source })
+                    archive.loadMessages(key.dialogId, loaded, maxId + 1, rows.size + 20, key.topicId)
+                        .map { it.id }.toSet()
+                }.getOrDefault(emptySet())
+                if (archivedIds.isEmpty()) rows else rows.map { row ->
+                    if (row.id in archivedIds) row.copy(antiDeleted = true) else row
+                }
+            } else rows
         }
         AndroidUtilities.runOnUIThread {
             if (continuation.isActive) continuation.resumeWith(if (key.account.isCurrent()) result.map { rows ->

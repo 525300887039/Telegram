@@ -2,14 +2,17 @@ package org.telegram.debug
 
 import android.content.SharedPreferences
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -21,7 +24,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import org.telegram.messenger.*
 import java.io.File
@@ -33,13 +38,31 @@ internal data class ChatSelection(
     val dialogId: Long,
     val name: String,
     val kind: PeerKind = PeerKind.User,
-    val avatarFile: File? = null
+    val avatarFile: File? = null,
+    val initialAnchorId: Int = 0
 )
 internal data class ChatKey(val account: DialogAccount, val dialogId: Long, val topicId: Long = 0) {
     val storageKey: String get() = "${account.key}:$dialogId:$topicId"
 }
 internal data class CachedTopic(val id: Long, val title: String)
-internal data class LocalChatDraft(val text: String = "", val replyId: Int = 0, val anchor: Int = 0, val offset: Int = 0, val submission: String = "", val attachment: DraftAttachment? = null)
+internal data class LocalChatDraft(
+    val text: String = "",
+    val replyId: Int = 0,
+    val anchor: Int = 0,
+    val offset: Int = 0,
+    val submission: String = "",
+    val attachment: DraftAttachment? = null,
+    val attachments: List<DraftAttachment> = listOfNotNull(attachment)
+) {
+    val allAttachments: List<DraftAttachment>
+        get() = if (attachments.isNotEmpty()) attachments else listOfNotNull(attachment)
+    val primaryAttachment: DraftAttachment?
+        get() = allAttachments.firstOrNull()
+    val hasAttachments: Boolean
+        get() = allAttachments.isNotEmpty()
+    fun withAttachments(list: List<DraftAttachment>): LocalChatDraft =
+        copy(attachment = list.firstOrNull(), attachments = list)
+}
 
 /** Editing remains local; submission is a separate explicit action, persisted before handoff. */
 internal class ChatDraftStore(private val prefs: SharedPreferences, private val attachments: java.io.File? = null) {
@@ -52,11 +75,36 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     fun read(key: ChatKey): LocalChatDraft {
         val raw = prefs.getString(key.storageKey, null) ?: return LocalChatDraft()
         val json = JSONObject(raw) // Do not silently discard an unreadable draft.
-        return LocalChatDraft(json.optString("text"), json.optInt("reply"), json.optInt("anchor"), json.optInt("offset").coerceAtLeast(0), json.optString("submission"), json.optJSONObject("attachment")?.let(DraftAttachment::fromJson))
+        val list = json.optJSONArray("attachments")?.let { arr ->
+            (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx)?.let(DraftAttachment::fromJson) }
+        }.orEmpty()
+        val legacy = json.optJSONObject("attachment")?.let(DraftAttachment::fromJson)
+        val merged = if (list.isNotEmpty()) list else listOfNotNull(legacy)
+        return LocalChatDraft(
+            text = json.optString("text"),
+            replyId = json.optInt("reply"),
+            anchor = json.optInt("anchor"),
+            offset = json.optInt("offset").coerceAtLeast(0),
+            submission = json.optString("submission"),
+            attachment = merged.firstOrNull(),
+            attachments = merged
+        )
     }
     fun write(key: ChatKey, draft: LocalChatDraft) {
-        prefs.edit().putString(key.storageKey, JSONObject().put("text", draft.text).put("reply", draft.replyId)
-            .put("anchor", draft.anchor).put("offset", draft.offset).put("submission", draft.submission).put("attachment", draft.attachment?.json()).toString()).apply()
+        val all = draft.allAttachments
+        val arr = JSONArray().apply { all.forEach { put(it.json()) } }
+        prefs.edit().putString(
+            key.storageKey,
+            JSONObject()
+                .put("text", draft.text)
+                .put("reply", draft.replyId)
+                .put("anchor", draft.anchor)
+                .put("offset", draft.offset)
+                .put("submission", draft.submission)
+                .put("attachment", all.firstOrNull()?.json())
+                .put("attachments", arr)
+                .toString()
+        ).apply()
     }
     fun nextDraft(key: ChatKey): LocalChatDraft {
         val previous = read(key)
@@ -64,10 +112,19 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         // Retain every submitted copy until this login identity is removed, including uncertain handoffs.
         prefs.edit().putString("${key.storageKey}:sent:${previous.submission}", prefs.getString(key.storageKey, null)).apply()
         check(flush()) { "提交副本保存失败，原草稿保留。" }
-        return previous.copy(text = "", replyId = 0, submission = "", attachment = null).also { write(key, it); check(flush()) { "新草稿保存失败，请重试。" } }
+        return previous.copy(text = "", replyId = 0, submission = "", attachment = null, attachments = emptyList())
+            .also { write(key, it); check(flush()) { "新草稿保存失败，请重试。" } }
     }
     fun submittedCopies(key: ChatKey): List<String> = prefs.all.filterKeys { it.startsWith("${key.storageKey}:sent:") }
-        .values.map { JSONObject(it as String).let { json -> json.optString("text") + (json.optJSONObject("attachment")?.let { "\n附件：${it.optString("name")}" } ?: "") } }
+        .values.map {
+            JSONObject(it as String).let { json ->
+                val arr = json.optJSONArray("attachments")
+                val names = if (arr != null && arr.length() > 0) {
+                    (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx)?.optString("name")?.takeIf { n -> n.isNotBlank() } }
+                } else listOfNotNull(json.optJSONObject("attachment")?.optString("name")?.takeIf { n -> n.isNotBlank() })
+                json.optString("text") + if (names.isNotEmpty()) "\n附件：${names.joinToString("、")}" else ""
+            }
+        }
     fun retainAccounts(accounts: List<DialogAccount>) {
         val prefixes = accounts.map { "${it.key}:" }
         val stale = prefs.all.keys.filter { key -> prefixes.none { key.startsWith(it) } }
@@ -76,7 +133,17 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     }
 }
 
-@Composable internal fun ColumnScope.CachedChat(selection: ChatSelection, store: ChatDraftStore, onAccountGone: () -> Unit) {
+@Composable internal fun ColumnScope.CachedChat(
+    selection: ChatSelection,
+    store: ChatDraftStore,
+    autoOpenSearch: Boolean = false,
+    onOpenReactionRank: ((List<CachedMessage>) -> Unit)? = null,
+    onOpenComments: ((CachedMessage) -> Unit)? = null,
+    onOpenUsername: ((String) -> Unit)? = null,
+    onOpenUrl: ((String) -> Unit)? = null,
+    onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
+    onAccountGone: () -> Unit
+) {
     val account = selection.account
     var generation by remember { mutableIntStateOf(0) }
     var topicId by rememberSaveable(selection) { mutableLongStateOf(0) }
@@ -127,7 +194,13 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             }
         }
         LaunchedEffect(generation) {
-            if (history.initialized) history.refresh() else history.open(runCatching { store.read(target).anchor }.getOrDefault(0))
+            if (history.initialized) {
+                history.refresh()
+            } else {
+                val initialAnchor = if (selection.initialAnchorId > 0) selection.initialAnchorId
+                else runCatching { store.read(target).anchor }.getOrDefault(0)
+                history.open(initialAnchor)
+            }
         }
         // Automatically pull one read-only cloud page when a real chat has sparse local cache.
         LaunchedEffect(target, mediaActive, history.initialized, history.loading, history.messages.size, history.hasOlder) {
@@ -137,6 +210,15 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             }
         }
         val (unreadCount, unreadMark) = remember(target, generation) { nativeDialogUnreadState(target) }
+        val pinnedMessageId = remember(target, generation, permissions.ready) { readNativePinnedMessageId(target, metadata) }
+        val stickerProvider = remember(target) { nativeStickerPanelProvider(target) }
+        val isBroadcastChannel = remember(target, generation) {
+            if (selection.kind != PeerKind.Channel || selection.dialogId >= 0) false
+            else {
+                val chat = MessagesController.getInstance(account.slot).getChat(-selection.dialogId)
+                chat != null && ChatObject.isChannelAndNotMegaGroup(chat)
+            }
+        }
         CachedChatBody(
             target,
             if (!history.initialized && history.failure == null) null else history.failure?.let { Result.failure(it) } ?: Result.success(history.messages),
@@ -168,6 +250,15 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                 generation++
             },
             messageActions = messageActions,
+            pinnedMessageId = pinnedMessageId,
+            autoOpenSearch = autoOpenSearch,
+            onJumpToMessage = { msgId -> scope.launch { history.open(msgId) } },
+            onOpenUsername = onOpenUsername,
+            onOpenUrl = onOpenUrl,
+            stickerProvider = stickerProvider,
+            onOpenReactionRank = if (isBroadcastChannel && onOpenReactionRank != null) ({ onOpenReactionRank(history.messages) }) else null,
+            onOpenComments = if (isBroadcastChannel) onOpenComments else null,
+            onRegisterBackHandler = onRegisterBackHandler,
             onRefresh = { generation++ }
         )
     }
@@ -182,6 +273,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun ColumnScope.CachedChatBody(
     target: ChatKey, result: Result<List<CachedMessage>>?, store: ChatDraftStore,
     loading: Boolean = false, hasOlder: Boolean = false, hasNewer: Boolean = false,
@@ -194,6 +286,16 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     unreadMark: Boolean = false,
     onMarkRead: (() -> Unit)? = null,
     messageActions: ChatMessageActions? = null,
+    pinnedMessageId: Int = 0,
+    pinnedMessagePreview: String = "",
+    autoOpenSearch: Boolean = false,
+    onJumpToMessage: ((Int) -> Unit)? = null,
+    onOpenUsername: ((String) -> Unit)? = null,
+    onOpenUrl: ((String) -> Unit)? = null,
+    stickerProvider: StickerPanelProvider? = null,
+    onOpenReactionRank: (() -> Unit)? = null,
+    onOpenComments: ((CachedMessage) -> Unit)? = null,
+    onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
     onRefresh: () -> Unit
 ) {
     val restored = remember(target) { runCatching { store.read(target) } }
@@ -201,7 +303,6 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         Text("本机草稿读取失败，已保留原数据。请返回后重试。", Modifier.padding(16.dp))
         return
     }
-    DisposableEffect(target) { onDispose { store.flush() } }
     var draft by remember(target) { mutableStateOf(restored.getOrThrow()) }
     var tooLong by remember(target) { mutableStateOf(false) }
     var viewer by rememberSaveable(target) { mutableStateOf<Int?>(null) }
@@ -210,13 +311,126 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     var actionError by remember(target) { mutableStateOf<String?>(null) }
     var feedback by remember(target) { mutableStateOf<String?>(null) }
     var actionTarget by remember(target) { mutableStateOf<CachedMessage?>(null) }
-    var searchOpen by rememberSaveable(target) { mutableStateOf(false) }
+    var searchOpen by rememberSaveable(target) { mutableStateOf(autoOpenSearch) }
+    LaunchedEffect(autoOpenSearch) { if (autoOpenSearch) searchOpen = true }
     var searchQuery by rememberSaveable(target) { mutableStateOf("") }
     var matchCursor by remember(target, searchQuery) { mutableIntStateOf(0) }
+    var selectedIds by remember(target) { mutableStateOf<Set<Int>>(emptySet()) }
+    var batchForwardOpen by remember(target) { mutableStateOf(false) }
+    var batchDeleteOpen by remember(target) { mutableStateOf(false) }
+    var highlightMessageId by remember(target) { mutableStateOf<Int?>(null) }
+    var pendingJumpId by remember(target) { mutableStateOf<Int?>(null) }
+    var emojiPanelOpen by remember(target) { mutableStateOf(false) }
     fun save(next: LocalChatDraft) { store.write(target, next); draft = next }
+
+    // Debounced native draft sync (1.5s) and flush on dispose (respects non-simple native draft guard).
+    val latestDraft by rememberUpdatedState(draft)
+    val latestBusiness by rememberUpdatedState(business)
+    LaunchedEffect(draft.text, draft.replyId, draft.submission, business) {
+        if (business?.syncNativeDraft != null && draft.submission.isEmpty()) {
+            delay(1500)
+            business.syncNativeDraft.invoke(draft.text, draft.replyId)
+        }
+    }
+    DisposableEffect(target) {
+        onDispose {
+            store.flush()
+            val d = latestDraft
+            if (d.submission.isEmpty()) {
+                latestBusiness?.syncNativeDraft?.invoke(d.text, d.replyId)
+            }
+        }
+    }
+
+    // Register back press handler priority: viewer -> emoji panel -> multi-select -> in-chat search
+    DisposableEffect(target) {
+        onRegisterBackHandler {
+            when {
+                viewer != null -> { viewer = null; true }
+                emojiPanelOpen -> { emojiPanelOpen = false; true }
+                selectedIds.isNotEmpty() -> { selectedIds = emptySet(); true }
+                searchOpen -> { searchOpen = false; searchQuery = ""; true }
+                else -> false
+            }
+        }
+        onDispose { onRegisterBackHandler(null) }
+    }
+
+    LaunchedEffect(highlightMessageId) {
+        if (highlightMessageId != null) {
+            delay(2000)
+            highlightMessageId = null
+        }
+    }
+
     var lastMessages by remember(target) { mutableStateOf(emptyList<CachedMessage>()) }
     val messages = result?.getOrNull() ?: lastMessages
     SideEffect { if (result?.isSuccess == true) lastMessages = messages }
+
+    // Auto-scroll to bottom when new message arrives and user is already at bottom
+    var prevTopId by remember(target) { mutableIntStateOf(0) }
+    LaunchedEffect(messages.firstOrNull()?.id) {
+        val topId = messages.firstOrNull()?.id ?: 0
+        if (prevTopId != 0 && topId != 0 && topId != prevTopId && !hasNewer && position.firstVisibleItemIndex == 0) {
+            position.animateScrollToItem(0)
+        }
+        prevTopId = topId
+    }
+
+    // Complete pending jump after history.open(msgId) reloads messages
+    LaunchedEffect(messages, pendingJumpId) {
+        val jumpId = pendingJumpId ?: return@LaunchedEffect
+        val idx = messages.indexOfFirst { it.id == jumpId }
+        if (idx >= 0) {
+            position.animateScrollToItem(idx + if (hasNewer) 1 else 0)
+            highlightMessageId = jumpId
+            pendingJumpId = null
+        }
+    }
+
+    fun jumpToMessage(msgId: Int) {
+        if (msgId <= 0) return
+        val idx = messages.indexOfFirst { it.id == msgId }
+        if (idx >= 0) {
+            highlightMessageId = msgId
+            scope.launch { position.animateScrollToItem(idx + if (hasNewer) 1 else 0) }
+        } else if (onJumpToMessage != null) {
+            pendingJumpId = msgId
+            onJumpToMessage(msgId)
+        } else {
+            feedback = "原消息未缓存，可先拉取云端历史"
+        }
+    }
+
+    val entityClickHandler: (MessageEntityClick) -> Unit = { click ->
+        when (click) {
+            is MessageEntityClick.Hashtag -> {
+                searchOpen = true
+                searchQuery = click.tag
+                matchCursor = 0
+            }
+            is MessageEntityClick.BotCommand -> {
+                if (draft.submission.isEmpty()) {
+                    val nextText = if (draft.text.isBlank()) click.command else "${draft.text.trimEnd()} ${click.command}"
+                    if (nextText.length <= 4096) save(draft.copy(text = nextText))
+                }
+            }
+            is MessageEntityClick.Username -> {
+                if (onOpenUsername != null) onOpenUsername(click.username)
+                else feedback = "已点击 @${click.username}"
+            }
+            is MessageEntityClick.Url -> {
+                if (onOpenUrl != null) onOpenUrl(click.url)
+                else feedback = "链接：${click.url}"
+            }
+        }
+    }
+
+    val selectedMessages = remember(messages, selectedIds) { messages.filter { it.id in selectedIds } }
+    val multiSelectMode = selectedIds.isNotEmpty()
+    val showScrollToBottom by remember(position, hasNewer) {
+        derivedStateOf { position.firstVisibleItemIndex > 2 || hasNewer }
+    }
     val searchMatches = remember(messages, searchOpen, searchQuery) {
         val needle = searchQuery.trim()
         if (!searchOpen || needle.isEmpty()) emptyList()
@@ -246,7 +460,15 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     }
     LaunchedEffect(positionRestored) {
         if (positionRestored) snapshotFlow {
-            position.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position.firstVisibleItemIndex }?.key to position.firstVisibleItemScrollOffset
+            val visible = position.layoutInfo.visibleItemsInfo
+            val first = visible.firstOrNull { it.index == position.firstVisibleItemIndex }
+            val scrollOffset = position.firstVisibleItemScrollOffset
+            if (first != null && first.size > 0 && scrollOffset > first.size / 2) {
+                visible.firstOrNull { it.index == position.firstVisibleItemIndex + 1 }?.let { it.key to 0 }
+                    ?: (first.key to scrollOffset)
+            } else {
+                first?.key to scrollOffset
+            }
         }.collect { (id, offset) -> if (id is Int) save(draft.copy(anchor = id, offset = offset)) }
     }
     val requestOlder by rememberUpdatedState(onOlder)
@@ -270,8 +492,28 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             onReply = { save(draft.copy(replyId = it.id)) },
             onFeedback = { feedback = it; actionError = null },
             onRefresh = onRefresh,
-            onDismiss = { actionTarget = null }
+            onDismiss = { actionTarget = null },
+            pinnedMessageId = pinnedMessageId,
+            onEnterMultiSelect = { msg -> selectedIds = setOf(msg.id) }
         )
+        if (batchForwardOpen && selectedMessages.isNotEmpty()) {
+            BatchForwardDialog(
+                messages = selectedMessages,
+                actions = messageActions,
+                onFeedback = { feedback = it; actionError = null },
+                onDone = { batchForwardOpen = false; selectedIds = emptySet(); onRefresh() },
+                onDismiss = { batchForwardOpen = false }
+            )
+        }
+        if (batchDeleteOpen && selectedMessages.isNotEmpty()) {
+            BatchDeleteDialog(
+                messages = selectedMessages,
+                actions = messageActions,
+                onFeedback = { feedback = it; actionError = null },
+                onDone = { batchDeleteOpen = false; selectedIds = emptySet(); onRefresh() },
+                onDismiss = { batchDeleteOpen = false }
+            )
+        }
     }
     Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
         FlowRow(
@@ -322,6 +564,16 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                         Text(if (searchOpen) "收起搜索" else "搜索")
                     }
                 }
+                if (onOpenReactionRank != null) {
+                    TextButton(
+                        onClick = onOpenReactionRank,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Icon(ExpressiveIcons.Trophy, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Reaction 排行")
+                    }
+                }
                 if (onLoadCloudLatest != null) {
                     TextButton(
                         onClick = onLoadCloudLatest,
@@ -342,6 +594,31 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                     Spacer(Modifier.width(4.dp))
                     Text("刷新缓存")
                 }
+            }
+        }
+    }
+    if (pinnedMessageId > 0) {
+        val pinnedMsg = messages.firstOrNull { it.id == pinnedMessageId }
+        val pinnedLabel = pinnedMsg?.text?.replace('\n', ' ')?.take(80)?.ifBlank { "媒体消息" }
+            ?: pinnedMessagePreview.ifBlank { "置顶消息 #$pinnedMessageId" }
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "跳转到置顶消息") { jumpToMessage(pinnedMessageId) }
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(ExpressiveIcons.Pin, contentDescription = "置顶消息", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                Text(
+                    "置顶：$pinnedLabel",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
@@ -415,6 +692,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         }
     }
     Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
+        Box(Modifier.fillMaxSize()) {
         LazyColumn(
             Modifier.fillMaxSize(),
             state = position,
@@ -439,7 +717,17 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (onLoadCloudLatest != null) {
+                    if (onOpenReactionRank != null) {
+                    TextButton(
+                        onClick = onOpenReactionRank,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Icon(ExpressiveIcons.Trophy, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Reaction 排行")
+                    }
+                }
+                if (onLoadCloudLatest != null) {
                         FilledTonalButton(
                             onClick = onLoadCloudLatest,
                             enabled = !loading && cloudHistory?.loading != true,
@@ -473,10 +761,28 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                         }
                     }
                 }
+                val selectable = message.id > 0 && !message.service && messageActions != null
+                val isSelected = message.id in selectedIds
                 Row(
                     Modifier.fillMaxWidth(),
-                    horizontalArrangement = if (message.service) Arrangement.Center else if (message.mine) Arrangement.End else Arrangement.Start
+                    horizontalArrangement = if (message.service) Arrangement.Center else if (message.mine) Arrangement.End else Arrangement.Start,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (multiSelectMode && selectable) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
+                            modifier = Modifier.padding(end = 8.dp).size(22.dp).clickable {
+                                selectedIds = if (isSelected) selectedIds - message.id else selectedIds + message.id
+                            }
+                        ) {
+                            if (isSelected) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(ExpressiveIcons.Check, contentDescription = "已选中", tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(14.dp))
+                                }
+                            }
+                        }
+                    }
                     val bubbleShape = when {
                         message.service -> RoundedCornerShape(16.dp)
                         message.mine -> RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
@@ -492,18 +798,40 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                         message.mine -> MaterialTheme.colorScheme.onPrimaryContainer
                         else -> MaterialTheme.colorScheme.onSurface
                     }
+                    val bubbleBorder = when {
+                        isSelected -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+                        focusedMatchId == message.id || highlightMessageId == message.id -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+                        else -> null
+                    }
                     Surface(
                         shape = bubbleShape,
                         color = bubbleColor,
                         contentColor = bubbleInk,
-                        border = if (focusedMatchId == message.id) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
-                        modifier = Modifier.widthIn(max = 320.dp)
+                        border = bubbleBorder,
+                        modifier = Modifier.widthIn(max = 320.dp).then(
+                            if (selectable) Modifier.combinedClickable(
+                                onClick = {
+                                    if (multiSelectMode) {
+                                        selectedIds = if (isSelected) selectedIds - message.id else selectedIds + message.id
+                                    }
+                                },
+                                onLongClick = {
+                                    selectedIds = if (isSelected) selectedIds - message.id else selectedIds + message.id
+                                }
+                            ) else Modifier
+                        )
                     ) {
                         Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             if (message.sender.isNotEmpty() && !message.service && !message.mine) {
                                 Text(message.sender, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                             }
-                            CachedMessageContent(message, onOpenMedia = { viewer = message.id }, audioEnabled = viewer == null)
+                            CachedMessageContent(
+                                message,
+                                onOpenMedia = { viewer = message.id },
+                                audioEnabled = viewer == null,
+                                onClickReply = ::jumpToMessage,
+                                onEntityClick = entityClickHandler
+                            )
                             if (business != null) NativeMessageTransfer(target, message, onRefresh)
                             if (message.reactions.isNotEmpty()) {
                                 FlowRow(
@@ -546,7 +874,9 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(
-                                        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(message.date * 1000L)) + if (message.edited) " · 已编辑" else "",
+                                        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(message.date * 1000L)) +
+                                            (if (message.edited) " · 已编辑" else "") +
+                                            (if (message.antiDeleted) " · 已防撤回" else ""),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = bubbleInk.copy(alpha = 0.68f),
                                         maxLines = 1
@@ -588,6 +918,21 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                                             Text("操作", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                                         }
                                     }
+                                }
+                            }
+                            if (message.hasComments && onOpenComments != null && !message.service) {
+                                FilledTonalButton(
+                                    onClick = { onOpenComments(message) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.padding(top = 2.dp)
+                                ) {
+                                    Icon(ExpressiveIcons.Comment, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        if (message.commentsCount > 0) "评论 · ${message.commentsCount}" else "查看评论",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
                                 }
                             }
                             if (business != null && message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR &&
@@ -641,7 +986,90 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                 }
             }
         }
+        if (showScrollToBottom) {
+            Box(Modifier.align(Alignment.BottomEnd).padding(14.dp)) {
+                BadgedBox(
+                    badge = {
+                        if (unreadCount > 0) {
+                            Badge { Text(unreadCount.toString()) }
+                        }
+                    }
+                ) {
+                    SmallFloatingActionButton(
+                        onClick = {
+                            if (hasNewer && onLatest != null) {
+                                positionRestored = false
+                                save(draft.copy(anchor = 0, offset = 0))
+                                onLatest()
+                            } else {
+                                scope.launch { position.animateScrollToItem(0) }
+                            }
+                        },
+                        shape = CircleShape,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        contentColor = MaterialTheme.colorScheme.onSurface
+                    ) {
+                        Icon(ExpressiveIcons.ArrowDown, contentDescription = "滚动到底部", modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+        }
+        }
     }
+    if (multiSelectMode && messageActions != null) {
+        val allForwardable = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canForward(it) }
+        val allDeletable = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canDelete(it) }
+        val anyCopyable = selectedMessages.any { messageActions.canCopy(it) }
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            tonalElevation = 3.dp
+        ) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("已选 ${selectedMessages.size} 条消息", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    TextButton(onClick = { selectedIds = emptySet() }) { Text("退出多选") }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                    FilledTonalButton(
+                        enabled = anyCopyable,
+                        onClick = {
+                            runCatching { messageActions.copyBatch(selectedMessages) }
+                                .onSuccess { feedback = "已批量复制 ${selectedMessages.size} 条消息"; selectedIds = emptySet(); actionError = null }
+                                .onFailure { actionError = it.message }
+                        },
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Icon(ExpressiveIcons.Copy, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("批量复制")
+                    }
+                    FilledTonalButton(
+                        enabled = allForwardable,
+                        onClick = { batchForwardOpen = true },
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Icon(ExpressiveIcons.Forward, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("批量转发")
+                    }
+                    FilledTonalButton(
+                        enabled = allDeletable,
+                        onClick = { batchDeleteOpen = true },
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                        ),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Icon(ExpressiveIcons.Delete, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("批量删除")
+                    }
+                }
+            }
+        }
+    } else {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -678,18 +1106,44 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                 value = draft.text,
                 onValueChange = { tooLong = it.length > 4096; if (!tooLong) save(draft.copy(text = it)) },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                placeholder = { Text(if (draft.attachment != null) "添加媒体说明…" else "写点什么…") },
+                placeholder = { Text(if (draft.hasAttachments) "添加媒体说明…" else "写点什么…") },
                 enabled = draft.submission.isEmpty(),
                 maxLines = 3,
                 shape = RoundedCornerShape(26.dp),
                 isError = tooLong,
                 supportingText = if (tooLong) ({ Text("草稿最多 4096 字符，原内容已保留") }) else null,
+                leadingIcon = if (stickerProvider != null) ({
+                    IconButton(
+                        enabled = draft.submission.isEmpty(),
+                        onClick = { emojiPanelOpen = !emojiPanelOpen }
+                    ) {
+                        Icon(
+                            ExpressiveIcons.Emoji,
+                            contentDescription = if (emojiPanelOpen) "收起表情面板" else "打开表情与贴纸面板",
+                            tint = if (emojiPanelOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }) else null,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedContainerColor = MaterialTheme.colorScheme.surface,
                     unfocusedContainerColor = MaterialTheme.colorScheme.surface,
                     unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                 )
             )
+            if (emojiPanelOpen && stickerProvider != null) {
+                ChatEmojiStickerPanel(
+                    provider = stickerProvider,
+                    onInsertEmoji = { emoji ->
+                        if (draft.submission.isEmpty() && draft.text.length + emoji.length <= 4096) {
+                            save(draft.copy(text = draft.text + emoji))
+                        }
+                    },
+                    onStickerSent = { msg -> feedback = msg; onRefresh() },
+                    onClose = { emojiPanelOpen = false }
+                )
+            }
         }
+    }
     }
 }

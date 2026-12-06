@@ -47,7 +47,8 @@ internal class ChatBusiness(
     val send: suspend (LocalChatDraft, String, NativeDraft) -> Unit,
     val retry: suspend (CachedMessage) -> Unit,
     val destination: () -> String = { "当前测试会话" },
-    val mediaPermission: (String) -> String? = { permission() }
+    val mediaPermission: (String) -> String? = { permission() },
+    val syncNativeDraft: ((String, Int) -> Unit)? = null
 )
 
 internal fun nativeSendRestriction(key: ChatKey, kind: String? = null, metadata: PermissionMetadata? = null): String? {
@@ -74,6 +75,7 @@ internal fun nativeSendRestriction(key: ChatKey, kind: String? = null, metadata:
                 "图片" -> ChatObject.canSendPhoto(chat)
                 "视频" -> ChatObject.canSendVideo(chat)
                 "文件" -> ChatObject.canSendDocument(chat)
+                "语音" -> ChatObject.canSendVoice(chat)
                 else -> ChatObject.canSendPlain(chat)
             }) ||
             ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.canPost(chat)) return "当前没有发送${kind ?: "文字"}的权限。"
@@ -118,28 +120,78 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
         readDraft = { check(key.account.isCurrent()) { "账号已变化。" }; nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) },
         permission = { restriction() },
         send = { draft, token, expected ->
-            val params = try {
-            checkCurrent(draft.attachment?.kind)
-            val sender = sendAsId()
-            val reply = if (draft.replyId == 0) null else {
-                loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
-                    .firstOrNull { it.id == draft.replyId && it.replyable && it.id > 0 }?.source
-                    ?: error("回复源已不可用，草稿保留。请取消回复或返回原会话。")
+            val attachments = draft.allAttachments
+            val firstKind = attachments.firstOrNull()?.kind
+            if (attachments.size >= 2) {
+                val (mediaList, replyObj, topObj) = try {
+                    attachments.forEach { checkCurrent(it.kind) }
+                    val sender = sendAsId()
+                    val reply = if (draft.replyId == 0) null else {
+                        loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
+                            .firstOrNull { it.id == draft.replyId && it.replyable && it.id > 0 }?.source
+                            ?: error("回复源已不可用，草稿保留。请取消回复或返回原会话。")
+                    }
+                    val top = if (key.topicId != 0L) controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage else null
+                    if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请先打开原话题。" }
+                    check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
+                    val prepared = prepareGroupedMediaInfo(ApplicationLoader.applicationContext, key, draft, token)
+                    attachments.forEach { checkCurrent(it.kind) }
+                    check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
+                    check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
+                    val topMessageObj = top?.let { MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = true } }
+                    val replyMessageObj = reply?.let { MessageObject(key.account.slot, it, false, false) } ?: topMessageObj
+                    Triple(prepared, replyMessageObj, topMessageObj)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
+                val forceDoc = attachments.any { it.kind == "文件" }
+                SendMessagesHelper.prepareSendingMedia(
+                    AccountInstance.getInstance(key.account.slot),
+                    mediaList,
+                    key.dialogId,
+                    replyObj,
+                    topObj,
+                    null,
+                    null,
+                    forceDoc,
+                    !forceDoc,
+                    null,
+                    true,
+                    0,
+                    0,
+                    0,
+                    false,
+                    null,
+                    null,
+                    0L,
+                    false,
+                    0L,
+                    0L,
+                    null
+                )
+            } else {
+                val params = try {
+                    checkCurrent(firstKind)
+                    val sender = sendAsId()
+                    val reply = if (draft.replyId == 0) null else {
+                        loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
+                            .firstOrNull { it.id == draft.replyId && it.replyable && it.id > 0 }?.source
+                            ?: error("回复源已不可用，草稿保留。请取消回复或返回原会话。")
+                    }
+                    checkCurrent(firstKind)
+                    check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
+                    val top = if (key.topicId != 0L) controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage else null
+                    if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请先打开原话题。" }
+                    check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
+                    val prepared = if (attachments.isEmpty()) textSendParams(key, draft, reply, top, token)
+                    else attachmentSendParams(ApplicationLoader.applicationContext, key, draft, reply, top, token)
+                    checkCurrent(firstKind)
+                    check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
+                    check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
+                    prepared
+                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
+                SendMessagesHelper.getInstance(key.account.slot).sendMessage(params)
             }
-            checkCurrent(draft.attachment?.kind)
-            check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
-            val top = if (key.topicId != 0L) controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage else null
-            if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请先打开原话题。" }
-            check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-            val prepared = if (draft.attachment == null) textSendParams(key, draft, reply, top, token)
-                else attachmentSendParams(ApplicationLoader.applicationContext, key, draft, reply, top, token)
-            checkCurrent(draft.attachment?.kind)
-            check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
-            check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-            prepared
-            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-            catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
-            SendMessagesHelper.getInstance(key.account.slot).sendMessage(params)
         },
         retry = { message ->
             checkCurrent(message.source?.params?.get("expressive_media_kind") ?: message.media?.kind)
@@ -161,12 +213,30 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
             val senderId = if (chat != null) ChatObject.getSendAsPeerId(chat, controller.getChatFull(chat.id), true) else key.account.userId
             val sender = DialogObject.getDialogTitle(if (senderId < 0) controller.getChat(-senderId) else controller.getUser(senderId))
             "${sender.ifBlank { "账号 ${key.account.slot + 1}" }} → ${recipient.ifBlank { key.dialogId.toString() }}"
+        },
+        syncNativeDraft = { text, replyId ->
+            if (Looper.myLooper() == Looper.getMainLooper() &&
+                permissionIdentityValid(key) &&
+                UserConfig.selectedAccount == key.account.slot
+            ) {
+                val existing = nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId))
+                // Never overwrite rich-text / quote / effect native drafts.
+                if (existing.simple && (existing.text != text || existing.replyId != replyId)) {
+                    val replyMsg = if (replyId > 0) {
+                        TLRPC.TL_message().apply { id = replyId }
+                    } else null
+                    runCatching {
+                        data.saveDraft(key.dialogId, key.topicId.toInt(), text, null, replyMsg, false, 0L)
+                    }
+                }
+            }
         }
     )
 }
 
 internal fun textSendParams(key: ChatKey, draft: LocalChatDraft, reply: TLRPC.Message?, top: TLRPC.Message?, token: String): SendMessagesHelper.SendMessageParams {
-    require((draft.text.isNotBlank() || draft.attachment != null) && draft.text.length <= if (draft.attachment == null) 4096 else 1024)
+    val hasAttachments = draft.hasAttachments
+    require((draft.text.isNotBlank() || hasAttachments) && draft.text.length <= if (!hasAttachments) 4096 else 1024)
     require(token.isNotBlank())
     require(draft.replyId == 0 || reply?.id == draft.replyId && reply.id > 0)
     require(key.topicId == 0L || top?.id?.toLong() == key.topicId)
@@ -184,11 +254,12 @@ internal class NotSubmitted(message: String) : IllegalStateException(message)
 /** Persist a submission lock before dispatch. An uncertain/crashed handoff is never automatically resent. */
 internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft: LocalChatDraft, store: ChatDraftStore,
     business: ChatBusiness, onPending: (LocalChatDraft) -> Unit = {}): LocalChatDraft {
-    check((draft.text.isNotBlank() || draft.attachment != null) && draft.text.length <= if (draft.attachment == null) 4096 else 1024) { "文字最多 4096 字符，媒体说明最多 1024 字符。" }
+    val attachments = draft.allAttachments
+    check((draft.text.isNotBlank() || attachments.isNotEmpty()) && draft.text.length <= if (attachments.isEmpty()) 4096 else 1024) { "文字最多 4096 字符，媒体说明最多 1024 字符。" }
     val current = store.read(key)
     check(draft.submission.isEmpty() && current.submission.isEmpty()) { "这份草稿已提交，请查看消息状态。" }
-    check(current.text == draft.text && current.replyId == draft.replyId && current.attachment == draft.attachment) { "本机草稿已变化，请重新核对。" }
-    val restriction = if (draft.attachment == null) business.permission() else business.mediaPermission(draft.attachment.kind)
+    check(current.text == draft.text && current.replyId == draft.replyId && current.allAttachments == attachments) { "本机草稿已变化，请重新核对。" }
+    val restriction = if (attachments.isEmpty()) business.permission() else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
     check(restriction == null) { restriction.orEmpty() }
     check(business.readDraft() == expected) { "原生草稿已变化，请重新核对。" }
     check(expected.empty || expected.simple && expected.text == draft.text && expected.replyId == draft.replyId) {
@@ -213,8 +284,15 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
     var busy by remember { mutableStateOf(false) }
     var copies by remember { mutableStateOf<List<String>?>(null) }
     val active = LocalChatMediaActive.current
-    val restriction = if (draft.attachment == null) business.permission() else business.mediaPermission(draft.attachment.kind)
+    val attachments = draft.allAttachments
+    val restriction = if (attachments.isEmpty()) business.permission() else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
     AttachmentActions(key, draft, onDraft)
+    ChatVoiceRecorderBar(
+        key = key,
+        enabled = draft.submission.isEmpty(),
+        voiceRestriction = business.mediaPermission("语音"),
+        onVoiceReady = { voiceAtt -> onDraft(draft.withAttachments(listOf(voiceAtt))) }
+    )
     LaunchedEffect(active) { if (!active) { panel = false; confirm = null; copies = null } }
     FlowRow(
         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
@@ -232,7 +310,7 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
             ) { Text("提交副本") }
         }
         Button(
-            enabled = restriction == null && (draft.text.isNotBlank() || draft.attachment != null) && draft.submission.isEmpty() && !busy,
+            enabled = restriction == null && (draft.text.isNotBlank() || attachments.isNotEmpty()) && draft.submission.isEmpty() && !busy,
             onClick = {
                 runCatching { check(restriction == null) { restriction.orEmpty() }; business.readDraft() }
                     .onSuccess { confirm = it }.onFailure { error = it.message }
@@ -242,7 +320,13 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
         ) {
             Icon(ExpressiveIcons.Send, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
-            Text(if (draft.attachment == null) "发送文字…" else "发送附件…")
+            Text(
+                when {
+                    attachments.isEmpty() -> "发送文字…"
+                    attachments.size > 1 -> "发送 ${attachments.size} 个附件…"
+                    else -> "发送附件…"
+                }
+            )
         }
     }
     if (draft.submission.isNotEmpty()) {
@@ -288,7 +372,11 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
         Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
             Text(business.destination())
             Text("账号 ${key.account.slot + 1} · 会话 ${key.dialogId}" + if (key.topicId != 0L) " · 话题 ${key.topicId}" else "")
-            draft.attachment?.let { CachedMediaContent(it.media(), audioEnabled = false) }
+            if (attachments.size == 1) {
+                CachedMediaContent(attachments.first().media(), audioEnabled = false)
+            } else if (attachments.size > 1) {
+                Text("共 ${attachments.size} 个媒体附件：${attachments.joinToString("、") { it.name }}", style = MaterialTheme.typography.bodySmall)
+            }
             Text(draft.text)
             if (draft.replyId != 0) Text("回复消息 #${draft.replyId}")
             Text("确认后使用 Telegram 发送；相同的原生草稿会被消费。本机保留已提交副本。")

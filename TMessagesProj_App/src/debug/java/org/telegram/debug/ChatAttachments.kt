@@ -5,7 +5,9 @@ import android.content.Intent
 import android.net.Uri
 import android.media.MediaMetadataRetriever
 import android.provider.OpenableColumns
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -29,10 +31,14 @@ internal data class DraftAttachment(val path: String, val name: String, val mime
     }
 }
 
+internal const val MAX_DRAFT_ATTACHMENTS = 10
+
 internal val LocalAttachmentPicker = staticCompositionLocalOf<(suspend (String) -> Uri?)?> { null }
+internal val LocalMultiAttachmentPicker = staticCompositionLocalOf<(suspend (String) -> List<Uri>)?> { null }
 internal fun attachmentIntent(kind: String) = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
     addCategory(Intent.CATEGORY_OPENABLE)
     type = when (kind) { "图片" -> "image/*"; "视频" -> "video/*"; else -> "*/*" }
+    if (kind == "图片") putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
     putExtra(Intent.EXTRA_LOCAL_ONLY, true)
     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 }
@@ -75,13 +81,37 @@ internal fun validateAttachment(context: Context, key: ChatKey, attachment: Draf
     val file = File(attachment.path)
     require(file.canonicalFile.parentFile == attachmentDirectory(context, key).canonicalFile) { "附件不属于当前会话。" }
     require(file.isFile && file.length() == attachment.bytes && attachment.bytes in 1 until FileLoader.DEFAULT_MAX_FILE_SIZE) { "附件已移除或变化，请重新选择。" }
-    require(attachment.kind in listOf("图片", "视频", "文件"))
+    require(attachment.kind in listOf("图片", "视频", "文件", "语音"))
+}
+
+internal suspend fun prepareGroupedMediaInfo(
+    context: Context,
+    key: ChatKey,
+    draft: LocalChatDraft,
+    token: String
+): ArrayList<SendMessagesHelper.SendingMediaInfo> = withContext(Dispatchers.IO) {
+    val list = draft.allAttachments
+    require(list.size in 2..MAX_DRAFT_ATTACHMENTS) { "批量相册支持 2 至 $MAX_DRAFT_ATTACHMENTS 个媒体附件。" }
+    require(draft.text.length <= 1024) { "媒体说明最多 1024 字符，草稿保留。" }
+    val result = ArrayList<SendMessagesHelper.SendingMediaInfo>(list.size)
+    list.forEachIndexed { idx, att ->
+        validateAttachment(context, key, att)
+        val info = SendMessagesHelper.SendingMediaInfo().apply {
+            path = att.path
+            isVideo = att.kind == "视频"
+            forceImage = att.kind == "图片"
+            if (idx == 0 && draft.text.isNotBlank()) caption = draft.text
+            params = hashMapOf("expressive_submission" to token, "expressive_media_kind" to att.kind)
+        }
+        result.add(info)
+    }
+    result
 }
 
 /** Builds local TL media only. sendMessage remains the sole native handoff after final identity checks. */
 internal suspend fun attachmentSendParams(context: Context, key: ChatKey, draft: LocalChatDraft,
     reply: TLRPC.Message?, top: TLRPC.Message?, token: String): SendMessagesHelper.SendMessageParams = withContext(Dispatchers.IO) {
-    val attachment = checkNotNull(draft.attachment)
+    val attachment = checkNotNull(draft.primaryAttachment)
     validateAttachment(context, key, attachment)
     require(draft.text.length <= 1024) { "媒体说明最多 1024 字符，草稿保留。" }
     val result = withContext(Dispatchers.Main) { textSendParams(key, draft, reply, top, token) }
@@ -98,7 +128,17 @@ internal suspend fun attachmentSendParams(context: Context, key: ChatKey, draft:
             file_reference = byteArrayOf(); size = attachment.bytes; mime_type = attachment.mime
             date = (System.currentTimeMillis() / 1000).toInt()
             attributes.add(TLRPC.TL_documentAttributeFilename().apply { file_name = attachment.name })
-            if (attachment.kind == "视频") {
+            if (attachment.kind == "语音") {
+                val reader = MediaMetadataRetriever()
+                val durationSec = try {
+                    java.io.FileInputStream(attachment.path).use { reader.setDataSource(it.fd) }
+                    ((reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1000L) / 1000.0).coerceAtLeast(1.0)
+                } catch (_: Exception) { 1.0 } finally { reader.release() }
+                attributes.add(TLRPC.TL_documentAttributeAudio().apply {
+                    voice = true
+                    duration = durationSec
+                })
+            } else if (attachment.kind == "视频") {
                 val reader = MediaMetadataRetriever()
                 try {
                     java.io.FileInputStream(attachment.path).use { reader.setDataSource(it.fd) }
@@ -120,13 +160,15 @@ internal suspend fun attachmentSendParams(context: Context, key: ChatKey, draft:
 }
 
 @Composable internal fun AttachmentActions(key: ChatKey, draft: LocalChatDraft, onDraft: (LocalChatDraft) -> Unit) {
-    val picker = LocalAttachmentPicker.current ?: return
+    val singlePicker = LocalAttachmentPicker.current
+    val multiPicker = LocalMultiAttachmentPicker.current
+    if (singlePicker == null && multiPicker == null) return
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val current by rememberUpdatedState(draft)
     var selecting by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var preview by remember { mutableStateOf(false) }
+    var previewIndex by remember { mutableStateOf<Int?>(null) }
     FlowRow(
         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -146,12 +188,28 @@ internal suspend fun attachmentSendParams(context: Context, key: ChatKey, draft:
                     selecting = true; error = null
                     scope.launch {
                         try {
-                            val uri = picker(kind)
-                            if (uri != null) {
-                                val attachment = importAttachment(context, key, uri, kind)
-                                if (current.submission.isNotEmpty()) { File(attachment.path).delete(); error("草稿已提交，所选附件未加入。") }
-                                onDraft(current.copy(attachment = attachment))
-                                preview = true
+                            val uris = if (multiPicker != null) multiPicker(kind) else listOfNotNull(singlePicker?.invoke(kind))
+                            if (uris.isNotEmpty()) {
+                                val existing = if (kind == "图片" && current.allAttachments.all { it.kind == "图片" || it.kind == "视频" }) current.allAttachments else emptyList()
+                                if (existing.size + uris.size > MAX_DRAFT_ATTACHMENTS) {
+                                    error("单组相册最多支持 $MAX_DRAFT_ATTACHMENTS 个媒体附件，已拒绝超限选择。")
+                                }
+                                val imported = ArrayList<DraftAttachment>(uris.size)
+                                try {
+                                    for (uri in uris) {
+                                        imported.add(importAttachment(context, key, uri, kind))
+                                    }
+                                } catch (e: Throwable) {
+                                    imported.forEach { File(it.path).delete() }
+                                    throw e
+                                }
+                                if (current.submission.isNotEmpty()) {
+                                    imported.forEach { File(it.path).delete() }
+                                    error("草稿已提交，所选附件未加入。")
+                                }
+                                val nextList = if (kind == "图片" && existing.isNotEmpty()) existing + imported else imported
+                                onDraft(current.withAttachments(nextList))
+                                previewIndex = if (nextList.size == 1) 0 else null
                             }
                         } catch (cancelled: CancellationException) { throw cancelled }
                         catch (failure: Exception) { error = failure.message }
@@ -167,26 +225,80 @@ internal suspend fun attachmentSendParams(context: Context, key: ChatKey, draft:
     }
     if (selecting) Text("正在读取所选文件…", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall) }
-    draft.attachment?.let { attachment ->
+    val all = draft.allAttachments
+    if (all.isNotEmpty()) {
+        val totalBytes = all.sumOf { it.bytes }
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
         ) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                val icon = when (attachment.kind) {
-                    "图片" -> ExpressiveIcons.Image
-                    "视频" -> ExpressiveIcons.Video
-                    else -> ExpressiveIcons.File
+            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (all.size == 1) {
+                    val attachment = all.first()
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        val icon = when (attachment.kind) {
+                            "图片" -> ExpressiveIcons.Image
+                            "视频" -> ExpressiveIcons.Video
+                            "语音" -> ExpressiveIcons.Mic
+                            else -> ExpressiveIcons.File
+                        }
+                        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        TextButton(onClick = { previewIndex = 0 }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
+                            Text("预览：${attachment.name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        TextButton(enabled = draft.submission.isEmpty(), onClick = { onDraft(draft.withAttachments(emptyList())) }) { Text("移除附件") }
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("已选 ${all.size} 个附件 · ${AndroidUtilities.formatFileSize(totalBytes)}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        TextButton(enabled = draft.submission.isEmpty(), onClick = { onDraft(draft.withAttachments(emptyList())) }) { Text("清空全部") }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        all.forEachIndexed { idx, att ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                modifier = Modifier.widthIn(min = 120.dp, max = 180.dp)
+                            ) {
+                                Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("${idx + 1}. ${att.name}", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        TextButton(onClick = { previewIndex = idx }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("预览", style = MaterialTheme.typography.labelSmall) }
+                                        if (idx > 0) {
+                                            TextButton(
+                                                enabled = draft.submission.isEmpty(),
+                                                onClick = {
+                                                    val reordered = all.toMutableList()
+                                                    val moved = reordered.removeAt(idx)
+                                                    reordered.add(idx - 1, moved)
+                                                    onDraft(draft.withAttachments(reordered))
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                            ) { Text("前移", style = MaterialTheme.typography.labelSmall) }
+                                        }
+                                        TextButton(
+                                            enabled = draft.submission.isEmpty(),
+                                            onClick = { onDraft(draft.withAttachments(all.filterIndexed { i, _ -> i != idx })) },
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                        ) { Text("移除", style = MaterialTheme.typography.labelSmall) }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                TextButton(onClick = { preview = true }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
-                    Text("预览：${attachment.name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                TextButton(enabled = draft.submission.isEmpty(), onClick = { onDraft(draft.copy(attachment = null)) }) { Text("移除附件") }
             }
         }
-        if (preview) LocalMediaViewer(listOf(CachedMessage(1, draft.text, 0, true, false, media = attachment.media())), 1) { preview = false }
+        previewIndex?.let { idx ->
+            val selectedAtt = all.getOrNull(idx)
+            if (selectedAtt != null) {
+                LocalMediaViewer(listOf(CachedMessage(1, draft.text, 0, true, false, media = selectedAtt.media())), 1) { previewIndex = null }
+            }
+        }
     }
 }

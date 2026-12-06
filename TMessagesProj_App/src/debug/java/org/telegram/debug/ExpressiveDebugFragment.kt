@@ -34,7 +34,13 @@ import org.telegram.messenger.LocaleController
 class ExpressiveDebugFragment @JvmOverloads constructor(internal val launcherHome: Boolean = false) : BaseFragment() {
     private val prefs by lazy { parentActivity.getSharedPreferences("expressive_debug_study", Context.MODE_PRIVATE) }
     private var inChat by mutableStateOf(false)
-    private var cachedChat by mutableStateOf<ChatSelection?>(null)
+    internal val nav = ExpressiveNavState()
+    private val activeChatSelection: ChatSelection?
+        get() = when (val dest = nav.current) {
+            is ExpressiveDestination.Chat -> dest.selection
+            is ExpressiveDestination.ChannelComments -> dest.selection
+            else -> null
+        }
     private val chatDrafts by lazy { ChatDraftStore(parentActivity.getSharedPreferences("expressive_chat_drafts", Context.MODE_PRIVATE), java.io.File(parentActivity.filesDir, "expressive-attachments")) }
     private var imeVisible = false
     private var mediaActive by mutableStateOf(false)
@@ -43,27 +49,72 @@ class ExpressiveDebugFragment @JvmOverloads constructor(internal val launcherHom
     override fun getEdgeToEdgeSupportMode() = EdgeToEdgeSupportMode.FULL
     override fun getNavigationBarColor(): Int = if (Build.VERSION.SDK_INT < 26) android.graphics.Color.BLACK else super.getNavigationBarColor()
     private var compose: ComposeView? = null
-    private var attachmentResult: kotlinx.coroutines.CancellableContinuation<android.net.Uri?>? = null
+    private var attachmentResult: kotlinx.coroutines.CancellableContinuation<List<android.net.Uri>>? = null
     private var attachmentRequestCode = 7340
-    private suspend fun pickAttachment(kind: String): android.net.Uri? {
-        val selection = cachedChat ?: error("请先选择会话。")
+    private var audioPermissionResult: kotlinx.coroutines.CancellableContinuation<Boolean>? = null
+    private var audioPermissionRequestCode = 7440
+    private var chatBackHandler: (() -> Boolean)? = null
+    private var dialogMultiSelect by mutableStateOf(false)
+
+    private suspend fun pickAttachments(kind: String): List<android.net.Uri> {
+        val selection = activeChatSelection ?: error("请先选择会话。")
         val identity = selection.account
         check(identity.isCurrent() && !org.telegram.messenger.SharedConfig.appLocked && !org.telegram.messenger.SharedConfig.isWaitingForPasscodeEnter)
-        val uri = kotlinx.coroutines.suspendCancellableCoroutine<android.net.Uri?> { continuation ->
+        val uris = kotlinx.coroutines.suspendCancellableCoroutine<List<android.net.Uri>> { continuation ->
             check(attachmentResult == null) { "文件选择器已打开。" }
             attachmentResult = continuation
             continuation.invokeOnCancellation { if (attachmentResult === continuation) attachmentResult = null }
             try { startActivityForResult(attachmentIntent(kind), ++attachmentRequestCode) }
             catch (error: Exception) { attachmentResult = null; continuation.resumeWith(Result.failure(error)) }
         }
-        check(cachedChat == selection && identity.isCurrent() && !org.telegram.messenger.SharedConfig.appLocked && !org.telegram.messenger.SharedConfig.isWaitingForPasscodeEnter) { "账号已变化，请重新选择。" }
-        return uri
+        check(activeChatSelection == selection && identity.isCurrent() && !org.telegram.messenger.SharedConfig.appLocked && !org.telegram.messenger.SharedConfig.isWaitingForPasscodeEnter) { "账号已变化，请重新选择。" }
+        return uris
     }
+
+    private suspend fun pickAttachment(kind: String): android.net.Uri? = pickAttachments(kind).firstOrNull()
+
+    private suspend fun requestAudioPermission(): Boolean {
+        val activity = parentActivity ?: return false
+        if (hasRecordAudioPermission(activity)) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+            if (audioPermissionResult != null) {
+                continuation.resumeWith(Result.success(false))
+                return@suspendCancellableCoroutine
+            }
+            audioPermissionResult = continuation
+            continuation.invokeOnCancellation { if (audioPermissionResult === continuation) audioPermissionResult = null }
+            try {
+                activity.requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), ++audioPermissionRequestCode)
+            } catch (_: Exception) {
+                audioPermissionResult = null
+                if (continuation.isActive) continuation.resumeWith(Result.success(false))
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResultFragment(requestCode: Int, permissions: Array<out String>?, grantResults: IntArray?) {
+        super.onRequestPermissionsResultFragment(requestCode, permissions, grantResults)
+        if (requestCode == audioPermissionRequestCode) {
+            val continuation = audioPermissionResult; audioPermissionResult = null
+            val granted = grantResults != null && grantResults.isNotEmpty() && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (continuation?.isActive == true) continuation.resumeWith(Result.success(granted))
+        }
+    }
+
     override fun onActivityResultFragment(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
         super.onActivityResultFragment(requestCode, resultCode, data)
         if (requestCode == attachmentRequestCode) {
             val continuation = attachmentResult; attachmentResult = null
-            if (continuation?.isActive == true) continuation.resumeWith(Result.success(if (resultCode == android.app.Activity.RESULT_OK) data?.data else null))
+            val uris = if (resultCode == android.app.Activity.RESULT_OK && data != null) {
+                val clip = data.clipData
+                if (clip != null && clip.itemCount > 0) {
+                    (0 until minOf(clip.itemCount, MAX_DRAFT_ATTACHMENTS)).mapNotNull { clip.getItemAt(it)?.uri }
+                } else {
+                    listOfNotNull(data.data)
+                }
+            } else emptyList()
+            if (continuation?.isActive == true) continuation.resumeWith(Result.success(uris))
         }
     }
     override fun createView(context: Context): View {
@@ -73,8 +124,13 @@ class ExpressiveDebugFragment @JvmOverloads constructor(internal val launcherHom
             fragmentView = it
             it.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
             it.setContent {
-                CompositionLocalProvider(LocalLayoutDirection provides if (LocaleController.isRTL) LayoutDirection.Rtl else LayoutDirection.Ltr,
-                    LocalChatMediaActive provides mediaActive, LocalAttachmentPicker provides ::pickAttachment) {
+                CompositionLocalProvider(
+                    LocalLayoutDirection provides if (LocaleController.isRTL) LayoutDirection.Rtl else LayoutDirection.Ltr,
+                    LocalChatMediaActive provides mediaActive,
+                    LocalAttachmentPicker provides ::pickAttachment,
+                    LocalMultiAttachmentPicker provides ::pickAttachments,
+                    LocalAudioPermissionRequester provides ::requestAudioPermission
+                ) {
                     Study()
                 }
             }
@@ -85,8 +141,20 @@ class ExpressiveDebugFragment @JvmOverloads constructor(internal val launcherHom
             if (invoked) org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
             return false
         }
-        if (inChat || cachedChat != null) {
-            if (invoked) { inChat = false; cachedChat = null }
+        val inner = chatBackHandler
+        if (activeChatSelection != null && inner != null) {
+            if (!invoked) return false
+            if (inner()) return false
+        }
+        if (inChat) {
+            if (invoked) inChat = false
+            return false
+        }
+        if (nav.canPop || nav.homeTab != HomeTab.Chats) {
+            if (invoked) {
+                org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+                nav.pop()
+            }
             return false
         }
         if (launcherHome) {
@@ -106,6 +174,8 @@ class ExpressiveDebugFragment @JvmOverloads constructor(internal val launcherHom
     }
     override fun onFragmentDestroy() {
         attachmentResult?.cancel(); attachmentResult = null
+        audioPermissionResult?.cancel(); audioPermissionResult = null
+        chatBackHandler = null
         chatDrafts.flush()
         compose?.disposeComposition()
         compose = null
@@ -114,11 +184,30 @@ class ExpressiveDebugFragment @JvmOverloads constructor(internal val launcherHom
 
     @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalMaterial3Api::class)
     @Composable private fun Study() {
-        var dark by rememberSaveable { mutableStateOf(prefs.getBoolean("dark", Theme.isCurrentThemeDark())) }
+        var themeMode by rememberSaveable {
+            mutableStateOf(
+                when (prefs.getString("theme_mode", null)) {
+                    ExpressiveThemeMode.Light.name -> ExpressiveThemeMode.Light
+                    ExpressiveThemeMode.Dark.name -> ExpressiveThemeMode.Dark
+                    ExpressiveThemeMode.System.name -> ExpressiveThemeMode.System
+                    else -> if (prefs.contains("dark")) {
+                        if (prefs.getBoolean("dark", Theme.isCurrentThemeDark())) ExpressiveThemeMode.Dark else ExpressiveThemeMode.Light
+                    } else ExpressiveThemeMode.System
+                }
+            )
+        }
+        var dynamicColor by rememberSaveable { mutableStateOf(prefs.getBoolean("dynamic_color", true)) }
+        val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
+        val dark = when (themeMode) {
+            ExpressiveThemeMode.System -> systemDark || Theme.isCurrentThemeDark()
+            ExpressiveThemeMode.Light -> false
+            ExpressiveThemeMode.Dark -> true
+        }
         LaunchedEffect(dark) {
             studyDark = dark
             checkSystemBarColors()
         }
+        var settingsRevision by remember { mutableIntStateOf(0) }
         var draft by rememberSaveable { mutableStateOf(prefs.getString("draft", "") ?: "") }
         var reply by rememberSaveable { mutableStateOf(prefs.getBoolean("reply", false)) }
         // ponytail: bounded local study history; real integration must use Telegram message storage.
@@ -129,12 +218,19 @@ class ExpressiveDebugFragment @JvmOverloads constructor(internal val launcherHom
         val listState = rememberLazyListState()
         val chatState = rememberLazyListState()
         val scope = rememberCoroutineScope()
-        val reading = cachedChat
-        val inConversation = inChat || reading != null
+        val destination = nav.current
+        val inSubScreen = inChat || destination != ExpressiveDestination.Home
         val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
         SideEffect { imeVisible = keyboardVisible }
         fun saveDraft(value: String) { draft = value; prefs.edit().putString("draft", value).apply() }
-        ExpressiveTheme(dark = dark) {
+
+        val activeAccount = remember(settingsRevision, destination, nav.homeTab) {
+            val slot = org.telegram.messenger.UserConfig.selectedAccount
+            val config = org.telegram.messenger.UserConfig.getInstance(slot)
+            config.currentUser?.let { DialogAccount(slot, it.id, config.loginTime) }
+        }
+
+        ExpressiveTheme(dark = dark, dynamicColor = dynamicColor) {
             Scaffold(
                 // Older Android versions only support light system-bar icons.
                 modifier = if (Build.VERSION.SDK_INT < 26) Modifier.background(Color.Black).windowInsetsPadding(
@@ -147,99 +243,359 @@ class ExpressiveDebugFragment @JvmOverloads constructor(internal val launcherHom
                             titleContentColor = MaterialTheme.colorScheme.onSurface
                         ),
                         title = {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                if (reading != null) {
-                                    ExpressiveAvatar(reading.name, reading.dialogId, reading.kind, reading.avatarFile, size = 34.dp)
-                                } else if (inChat) {
-                                    ExpressiveAvatar("林晓", 1L, PeerKind.User, size = 34.dp)
-                                }
-                                Column {
-                                    Text(
-                                        reading?.name ?: if (inChat) "林晓" else "消息",
-                                        style = MaterialTheme.typography.titleLarge,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    val subtitle = when {
-                                        reading != null -> if (launcherHome) "会话" else "本机缓存 · 确认后发送"
-                                        inChat -> "在线 · 本地演示"
-                                        realDialogs -> if (launcherHome) "" else "Expressive · 本机会话列表"
-                                        else -> "Expressive · 交互演示"
+                            when (destination) {
+                                is ExpressiveDestination.Chat -> {
+                                    val sel = destination.selection
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.clickable(onClickLabel = "查看资料") {
+                                            org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+                                            nav.push(ExpressiveDestination.Profile(sel))
+                                        }
+                                    ) {
+                                        ExpressiveAvatar(sel.name, sel.dialogId, sel.kind, sel.avatarFile, size = 34.dp)
+                                        Column {
+                                            Text(sel.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            val liveHeader = rememberChatHeaderSubtitle(sel)
+                                            Text(
+                                                liveHeader.text,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (liveHeader.highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
-                                    if (subtitle.isNotEmpty()) {
-                                        Text(
-                                            subtitle,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                }
+                                is ExpressiveDestination.Profile -> {
+                                    Column {
+                                        Text("资料", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                is ExpressiveDestination.GroupManagement -> {
+                                    Column {
+                                        Text("群组与话题管理", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                is ExpressiveDestination.ChannelComments -> {
+                                    Column {
+                                        Text("频道评论", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                ExpressiveDestination.Home -> {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        if (inChat) {
+                                            ExpressiveAvatar("林晓", 1L, PeerKind.User, size = 34.dp)
+                                        }
+                                        Column {
+                                            Text(
+                                                if (inChat) "林晓" else nav.homeTab.label,
+                                                style = MaterialTheme.typography.titleLarge,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            val subtitle = when {
+                                                inChat -> "在线 · 本地演示"
+                                                nav.homeTab != HomeTab.Chats -> ""
+                                                realDialogs -> if (launcherHome) "" else "Expressive · 本机会话列表"
+                                                else -> "Expressive · 交互演示"
+                                            }
+                                            if (subtitle.isNotEmpty()) {
+                                                Text(
+                                                    subtitle,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
                         },
                         navigationIcon = {
                             TextButton(onClick = {
-                                if (inConversation) {
+                                if (inChat) {
                                     org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
                                     inChat = false
-                                    cachedChat = null
+                                } else if (nav.canPop) {
+                                    org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+                                    nav.pop()
                                 } else if (launcherHome) {
                                     ExpressiveLauncher.openNative(this@ExpressiveDebugFragment)
                                 } else {
                                     finishFragment()
                                 }
                             }) {
-                                Text(if (inConversation) "返回" else if (launcherHome) "原版功能" else "关闭")
+                                Text(if (inSubScreen) "返回" else if (launcherHome) "原版功能" else "关闭")
                             }
                         },
                         actions = {
-                            TextButton(onClick = { dark = !dark; prefs.edit().putBoolean("dark", dark).apply() }) {
-                                Text(if (dark) "浅色" else "深色")
+                            if (!launcherHome) {
+                                TextButton(onClick = {
+                                    val nextDark = !dark
+                                    themeMode = if (nextDark) ExpressiveThemeMode.Dark else ExpressiveThemeMode.Light
+                                    prefs.edit().putBoolean("dark", nextDark).putString("theme_mode", themeMode.name).apply()
+                                }) {
+                                    Text(if (dark) "浅色" else "深色")
+                                }
                             }
                         }
                     )
                 },
                 bottomBar = {
-                    if (!inConversation) NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
+                    if (!inSubScreen) NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
                         val navItems = listOf(
-                            "消息" to ExpressiveIcons.Chat,
-                            "联系人" to ExpressiveIcons.Contacts,
-                            "设置" to ExpressiveIcons.Settings
+                            HomeTab.Chats to ExpressiveIcons.Chat,
+                            HomeTab.Contacts to ExpressiveIcons.Contacts,
+                            HomeTab.Settings to ExpressiveIcons.Settings
                         )
-                        navItems.forEach { (label, icon) ->
-                            val selected = label == "消息"
+                        navItems.forEach { (tab, icon) ->
+                            val selected = nav.homeTab == tab
                             NavigationBarItem(
                                 selected = selected,
-                                onClick = {
-                                    if (label != "消息") presentFragment(
-                                        if (label == "联系人") org.telegram.ui.ContactsActivity(android.os.Bundle())
-                                        else org.telegram.ui.SettingsActivity()
-                                    )
-                                },
-                                enabled = launcherHome || selected,
+                                onClick = { nav.homeTab = tab },
+                                enabled = launcherHome || realDialogs || selected,
                                 icon = { Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp)) },
-                                label = { Text(label) }
+                                label = { Text(tab.label) }
                             )
+                        }
+                    }
+                },
+                floatingActionButton = {
+                    if (!inSubScreen && nav.homeTab == HomeTab.Chats && realDialogs && !dialogMultiSelect && launcherHome) {
+                        FloatingActionButton(
+                            onClick = { nav.homeTab = HomeTab.Contacts },
+                            shape = RoundedCornerShape(18.dp),
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        ) {
+                            Icon(ExpressiveIcons.EditSquare, contentDescription = "新建聊天", modifier = Modifier.size(22.dp))
                         }
                     }
                 },
                 containerColor = MaterialTheme.colorScheme.background
             ) { padding ->
                 Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
-                    if (!inConversation && !launcherHome) {
+                    if (!inSubScreen && !launcherHome && nav.homeTab == HomeTab.Chats) {
                         Row(Modifier.padding(horizontal = 16.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(!realDialogs, { realDialogs = false }, label = { Text("演示") }, shape = RoundedCornerShape(16.dp))
                             FilterChip(realDialogs, { realDialogs = true }, label = { Text("真实会话") }, shape = RoundedCornerShape(16.dp))
                         }
                     }
-                    ReadOnlyDialogs(visible = !inConversation && realDialogs, drafts = chatDrafts) { account, row ->
+                    ReadOnlyDialogs(
+                        visible = !inSubScreen && nav.homeTab == HomeTab.Chats && realDialogs,
+                        drafts = chatDrafts,
+                        onMultiSelectChanged = { dialogMultiSelect = it },
+                        onOpenWithAnchor = { account, row, anchorId ->
+                            org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+                            nav.openChat(ChatSelection(account, row.id, row.name, row.kind, row.avatarFile), initialAnchorId = anchorId)
+                        }
+                    ) { account, row ->
                         org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
-                        cachedChat = ChatSelection(account, row.id, row.name, row.kind, row.avatarFile)
+                        nav.openChat(ChatSelection(account, row.id, row.name, row.kind, row.avatarFile))
                     }
-                    if (reading != null) {
-                        key(reading) { CachedChat(reading, chatDrafts) { org.telegram.messenger.AndroidUtilities.hideKeyboard(compose); cachedChat = null } }
-                    } else if (!inChat && !realDialogs) {
+                    when (destination) {
+                        is ExpressiveDestination.Chat -> {
+                            val reading = destination.selection
+                            key(reading, destination.initialAnchorId) {
+                                CachedChat(
+                                    selection = reading.copy(initialAnchorId = destination.initialAnchorId),
+                                    store = chatDrafts,
+                                    autoOpenSearch = destination.autoOpenSearch,
+                                    onOpenReactionRank = { loaded ->
+                                        if (reading.dialogId < 0 && reading.account.isCurrent()) {
+                                            val objs = ArrayList(loaded.mapNotNull { msg ->
+                                                msg.source?.let { org.telegram.messenger.MessageObject(reading.account.slot, it, false, false) }
+                                            })
+                                            presentFragment(org.telegram.ui.ChannelReactionRankActivity(-reading.dialogId, objs))
+                                        }
+                                    },
+                                    onOpenComments = { msg ->
+                                        if (msg.commentsChannelId != 0L) {
+                                            org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+                                            nav.push(
+                                                ExpressiveDestination.ChannelComments(
+                                                    selection = reading,
+                                                    channelMessageId = msg.id,
+                                                    discussionDialogId = msg.commentsChannelId,
+                                                    postPreview = msg.text
+                                                )
+                                            )
+                                        }
+                                    },
+                                    onOpenUsername = { username ->
+                                        if (reading.account.isCurrent()) {
+                                            org.telegram.messenger.MessagesController.getInstance(reading.account.slot)
+                                                .openByUserName(username, this@ExpressiveDebugFragment, 0)
+                                        }
+                                    },
+                                    onOpenUrl = { url ->
+                                        parentActivity?.let { org.telegram.messenger.browser.Browser.openUrl(it, url) }
+                                    },
+                                    onRegisterBackHandler = { handler -> chatBackHandler = handler },
+                                    onAccountGone = {
+                                        org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+                                        nav.clearForAccountChange()
+                                    }
+                                )
+                            }
+                        }
+                        is ExpressiveDestination.Profile -> {
+                            val sel = destination.selection
+                            var profileGen by remember(sel) { mutableIntStateOf(0) }
+                            val snapshot = remember(sel, profileGen) { readNativeProfileSnapshot(sel) }
+                            val sharedRepo = remember(sel) { nativeSharedMediaRepository(sel.account, sel.dialogId) }
+                            val context = androidx.compose.ui.platform.LocalContext.current
+                            val profileActions = remember(sel) {
+                                nativeProfileActions(
+                                    selection = sel,
+                                    context = context,
+                                    activityProvider = { parentActivity },
+                                    fragment = this@ExpressiveDebugFragment,
+                                    onSearch = { nav.popToChatOrOpen(sel, autoOpenSearch = true) },
+                                    onManageGroup = { nav.push(ExpressiveDestination.GroupManagement(sel)) },
+                                    onReactionRank = {
+                                        if (sel.dialogId < 0 && sel.account.isCurrent()) {
+                                            presentFragment(org.telegram.ui.ChannelReactionRankActivity(-sel.dialogId, ArrayList()))
+                                        }
+                                    },
+                                    onOpenLinked = { linkedId, linkedTitle ->
+                                        nav.openChat(ChatSelection(sel.account, linkedId, linkedTitle, PeerKind.Group))
+                                    },
+                                    onJumpToMessage = { msgId ->
+                                        nav.popToChatOrOpen(sel, initialAnchorId = msgId)
+                                    },
+                                    onOpenUrl = { url ->
+                                        parentActivity?.let { org.telegram.messenger.browser.Browser.openUrl(it, url) }
+                                    }
+                                )
+                            }
+                            ExpressiveProfileScreen(
+                                snapshot = snapshot,
+                                actions = profileActions,
+                                sharedMedia = sharedRepo,
+                                onRefresh = { profileGen++ },
+                                onLeftChat = { nav.resetToHome(HomeTab.Chats) }
+                            )
+                        }
+                        is ExpressiveDestination.GroupManagement -> {
+                            val sel = destination.selection
+                            val provider = remember(sel) { nativeGroupManagementProvider(sel) }
+                            GroupManagementScreen(
+                                selection = sel,
+                                provider = provider,
+                                initialSection = destination.initialSection
+                            )
+                        }
+                        is ExpressiveDestination.ChannelComments -> {
+                            ChannelCommentsScreen(
+                                destination = destination,
+                                store = chatDrafts,
+                                onOpenUsername = { username ->
+                                    if (destination.selection.account.isCurrent()) {
+                                        org.telegram.messenger.MessagesController.getInstance(destination.selection.account.slot)
+                                            .openByUserName(username, this@ExpressiveDebugFragment, 0)
+                                    }
+                                },
+                                onOpenUrl = { url ->
+                                    parentActivity?.let { org.telegram.messenger.browser.Browser.openUrl(it, url) }
+                                },
+                                onRegisterBackHandler = { handler -> chatBackHandler = handler },
+                                onAccountGone = { nav.clearForAccountChange() }
+                            )
+                        }
+                        ExpressiveDestination.Home -> {
+                            if (!inChat && nav.homeTab == HomeTab.Contacts) {
+                                ExpressiveContactsTab(
+                                    account = activeAccount,
+                                    quickActions = ContactsQuickActions(
+                                        onNewGroup = { presentFragment(org.telegram.ui.GroupCreateActivity(android.os.Bundle())) },
+                                        onNewChannel = { presentFragment(org.telegram.ui.ChannelCreateActivity(android.os.Bundle())) },
+                                        onAddContact = { presentFragment(org.telegram.ui.ContactsActivity(android.os.Bundle())) },
+                                        onOpenNativeContacts = { presentFragment(org.telegram.ui.ContactsActivity(android.os.Bundle())) }
+                                    ),
+                                    onOpenContact = { account, contact ->
+                                        nav.openChat(ChatSelection(account, contact.userId, contact.name, PeerKind.User, contact.avatarFile))
+                                    }
+                                )
+                            } else if (!inChat && nav.homeTab == HomeTab.Settings) {
+                                val settingsState = remember(settingsRevision, themeMode, dynamicColor) {
+                                    readNativeSettingsState(themeMode, dynamicColor)
+                                }
+                                ExpressiveSettingsScreen(
+                                    state = settingsState,
+                                    callbacks = ExpressiveSettingsCallbacks(
+                                        onSwitchAccount = { slot ->
+                                            val act = parentActivity as? org.telegram.ui.LaunchActivity
+                                            act?.switchToAccount(slot, true)
+                                            nav.clearForAccountChange()
+                                            settingsRevision++
+                                        },
+                                        onAddAccount = { presentFragment(org.telegram.ui.LoginActivity()) },
+                                        onOpenNativeHome = { ExpressiveLauncher.openNative(this@ExpressiveDebugFragment) },
+                                        onSetThemeMode = { mode ->
+                                            themeMode = mode
+                                            prefs.edit().putString("theme_mode", mode.name).apply()
+                                        },
+                                        onSetDynamicColor = { enabled ->
+                                            dynamicColor = enabled
+                                            prefs.edit().putBoolean("dynamic_color", enabled).apply()
+                                        },
+                                        onSetAdFree = { enabled ->
+                                            org.telegram.messenger.AdFreeController.setEnabled(enabled)
+                                            settingsRevision++
+                                        },
+                                        onSetDownloadBoost = { mode ->
+                                            org.telegram.messenger.SharedConfig.setDownloadSpeedBoostMode(mode)
+                                            settingsRevision++
+                                        },
+                                        onSetAntiDelete = { enabled ->
+                                            org.telegram.messenger.SharedConfig.setAntiDeleteEnabled(enabled)
+                                            settingsRevision++
+                                        },
+                                        onSetKeepDeletedMedia = { enabled ->
+                                            org.telegram.messenger.SharedConfig.setKeepDeletedMediaEnabled(enabled)
+                                            settingsRevision++
+                                        },
+                                        onSetRepeatViewOnce = { enabled ->
+                                            org.telegram.messenger.SharedConfig.setRepeatViewOnceEnabled(enabled)
+                                            settingsRevision++
+                                        },
+                                        onSetProtectedCopySave = { enabled ->
+                                            org.telegram.messenger.SharedConfig.setProtectedContentCopySaveEnabled(enabled)
+                                            settingsRevision++
+                                        },
+                                        onSetProtectedSendCopy = { enabled ->
+                                            org.telegram.messenger.SharedConfig.setProtectedContentSendCopyEnabled(enabled)
+                                            settingsRevision++
+                                        },
+                                        onSetDisableFlagSecure = { enabled ->
+                                            org.telegram.messenger.SharedConfig.setDisableFlagSecureEnabled(enabled)
+                                            settingsRevision++
+                                        },
+                                        onSetArchiveRetentionDays = { days ->
+                                            org.telegram.messenger.SharedConfig.setLocalArchiveRetentionDays(days)
+                                            settingsRevision++
+                                        },
+                                        onOpenNativeSetting = { targetKey ->
+                                            when (targetKey) {
+                                                "notifications" -> presentFragment(org.telegram.ui.NotificationsSettingsActivity())
+                                                "privacy" -> presentFragment(org.telegram.ui.PrivacySettingsActivity())
+                                                "data" -> presentFragment(org.telegram.ui.DataSettingsActivity())
+                                                "sessions" -> presentFragment(org.telegram.ui.SessionsActivity(0))
+                                                "proxy" -> presentFragment(org.telegram.ui.ProxyListActivity())
+                                                "language" -> presentFragment(org.telegram.ui.LanguageSelectActivity())
+                                            }
+                                        }
+                                    )
+                                )
+                            } else if (!inChat && !realDialogs) {
                         OutlinedTextField(
                             query, { query = it },
                             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -349,6 +705,8 @@ class ExpressiveDebugFragment @JvmOverloads constructor(internal val launcherHom
                                 }
                                 if (sent.size >= 100) Text("本地样例已达 100 条，请重启样例", Modifier.padding(12.dp))
                             }
+                        }
+                    }
                         }
                     }
                 }

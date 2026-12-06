@@ -43,7 +43,7 @@ internal data class ForwardTarget(
 
 internal val DEFAULT_QUICK_REACTIONS = listOf("👍", "❤️", "🔥", "😂", "🎉", "👏")
 
-/** Callbacks isolate clipboard, reactions, edit, delete and forward actions for both live accounts and offline tests. */
+/** Callbacks isolate clipboard, reactions, edit, delete, pin, batch and forward actions for both live accounts and offline tests. */
 internal class ChatMessageActions(
     val canEdit: (CachedMessage) -> Boolean = { false },
     val canDelete: (CachedMessage) -> Boolean = { false },
@@ -56,7 +56,21 @@ internal class ChatMessageActions(
     val editMessage: suspend (CachedMessage, String) -> Unit = { _, _ -> error("不支持编辑") },
     val deleteMessage: suspend (CachedMessage, Boolean) -> Unit = { _, _ -> error("不支持删除") },
     val forwardTargets: () -> List<ForwardTarget> = { emptyList() },
-    val forwardMessage: suspend (CachedMessage, ForwardTarget) -> Unit = { _, _ -> error("不支持转发") }
+    val forwardMessage: suspend (CachedMessage, ForwardTarget) -> Unit = { _, _ -> error("不支持转发") },
+    val canCopy: (CachedMessage) -> Boolean = { true },
+    val privacyCopyAllowed: (CachedMessage) -> Boolean = { false },
+    val canPin: (CachedMessage) -> Boolean = { false },
+    val pinMessage: suspend (CachedMessage, Boolean, Boolean) -> Unit = { _, _, _ -> error("不支持置顶") },
+    val copyBatch: (List<CachedMessage>) -> Unit = { list ->
+        val first = list.firstOrNull() ?: error("没有可复制的消息。")
+        copyText(first)
+    },
+    val forwardBatch: suspend (List<CachedMessage>, ForwardTarget) -> Unit = { list, target ->
+        list.forEach { forwardMessage(it, target) }
+    },
+    val deleteBatch: suspend (List<CachedMessage>, Boolean) -> Unit = { list, forAll ->
+        list.forEach { deleteMessage(it, forAll) }
+    }
 )
 
 internal fun copyTextToClipboard(context: Context, text: String) {
@@ -279,6 +293,100 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             check(chat?.noforwards != true && MessageObject(key.account.slot, source, false, false).canForwardMessage()) { "此消息不允许转发。" }
             val messageObject = MessageObject(key.account.slot, source, false, false)
             SendMessagesHelper.getInstance(key.account.slot).sendMessage(arrayListOf(messageObject), target.dialogId, false, false, true, 0, 0L)
+        },
+        privacyCopyAllowed = { message ->
+            val chat = currentChat()
+            val source = message.source
+            chat?.noforwards == true && source != null &&
+                runCatching {
+                    PrivacyControls.canIgnoreNoForwards(
+                        PrivacyControls.ProtectedContentAction.COPY,
+                        MessageObject(key.account.slot, source, false, false)
+                    )
+                }.getOrDefault(false)
+        },
+        canCopy = { message ->
+            val chat = currentChat()
+            val source = message.source
+            val text = source?.message?.takeIf { it.isNotBlank() } ?: message.text
+            if (text.isBlank()) false
+            else if (chat?.noforwards != true) true
+            else source != null && runCatching {
+                PrivacyControls.canIgnoreNoForwards(
+                    PrivacyControls.ProtectedContentAction.COPY,
+                    MessageObject(key.account.slot, source, false, false)
+                )
+            }.getOrDefault(false)
+        },
+        canPin = { message ->
+            val chat = currentChat()
+            message.id > 0 && !message.service && message.source != null && message.sendState == 0 && (
+                key.dialogId > 0 || (chat != null && (
+                    ChatObject.canUserDoAction(chat, ChatObject.ACTION_PIN) ||
+                        (ChatObject.isChannel(chat) && !chat.megagroup && chat.admin_rights?.edit_messages == true)
+                    ))
+                )
+        },
+        pinMessage = { message, unpin, oneSide ->
+            checkActiveAccount()
+            val chat = currentChat()
+            val user = if (key.dialogId > 0) controller.getUser(key.dialogId) else null
+            check(chat != null || user != null) { "会话资料尚未加载。" }
+            controller.pinMessage(chat, user, message.id, unpin, oneSide, true)
+        },
+        copyBatch = { messages ->
+            val chat = currentChat()
+            val sorted = messages.sortedWith(compareBy<CachedMessage> { it.date }.thenBy { it.id })
+            val parts = sorted.mapNotNull { msg ->
+                val source = msg.source
+                val allowed = chat?.noforwards != true || (source != null && runCatching {
+                    PrivacyControls.canIgnoreNoForwards(
+                        PrivacyControls.ProtectedContentAction.COPY,
+                        MessageObject(key.account.slot, source, false, false)
+                    )
+                }.getOrDefault(false))
+                if (!allowed) return@mapNotNull null
+                val body = source?.message?.takeIf { it.isNotBlank() } ?: msg.text
+                if (body.isBlank()) null
+                else if (sorted.size == 1 || msg.sender.isBlank()) body
+                else "${msg.sender}: $body"
+            }
+            check(parts.isNotEmpty()) { "所选消息没有可复制的文字或受转发保护限制。" }
+            copyTextToClipboard(context, parts.joinToString("\n"))
+        },
+        forwardBatch = { messages, target ->
+            checkActiveAccount()
+            val restriction = nativeForwardRestriction(key.account, target.dialogId)
+            check(restriction == null) { restriction.orEmpty() }
+            val chat = currentChat()
+            check(chat?.noforwards != true) { "当前会话受转发保护限制。" }
+            val sorted = messages.sortedWith(compareBy<CachedMessage> { it.date }.thenBy { it.id })
+            val objs = ArrayList<MessageObject>(sorted.size)
+            for (msg in sorted) {
+                val fresh = loadCachedMessages(key, CacheQuery(anchorId = msg.id, limit = 1)).firstOrNull { it.id == msg.id }
+                checkActiveAccount()
+                val source = fresh?.source ?: error("部分消息已不可用，请刷新后重试。")
+                val obj = MessageObject(key.account.slot, source, false, false)
+                check(obj.canForwardMessage()) { "部分所选消息不允许转发。" }
+                objs.add(obj)
+            }
+            check(objs.isNotEmpty()) { "没有可转发的消息。" }
+            SendMessagesHelper.getInstance(key.account.slot).sendMessage(objs, target.dialogId, false, false, true, 0, 0L)
+        },
+        deleteBatch = { messages, forAll ->
+            checkActiveAccount()
+            val chat = currentChat()
+            val ids = ArrayList<Int>(messages.size)
+            for (msg in messages) {
+                val fresh = loadCachedMessages(key, CacheQuery(anchorId = msg.id, limit = 1)).firstOrNull { it.id == msg.id }
+                checkActiveAccount()
+                val source = fresh?.source ?: error("部分消息已不在缓存中，请刷新。")
+                check(MessageObject(key.account.slot, source, false, false).canDeleteMessage(false, chat)) { "部分消息没有删除权限。" }
+                ids.add(source.id)
+            }
+            check(ids.isNotEmpty()) { "没有可删除的消息。" }
+            val revoke = if (chat != null && ChatObject.isChannel(chat)) true else forAll
+            controller.deleteMessages(ids, null, null, key.dialogId, key.topicId.toInt(), revoke, ChatActivity.MODE_DEFAULT)
         }
     )
 }
@@ -299,7 +407,9 @@ internal fun MessageActionDialogs(
     onReply: (CachedMessage) -> Unit,
     onFeedback: (String) -> Unit,
     onRefresh: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    pinnedMessageId: Int = 0,
+    onEnterMultiSelect: ((CachedMessage) -> Unit)? = null
 ) {
     var modal by remember(selectedMessage) {
         mutableStateOf<MessageActionModal?>(selectedMessage?.let { MessageActionModal.Menu(it) })
@@ -386,11 +496,49 @@ internal fun MessageActionDialogs(
                                 }
                             }
                         }
-                        if (hasCopyableText) {
-                            ActionSheetItem(ExpressiveIcons.Copy, "复制文字") {
+                        if (hasCopyableText && actions.canCopy(msg)) {
+                            val privacyBypass = actions.privacyCopyAllowed(msg)
+                            ActionSheetItem(
+                                ExpressiveIcons.Copy,
+                                if (privacyBypass) "复制文字（隐私控制已放行本机复制）" else "复制文字"
+                            ) {
                                 runCatching { actions.copyText(msg) }
-                                    .onSuccess { onFeedback("已复制到剪贴板"); closeAll() }
+                                    .onSuccess {
+                                        onFeedback(if (privacyBypass) "已复制（隐私控制已放行本机复制）" else "已复制到剪贴板")
+                                        closeAll()
+                                    }
                                     .onFailure { dialogError = it.message }
+                            }
+                        }
+                        if (onEnterMultiSelect != null && msg.id > 0 && !msg.service) {
+                            ActionSheetItem(ExpressiveIcons.SelectAll, "多选消息") {
+                                onEnterMultiSelect(msg)
+                                closeAll()
+                            }
+                        }
+                        if (actions.canPin(msg)) {
+                            val isPinned = pinnedMessageId != 0 && pinnedMessageId == msg.id
+                            ActionSheetItem(
+                                if (isPinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin,
+                                if (isPinned) "取消置顶" else "置顶消息"
+                            ) {
+                                busy = true; dialogError = null
+                                scope.launch {
+                                    try {
+                                        actions.pinMessage(msg, isPinned, false)
+                                        onFeedback(if (isPinned) "已取消置顶" else "已置顶消息")
+                                        busy = false
+                                        modal = null
+                                        onDismiss()
+                                        onRefresh()
+                                    } catch (cancelled: CancellationException) {
+                                        busy = false
+                                        throw cancelled
+                                    } catch (failure: Exception) {
+                                        busy = false
+                                        dialogError = failure.message ?: "置顶操作失败，请重试。"
+                                    }
+                                }
                             }
                         }
                         if (canReply && msg.replyable) {
@@ -672,4 +820,164 @@ private fun ActionSheetItem(
             Text(label, style = MaterialTheme.typography.bodyLarge, color = tint, fontWeight = FontWeight.Medium)
         }
     }
+}
+
+@Composable
+internal fun BatchForwardDialog(
+    messages: List<CachedMessage>,
+    actions: ChatMessageActions,
+    onFeedback: (String) -> Unit,
+    onDone: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val targets = remember(messages) { actions.forwardTargets() }
+    var query by remember(messages) { mutableStateOf("") }
+    var picked by remember(messages) { mutableStateOf<ForwardTarget?>(null) }
+    var busy by remember(messages) { mutableStateOf(false) }
+    var dialogError by remember(messages) { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val target = picked
+    if (target == null) {
+        val filtered = targets.filter { query.isBlank() || it.name.contains(query.trim(), ignoreCase = true) }
+        AlertDialog(
+            onDismissRequest = { if (!busy) onDismiss() },
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("批量转发 ${messages.size} 条消息到…", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(24.dp),
+                        leadingIcon = { Icon(ExpressiveIcons.Search, null, Modifier.size(18.dp)) },
+                        placeholder = { Text("搜索转发目标") }
+                    )
+                    if (filtered.isEmpty()) {
+                        Text("没有可用的目标会话", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(filtered, key = { it.dialogId }) { item ->
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    modifier = Modifier.fillMaxWidth().clickable { dialogError = null; picked = item }
+                                ) {
+                                    Row(
+                                        Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        ExpressiveAvatar(item.name, item.dialogId, item.kind, item.avatarFile, size = 34.dp)
+                                        Text(item.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+        )
+    } else {
+        AlertDialog(
+            onDismissRequest = { if (!busy) onDismiss() },
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("批量转发确认", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("目标会话：${target.name}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("将按时间顺序转发已选中的 ${messages.size} 条消息。", style = MaterialTheme.typography.bodyMedium)
+                    dialogError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !busy,
+                    shape = RoundedCornerShape(18.dp),
+                    onClick = {
+                        busy = true; dialogError = null
+                        scope.launch {
+                            try {
+                                actions.forwardBatch(messages, target)
+                                onFeedback("已批量转发 ${messages.size} 条消息到 ${target.name}")
+                                busy = false
+                                onDone()
+                            } catch (cancelled: CancellationException) {
+                                busy = false; throw cancelled
+                            } catch (failure: Exception) {
+                                busy = false; dialogError = failure.message ?: "批量转发失败，请重试。"
+                            }
+                        }
+                    }
+                ) { Text(if (busy) "转发中…" else "确认批量转发") }
+            },
+            dismissButton = {
+                TextButton(enabled = !busy, onClick = { picked = null; dialogError = null }) { Text("返回重选") }
+            }
+        )
+    }
+}
+
+@Composable
+internal fun BatchDeleteDialog(
+    messages: List<CachedMessage>,
+    actions: ChatMessageActions,
+    onFeedback: (String) -> Unit,
+    onDone: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val allowForAll = remember(messages) { messages.isNotEmpty() && messages.all { actions.canDeleteForAll(it) } }
+    var forAll by remember(messages) { mutableStateOf(allowForAll) }
+    var busy by remember(messages) { mutableStateOf(false) }
+    var dialogError by remember(messages) { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        shape = RoundedCornerShape(28.dp),
+        title = { Text("批量删除 ${messages.size} 条消息？", style = MaterialTheme.typography.titleLarge) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("确认删除选中的 ${messages.size} 条消息？此操作不可撤销。", style = MaterialTheme.typography.bodyMedium)
+                if (allowForAll) {
+                    Row(
+                        Modifier.fillMaxWidth().clickable(enabled = !busy) { forAll = !forAll }.padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Checkbox(checked = forAll, onCheckedChange = { if (!busy) forAll = it })
+                        Text("同时为对方删除", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                dialogError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !busy,
+                shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                ),
+                onClick = {
+                    busy = true; dialogError = null
+                    scope.launch {
+                        try {
+                            actions.deleteBatch(messages, forAll)
+                            onFeedback("已批量删除 ${messages.size} 条消息")
+                            busy = false
+                            onDone()
+                        } catch (cancelled: CancellationException) {
+                            busy = false; throw cancelled
+                        } catch (failure: Exception) {
+                            busy = false; dialogError = failure.message ?: "批量删除失败，请重试。"
+                        }
+                    }
+                }
+            ) { Text(if (busy) "删除中…" else "确认批量删除") }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") } }
+    )
 }

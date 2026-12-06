@@ -15,13 +15,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const ROOT = process.cwd();
+const variantIdx = process.argv.indexOf('--variant');
+const requestedVariant = variantIdx >= 0 && process.argv[variantIdx + 1] ? process.argv[variantIdx + 1] : null;
+const EXPRESSIVE_CLASSES_BASE = path.join(ROOT, 'TMessagesProj_App', 'build', 'tmp', 'kotlin-classes');
+const VARIANT = requestedVariant
+  || (fs.existsSync(path.join(EXPRESSIVE_CLASSES_BASE, 'arm64Release')) ? 'arm64Release' : 'afatRelease');
 const EXPRESSIVE_CLASSES_DIR = path.join(
-  ROOT,
-  'TMessagesProj_App',
-  'build',
-  'tmp',
-  'kotlin-classes',
-  'afatRelease',
+  EXPRESSIVE_CLASSES_BASE,
+  VARIANT,
   'org',
   'telegram',
   'ui',
@@ -234,7 +235,7 @@ function main() {
     ['ProGuard rules', PROGUARD_FILE],
   ]) {
     if (!fs.existsSync(p)) {
-      console.error(`ERROR: ${label} not found at ${p}. Run :TMessagesProj_App:assembleAfatRelease first.`);
+      console.error(`ERROR: ${label} not found at ${p}. Run :TMessagesProj_App:assemble${VARIANT.charAt(0).toUpperCase() + VARIANT.slice(1)} first.`);
       process.exit(1);
     }
   }

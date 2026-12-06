@@ -3056,7 +3056,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 //					if (VoIPFragment.getInstance() != null) {
 //						VoIPFragment.getInstance().finish();
 //					}
-//					GroupCallActivity.create(LaunchActivity.instance, AccountInstance.getInstance(currentAccount), null, null, false, null);
 //
 //					if (lastGroupCallUpdate != null && groupCall.call != null && lastGroupCallUpdate.id == groupCall.call.id) {
 //						onGroupCallUpdated(lastGroupCallUpdate);

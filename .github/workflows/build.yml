@@ -26,7 +26,16 @@ jobs:
         with:
           node-version: 22
 
-      - uses: android-actions/setup-android@v3
+      - name: Setup Android SDK components
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
 
       - uses: gradle/actions/setup-gradle@v4
 
@@ -37,35 +46,24 @@ jobs:
             docs/design/check-expressive-layout.mjs \
             docs/design/check-readonly-dialogs.mjs \
             docs/design/bench-expressive-perf.mjs \
-            docs/design/check-r8-cross-module-symbols.mjs
+            docs/design/check-r8-cross-module-symbols.mjs \
+            docs/design/check-telegram-expressive.mjs
 
-      - name: Build debug and androidTest APKs
-        run: ./gradlew :TMessagesProj_App:assembleAfatDebug :TMessagesProj_App:assembleAfatDebugAndroidTest --stacktrace
-
-      - name: Verify Release classpath isolation (pre-main migration)
+      - name: Assert legacy org.telegram.ui sources stay removed
         run: |
-          if [ ! -d "TMessagesProj_App/src/main/java/org/telegram/ui/expressive" ]; then
-            DEPS_OUT=$(./gradlew :TMessagesProj_App:dependencies --configuration afatReleaseRuntimeClasspath --console=plain)
-            if echo "$DEPS_OUT" | grep -q "androidx\.compose"; then
-              echo "::error::Unexpected androidx.compose dependency detected in afatReleaseRuntimeClasspath!"
-              echo "$DEPS_OUT" | grep "androidx\.compose"
-              exit 1
-            fi
-            if echo "$DEPS_OUT" | grep -q "FAILED"; then
-              echo "::error::Failed dependency resolution detected in afatReleaseRuntimeClasspath!"
-              echo "$DEPS_OUT" | grep "FAILED"
-              exit 1
-            fi
-            echo "Verified: afatReleaseRuntimeClasspath has 0 androidx.compose hits and 0 FAILED entries."
-          else
-            echo "Expressive UI migrated to src/main; skipping pre-migration zero-Compose assertion."
+          if [ -d "TMessagesProj/src/main/java/org/telegram/ui" ]; then
+            echo "::error::Legacy TMessagesProj/src/main/java/org/telegram/ui directory must remain deleted!"
+            exit 1
           fi
 
-      - name: Upload debug APK
+      - name: Run unit tests and build arm64 debug + androidTest APKs
+        run: ./gradlew :TMessagesProj_App:testArm64DebugUnitTest :TMessagesProj_App:assembleArm64Debug :TMessagesProj_App:assembleArm64DebugAndroidTest --stacktrace
+
+      - name: Upload arm64 debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: telegram-afat-debug
-          path: TMessagesProj_App/build/outputs/apk/afat/debug/app.apk
+          name: telegram-arm64-debug
+          path: TMessagesProj_App/build/outputs/apk/arm64/debug/app.apk
 
   build-release-verify:
     if: startsWith(github.ref, 'refs/tags/milestone/') || startsWith(github.ref, 'refs/tags/release/') || github.event_name == 'workflow_dispatch'
@@ -84,11 +82,20 @@ jobs:
         with:
           node-version: 22
 
-      - uses: android-actions/setup-android@v3
+      - name: Setup Android SDK components
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Build afatRelease APK
+      - name: Build arm64Release and afatRelease APKs
         env:
           SECRET_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           SECRET_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
@@ -96,7 +103,7 @@ jobs:
           SECRET_TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           SECRET_TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
         run: |
-          GRADLE_ARGS=(":TMessagesProj_App:assembleAfatRelease" "--stacktrace")
+          GRADLE_ARGS=(":TMessagesProj_App:assembleArm64Release" ":TMessagesProj_App:assembleAfatRelease" "--stacktrace")
           if [ -n "$SECRET_STORE_PASSWORD" ] && [ -n "$SECRET_KEY_ALIAS" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
             echo "Using GitHub Secrets release signing credentials."
             GRADLE_ARGS+=("-PRELEASE_STORE_PASSWORD=$SECRET_STORE_PASSWORD")
@@ -116,49 +123,51 @@ jobs:
 
       - name: Audit Release R8 cross-module symbols
         run: |
-          R8_AUDIT_OUT=$(node docs/design/check-r8-cross-module-symbols.mjs)
-          echo "$R8_AUDIT_OUT"
-          echo "R8_AUDIT_OUT=$R8_AUDIT_OUT" >> "$GITHUB_ENV"
+          R8_ARM64=$(node docs/design/check-r8-cross-module-symbols.mjs --variant arm64Release)
+          R8_AFAT=$(node docs/design/check-r8-cross-module-symbols.mjs --variant afatRelease)
+          echo "$R8_ARM64"
+          echo "$R8_AFAT"
+          echo "R8_ARM64=$R8_ARM64" >> "$GITHUB_ENV"
+          echo "R8_AFAT=$R8_AFAT" >> "$GITHUB_ENV"
 
-      - name: Verify APK signature and audit size
+      - name: Verify APK signatures and audit sizes
         run: |
-          APK_PATH="TMessagesProj_App/build/outputs/apk/afat/release/app.apk"
-          if [ ! -f "$APK_PATH" ]; then
-            echo "::error::Release APK not found at $APK_PATH"
-            exit 1
-          fi
           APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)
           if [ -z "$APKSIGNER" ]; then
             echo "::error::apksigner not found in Android SDK build-tools"
             exit 1
           fi
-          SIG_OUT=$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")
-          echo "$SIG_OUT"
-          SIZE_BYTES=$(stat -c%s "$APK_PATH")
-          SIZE_MB=$(awk "BEGIN { printf \"%.2f\", $SIZE_BYTES / 1048576 }")
-          BASELINE_MB="73.38"
-          BUDGET_BYTES=$((785 * 1048576 / 10))
-          SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
-          STATUS="OK (within 78.50 MB budget)"
-          if [ "$SIZE_BYTES" -gt "$BUDGET_BYTES" ]; then
-            STATUS="WARNING: exceeds 78.50 MB budget"
-            echo "::warning::afatRelease APK size ${SIZE_MB} MB exceeds 78.50 MB budget (baseline ${BASELINE_MB} MB)"
-          fi
+
+          ARM64_APK="TMessagesProj_App/build/outputs/apk/arm64/release/app.apk"
+          AFAT_APK="TMessagesProj_App/build/outputs/apk/afat/release/app.apk"
+          for apk in "$ARM64_APK" "$AFAT_APK"; do
+            if [ ! -f "$apk" ]; then
+              echo "::error::Release APK not found at $apk"
+              exit 1
+            fi
+            "$APKSIGNER" verify --verbose --print-certs "$apk"
+          done
+
+          ARM64_BYTES=$(stat -c%s "$ARM64_APK")
+          ARM64_MB=$(awk "BEGIN { printf \"%.2f\", $ARM64_BYTES / 1048576 }")
+          AFAT_BYTES=$(stat -c%s "$AFAT_APK")
+          AFAT_MB=$(awk "BEGIN { printf \"%.2f\", $AFAT_BYTES / 1048576 }")
+
           {
-            echo "## afatRelease Verification Summary"
+            echo "## Release Verification Summary"
             echo ""
-            echo "| Metric | Value |"
-            echo "| --- | --- |"
-            echo "| APK Path | \`$APK_PATH\` |"
-            echo "| Size | **${SIZE_MB} MB** (${SIZE_BYTES} bytes) |"
-            echo "| Baseline (no Compose) | ${BASELINE_MB} MB |"
-            echo "| Budget Status | ${STATUS} |"
-            echo "| SHA256 | \`$SHA256\` |"
-            echo "| Signing Source | ${SIGNING_SOURCE} |"
-            echo "| R8 Symbol Audit | ${R8_AUDIT_OUT} |"
+            echo "| Artifact | Size | Budget Status | SHA256 |"
+            echo "| --- | --- | --- | --- |"
+            echo "| \`$ARM64_APK\` | **${ARM64_MB} MB** (${ARM64_BYTES} bytes) | $([ "$ARM64_BYTES" -le $((38 * 1048576)) ] && echo 'OK (<= 38 MB)' || echo 'WARNING: > 38 MB') | \`$(sha256sum "$ARM64_APK" | awk '{print $1}')\` |"
+            echo "| \`$AFAT_APK\` | **${AFAT_MB} MB** (${AFAT_BYTES} bytes) | $([ "$AFAT_BYTES" -le $((65 * 1048576)) ] && echo 'OK (<= 65 MB)' || echo 'WARNING: > 65 MB') | \`$(sha256sum "$AFAT_APK" | awk '{print $1}')\` |"
             echo ""
-            echo "### apksigner verify"
-            echo '```text'
-            echo "$SIG_OUT"
-            echo '```'
+            echo "- Signing Source: ${SIGNING_SOURCE}"
+            echo "- R8 (arm64Release): ${R8_ARM64}"
+            echo "- R8 (afatRelease): ${R8_AFAT}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload arm64 release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-arm64-release
+          path: TMessagesProj_App/build/outputs/apk/arm64/release/app.apk

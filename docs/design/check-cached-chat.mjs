@@ -71,6 +71,6 @@ try {
     sh('svc', 'wifi', environment.wifi === '1' ? 'enable' : 'disable');
     sh('svc', 'data', environment.data === '1' ? 'enable' : 'disable');
     sh('am', 'force-stop', pkg);
-    if (phases.includes('navigation')) sh('am', 'start', '-W', '-n', pkg + '/org.telegram.ui.LaunchActivity', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER');
-    else sh('am', 'start', '-W', '-n', pkg + '/org.telegram.ui.LaunchActivity', '-a', 'org.telegram.messenger.DEBUG_EXPRESSIVE');
+    if (phases.includes('navigation')) sh('am', 'start', '-W', '-n', pkg + '/org.telegram.ui.expressive.ExpressiveActivity', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER');
+    else sh('am', 'start', '-W', '-n', pkg + '/org.telegram.ui.expressive.ExpressiveActivity', '-a', 'org.telegram.messenger.DEBUG_EXPRESSIVE');
 }

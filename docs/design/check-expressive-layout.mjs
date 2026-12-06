@@ -57,7 +57,7 @@ try {
     try {
         await applyFont(originalFont);
         sh('am', 'force-stop', pkg);
-        sh('am', 'start', '-W', '-n', pkg + '/org.telegram.ui.LaunchActivity', '-a', 'org.telegram.messenger.DEBUG_EXPRESSIVE');
+        sh('am', 'start', '-W', '-n', pkg + '/org.telegram.ui.expressive.ExpressiveActivity', '-a', 'org.telegram.messenger.DEBUG_EXPRESSIVE');
         assert.equal(sh('settings', 'get', 'system', 'font_scale').trim(), originalFont, 'Original font setting was not restored');
     } finally {
         sh('svc', 'wifi', environment.wifi === '1' ? 'enable' : 'disable');

@@ -34,11 +34,25 @@ internal data class StickerChoice(
     val document: TLRPC.Document? = null
 )
 
+internal data class GifChoice(
+    val id: Long,
+    val title: String,
+    val durationSec: Int = 0,
+    val thumbFile: File? = null,
+    val document: TLRPC.Document? = null
+)
+
+internal fun formatGifDuration(durationSec: Int): String =
+    if (durationSec > 0) "GIF · ${durationSec}s" else "GIF"
+
 internal class StickerPanelProvider(
     val canSendStickers: () -> Boolean = { false },
     val recentEmojis: () -> List<String> = { DEFAULT_RECENT_EMOJIS },
     val stickers: () -> List<StickerChoice> = { emptyList() },
-    val sendSticker: suspend (StickerChoice) -> Unit = { error("当前不支持发送贴纸。") }
+    val sendSticker: suspend (StickerChoice) -> Unit = { error("当前不支持发送贴纸。") },
+    val canSendGifs: () -> Boolean = { false },
+    val gifs: () -> List<GifChoice> = { emptyList() },
+    val sendGif: suspend (GifChoice) -> Unit = { error("当前不支持发送 GIF。") }
 )
 
 internal val DEFAULT_RECENT_EMOJIS = listOf(
@@ -111,6 +125,53 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
             SendMessagesHelper.getInstance(key.account.slot).sendSticker(
                 doc, null, key.dialogId, top, top, null, null, null, true, 0, 0, true, null, null, 0L, 0L, null
             )
+        },
+        canSendGifs = {
+            if (!permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) false
+            else if (key.dialogId > 0) true
+            else {
+                val chat = controller.getChat(-key.dialogId)
+                chat != null && ChatObject.canSendStickers(chat)
+            }
+        },
+        gifs = {
+            if (!key.account.isCurrent()) emptyList()
+            else {
+                runCatching { mediaData.loadRecents(MediaDataController.TYPE_IMAGE, true, true, false) }
+                runCatching { mediaData.getRecentGifs() }
+                    .getOrDefault(emptyList())
+                    .take(36)
+                    .map { doc ->
+                        val dur = doc.attributes.filterIsInstance<TLRPC.TL_documentAttributeVideo>().firstOrNull()?.duration?.toInt() ?: 0
+                        val thumb = doc.thumbs.orEmpty().firstNotNullOfOrNull { size ->
+                            localAttachment(key.account.slot, size, FileLoader.MEDIA_DIR_CACHE)
+                        } ?: localAttachment(key.account.slot, doc, FileLoader.MEDIA_DIR_DOCUMENT)
+                        GifChoice(
+                            id = doc.id,
+                            title = FileLoader.getDocumentFileName(doc).ifBlank { "GIF 动图" },
+                            durationSec = dur,
+                            thumbFile = thumb,
+                            document = doc
+                        )
+                    }
+            }
+        },
+        sendGif = { choice ->
+            check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
+            check(UserConfig.selectedAccount == key.account.slot) { "请先在 Telegram 主界面切换到此账号，再发送 GIF。" }
+            if (key.dialogId < 0) {
+                val chat = controller.getChat(-key.dialogId)
+                check(chat != null && ChatObject.canSendStickers(chat)) { "当前群组不允许发送 GIF。" }
+            }
+            val doc = choice.document ?: error("GIF 文件不可用。")
+            val top = if (key.topicId != 0L) {
+                controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage?.let {
+                    MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = true }
+                }
+            } else null
+            SendMessagesHelper.getInstance(key.account.slot).sendSticker(
+                doc, null, key.dialogId, top, top, null, null, null, true, 0, 0, true, null, null, 0L, 0L, null
+            )
         }
     )
 }
@@ -122,9 +183,10 @@ internal fun ChatEmojiStickerPanel(
     onStickerSent: (String) -> Unit,
     onClose: () -> Unit
 ) {
-    var tab by remember { mutableIntStateOf(0) } // 0 = Emoji, 1 = Stickers
+    var tab by remember { mutableIntStateOf(0) } // 0 = Emoji, 1 = Stickers, 2 = GIF
     var categoryIndex by remember { mutableIntStateOf(0) }
     var previewSticker by remember { mutableStateOf<StickerChoice?>(null) }
+    var previewGif by remember { mutableStateOf<GifChoice?>(null) }
     var sending by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -132,6 +194,8 @@ internal fun ChatEmojiStickerPanel(
     val recent = remember(provider) { provider.recentEmojis() }
     val stickers = remember(provider, tab) { if (tab == 1) provider.stickers() else emptyList() }
     val canStickers = remember(provider, tab) { provider.canSendStickers() }
+    val gifs = remember(provider, tab) { if (tab == 2) provider.gifs() else emptyList() }
+    val canGifs = remember(provider, tab) { provider.canSendGifs() }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -151,6 +215,12 @@ internal fun ChatEmojiStickerPanel(
                         selected = tab == 1,
                         onClick = { tab = 1; error = null },
                         label = { Text("贴纸") },
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    FilterChip(
+                        selected = tab == 2,
+                        onClick = { tab = 2; error = null },
+                        label = { Text("GIF") },
                         shape = RoundedCornerShape(14.dp)
                     )
                 }
@@ -200,7 +270,7 @@ internal fun ChatEmojiStickerPanel(
                         }
                     }
                 }
-            } else {
+            } else if (tab == 1) {
                 if (!canStickers) {
                     Text(
                         "当前会话不支持或无权限发送贴纸。",
@@ -249,6 +319,64 @@ internal fun ChatEmojiStickerPanel(
                         }
                     }
                 }
+            } else {
+                if (!canGifs) {
+                    Text(
+                        "当前会话不支持或无权限发送 GIF。",
+                        Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else if (gifs.isEmpty()) {
+                    Text(
+                        "本机尚无最近 GIF，正在同步或请稍后重试。",
+                        Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 96.dp),
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(gifs, key = { it.id }) { gif ->
+                            val bitmap by produceState<android.graphics.Bitmap?>(null, gif.thumbFile) {
+                                value = gif.thumbFile?.let { file ->
+                                    withContext(Dispatchers.IO) { runCatching { decodeCachedImage(file, 220) }.getOrNull() }
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier.height(84.dp).fillMaxWidth().clickable { previewGif = gif }
+                            ) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    if (bitmap != null) {
+                                        Image(
+                                            bitmap!!.asImageBitmap(),
+                                            contentDescription = gif.title,
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentScale = ContentScale.Crop
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f),
+                                        modifier = Modifier.align(Alignment.BottomStart).padding(6.dp)
+                                    ) {
+                                        Text(
+                                            formatGifDuration(gif.durationSec),
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -289,6 +417,46 @@ internal fun ChatEmojiStickerPanel(
             },
             dismissButton = {
                 TextButton(enabled = !sending, onClick = { previewSticker = null }) { Text("取消") }
+            }
+        )
+    }
+
+    previewGif?.let { chosen ->
+        AlertDialog(
+            onDismissRequest = { if (!sending) previewGif = null },
+            shape = RoundedCornerShape(26.dp),
+            title = { Text("发送 GIF 动图") },
+            text = {
+                Text(
+                    "确认发送「${chosen.title}」到当前会话？",
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = !sending,
+                    onClick = {
+                        sending = true; error = null
+                        scope.launch {
+                            try {
+                                provider.sendGif(chosen)
+                                sending = false
+                                previewGif = null
+                                onStickerSent("已发送 GIF 动图")
+                            } catch (cancelled: CancellationException) {
+                                sending = false; throw cancelled
+                            } catch (failure: Exception) {
+                                sending = false
+                                previewGif = null
+                                error = failure.message ?: "GIF 发送失败，请重试。"
+                            }
+                        }
+                    }
+                ) { Text(if (sending) "发送中…" else "确认发送") }
+            },
+            dismissButton = {
+                TextButton(enabled = !sending, onClick = { previewGif = null }) { Text("取消") }
             }
         )
     }

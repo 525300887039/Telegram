@@ -1,0 +1,438 @@
+package org.telegram.ui.expressive
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.widget.Toast
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.delay
+import org.telegram.messenger.AndroidUtilities
+import org.telegram.messenger.ContactsController
+import org.telegram.messenger.MessagesController
+import org.telegram.messenger.UserConfig
+import org.telegram.messenger.voip.VoIPPreNotificationService
+import org.telegram.messenger.voip.VoIPService
+import java.util.Locale
+
+internal enum class ExpressiveCallPhase {
+    Incoming,
+    Outgoing,
+    Connecting,
+    Active,
+    Reconnecting,
+    Ended
+}
+
+internal data class ExpressiveCallUiState(
+    val peerName: String,
+    val peerId: Long,
+    val isOutgoing: Boolean,
+    val isVideo: Boolean,
+    val phase: ExpressiveCallPhase,
+    val statusLabel: String,
+    val durationText: String,
+    val muted: Boolean,
+    val speakerOn: Boolean,
+    val signalBars: Int = 4
+)
+
+internal fun formatCallDuration(durationMs: Long): String {
+    val totalSec = (durationMs.coerceAtLeast(0L) / 1000L)
+    val hours = totalSec / 3600L
+    val mins = (totalSec % 3600L) / 60L
+    val secs = totalSec % 60L
+    return if (hours > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, mins, secs)
+    } else {
+        String.format(Locale.US, "%02d:%02d", mins, secs)
+    }
+}
+
+internal fun mapVoipCallState(
+    callState: Int,
+    isOutgoing: Boolean,
+    isVideo: Boolean,
+    peerName: String,
+    peerId: Long,
+    muted: Boolean,
+    speakerOn: Boolean,
+    durationMs: Long,
+    signalBars: Int = 4
+): ExpressiveCallUiState {
+    val (phase, label) = when (callState) {
+        VoIPService.STATE_WAITING_INCOMING ->
+            ExpressiveCallPhase.Incoming to if (isVideo) "邀请视频通话…" else "邀请语音通话…"
+        VoIPService.STATE_REQUESTING,
+        VoIPService.STATE_WAITING ->
+            ExpressiveCallPhase.Outgoing to "正在呼叫…"
+        VoIPService.STATE_RINGING ->
+            ExpressiveCallPhase.Outgoing to "对方振铃中…"
+        VoIPService.STATE_WAIT_INIT,
+        VoIPService.STATE_WAIT_INIT_ACK,
+        VoIPService.STATE_CREATING,
+        VoIPService.STATE_EXCHANGING_KEYS ->
+            ExpressiveCallPhase.Connecting to "正在建立加密连接…"
+        VoIPService.STATE_ESTABLISHED ->
+            ExpressiveCallPhase.Active to formatCallDuration(durationMs)
+        VoIPService.STATE_RECONNECTING ->
+            ExpressiveCallPhase.Reconnecting to "网络重连中…"
+        VoIPService.STATE_BUSY ->
+            ExpressiveCallPhase.Ended to "对方忙线"
+        VoIPService.STATE_FAILED ->
+            ExpressiveCallPhase.Ended to "通话连接失败"
+        VoIPService.STATE_HANGING_UP,
+        VoIPService.STATE_ENDED ->
+            ExpressiveCallPhase.Ended to "通话已结束"
+        else ->
+            (if (isOutgoing) ExpressiveCallPhase.Connecting else ExpressiveCallPhase.Incoming) to "正在处理通话…"
+    }
+    return ExpressiveCallUiState(
+        peerName = peerName.ifBlank { "Telegram 通话" },
+        peerId = peerId,
+        isOutgoing = isOutgoing,
+        isVideo = isVideo,
+        phase = phase,
+        statusLabel = label,
+        durationText = formatCallDuration(durationMs),
+        muted = muted,
+        speakerOn = speakerOn,
+        signalBars = signalBars.coerceIn(0, 4)
+    )
+}
+
+internal fun startExpressiveVoipCall(
+    activity: FragmentActivity,
+    selection: ChatSelection,
+    video: Boolean
+) {
+    if (selection.dialogId <= 0L || !UserConfig.isValidAccount(selection.account.slot)) {
+        Toast.makeText(activity, "仅支持向私聊用户发起通话。", Toast.LENGTH_SHORT).show()
+        return
+    }
+    val user = MessagesController.getInstance(selection.account.slot).getUser(selection.dialogId)
+    if (user == null || user.bot) {
+        Toast.makeText(activity, "当前联系人暂不支持语音/视频通话。", Toast.LENGTH_SHORT).show()
+        return
+    }
+    val neededPermissions = buildList {
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (video && ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            add(Manifest.permission.CAMERA)
+        }
+    }
+    if (neededPermissions.isNotEmpty()) {
+        ActivityCompat.requestPermissions(activity, neededPermissions.toTypedArray(), 3102)
+        Toast.makeText(activity, "请先授予麦克风/相机权限后再发起通话。", Toast.LENGTH_SHORT).show()
+        return
+    }
+    val existing = VoIPService.getSharedInstance()
+    if (existing != null && existing.getCallState() != VoIPService.STATE_ENDED) {
+        Toast.makeText(activity, "当前已有正在进行的通话。", Toast.LENGTH_SHORT).show()
+        return
+    }
+    val intent = Intent(activity, VoIPService::class.java).apply {
+        putExtra("user_id", selection.dialogId)
+        putExtra("is_outgoing", true)
+        putExtra("video_call", video)
+        putExtra("can_video_call", video)
+        putExtra("account", selection.account.slot)
+    }
+    runCatching {
+        ContextCompat.startForegroundService(activity, intent)
+    }.onFailure { err ->
+        Toast.makeText(activity, err.message ?: "无法启动通话服务。", Toast.LENGTH_SHORT).show()
+    }
+}
+
+private fun snapshotActiveCallState(): ExpressiveCallUiState? {
+    val service = VoIPService.getSharedInstance()
+    if (service != null) {
+        val state = service.getCallState()
+        if (state != VoIPService.STATE_ENDED) {
+            val user = service.getUser()
+            val name = user?.let { ContactsController.formatName(it.first_name, it.last_name) }.orEmpty()
+            return mapVoipCallState(
+                callState = state,
+                isOutgoing = service.isOutgoing(),
+                isVideo = service.videoCall || service.isVideoAvailable(),
+                peerName = name,
+                peerId = user?.id ?: 0L,
+                muted = service.isMicMute(),
+                speakerOn = service.isSpeakerphoneOn(),
+                durationMs = service.getCallDuration()
+            )
+        }
+    }
+    val preState = VoIPPreNotificationService.getState()
+    if (preState != null) {
+        val state = preState.getCallState()
+        if (state != VoIPService.STATE_ENDED) {
+            val user = preState.getUser()
+            val name = user?.let { ContactsController.formatName(it.first_name, it.last_name) }.orEmpty()
+            return mapVoipCallState(
+                callState = state,
+                isOutgoing = preState.isOutgoing(),
+                isVideo = preState.isCallingVideo(),
+                peerName = name,
+                peerId = user?.id ?: 0L,
+                muted = false,
+                speakerOn = false,
+                durationMs = preState.getCallDuration()
+            )
+        }
+    }
+    return null
+}
+
+@Composable
+internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    var callUi by remember { mutableStateOf(snapshotActiveCallState()) }
+    var expanded by remember { mutableStateOf(true) }
+    var revision by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(revision, callUi != null) {
+        while (true) {
+            val next = snapshotActiveCallState()
+            if (callUi == null && next != null) {
+                expanded = true
+            }
+            callUi = next
+            delay(if (next != null) 500L else 1500L)
+        }
+    }
+
+    val liveService = VoIPService.getSharedInstance()
+    DisposableEffect(liveService) {
+        if (liveService == null) {
+            onDispose {}
+        } else {
+            val listener = object : VoIPService.StateListener {
+                override fun onStateChanged(state: Int) {
+                    AndroidUtilities.runOnUIThread { revision++ }
+                }
+
+                override fun onAudioSettingsChanged() {
+                    AndroidUtilities.runOnUIThread { revision++ }
+                }
+
+                override fun onMediaStateUpdated(audioState: Int, videoState: Int) {
+                    AndroidUtilities.runOnUIThread { revision++ }
+                }
+            }
+            liveService.registerStateListener(listener)
+            onDispose { liveService.unregisterStateListener(listener) }
+        }
+    }
+
+    val state = callUi ?: return
+    if (!expanded) {
+        Surface(
+            color = MaterialTheme.colorScheme.primaryContainer,
+            tonalElevation = 4.dp,
+            shape = RoundedCornerShape(18.dp),
+            modifier = modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .zIndex(20f)
+                .clickable { expanded = true }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    ExpressiveIcons.Phone,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        state.peerName,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        state.statusLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        VoIPService.getSharedInstance()?.hangUp()
+                            ?: VoIPPreNotificationService.getState()?.declineIncomingCall()
+                        revision++
+                    }
+                ) {
+                    Text("挂断", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+        return
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
+        modifier = modifier.fillMaxSize().zIndex(20f)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .systemBarsPadding()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(28.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                tonalElevation = 3.dp,
+                modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(72.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                if (state.isVideo) ExpressiveIcons.Video else ExpressiveIcons.Phone,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(32.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        if (state.isVideo) "Telegram Expressive 视频通话" else "Telegram Expressive 语音通话",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        state.peerName,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        state.statusLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    if (state.phase == ExpressiveCallPhase.Incoming) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    VoIPService.getSharedInstance()?.declineIncomingCall()
+                                        ?: VoIPPreNotificationService.getState()?.declineIncomingCall()
+                                    revision++
+                                },
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                            ) {
+                                Text("拒接", color = MaterialTheme.colorScheme.error)
+                            }
+                            Button(
+                                onClick = {
+                                    VoIPService.getSharedInstance()?.acceptIncomingCall()
+                                        ?: VoIPPreNotificationService.getState()?.acceptIncomingCall()
+                                    revision++
+                                },
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                            ) {
+                                Text("接听")
+                            }
+                        }
+                    } else {
+                        val svc = VoIPService.getSharedInstance()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            FilterChip(
+                                selected = state.muted,
+                                onClick = {
+                                    svc?.setMicMute(!state.muted, false, true)
+                                    revision++
+                                },
+                                label = { Text(if (state.muted) "已静音" else "静音") },
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.weight(1f)
+                            )
+                            FilterChip(
+                                selected = state.speakerOn,
+                                onClick = {
+                                    svc?.toggleSpeakerphoneOrShowRouteSheet(context, false)
+                                    revision++
+                                },
+                                label = { Text(if (state.speakerOn) "扬声器开" else "扬声器") },
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { expanded = false },
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                            ) {
+                                Text("收起")
+                            }
+                            Button(
+                                onClick = {
+                                    svc?.hangUp() ?: VoIPPreNotificationService.getState()?.declineIncomingCall()
+                                    revision++
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError
+                                ),
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                            ) {
+                                Text("挂断")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

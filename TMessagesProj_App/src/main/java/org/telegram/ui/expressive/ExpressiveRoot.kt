@@ -31,15 +31,6 @@ import org.telegram.messenger.MessagesController
 import org.telegram.messenger.SharedConfig
 import org.telegram.messenger.UserConfig
 
-internal class ExpressiveHostCallbacks(
-    val onFinishHost: () -> Unit = {},
-    val onSwitchAccount: (Int) -> Unit = {},
-    val onStartCall: (ChatSelection, Boolean) -> Unit = { _, _ -> },
-    val onOpenUrl: (String) -> Unit = {},
-    val onDarkThemeChanged: (Boolean) -> Unit = {},
-    val onMarkHealthy: () -> Unit = {}
-)
-
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun ExpressiveRootScreen(
@@ -1110,28 +1101,6 @@ internal fun ExpressiveRootScreen(
                         )
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DemoBubble(text: String, mine: Boolean) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start) {
-        Surface(
-            shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomEnd = if (mine) 6.dp else 22.dp, bottomStart = if (mine) 22.dp else 6.dp),
-            color = if (mine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-            contentColor = if (mine) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.widthIn(max = 320.dp)
-        ) {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                Text(text, style = MaterialTheme.typography.bodyLarge)
-                Text(
-                    if (mine) "09:41 · 已发送" else "09:38",
-                    Modifier.align(Alignment.End).padding(top = 4.dp),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (mine) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f) else MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
         }
     }

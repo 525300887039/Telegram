@@ -2339,8 +2339,7 @@ public class TranslateController extends BaseController {
 //    }
 //
 //    private void updateDownloadingModelsBulletin() {
-//        final BaseFragment lastFragment = LaunchActivity.getSafeLastFragment();
-//        if (!(lastFragment instanceof ChatActivity) || downloadingModels.isEmpty()) {
+//        if (true) {
 //            if (downloadingModelsBulletin != null) {
 //                downloadingModelsBulletin.hide();
 //            }

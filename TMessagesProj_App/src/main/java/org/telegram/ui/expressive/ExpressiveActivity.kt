@@ -14,7 +14,10 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -159,8 +162,8 @@ class ExpressiveActivity : FragmentActivity() {
                     ExpressiveHostCallbacks(
                         onFinishHost = { finish() },
                         onSwitchAccount = { slot -> switchAccount(slot) },
-                        onStartCall = { _, _ ->
-                            Toast.makeText(this@ExpressiveActivity, "独立模式语音/视频通话将在后续阶段接入", Toast.LENGTH_SHORT).show()
+                        onStartCall = { selection, video ->
+                            startExpressiveVoipCall(this@ExpressiveActivity, selection, video)
                         },
                         onOpenUrl = { url ->
                             val internalAction = runCatching { parseExpressiveUri(Uri.parse(url)) }.getOrNull()
@@ -187,24 +190,27 @@ class ExpressiveActivity : FragmentActivity() {
                     LocalMultiAttachmentPicker provides ::pickAttachments,
                     LocalAudioPermissionRequester provides ::requestAudioPermission
                 ) {
-                    ExpressiveRootScreen(
-                        nav = nav,
-                        chatDrafts = chatDrafts,
-                        launcherHome = true,
-                        accountRevision = accountRevision,
-                        passcodeLocked = passcodeLocked,
-                        onUnlocked = { passcodeLocked = false },
-                        onPasscodeLockedChanged = { passcodeLocked = it },
-                        addAccountSlot = addAccountSlot,
-                        onAddAccountSlotChanged = { addAccountSlot = it },
-                        inChat = inChat,
-                        onInChatChanged = { inChat = it },
-                        pendingIncomingAction = pendingIncomingAction,
-                        onConsumeIncomingAction = { pendingIncomingAction = null },
-                        onRegisterChatBackHandler = { handler -> chatBackHandler = handler },
-                        onImeVisibleChanged = { imeVisible = it },
-                        callbacks = callbacks
-                    )
+                    Box(Modifier.fillMaxSize()) {
+                        ExpressiveRootScreen(
+                            nav = nav,
+                            chatDrafts = chatDrafts,
+                            launcherHome = true,
+                            accountRevision = accountRevision,
+                            passcodeLocked = passcodeLocked,
+                            onUnlocked = { passcodeLocked = false },
+                            onPasscodeLockedChanged = { passcodeLocked = it },
+                            addAccountSlot = addAccountSlot,
+                            onAddAccountSlotChanged = { addAccountSlot = it },
+                            inChat = inChat,
+                            onInChatChanged = { inChat = it },
+                            pendingIncomingAction = pendingIncomingAction,
+                            onConsumeIncomingAction = { pendingIncomingAction = null },
+                            onRegisterChatBackHandler = { handler -> chatBackHandler = handler },
+                            onImeVisibleChanged = { imeVisible = it },
+                            callbacks = callbacks
+                        )
+                        ExpressiveCallOverlay()
+                    }
                 }
             }
         }

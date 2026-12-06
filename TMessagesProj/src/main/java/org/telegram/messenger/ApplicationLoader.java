@@ -97,7 +97,7 @@ public class ApplicationLoader extends Application {
     }
 
     protected IMapsProvider onCreateMapsProvider() {
-        return new GoogleMapsProvider();
+        return null;
     }
 
     public static PushListenerController.IPushListenerServiceProvider getPushProvider() {

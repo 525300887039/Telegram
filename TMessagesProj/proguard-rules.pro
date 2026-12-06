@@ -22,7 +22,6 @@
 -keep class com.google.android.exoplayer2.extractor.FlacStreamMetadata { *; }
 -keep class com.google.android.exoplayer2.metadata.flac.PictureFrame { *; }
 -keep class com.google.android.exoplayer2.decoder.SimpleDecoderOutputBuffer { *; }
--keep class androidx.mediarouter.app.MediaRouteButton { *; }
 -keepclassmembers class ** {
     @android.webkit.JavascriptInterface <methods>;
 }
@@ -93,21 +92,9 @@
   <init>(com.google.android.exoplayer2.upstream.DataSource$Factory);
 }
 
-# Huawei Services
--keep class com.huawei.hianalytics.**{ *; }
--keep class com.huawei.updatesdk.**{ *; }
--keep class com.huawei.hms.**{ *; }
-
 # Don't warn about checkerframework and Kotlin annotations
 -dontwarn org.checkerframework.**
 -dontwarn javax.annotation.**
-
--keep class io.nano.tex.** {*;}
-
-# JLatexMath: macro/atom classes are loaded reflectively by Class.forName
--keep class org.scilab.forge.jlatexmath.** { *; }
--keep class ru.noties.jlatexmath.** { *; }
--dontwarn org.scilab.forge.jlatexmath.**
 
 # Expressive standalone host & cross-module MTProto/Browser surface used by :TMessagesProj_App
 -keep class org.telegram.ui.expressive.ExpressiveActivity { *; }

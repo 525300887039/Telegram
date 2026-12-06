@@ -275,7 +275,7 @@ public class SharedConfig {
     public static volatile boolean protectedContentSendCopyEnabled;
     public static volatile boolean disableFlagSecureEnabled;
     public static volatile int localArchiveRetentionDays = 30;
-    public static volatile boolean expressiveUiEnabled = BuildConfig.DEBUG;
+    public static volatile boolean expressiveUiEnabled = true;
     public static int stealthModeSendMessageConfirm = 2;
     private static int lastLocalId = -210000;
 
@@ -690,7 +690,7 @@ public class SharedConfig {
             protectedContentSendCopyEnabled = preferences.getBoolean("protectedContentSendCopyEnabled", false);
             disableFlagSecureEnabled = preferences.getBoolean("disableFlagSecureEnabled", false);
             localArchiveRetentionDays = Math.max(0, preferences.getInt("localArchiveRetentionDays", 30));
-            expressiveUiEnabled = preferences.getBoolean("expressiveUiEnabled", BuildConfig.DEBUG);
+            expressiveUiEnabled = preferences.getBoolean("expressiveUiEnabled", true);
             multipleReactionsPromoShowed = preferences.getBoolean("multipleReactionsPromoShowed", false);
             callEncryptionHintDisplayedCount = preferences.getInt("callEncryptionHintDisplayedCount", 0);
             debugVideoQualities = preferences.getBoolean("debugVideoQualities", false);

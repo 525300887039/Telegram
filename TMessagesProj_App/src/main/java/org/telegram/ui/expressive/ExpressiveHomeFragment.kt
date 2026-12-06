@@ -58,6 +58,8 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
     private var chatBackHandler: (() -> Boolean)? = null
     private var dialogMultiSelect by mutableStateOf(false)
     private var pendingExternalRoute by mutableStateOf<ExternalChatRoute?>(null)
+    private var passcodeLocked by mutableStateOf(false)
+    private var addAccountSlot by mutableStateOf<Int?>(null)
 
     internal fun openExternalChat(selection: ChatSelection, anchorMessageId: Int = 0) {
         pendingExternalRoute = ExternalChatRoute(selection, anchorMessageId, System.nanoTime())
@@ -144,6 +146,17 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
         }
     }
     override fun onBackPressed(invoked: Boolean): Boolean {
+        if (passcodeLocked) {
+            if (invoked) parentActivity?.moveTaskToBack(true)
+            return false
+        }
+        if (addAccountSlot != null) {
+            if (invoked) {
+                org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+                addAccountSlot = null
+            }
+            return false
+        }
         if (imeVisible) {
             if (invoked) org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
             return false
@@ -173,6 +186,7 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
     override fun onResume() {
         super.onResume()
         mediaActive = true
+        passcodeLocked = isExpressivePasscodeLocked()
     }
     override fun onPause() {
         mediaActive = false
@@ -267,6 +281,24 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
         }) else null
 
         ExpressiveTheme(dark = dark, dynamicColor = dynamicColor) {
+            if (passcodeLocked) {
+                ExpressivePasscodeGate(onUnlocked = { passcodeLocked = false })
+                return@ExpressiveTheme
+            }
+            val currentAuthSlot = addAccountSlot ?: if (activeAccount == null && !debugDemoAllowed) findAvailableAuthSlot() else null
+            if (currentAuthSlot != null) {
+                ExpressiveAuthScreen(
+                    accountSlot = currentAuthSlot,
+                    canCancel = activeAccount != null,
+                    onCancel = { addAccountSlot = null },
+                    onAuthenticated = {
+                        addAccountSlot = null
+                        nav.clearForAccountChange()
+                        settingsRevision++
+                    }
+                )
+                return@ExpressiveTheme
+            }
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val windowClass = expressiveWindowClass(maxWidth)
                 val isExpanded = windowClass == ExpressiveWindowClass.Expanded
@@ -365,20 +397,20 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
                         ),
                         title = { detailTitleContent() },
                         navigationIcon = {
-                            TextButton(onClick = {
-                                if (inChat) {
-                                    org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
-                                    inChat = false
-                                } else if (nav.canPop) {
-                                    org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
-                                    nav.pop()
-                                } else if (launcherHome) {
-                                    ExpressiveLauncher.openNative(this@ExpressiveHomeFragment)
-                                } else {
-                                    finishFragment()
+                            if (inSubScreen || !launcherHome) {
+                                TextButton(onClick = {
+                                    if (inChat) {
+                                        org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+                                        inChat = false
+                                    } else if (nav.canPop) {
+                                        org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+                                        nav.pop()
+                                    } else {
+                                        finishFragment()
+                                    }
+                                }) {
+                                    Text(if (inSubScreen) "返回" else "关闭")
                                 }
-                            }) {
-                                Text(if (inSubScreen) "返回" else if (launcherHome) "原版功能" else "关闭")
                             }
                         },
                         actions = {
@@ -487,8 +519,7 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
                                 quickActions = ContactsQuickActions(
                                     onNewGroup = { presentFragment(org.telegram.ui.GroupCreateActivity(android.os.Bundle())) },
                                     onNewChannel = { presentFragment(org.telegram.ui.ChannelCreateActivity(android.os.Bundle())) },
-                                    onAddContact = { presentFragment(org.telegram.ui.ContactsActivity(android.os.Bundle())) },
-                                    onOpenNativeContacts = { presentFragment(org.telegram.ui.ContactsActivity(android.os.Bundle())) }
+                                    onAddContact = { presentFragment(org.telegram.ui.ContactsActivity(android.os.Bundle())) }
                                 ),
                                 onOpenContact = { account, contact ->
                                     nav.openChat(ChatSelection(account, contact.userId, contact.name, PeerKind.User, contact.avatarFile))
@@ -507,12 +538,7 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
                                         nav.clearForAccountChange()
                                         settingsRevision++
                                     },
-                                    onAddAccount = { presentFragment(org.telegram.ui.LoginActivity()) },
-                                    onOpenNativeHome = { ExpressiveLauncher.openNative(this@ExpressiveHomeFragment) },
-                                    onSetExpressiveUiEnabled = { enabled ->
-                                        org.telegram.messenger.SharedConfig.setExpressiveUiEnabled(enabled)
-                                        settingsRevision++
-                                    },
+                                    onAddAccount = { addAccountSlot = findAvailableAuthSlot() },
                                     onSetThemeMode = { mode ->
                                         themeMode = mode
                                         prefs.edit().putString("theme_mode", mode.name).apply()
@@ -853,16 +879,13 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
                         }) else null,
                         onOpenSavedMessages = openSavedMessages,
                         savedMessagesSelected = savedMessagesSelected,
-                        railHeader = if (isExpanded) ({
+                        railHeader = if (isExpanded && !launcherHome) ({
                             TextButton(
-                                onClick = {
-                                    if (launcherHome) ExpressiveLauncher.openNative(this@ExpressiveHomeFragment)
-                                    else finishFragment()
-                                },
+                                onClick = { finishFragment() },
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
                             ) {
                                 Text(
-                                    if (launcherHome) "原版" else "关闭",
+                                    "关闭",
                                     style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1
                                 )

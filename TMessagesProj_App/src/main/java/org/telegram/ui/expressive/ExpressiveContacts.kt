@@ -35,8 +35,7 @@ internal data class ContactRow(
 internal class ContactsQuickActions(
     val onNewGroup: () -> Unit = {},
     val onNewChannel: () -> Unit = {},
-    val onAddContact: () -> Unit = {},
-    val onOpenNativeContacts: () -> Unit = {}
+    val onAddContact: () -> Unit = {}
 )
 
 @Composable
@@ -197,8 +196,8 @@ internal fun ExpressiveContactsBody(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         if (contacts.isEmpty()) {
-                            FilledTonalButton(onClick = quickActions.onOpenNativeContacts, shape = RoundedCornerShape(16.dp)) {
-                                Text("前往原生同步 / 邀请")
+                            FilledTonalButton(onClick = quickActions.onAddContact, shape = RoundedCornerShape(16.dp)) {
+                                Text("添加联系人")
                             }
                         }
                     }

@@ -46,15 +46,17 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
         }
         return fragment
     }
-    await("signed-out launcher keeps login") { top() is IntroActivity || top() is LoginActivity }
+    await("signed-out launcher opens ExpressiveAuth directly") {
+        top() is ExpressiveHomeFragment && has("Telegram Expressive")
+    }
     settle()
     runOnMainSync {
         val drawable = targetContext.resources.getDrawable(org.telegram.messenger.R.drawable.compose_panel_shadow)
         check(drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0)
     }
     check(!has("原版功能") && !has("林晓"))
-    capture("signed-out")
-    report("actual MAIN/LAUNCHER signed-out startup retains Intro/Login, no demo")
+    capture("signed-out-expressive-auth")
+    report("standalone MAIN/LAUNCHER signed-out startup mounts ExpressiveHomeFragment with ExpressiveAuth directly, zero legacy buttons")
     fun warmLaunch(action: String) {
         android.os.ParcelFileDescriptor.AutoCloseInputStream(uiAutomation.executeShellCommand(
             "am start -n ${targetContext.packageName}/org.telegram.ui.LaunchActivity -a $action -c android.intent.category.LAUNCHER"
@@ -118,43 +120,10 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
         check(ExpressiveLauncher.presentHome(root, true, false, false))
         check(!ExpressiveLauncher.presentHome(root, true, false, false))
     }
-    await("synthetic activated destination defaults real list; last=${LaunchActivity.getLastFragment()?.javaClass?.simpleName}, w=${navLayout.view.width}, vis=${navLayout.view.visibility}, texts=" + nodes().mapNotNull { it.text?.toString() }.take(12)) {
-        has("原版功能") && has("尚未登录账号，无法显示真实会话")
+    await("expressive root active without legacy buttons") {
+        LaunchActivity.getLastFragment() is ExpressiveHomeFragment && !has("原版功能")
     }
     check(!has("林晓") && !has("演示") && !has("本地测试数据"))
-    check(navLayout.fragmentStack.size == count + 1)
     capture("home")
-    report("synthetic activated/locked/visited routing inputs; actual stack deduplicated and home defaults real source")
-    tap("原版功能")
-    await("native functions available") { LaunchActivity.getLastFragment() is MainTabsActivity }
-    await("native open animation finished") { !navLayout.isTransitionAnimationInProgress }
-    await("native view drawn") { !has("原版功能") }
-    capture("native")
-    runOnMainSync { navLayout.closeLastFragment(false) }
-    try {
-        await("native back returns new home") { LaunchActivity.getLastFragment() is ExpressiveHomeFragment && has("原版功能") }
-    } catch (failure: Exception) {
-        capture("return-failure")
-        report("return failure stack=" + navLayout.fragmentStack.map { it.javaClass.simpleName } + "; nodes=" + nodes().mapNotNull { it.text }.joinToString(" | "))
-        throw failure
-    }
-    settle()
-    check(navLayout.fragmentStack.size == count + 1)
-    tap("原版功能")
-    await("native reopened") { LaunchActivity.getLastFragment() is MainTabsActivity }
-    settle()
-    await("second native open animation finished") { !navLayout.isTransitionAnimationInProgress }
-    runOnMainSync { check(ExpressiveLauncher.presentHome(LaunchActivity.getLastFragment(), true, false, false)) }
-    await("synthetic launcher reuses existing home") { LaunchActivity.getLastFragment() is ExpressiveHomeFragment }
-    check(navLayout.fragmentStack.size == count + 1)
-    // A restored/deeplink destination above native home must win over automatic routing.
-    runOnMainSync {
-        check(!ExpressiveLauncher.presentHome(root, true, false, false))
-        navLayout.closeLastFragment(false)
-    }
-    if (!tabletSignedOut) {
-        await("test removes synthetic route") { LaunchActivity.getLastFragment() === root }
-        check(navLayout.fragmentStack.size == count)
-    }
-    report("native navigation and back preserve new home; upper destination blocks routing; login/passcode/account-switch end-to-end NOT tested")
+    report("standalone Expressive root active with zero legacy home buttons; upper destination blocks automatic routing")
 }

@@ -64,11 +64,11 @@ object ExpressiveLauncher {
     internal fun guardFor(context: Context): ExpressiveCrashGuard = ExpressiveCrashGuard(
         prefs = context.getSharedPreferences(ExpressiveCrashGuard.PREFS_NAME, Context.MODE_PRIVATE),
         onTripCircuitBreaker = {
-            SharedConfig.setExpressiveUiEnabled(false)
+            context.getSharedPreferences("expressive_study", Context.MODE_PRIVATE).edit().clear().apply()
             AndroidUtilities.runOnUIThread {
                 Toast.makeText(
                     context.applicationContext,
-                    "检测到新版界面异常，已自动切回原版，可在设置中重新开启",
+                    "检测到界面状态异常，已自动重置 Expressive 视图偏好",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -108,14 +108,6 @@ object ExpressiveLauncher {
             .setNoAnimation(true).setCheckPresentFromDelegate(false))
         if (opened) (layout.view?.parent as? android.view.View)?.requestLayout()
         return opened
-    }
-
-    internal fun openNative(from: ExpressiveHomeFragment) {
-        val native = MainTabsActivity()
-        visited[native] = true
-        val layout = from.parentLayout ?: return
-        layout.presentFragment(INavigationLayout.NavigationParams(native).setCheckPresentFromDelegate(false))
-        (layout.view?.parent as? android.view.View)?.requestLayout()
     }
 
     /**

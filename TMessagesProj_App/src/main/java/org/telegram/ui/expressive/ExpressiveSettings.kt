@@ -34,7 +34,6 @@ internal data class SettingsAccountInfo(
 
 internal data class ExpressiveSettingsState(
     val accounts: List<SettingsAccountInfo> = emptyList(),
-    val expressiveUiEnabled: Boolean = SharedConfig.expressiveUiEnabled,
     val themeMode: ExpressiveThemeMode = ExpressiveThemeMode.System,
     val dynamicColor: Boolean = true,
     val showDynamicColorOption: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
@@ -52,8 +51,6 @@ internal data class ExpressiveSettingsState(
 internal class ExpressiveSettingsCallbacks(
     val onSwitchAccount: (Int) -> Unit = {},
     val onAddAccount: () -> Unit = {},
-    val onOpenNativeHome: () -> Unit = {},
-    val onSetExpressiveUiEnabled: (Boolean) -> Unit = {},
     val onSetThemeMode: (ExpressiveThemeMode) -> Unit = {},
     val onSetDynamicColor: (Boolean) -> Unit = {},
     val onSetAdFree: (Boolean) -> Unit = {},
@@ -93,7 +90,6 @@ internal fun readNativeSettingsAccounts(): List<SettingsAccountInfo> {
 internal fun readNativeSettingsState(themeMode: ExpressiveThemeMode, dynamicColor: Boolean): ExpressiveSettingsState =
     ExpressiveSettingsState(
         accounts = readNativeSettingsAccounts(),
-        expressiveUiEnabled = SharedConfig.expressiveUiEnabled,
         themeMode = themeMode,
         dynamicColor = dynamicColor,
         showDynamicColorOption = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
@@ -169,31 +165,17 @@ internal fun ExpressiveSettingsScreen(
                 } else {
                     Text("尚未登录 Telegram 账号", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(
-                        onClick = callbacks.onAddAccount,
-                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                        shape = RoundedCornerShape(16.dp)
-                    ) { Text("添加账号") }
-                    OutlinedButton(
-                        onClick = callbacks.onOpenNativeHome,
-                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                        shape = RoundedCornerShape(16.dp)
-                    ) { Text("打开原版首页") }
-                }
+                FilledTonalButton(
+                    onClick = callbacks.onAddAccount,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                    shape = RoundedCornerShape(16.dp)
+                ) { Text("添加账号") }
             }
         }
 
         // 2. Expressive UI preferences card
         item("settings-expressive") {
-            SettingsCard("Expressive 界面偏好") {
-                SettingsSwitchRow(
-                    title = "默认使用 Expressive 界面",
-                    subtitle = "关闭后重启或返回原版将保持传统界面",
-                    checked = state.expressiveUiEnabled,
-                    onCheckedChange = callbacks.onSetExpressiveUiEnabled
-                )
-                HorizontalDivider()
+            SettingsCard("外观与主题") {
                 Text("主题外观", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     ExpressiveThemeMode.entries.forEach { mode ->

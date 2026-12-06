@@ -210,7 +210,7 @@ internal fun ChatEmojiStickerPanel(
                     )
                 } else if (stickers.isEmpty()) {
                     Text(
-                        "本机尚无已缓存贴纸，可先在原版打开贴纸面板加载。",
+                        "本机尚无已缓存贴纸，正在后台同步或请稍后重试。",
                         Modifier.padding(12.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

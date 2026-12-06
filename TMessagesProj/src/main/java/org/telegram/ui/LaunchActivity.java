@@ -579,7 +579,10 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
 
         LiteMode.addOnPowerSaverAppliedListener(onPowerSaverCallback = this::onPowerSaver);
         if (actionBarLayout.getFragmentStack().isEmpty() && (layersActionBarLayout == null || layersActionBarLayout.getFragmentStack().isEmpty())) {
-            if (!UserConfig.getInstance(currentAccount).isClientActivated()) {
+            BaseFragment expressiveRoot = tryCreateExpressiveRoot();
+            if (expressiveRoot != null) {
+                actionBarLayout.addFragmentToStack(expressiveRoot);
+            } else if (!UserConfig.getInstance(currentAccount).isClientActivated()) {
                 actionBarLayout.addFragmentToStack(getClientNotActivatedFragment());
             } else {
                 MainTabsActivity mainTabsActivity = new MainTabsActivity();
@@ -1213,6 +1216,18 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             && (instance.rightActionBarLayout == null || instance.rightActionBarLayout.getFragmentStack().isEmpty());
     }
 
+    private BaseFragment tryCreateExpressiveRoot() {
+        if (!SharedConfig.expressiveUiEnabled) {
+            return null;
+        }
+        try {
+            Class<?> cls = Class.forName("org.telegram.ui.expressive.ExpressiveHomeFragment");
+            return (BaseFragment) cls.getConstructor(boolean.class).newInstance(true);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private boolean tryOpenExpressiveChat(int accountSlot, long dialogId, int messageId, long topicId) {
         if (!SharedConfig.expressiveUiEnabled) {
             return false;
@@ -1271,8 +1286,13 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         } else {
             actionBarLayout.removeFragmentFromStack(0);
         }
-        MainTabsActivity mainTabsActivity = dialogsActivityProvider.provide(null);
-        actionBarLayout.addFragmentToStack(mainTabsActivity, INavigationLayout.FORCE_ATTACH_VIEW_AS_FIRST);
+        BaseFragment expressiveRoot = tryCreateExpressiveRoot();
+        if (expressiveRoot != null) {
+            actionBarLayout.addFragmentToStack(expressiveRoot, INavigationLayout.FORCE_ATTACH_VIEW_AS_FIRST);
+        } else {
+            MainTabsActivity mainTabsActivity = dialogsActivityProvider.provide(null);
+            actionBarLayout.addFragmentToStack(mainTabsActivity, INavigationLayout.FORCE_ATTACH_VIEW_AS_FIRST);
+        }
         actionBarLayout.rebuildFragments(INavigationLayout.REBUILD_FLAG_REBUILD_LAST);
         if (AndroidUtilities.isTablet()) {
             layersActionBarLayout.rebuildFragments(INavigationLayout.REBUILD_FLAG_REBUILD_LAST);

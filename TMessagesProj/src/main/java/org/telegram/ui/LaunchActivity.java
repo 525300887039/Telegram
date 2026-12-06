@@ -933,6 +933,15 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                     if (inLayout) return;
                     super.requestLayout();
                 }
+                private boolean isExpressiveFullWidthActive() {
+                    if (actionBarLayout == null) return false;
+                    BaseFragment top = actionBarLayout.getLastFragment();
+                    if (!isExpressiveHomeFragment(top)) {
+                        return false;
+                    }
+                    return rightActionBarLayout == null || rightActionBarLayout.getFragmentStack().isEmpty();
+                }
+
                 @Override
                 protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
                     inLayout = true;
@@ -940,7 +949,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                     final int height = MeasureSpec.getSize(heightMeasureSpec);
                     setMeasuredDimension(width, height);
 
-                    if (!AndroidUtilities.isInMultiwindow && (!AndroidUtilities.isSmallTablet() || getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE)) {
+                    if (!isExpressiveFullWidthActive() && !AndroidUtilities.isInMultiwindow && (!AndroidUtilities.isSmallTablet() || getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE)) {
                         tabletFullSize = false;
                         final int leftWidth = AndroidUtilities.getTabletLeftFragmentSize(width, insets.left, insets.right);
                         actionBarLayout.getView().measure(MeasureSpec.makeMeasureSpec(leftWidth, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
@@ -963,12 +972,26 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                 protected void onLayout(boolean changed, int l, int t, int r, int b) {
                     final int width = getMeasuredWidth();
                     final int height = getMeasuredHeight();
-                    if (!AndroidUtilities.isInMultiwindow && (!AndroidUtilities.isSmallTablet() || getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE)) {
+                    if (!isExpressiveFullWidthActive() && !AndroidUtilities.isInMultiwindow && (!AndroidUtilities.isSmallTablet() || getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE)) {
                         final int leftWidth = AndroidUtilities.getTabletLeftFragmentSize(width, insets.left, insets.right);
                         actionBarLayout.getView().layout(0, 0, actionBarLayout.getView().getMeasuredWidth(), actionBarLayout.getView().getMeasuredHeight());
                         rightActionBarLayout.getView().layout(leftWidth, 0, leftWidth + rightActionBarLayout.getView().getMeasuredWidth(), rightActionBarLayout.getView().getMeasuredHeight());
                     } else {
                         actionBarLayout.getView().layout(0, 0, actionBarLayout.getView().getMeasuredWidth(), actionBarLayout.getView().getMeasuredHeight());
+                        if (isExpressiveFullWidthActive()) {
+                            if (actionBarLayout.getView().getVisibility() != View.VISIBLE) {
+                                actionBarLayout.getView().setVisibility(View.VISIBLE);
+                            }
+                            if (backgroundTablet.getVisibility() != View.GONE) {
+                                backgroundTablet.setVisibility(View.GONE);
+                            }
+                            if (rightActionBarLayout != null && rightActionBarLayout.getView() != null && rightActionBarLayout.getView().getVisibility() != View.GONE) {
+                                rightActionBarLayout.getView().setVisibility(View.GONE);
+                            }
+                            if (shadowTablet != null && (layersActionBarLayout == null || layersActionBarLayout.getFragmentStack().isEmpty()) && shadowTablet.getVisibility() != View.GONE) {
+                                shadowTablet.setVisibility(View.GONE);
+                            }
+                        }
                     }
                     final int x = (width - layersActionBarLayout.getView().getMeasuredWidth()) / 2;
                     final int y = insets.top + dp(8);
@@ -1554,15 +1577,15 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                 return false;
             }
         }
-        // The implementation and Compose dependencies exist only in the app debug source set.
+        // Debug-only external intent entry; never exposed in Release builds.
         if (BuildConfig.DEBUG && "org.telegram.messenger.DEBUG_EXPRESSIVE".equals(action)) {
             intent.setAction(null);
             BaseFragment current = getLastFragment();
-            if (current != null && current.getClass().getName().equals("org.telegram.debug.ExpressiveDebugFragment")) {
+            if (current != null && current.getClass().getName().equals("org.telegram.ui.expressive.ExpressiveHomeFragment")) {
                 return true;
             }
             try {
-                BaseFragment study = (BaseFragment) Class.forName("org.telegram.debug.ExpressiveDebugFragment")
+                BaseFragment study = (BaseFragment) Class.forName("org.telegram.ui.expressive.ExpressiveHomeFragment")
                         .getDeclaredConstructor().newInstance();
                 presentFragment(study);
             } catch (ReflectiveOperationException e) {
@@ -8523,6 +8546,10 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         return super.onKeyUp(keyCode, event);
     }
 
+    private static boolean isExpressiveHomeFragment(BaseFragment fragment) {
+        return fragment != null && "org.telegram.ui.expressive.ExpressiveHomeFragment".equals(fragment.getClass().getName());
+    }
+
     @Override
     public boolean needPresentFragment(INavigationLayout layout, INavigationLayout.NavigationParams params) {
         BaseFragment fragment = params.fragment;
@@ -8533,6 +8560,30 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             ArticleViewer.getInstance().close(false, true);
         }
         if (AndroidUtilities.isTablet()) {
+            if (isExpressiveHomeFragment(fragment)) {
+                if (layersActionBarLayout != null) {
+                    layersActionBarLayout.removeAllFragments();
+                    layersActionBarLayout.getView().setVisibility(View.GONE);
+                }
+                if (rightActionBarLayout != null) {
+                    rightActionBarLayout.removeAllFragments();
+                    rightActionBarLayout.getView().setVisibility(View.GONE);
+                }
+                if (backgroundTablet != null) {
+                    backgroundTablet.setVisibility(View.GONE);
+                }
+                if (layout != actionBarLayout) {
+                    actionBarLayout.presentFragment(params.setRemoveLast(removeLast).setNoAnimation(forceWithoutAnimation).setCheckPresentFromDelegate(false));
+                    if (actionBarLayout.getView() != null && actionBarLayout.getView().getParent() != null) {
+                        actionBarLayout.getView().getParent().requestLayout();
+                    }
+                    return false;
+                }
+                if (actionBarLayout.getView() != null && actionBarLayout.getView().getParent() != null) {
+                    actionBarLayout.getView().getParent().requestLayout();
+                }
+                return true;
+            }
             if (fragment instanceof MainTabsActivity) {
                 if (layout != actionBarLayout) {
                     actionBarLayout.removeAllFragments();
@@ -8650,6 +8701,30 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
     @Override
     public boolean needAddFragmentToStack(BaseFragment fragment, INavigationLayout layout) {
         if (AndroidUtilities.isTablet()) {
+            if (isExpressiveHomeFragment(fragment)) {
+                if (layersActionBarLayout != null) {
+                    layersActionBarLayout.removeAllFragments();
+                    layersActionBarLayout.getView().setVisibility(View.GONE);
+                }
+                if (rightActionBarLayout != null) {
+                    rightActionBarLayout.removeAllFragments();
+                    rightActionBarLayout.getView().setVisibility(View.GONE);
+                }
+                if (backgroundTablet != null) {
+                    backgroundTablet.setVisibility(View.GONE);
+                }
+                if (layout != actionBarLayout) {
+                    actionBarLayout.addFragmentToStack(fragment);
+                    if (actionBarLayout.getView() != null && actionBarLayout.getView().getParent() != null) {
+                        actionBarLayout.getView().getParent().requestLayout();
+                    }
+                    return false;
+                }
+                if (actionBarLayout.getView() != null && actionBarLayout.getView().getParent() != null) {
+                    actionBarLayout.getView().getParent().requestLayout();
+                }
+                return true;
+            }
             if (fragment instanceof DialogsActivity || fragment instanceof MainTabsActivity) {
                 boolean needReplace = layout != actionBarLayout;
                 if (needReplace && fragment instanceof DialogsActivity) {

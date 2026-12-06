@@ -1,0 +1,21 @@
+{
+  "serial": "192.168.8.215:38703",
+  "pkg": "org.telegram.messenger",
+  "api": "36",
+  "debuggable": false,
+  "totalFrames": 1095,
+  "jankyFrames": 1,
+  "jankPct": 0.09,
+  "p50Ms": 8,
+  "p90Ms": 8,
+  "p95Ms": 9,
+  "javaHeapKb": 6284,
+  "graphicsKb": 92060,
+  "totalPssKb": 191531,
+  "gates": {
+    "p50Pass": true,
+    "p90Pass": true,
+    "p95Pass": true,
+    "jankPass": true
+  }
+}

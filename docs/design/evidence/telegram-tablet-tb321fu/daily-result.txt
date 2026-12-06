@@ -1,0 +1,6 @@
+Daily: Header subtitle formatter and multi-attachment draft migration
+Daily: Global search online hits and offline fallback
+Daily: Message multi-select batch actions, pinned bar, anti-delete badge, reaction rank & emoji panel
+PASS cached chat daily: isolated database/fixtures and local drafts. No authenticated-data or server-send validation.
+
+

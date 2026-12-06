@@ -1,0 +1,21 @@
+{
+  "serial": "emulator-5556",
+  "pkg": "org.telegram.messenger",
+  "api": "35",
+  "debuggable": false,
+  "totalFrames": 377,
+  "jankyFrames": 5,
+  "jankPct": 1.33,
+  "p50Ms": 21,
+  "p90Ms": 25,
+  "p95Ms": 29,
+  "javaHeapKb": 3628,
+  "graphicsKb": 0,
+  "totalPssKb": 102261,
+  "gates": {
+    "p50Pass": false,
+    "p90Pass": false,
+    "p95Pass": false,
+    "jankPass": true
+  }
+}

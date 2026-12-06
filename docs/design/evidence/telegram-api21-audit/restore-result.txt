@@ -1,0 +1,3 @@
+Chat: fresh process restored text/reply/anchor/offset; fixture preferences cleaned
+PASS cached chat restore: isolated database/fixtures and local drafts. No authenticated-data or server-send validation.
+

@@ -1,0 +1,6 @@
+History: keyset ordering, ties, cross-dialog/topic replies and protected previews
+History: same UI: pagination, anchor/offset, update/delete, rich content, local image/audio
+History: PASS: bounded pages, updates/deletes, position, rich text, media and draft preserved
+PASS cached chat history: isolated database/fixtures and local drafts. No authenticated-data or server-send validation.
+
+

@@ -1,0 +1,5 @@
+AdaptivePerf: ExpressiveCrashGuard circuit breaker state machine
+AdaptivePerf: ExpressiveBitmapCache hit, decode and evictAll
+AdaptivePerf: 3-tier responsive breakpoints and dynamic Compact <-> Expanded continuity
+PASS cached chat adaptive: isolated database/fixtures and local drafts. No authenticated-data or server-send validation.
+

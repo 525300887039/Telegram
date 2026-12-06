@@ -111,6 +111,15 @@
 -keep class ru.noties.jlatexmath.** { *; }
 -dontwarn org.scilab.forge.jlatexmath.**
 
+# Expressive UI reflective bridge from TMessagesProj MainTabsActivity / LaunchActivity
+-keep class org.telegram.ui.expressive.ExpressiveLauncher {
+    public static void onHomeResumed(org.telegram.ui.MainTabsActivity, boolean);
+}
+-keep class org.telegram.ui.expressive.ExpressiveHomeFragment {
+    public <init>();
+    public <init>(boolean);
+}
+
 # Use -keep to explicitly keep any other classes shrinking would remove
 -dontoptimize
 -dontobfuscate

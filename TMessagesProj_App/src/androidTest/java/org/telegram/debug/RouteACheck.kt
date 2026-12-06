@@ -1,5 +1,7 @@
 package org.telegram.debug
 
+import org.telegram.ui.expressive.*
+
 import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
@@ -251,25 +253,40 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
 
         // Older cloud fetch -> exhausted
         tap("加载更早云端消息")
+        await("older cloud loader exhausted") { cloudLoader.exhausted }
+        if (!has("已加载全部云端历史")) {
+            val listBounds = android.graphics.Rect().also { nodes().first { n -> n.isScrollable }.getBoundsInScreen(it) }
+            val down = android.os.SystemClock.uptimeMillis()
+            for (step in 0..10) {
+                val y = listBounds.top + 80f + (listBounds.height() - 160f) * step / 10f
+                val action = if (step == 0) android.view.MotionEvent.ACTION_DOWN else android.view.MotionEvent.ACTION_MOVE
+                val ev = android.view.MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(), action, listBounds.exactCenterX(), y, 0)
+                sendPointerSync(ev); ev.recycle(); android.os.SystemClock.sleep(15)
+            }
+            val up = android.view.MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(), android.view.MotionEvent.ACTION_UP, listBounds.exactCenterX(), listBounds.bottom - 80f, 0)
+            sendPointerSync(up); up.recycle(); settle()
+        }
         await("older cloud exhausted") { has("已加载全部云端历史") && cloudLoader.exhausted }
         check(cloudOffsets.containsAll(listOf(0, 20, 10)))
 
-        // Open message action sheet on message #20 ("路线 A 待编辑消息")
-        // First message #25 is from 林晓 (not editable), #20 is mine (editable). Let's scroll to top (newest) and click the second "操作" button for #20.
-        val opButtons = nodes().filter { it.text?.toString() == "操作" }.sortedByDescending {
-            val r = android.graphics.Rect(); it.getBoundsInScreen(r); r.top
+        // Helper to locate and open the "操作" menu on the bubble containing [messageText]
+        fun openMenuFor(messageText: String) {
+            val opButtons = nodes().filter { it.text?.toString() == "操作" }.sortedByDescending {
+                val r = android.graphics.Rect(); it.getBoundsInScreen(r); r.top
+            }
+            var targetOp = opButtons.firstOrNull { btn ->
+                val parentText = generateSequence(btn.parent) { it.parent }.take(3).flatMap { p ->
+                    (0 until p.childCount).mapNotNull { i -> p.getChild(i)?.text?.toString() }
+                }.toList()
+                parentText.any { it.contains(messageText) }
+            } ?: opButtons.first()
+            while (!targetOp.isClickable) targetOp = checkNotNull(targetOp.parent)
+            check(targetOp.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+            settle()
         }
-        // In reverseLayout=true, newest (#25) is at the bottom, #20 is right above it.
-        // Let's tap the action button on message #20 by opening each until we see "编辑消息" or tapping index 1 from bottom.
-        var targetOp = opButtons.firstOrNull { btn ->
-            val parentText = generateSequence(btn.parent) { it.parent }.take(3).flatMap { p ->
-                (0 until p.childCount).mapNotNull { i -> p.getChild(i)?.text?.toString() }
-            }.toList()
-            parentText.any { it.contains("路线 A 待编辑消息") }
-        } ?: opButtons[1]
-        while (!targetOp.isClickable) targetOp = checkNotNull(targetOp.parent)
-        check(targetOp.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
-        settle()
+
+        // Open message action sheet on message #20 ("路线 A 待编辑消息")
+        openMenuFor("路线 A 待编辑消息")
         await("action menu opened") { has("消息操作") && has("复制文字") && has("编辑消息") && has("转发消息") && has("删除消息") }
         capture("actions")
 
@@ -283,13 +300,7 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         tap("知道了")
 
         // Re-open menu on #20 -> Edit
-        val opButtons2 = nodes().filter { it.text?.toString() == "操作" }.sortedByDescending {
-            val r = android.graphics.Rect(); it.getBoundsInScreen(r); r.top
-        }
-        var editOp = opButtons2[1]
-        while (!editOp.isClickable) editOp = checkNotNull(editOp.parent)
-        check(editOp.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
-        settle()
+        openMenuFor("路线 A 待编辑消息")
         await("action menu for edit") { has("编辑消息") }
         tap("编辑消息")
         await("edit dialog open") { has("确认保存编辑") }
@@ -298,19 +309,22 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
             putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "路线 A 已编辑内容")
         }))
         settle()
+        if (nodes().last { it.className == "android.widget.EditText" }.text?.toString() != "路线 A 已编辑内容") {
+            editField.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+            settle()
+            nodes().last { it.className == "android.widget.EditText" }.performAction(
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT,
+                Bundle().apply { putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "路线 A 已编辑内容") }
+            )
+            settle()
+        }
         capture("edit")
         tap("确认保存编辑")
         await("edit applied") { editedTo == (20 to "路线 A 已编辑内容") && has("路线 A 已编辑内容") && has("消息已更新") }
         tap("知道了")
 
         // Re-open menu on #20 -> Forward
-        val opButtons3 = nodes().filter { it.text?.toString() == "操作" }.sortedByDescending {
-            val r = android.graphics.Rect(); it.getBoundsInScreen(r); r.top
-        }
-        var fwdOp = opButtons3[1]
-        while (!fwdOp.isClickable) fwdOp = checkNotNull(fwdOp.parent)
-        check(fwdOp.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
-        settle()
+        openMenuFor("路线 A 已编辑内容")
         await("action menu for forward") { has("转发消息") }
         tap("转发消息")
         await("forward picker open") { has("转发到…") && has("收藏消息") && has("产品协作群") }
@@ -322,13 +336,7 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         tap("知道了")
 
         // Quick Reaction: add via action menu, verify chip rendered on bubble, then toggle off by tapping bubble chip
-        val opButtonsReact = nodes().filter { it.text?.toString() == "操作" }.sortedByDescending {
-            val r = android.graphics.Rect(); it.getBoundsInScreen(r); r.top
-        }
-        var reactOp = opButtonsReact[1]
-        while (!reactOp.isClickable) reactOp = checkNotNull(reactOp.parent)
-        check(reactOp.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
-        settle()
+        openMenuFor("路线 A 已编辑内容")
         await("quick reaction bar visible") { has("👍") && has("❤️") }
         tap("🔥")
         await("reaction chip added") { reactedOps.lastOrNull() == (20 to "🔥") && has("🔥 1") && has("已添加 🔥 反应") }
@@ -346,6 +354,15 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
             putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "消息")
         }))
         settle()
+        if (!has("命中 1 / 4")) {
+            searchBox.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+            settle()
+            nodes().first { it.className == "android.widget.EditText" }.performAction(
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT,
+                Bundle().apply { putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "消息") }
+            )
+            settle()
+        }
         await("in-chat search matches") { has("命中 1 / 4") && has("更早一条") }
         tap("更早一条")
         await("in-chat search navigated") { has("命中 2 / 4") }
@@ -354,12 +371,7 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         await("in-chat search closed") { has("搜索") && !has("更早一条") }
 
         // Re-open menu on #20 -> Delete
-        val opButtons4 = nodes().filter { it.text?.toString() == "操作" }.sortedByDescending {
-            val r = android.graphics.Rect(); it.getBoundsInScreen(r); r.top
-        }
-        var delOp = opButtons4[1]
-        while (!delOp.isClickable) delOp = checkNotNull(delOp.parent)
-        check(delOp.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+        openMenuFor("路线 A 已编辑内容")
         settle()
         await("action menu for delete") { has("删除消息") }
         tap("删除消息")

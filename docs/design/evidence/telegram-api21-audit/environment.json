@@ -1,0 +1,10 @@
+{
+  "serial": "emulator-5556",
+  "api": "21",
+  "size": "Physical size: 1080x1920",
+  "density": "Physical density: 420",
+  "fontScale": "null",
+  "wifi": "0",
+  "data": "1",
+  "videoPlayback": "BLOCKED: known API21 mediaserver goldfish_dma_write crash; video checks skipped explicitly"
+}

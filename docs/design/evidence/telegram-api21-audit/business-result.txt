@@ -1,0 +1,11 @@
+Business: draft snapshot, conflict, permission, handoff persistence and duplicate prevention
+Business: same UI: native draft import, cancel, stale confirmation, send once and original-message retry
+Business: open native draft
+Business: cancel send review
+Business: reject stale native draft
+Business: submit once
+Business: viewer: image zoom, album navigation, video prepare/seek/pause, lifecycle, missing/corrupt file retry
+Business: BLOCKED API21 video playback: mediaserver goldfish_dma_write SIGSEGV; explicit test-only skip, see saved native crash evidence
+Business: PASS: image viewer (video BLOCKED) and isolated business callbacks; real server sending NOT executed
+PASS cached chat business: isolated database/fixtures and local drafts. No authenticated-data or server-send validation.
+

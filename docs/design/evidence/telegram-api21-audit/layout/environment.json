@@ -1,0 +1,11 @@
+{
+  "serial": "emulator-5556",
+  "api": "21",
+  "size": "Physical size: 1080x1920",
+  "density": "Physical density: 420",
+  "originalFont": "null",
+  "testFont": 2,
+  "wifi": "0",
+  "data": "1",
+  "direction": "Offline instrumentation temporarily sets LocaleController.isRTL; no language pack is changed."
+}

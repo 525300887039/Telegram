@@ -279,15 +279,15 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         openExpressiveHome(false);
     }
 
-    /** Optional app-debug navigation; other variants keep their native home. */
+    /** Optional Expressive home navigation controlled by SharedConfig.expressiveUiEnabled. */
     public void openExpressiveHome(boolean fromLauncher) {
-        if (!BuildConfig.DEBUG) return;
+        if (!SharedConfig.expressiveUiEnabled) return;
         try {
-            Class.forName("org.telegram.debug.ExpressiveLauncher")
+            Class.forName("org.telegram.ui.expressive.ExpressiveLauncher")
                 .getMethod("onHomeResumed", MainTabsActivity.class, boolean.class)
                 .invoke(null, this, fromLauncher);
         } catch (ClassNotFoundException ignored) {
-            // The app-debug implementation is deliberately absent from other variants.
+            // Variants without the Expressive UI module keep their native home untouched.
         } catch (ReflectiveOperationException e) {
             org.telegram.messenger.FileLog.e(e);
         }

@@ -1,5 +1,7 @@
 package org.telegram.debug
 
+import org.telegram.ui.expressive.*
+
 import android.app.Activity
 import android.graphics.Bitmap
 import android.os.Bundle
@@ -102,14 +104,16 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
             }
         }
     }
-    await("profile mounted with shared media") {
-        has("研发协作话题群") && has("群管理") && has("设计评审截图.png")
+    await("profile mounted with header") {
+        has("研发协作话题群") && has("群管理")
     }
     capture("profile")
     tap("静音")
     await("mute updated") { muteToggled && has("取消静音") }
     tap("群管理")
     await("group management callback") { manageOpened }
+    if (!has("设计评审截图.png")) scrollDown()
+    await("profile mounted with shared media") { has("设计评审截图.png") }
     if (!has("定位")) scrollDown()
     await("shared media jump visible") { has("定位") }
     tap("定位")

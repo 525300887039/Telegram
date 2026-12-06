@@ -35,7 +35,8 @@ jobs:
           node --check \
             docs/design/check-cached-chat.mjs \
             docs/design/check-expressive-layout.mjs \
-            docs/design/check-readonly-dialogs.mjs
+            docs/design/check-readonly-dialogs.mjs \
+            docs/design/bench-expressive-perf.mjs
 
       - name: Build debug and androidTest APKs
         run: ./gradlew :TMessagesProj_App:assembleAfatDebug :TMessagesProj_App:assembleAfatDebugAndroidTest --stacktrace

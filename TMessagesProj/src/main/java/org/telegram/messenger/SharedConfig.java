@@ -275,6 +275,7 @@ public class SharedConfig {
     public static volatile boolean protectedContentSendCopyEnabled;
     public static volatile boolean disableFlagSecureEnabled;
     public static volatile int localArchiveRetentionDays = 30;
+    public static volatile boolean expressiveUiEnabled = BuildConfig.DEBUG;
     public static int stealthModeSendMessageConfirm = 2;
     private static int lastLocalId = -210000;
 
@@ -689,6 +690,7 @@ public class SharedConfig {
             protectedContentSendCopyEnabled = preferences.getBoolean("protectedContentSendCopyEnabled", false);
             disableFlagSecureEnabled = preferences.getBoolean("disableFlagSecureEnabled", false);
             localArchiveRetentionDays = Math.max(0, preferences.getInt("localArchiveRetentionDays", 30));
+            expressiveUiEnabled = preferences.getBoolean("expressiveUiEnabled", BuildConfig.DEBUG);
             multipleReactionsPromoShowed = preferences.getBoolean("multipleReactionsPromoShowed", false);
             callEncryptionHintDisplayedCount = preferences.getInt("callEncryptionHintDisplayedCount", 0);
             debugVideoQualities = preferences.getBoolean("debugVideoQualities", false);
@@ -1115,6 +1117,11 @@ public class SharedConfig {
         for (int account = 0; account < UserConfig.MAX_ACCOUNT_COUNT; account++) {
             LocalMessageArchive.getInstance(account).cleanupExpiredAsync();
         }
+    }
+
+    public static void setExpressiveUiEnabled(boolean enabled) {
+        expressiveUiEnabled = enabled;
+        MessagesController.getGlobalMainSettings().edit().putBoolean("expressiveUiEnabled", enabled).apply();
     }
 
     public static void checkLogsToDelete() {

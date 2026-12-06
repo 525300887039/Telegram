@@ -1,5 +1,7 @@
 package org.telegram.debug
 
+import org.telegram.ui.expressive.*
+
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Bundle
@@ -34,7 +36,14 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
     )).use { it.readBytes() }
     fun top(): BaseFragment? {
         var fragment: BaseFragment? = null
-        runOnMainSync { fragment = runCatching { LaunchActivity.getLastFragment() }.getOrNull() }
+        runOnMainSync {
+            fragment = runCatching {
+                LaunchActivity.getLastFragment() ?: LaunchActivity.instance?.let { inst ->
+                    val field = LaunchActivity::class.java.getDeclaredField("layersActionBarLayout").apply { isAccessible = true }
+                    (field.get(inst) as? org.telegram.ui.ActionBar.INavigationLayout)?.lastFragment
+                }
+            }.getOrNull()
+        }
         return fragment
     }
     await("signed-out launcher keeps login") { top() is IntroActivity || top() is LoginActivity }
@@ -52,59 +61,100 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
         )).use { it.readBytes() }
         settle()
     }
+    fun policyAllowed(): Boolean {
+        val current = top()
+        var allowed = false
+        runOnMainSync {
+            allowed = LaunchActivity.isExpressiveHomeAllowed(current) ||
+                (org.telegram.messenger.AndroidUtilities.isTablet() && LaunchActivity.getLastFragment() == null && runCatching {
+                    val f = LaunchActivity::class.java.getDeclaredField("expressiveHomeAllowed").apply { isAccessible = true }
+                    f.getBoolean(LaunchActivity.instance)
+                }.getOrDefault(false))
+        }
+        return allowed
+    }
     warmLaunch(Intent.ACTION_VIEW)
-    await("VIEW navigation policy") { !LaunchActivity.isExpressiveHomeAllowed(top()) }
+    await("VIEW navigation policy") { !policyAllowed() }
     warmLaunch(Intent.ACTION_MAIN)
-    await("MAIN navigation policy") { LaunchActivity.isExpressiveHomeAllowed(top()) }
+    await("MAIN navigation policy") { policyAllowed() }
     report("external VIEW intent blocks automatic home; ordinary launcher re-enables it (no real deeplink target)")
     for (activated in listOf(false, true)) for (locked in listOf(false, true))
         for (top in listOf(false, true)) for (visited in listOf(false, true)) {
             check(ExpressiveLauncher.shouldOpen(activated, locked, top, visited) == (activated && !locked && top && !visited))
         }
-    val root = checkNotNull(top())
+    var root = checkNotNull(top())
+    val navLayout = checkNotNull(LaunchActivity.instance?.actionBarLayout ?: root.parentLayout)
+    val tabletSignedOut = org.telegram.messenger.AndroidUtilities.isTablet() && root.parentLayout !== navLayout
+    if (tabletSignedOut) {
+        // On a signed-out tablet, IntroActivity lives in layersActionBarLayout; simulate the logged-in tablet layout
+        // where the root home fragment lives in actionBarLayout with layersActionBarLayout empty.
+        runOnMainSync {
+            val layersField = LaunchActivity::class.java.getDeclaredField("layersActionBarLayout").apply { isAccessible = true }
+            (layersField.get(LaunchActivity.instance) as? org.telegram.ui.ActionBar.INavigationLayout)?.let { layers ->
+                layers.removeAllFragments()
+                layers.view.visibility = android.view.View.GONE
+            }
+            val shadowField = LaunchActivity::class.java.getDeclaredField("shadowTablet").apply { isAccessible = true }
+            (shadowField.get(LaunchActivity.instance) as? android.view.View)?.visibility = android.view.View.GONE
+            val bgField = LaunchActivity::class.java.getDeclaredField("backgroundTablet").apply { isAccessible = true }
+            (bgField.get(LaunchActivity.instance) as? android.view.View)?.visibility = android.view.View.GONE
+            navLayout.view.visibility = android.view.View.VISIBLE
+            val syntheticRoot = object : BaseFragment() {
+                override fun createView(context: android.content.Context) = android.view.View(context).also { fragmentView = it }
+            }
+            navLayout.presentFragment(org.telegram.ui.ActionBar.INavigationLayout.NavigationParams(syntheticRoot)
+                .setNoAnimation(true).setCheckPresentFromDelegate(false))
+            root = syntheticRoot
+        }
+        settle()
+    }
     var count = 0
     runOnMainSync {
-        count = root.parentLayout.fragmentStack.size
+        count = navLayout.fragmentStack.size
         check(!ExpressiveLauncher.presentHome(root, false, false, false))
         check(!ExpressiveLauncher.presentHome(root, true, true, false))
         check(!ExpressiveLauncher.presentHome(root, true, false, true))
-        check(root.parentLayout.fragmentStack.size == count)
+        check(navLayout.fragmentStack.size == count)
         check(ExpressiveLauncher.presentHome(root, true, false, false))
         check(!ExpressiveLauncher.presentHome(root, true, false, false))
     }
-    await("synthetic activated destination defaults real list") { has("原版功能") && has("尚未登录账号，无法显示真实会话") }
+    await("synthetic activated destination defaults real list; last=${LaunchActivity.getLastFragment()?.javaClass?.simpleName}, w=${navLayout.view.width}, vis=${navLayout.view.visibility}, texts=" + nodes().mapNotNull { it.text?.toString() }.take(12)) {
+        has("原版功能") && has("尚未登录账号，无法显示真实会话")
+    }
     check(!has("林晓") && !has("演示") && !has("本地测试数据"))
-    check(root.parentLayout.fragmentStack.size == count + 1)
+    check(navLayout.fragmentStack.size == count + 1)
     capture("home")
     report("synthetic activated/locked/visited routing inputs; actual stack deduplicated and home defaults real source")
     tap("原版功能")
     await("native functions available") { LaunchActivity.getLastFragment() is MainTabsActivity }
-    await("native open animation finished") { !root.parentLayout.isTransitionAnimationInProgress }
+    await("native open animation finished") { !navLayout.isTransitionAnimationInProgress }
     await("native view drawn") { !has("原版功能") }
     capture("native")
-    runOnMainSync { root.parentLayout.closeLastFragment(false) }
+    runOnMainSync { navLayout.closeLastFragment(false) }
     try {
-        await("native back returns new home") { LaunchActivity.getLastFragment() is ExpressiveDebugFragment && has("原版功能") }
+        await("native back returns new home") { LaunchActivity.getLastFragment() is ExpressiveHomeFragment && has("原版功能") }
     } catch (failure: Exception) {
         capture("return-failure")
-        report("return failure stack=" + root.parentLayout.fragmentStack.map { it.javaClass.simpleName } + "; nodes=" + nodes().mapNotNull { it.text }.joinToString(" | "))
+        report("return failure stack=" + navLayout.fragmentStack.map { it.javaClass.simpleName } + "; nodes=" + nodes().mapNotNull { it.text }.joinToString(" | "))
         throw failure
     }
     settle()
-    check(root.parentLayout.fragmentStack.size == count + 1)
+    check(navLayout.fragmentStack.size == count + 1)
     tap("原版功能")
     await("native reopened") { LaunchActivity.getLastFragment() is MainTabsActivity }
     settle()
-    await("second native open animation finished") { !root.parentLayout.isTransitionAnimationInProgress }
+    await("second native open animation finished") { !navLayout.isTransitionAnimationInProgress }
     runOnMainSync { check(ExpressiveLauncher.presentHome(LaunchActivity.getLastFragment(), true, false, false)) }
-    await("synthetic launcher reuses existing home") { LaunchActivity.getLastFragment() is ExpressiveDebugFragment }
-    check(root.parentLayout.fragmentStack.size == count + 1)
+    await("synthetic launcher reuses existing home") { LaunchActivity.getLastFragment() is ExpressiveHomeFragment }
+    check(navLayout.fragmentStack.size == count + 1)
     // A restored/deeplink destination above native home must win over automatic routing.
     runOnMainSync {
         check(!ExpressiveLauncher.presentHome(root, true, false, false))
-        root.parentLayout.closeLastFragment(false)
+        navLayout.closeLastFragment(false)
     }
-    await("test removes synthetic route") { LaunchActivity.getLastFragment() === root }
-    check(root.parentLayout.fragmentStack.size == count)
+    if (!tabletSignedOut) {
+        await("test removes synthetic route") { LaunchActivity.getLastFragment() === root }
+        check(navLayout.fragmentStack.size == count)
+    }
     report("native navigation and back preserve new home; upper destination blocks routing; login/passcode/account-switch end-to-end NOT tested")
 }

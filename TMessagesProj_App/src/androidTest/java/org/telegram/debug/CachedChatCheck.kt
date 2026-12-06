@@ -1,5 +1,7 @@
 package org.telegram.debug
 
+import org.telegram.ui.expressive.*
+
 import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
@@ -131,6 +133,12 @@ internal fun ReadOnlyDialogsCheck.checkCachedChat(activity: Activity, restore: B
     await("chat fixture") { has("本机草稿 · 不发送或同步") && has("Message 80") }
     check(!has("发送")) { "Real chat exposes a send action" }
     search("main draft")
+    runOnMainSync {
+        val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+        imm.hideSoftInputFromWindow(activity.window.decorView.windowToken, 0)
+        activity.currentFocus?.clearFocus()
+    }
+    settle()
     val input = nodes().first { it.className == "android.widget.EditText" }
     check(input.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
         putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "x".repeat(4097))
@@ -150,6 +158,12 @@ internal fun ReadOnlyDialogsCheck.checkCachedChat(activity: Activity, restore: B
     tap("会话一")
     await("main draft restored") { searchText() == "main draft" && has("取消回复") }
     check(store.read(root).replyId == reply)
+    runOnMainSync {
+        val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+        imm.hideSoftInputFromWindow(activity.window.decorView.windowToken, 0)
+        activity.currentFocus?.clearFocus()
+    }
+    settle()
 
     var scrollNode = nodes().first { it.text?.startsWith("Message ") == true }
     while (!scrollNode.isScrollable) scrollNode = checkNotNull(scrollNode.parent)

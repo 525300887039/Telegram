@@ -1,5 +1,7 @@
 package org.telegram.debug
 
+import org.telegram.ui.expressive.*
+
 import android.app.Activity
 import android.app.Instrumentation
 import android.content.Intent
@@ -106,6 +108,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
                 "route-a" -> checkRouteA(activity)
                 "daily" -> checkDailyExperience(activity)
                 "screens" -> checkScreenCoverage(activity)
+                "adaptive" -> checkAdaptivePerf(activity)
                 else -> error("Unknown chat check")
             }
             check(UserConfig.selectedAccount == selectedBefore)
@@ -348,11 +351,31 @@ class ReadOnlyDialogsCheck : Instrumentation() {
     }
     internal fun search(text: String) {
         val node = nodes().first { it.className == "android.widget.EditText" }
-        check(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+        val setOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        }))
+        })
+        check(setOk) { "ACTION_SET_TEXT failed" }
         settle()
-        await("search text applied") { searchText() == text }
+        if (searchText() != text) {
+            // On API 21, Compose multiline OutlinedTextField may need focus/click before ACTION_SET_TEXT propagates.
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            settle()
+            var retryNode = nodes().first { it.className == "android.widget.EditText" }
+            retryNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            })
+            settle()
+            if (searchText() != text) {
+                retryNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                settle()
+                retryNode = nodes().first { it.className == "android.widget.EditText" }
+                retryNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                })
+                settle()
+            }
+        }
+        await("search text applied (want='$text', got='${searchText()}', enabled=${node.isEnabled}, focused=${node.isFocused})") { searchText() == text }
     }
     internal fun settle() { runOnMainSync {}; uiAutomation.waitForIdle(500, 5000) }
     internal fun await(label: String, condition: () -> Boolean) {

@@ -1,0 +1,7 @@
+RouteA: CloudHistoryLoader state machine
+RouteA: Dialog folders and archive UI
+RouteA: Cloud history pull, explicit mark-read, copy/edit/forward/delete UI
+RouteA: PASS: cloud history loader/UI, folder/archive tabs, mark-as-read, copy/edit/forward/delete isolated checks
+PASS cached chat route-a: isolated database/fixtures and local drafts. No authenticated-data or server-send validation.
+
+

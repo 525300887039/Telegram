@@ -1,0 +1,14 @@
+Layout: loading configuration
+Layout: starting host
+Layout: debug page
+Layout: actual signed-out source
+Layout: study closed
+Layout: study reopened
+Layout: demo row
+Layout: composer
+Layout: IME visible
+Layout: IME hidden
+Layout: back at list
+Layout: mixed-script fixture
+PASS 200% ltr layout: host navigation mirrored, composer visible above IME, long read-only names and unread badges contained. Synthetic direction/rows; screenshots require visual review.
+

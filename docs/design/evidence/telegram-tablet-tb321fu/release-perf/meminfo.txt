@@ -1,0 +1,67 @@
+Applications Memory Usage (in Kilobytes):
+Uptime: 62522026 Realtime: 125588927
+
+** MEMINFO in pid 27183 [org.telegram.messenger] **
+                   Pss  Private  Private  SwapPss      Rss     Heap     Heap     Heap
+                 Total    Dirty    Clean    Dirty    Total     Size    Alloc     Free
+                ------   ------   ------   ------   ------   ------   ------   ------
+  Native Heap    37023    36992        0        0    41632    60180    50816     4975
+  Dalvik Heap     5449     5376        0        1    13144    31214     6638    24576
+ Dalvik Other    10602    10512        0        0    11448                           
+        Stack     1516     1516        0        0     1524                           
+       Ashmem        7        0        0        0      636                           
+      Gfx dev     5768     5768        0        0     5772                           
+    Other dev       30        0       24        0      544                           
+     .so mmap     9726     1148     6312        1    75324                           
+    .jar mmap      729        0        0        0    43708                           
+    .apk mmap      946      332        0        0     8220                           
+    .ttf mmap      389        0      112        0     1836                           
+    .dex mmap    30084       12    30068        0    30924                           
+    .oat mmap      191        0        0        0    12920                           
+    .art mmap     1200      908        0        0    32300                           
+   Other mmap      490      132      192        0     2256                           
+   EGL mtrack    82728    82728        0        0    82728                           
+    GL mtrack     3564     3564        0        0     3564                           
+      Unknown     1086      980      104        1     2464                           
+        TOTAL   191531   149968    36812        3   370944    91394    57454    29551
+ 
+ App Summary
+                       Pss(KB)                        Rss(KB)
+                        ------                         ------
+           Java Heap:     6284                          45444
+         Native Heap:    36992                          41632
+                Code:    37984                         173108
+               Stack:     1516                           1524
+            Graphics:    92060                          92064
+       Private Other:    11944
+              System:     4751
+             Unknown:                                   17172
+ 
+           TOTAL PSS:   191531            TOTAL RSS:   370944       TOTAL SWAP PSS:        3
+ 
+ Objects
+               Views:       47         ViewRootImpl:        1
+         AppContexts:        6           Activities:        1
+              Assets:       27        AssetManagers:        0
+       Local Binders:       50        Proxy Binders:       74
+       Parcel memory:       20         Parcel count:       82
+    Death Recipients:        2             WebViews:        0
+ 
+ Native Allocations
+                         Count                       Total(kB)
+                        ------                         ------
+    Other (malloced):      718                             67
+ Other (nonmalloced):      145                             98
+   Bitmap (malloced):       54                          21260
+ 
+ SQL
+         MEMORY_USED:      101
+  PAGECACHE_OVERFLOW:       37          MALLOC_SIZE:       46
+ 
+ DATABASES
+      pgsz     dbsz   Lookaside(b) cache hits cache misses cache size  Dbname
+PER CONNECTION STATS
+         4       56             68    33    31     6  /data/user/0/org.telegram.messenger/databases/com.google.android.datatransport.events
+POOL STATS
+     cache hits  cache misses    cache size  Dbname
+             33            32            65  /data/user/0/org.telegram.messenger/databases/com.google.android.datatransport.events

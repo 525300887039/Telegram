@@ -1,0 +1,4 @@
+Permissions: PASS isolated success/error/retry/timeout/cancellation/stale identity/disposal/deduplication; conflicting full-user blocked/premium/payment restrictions retained. No requests or sends.
+PASS cached chat permissions: isolated database/fixtures and local drafts. No authenticated-data or server-send validation.
+
+

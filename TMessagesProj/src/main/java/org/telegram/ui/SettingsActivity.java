@@ -166,6 +166,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
     private static final int BUTTON_ARCHIVE_RETENTION = 31;
     private static final int BUTTON_CLEAR_ARCHIVE = 32;
     private static final int BUTTON_DISABLE_FLAG_SECURE = 33;
+    private static final int BUTTON_EXPRESSIVE_UI = 34;
 
     private final BoolAnimator animatorSearchPageVisible = new BoolAnimator(ANIMATOR_ID_SEARCH_PAGE_VISIBLE,
             this, CubicBezierInterpolator.EASE_OUT_QUINT, 350);
@@ -712,6 +713,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
 
         items.add(UItem.asShadow(null));
         items.add(UItem.asHeader(getString(R.string.AdFreeSettingsHeader)));
+        items.add(UItem.asButtonCheck(BUTTON_EXPRESSIVE_UI, "Expressive 新版界面", "启用 Material 3 Expressive 首页与聊天界面；异常时自动回退原版").setChecked(SharedConfig.expressiveUiEnabled));
         items.add(UItem.asButtonCheck(BUTTON_AD_FREE, getString(R.string.AdFreeTitle), getString(R.string.AdFreeInfo)).setChecked(AdFreeController.isEnabled()));
         items.add(UItem.asButton(BUTTON_DOWNLOAD_SPEED_BOOST, getString(R.string.DownloadSpeedBoostTitle), getDownloadSpeedBoostModeName()));
         items.add(UItem.asShadow(getString(R.string.DownloadSpeedBoostInfo)));
@@ -952,6 +954,12 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 break;
             case 10:
                 presentSettingFragment(new LanguageSelectActivity());
+                break;
+            case BUTTON_EXPRESSIVE_UI:
+                SharedConfig.setExpressiveUiEnabled(!SharedConfig.expressiveUiEnabled);
+                if (listView != null) {
+                    listView.adapter.update(true);
+                }
                 break;
             case BUTTON_AD_FREE:
                 AdFreeController.setEnabled(!AdFreeController.isEnabled());

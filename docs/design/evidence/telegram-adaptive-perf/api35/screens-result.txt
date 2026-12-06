@@ -1,0 +1,7 @@
+Screens: Unified navigation stack push/pop/account-change
+Screens: Profile screen and SharedMediaRepository
+Screens: Group, Request, and Topic management state machine
+Screens: Expressive Contacts search & sort
+Screens: Expressive Settings theme & fork enhancement switches (isolated fixture)
+PASS cached chat screens: isolated database/fixtures and local drafts. No authenticated-data or server-send validation.
+

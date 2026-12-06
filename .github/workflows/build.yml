@@ -3,10 +3,70 @@ name: Build
 on:
   push:
     branches: [master, dev]
+    tags:
+      - 'milestone/*'
+      - 'release/*'
   pull_request:
+  workflow_dispatch:
 
 jobs:
-  build:
+  build-debug-and-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Check automation script syntax
+        run: |
+          node --check \
+            docs/design/check-cached-chat.mjs \
+            docs/design/check-expressive-layout.mjs \
+            docs/design/check-readonly-dialogs.mjs
+
+      - name: Build debug and androidTest APKs
+        run: ./gradlew :TMessagesProj_App:assembleAfatDebug :TMessagesProj_App:assembleAfatDebugAndroidTest --stacktrace
+
+      - name: Verify Release classpath isolation (pre-main migration)
+        run: |
+          if [ ! -d "TMessagesProj_App/src/main/java/org/telegram/ui/expressive" ]; then
+            DEPS_OUT=$(./gradlew :TMessagesProj_App:dependencies --configuration afatReleaseRuntimeClasspath --console=plain)
+            if echo "$DEPS_OUT" | grep -q "androidx\.compose"; then
+              echo "::error::Unexpected androidx.compose dependency detected in afatReleaseRuntimeClasspath!"
+              echo "$DEPS_OUT" | grep "androidx\.compose"
+              exit 1
+            fi
+            if echo "$DEPS_OUT" | grep -q "FAILED"; then
+              echo "::error::Failed dependency resolution detected in afatReleaseRuntimeClasspath!"
+              echo "$DEPS_OUT" | grep "FAILED"
+              exit 1
+            fi
+            echo "Verified: afatReleaseRuntimeClasspath has 0 androidx.compose hits and 0 FAILED entries."
+          else
+            echo "Expressive UI migrated to src/main; skipping pre-migration zero-Compose assertion."
+          fi
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-afat-debug
+          path: TMessagesProj_App/build/outputs/apk/afat/debug/app.apk
+
+  build-release-verify:
+    if: startsWith(github.ref, 'refs/tags/milestone/') || startsWith(github.ref, 'refs/tags/release/') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,11 +82,63 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Build debug APK
-        run: ./gradlew :TMessagesProj_App:assembleAfatDebug --stacktrace
+      - name: Build afatRelease APK
+        env:
+          SECRET_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          GRADLE_ARGS=(":TMessagesProj_App:assembleAfatRelease" "--stacktrace")
+          if [ -n "$SECRET_STORE_PASSWORD" ] && [ -n "$SECRET_KEY_ALIAS" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
+            echo "Using GitHub Secrets release signing credentials."
+            GRADLE_ARGS+=("-PRELEASE_STORE_PASSWORD=$SECRET_STORE_PASSWORD")
+            GRADLE_ARGS+=("-PRELEASE_KEY_ALIAS=$SECRET_KEY_ALIAS")
+            GRADLE_ARGS+=("-PRELEASE_KEY_PASSWORD=$SECRET_KEY_PASSWORD")
+            echo "SIGNING_SOURCE=GitHub Secrets" >> "$GITHUB_ENV"
+          else
+            echo "GitHub Secrets not configured; using repository keystore properties."
+            echo "SIGNING_SOURCE=Repository keystore properties" >> "$GITHUB_ENV"
+          fi
+          ./gradlew "${GRADLE_ARGS[@]}"
 
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: telegram-afat-debug
-          path: TMessagesProj_App/build/outputs/apk/afat/debug/app.apk
+      - name: Verify APK signature and audit size
+        run: |
+          APK_PATH="TMessagesProj_App/build/outputs/apk/afat/release/app.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::Release APK not found at $APK_PATH"
+            exit 1
+          fi
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in Android SDK build-tools"
+            exit 1
+          fi
+          SIG_OUT=$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")
+          echo "$SIG_OUT"
+          SIZE_BYTES=$(stat -c%s "$APK_PATH")
+          SIZE_MB=$(awk "BEGIN { printf \"%.2f\", $SIZE_BYTES / 1048576 }")
+          BASELINE_MB="73.38"
+          BUDGET_BYTES=$((785 * 1048576 / 10))
+          SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+          STATUS="OK (within 78.50 MB budget)"
+          if [ "$SIZE_BYTES" -gt "$BUDGET_BYTES" ]; then
+            STATUS="WARNING: exceeds 78.50 MB budget"
+            echo "::warning::afatRelease APK size ${SIZE_MB} MB exceeds 78.50 MB budget (baseline ${BASELINE_MB} MB)"
+          fi
+          {
+            echo "## afatRelease Verification Summary"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| APK Path | \`$APK_PATH\` |"
+            echo "| Size | **${SIZE_MB} MB** (${SIZE_BYTES} bytes) |"
+            echo "| Baseline (no Compose) | ${BASELINE_MB} MB |"
+            echo "| Budget Status | ${STATUS} |"
+            echo "| SHA256 | \`$SHA256\` |"
+            echo "| Signing Source | ${SIGNING_SOURCE} |"
+            echo ""
+            echo "### apksigner verify"
+            echo '```text'
+            echo "$SIG_OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -5,6 +5,9 @@ import android.content.SharedPreferences
 import android.os.SystemClock
 import android.widget.Toast
 import org.telegram.messenger.AndroidUtilities
+import org.telegram.messenger.ChatObject
+import org.telegram.messenger.DialogObject
+import org.telegram.messenger.MessagesController
 import org.telegram.messenger.SharedConfig
 import org.telegram.messenger.UserConfig
 import org.telegram.ui.ActionBar.INavigationLayout
@@ -113,5 +116,65 @@ object ExpressiveLauncher {
         val layout = from.parentLayout ?: return
         layout.presentFragment(INavigationLayout.NavigationParams(native).setCheckPresentFromDelegate(false))
         (layout.view?.parent as? android.view.View)?.requestLayout()
+    }
+
+    /**
+     * Deep-links notification clicks, t.me links, and completed ACTION_SEND shares straight into
+     * ExpressiveHomeFragment when Expressive UI is enabled, unlocked, and the peer is supported.
+     * Returns false to fall back cleanly to legacy ChatActivity.
+     */
+    @JvmStatic
+    fun openChatFromIntent(
+        layout: INavigationLayout?,
+        accountSlot: Int,
+        dialogId: Long,
+        anchorMessageId: Int,
+        topicId: Long
+    ): Boolean {
+        if (layout == null || !SharedConfig.expressiveUiEnabled) return false
+        if (dialogId == 0L || topicId != 0L) return false
+        if (DialogObject.isEncryptedDialog(dialogId)) return false
+        if (!DialogObject.isUserDialog(dialogId) && !DialogObject.isChatDialog(dialogId)) return false
+        if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter || AndroidUtilities.needShowPasscode(true)) return false
+        if (accountSlot != UserConfig.selectedAccount) return false
+        val userConfig = UserConfig.getInstance(accountSlot)
+        val currentUser = userConfig.currentUser ?: return false
+        if (!userConfig.isClientActivated) return false
+
+        val controller = MessagesController.getInstance(accountSlot)
+        val peerObj = if (dialogId > 0) controller.getUser(dialogId) else controller.getChat(-dialogId)
+        if (peerObj == null && dialogId != currentUser.id) return false
+
+        val kind = when {
+            dialogId == currentUser.id -> PeerKind.Self
+            dialogId > 0 -> PeerKind.User
+            peerObj is org.telegram.tgnet.TLRPC.Chat && ChatObject.isChannelAndNotMegaGroup(peerObj) -> PeerKind.Channel
+            else -> PeerKind.Group
+        }
+        val title = if (kind == PeerKind.Self) "收藏消息"
+        else DialogObject.getDialogTitle(peerObj).ifBlank { if (dialogId > 0) "用户 $dialogId" else "会话 ${-dialogId}" }
+        val avatar = if (kind == PeerKind.Self) null else localAvatarFile(accountSlot, peerObj)
+        val account = DialogAccount(accountSlot, currentUser.id, userConfig.loginTime)
+        val selection = ChatSelection(account, dialogId, title, kind, avatar, initialAnchorId = anchorMessageId)
+
+        val stack = layout.fragmentStack ?: return false
+        val existing = stack.lastOrNull { it is ExpressiveHomeFragment && it.launcherHome } as? ExpressiveHomeFragment
+        if (existing != null) {
+            val targetIdx = stack.indexOf(existing)
+            repeat(stack.size - targetIdx - 1) { layout.closeLastFragment(false) }
+            existing.openExternalChat(selection, anchorMessageId)
+            (layout.view?.parent as? android.view.View)?.requestLayout()
+            return true
+        }
+        val context = layout.parentActivity ?: return false
+        if (!guardFor(context).beginLaunch()) return false
+        val created = ExpressiveHomeFragment(true).apply {
+            openExternalChat(selection, anchorMessageId)
+        }
+        val opened = layout.presentFragment(
+            INavigationLayout.NavigationParams(created).setNoAnimation(true).setCheckPresentFromDelegate(false)
+        )
+        if (opened) (layout.view?.parent as? android.view.View)?.requestLayout()
+        return opened
     }
 }

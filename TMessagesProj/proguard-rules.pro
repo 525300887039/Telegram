@@ -114,6 +114,7 @@
 # Expressive UI reflective bridge from TMessagesProj MainTabsActivity / LaunchActivity
 -keep class org.telegram.ui.expressive.ExpressiveLauncher {
     public static void onHomeResumed(org.telegram.ui.MainTabsActivity, boolean);
+    public static boolean openChatFromIntent(org.telegram.ui.ActionBar.INavigationLayout, int, long, int, long);
 }
 -keep class org.telegram.ui.expressive.ExpressiveHomeFragment {
     public <init>();

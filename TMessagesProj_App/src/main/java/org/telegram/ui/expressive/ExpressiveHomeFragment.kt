@@ -53,8 +53,15 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
     private var attachmentRequestCode = 7340
     private var audioPermissionResult: kotlinx.coroutines.CancellableContinuation<Boolean>? = null
     private var audioPermissionRequestCode = 7440
+    private data class ExternalChatRoute(val selection: ChatSelection, val anchorMessageId: Int, val token: Long)
+
     private var chatBackHandler: (() -> Boolean)? = null
     private var dialogMultiSelect by mutableStateOf(false)
+    private var pendingExternalRoute by mutableStateOf<ExternalChatRoute?>(null)
+
+    internal fun openExternalChat(selection: ChatSelection, anchorMessageId: Int = 0) {
+        pendingExternalRoute = ExternalChatRoute(selection, anchorMessageId, System.nanoTime())
+    }
 
     private suspend fun pickAttachments(kind: String): List<android.net.Uri> {
         val selection = activeChatSelection ?: error("请先选择会话。")
@@ -242,6 +249,15 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
             val slot = org.telegram.messenger.UserConfig.selectedAccount
             val config = org.telegram.messenger.UserConfig.getInstance(slot)
             config.currentUser?.let { DialogAccount(slot, it.id, config.loginTime) }
+        }
+        LaunchedEffect(pendingExternalRoute) {
+            val route = pendingExternalRoute ?: return@LaunchedEffect
+            org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+            inChat = false
+            realDialogs = true
+            nav.homeTab = HomeTab.Chats
+            nav.popToChatOrOpen(route.selection, initialAnchorId = route.anchorMessageId)
+            pendingExternalRoute = null
         }
         val savedMessagesSelected = (destination as? ExpressiveDestination.Chat)?.selection?.kind == PeerKind.Self
         val openSavedMessages: (() -> Unit)? = if (activeAccount != null && realDialogs) ({

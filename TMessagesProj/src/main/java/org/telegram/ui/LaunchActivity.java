@@ -1213,6 +1213,31 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             && (instance.rightActionBarLayout == null || instance.rightActionBarLayout.getFragmentStack().isEmpty());
     }
 
+    private boolean tryOpenExpressiveChat(int accountSlot, long dialogId, int messageId, long topicId) {
+        if (!SharedConfig.expressiveUiEnabled) {
+            return false;
+        }
+        try {
+            INavigationLayout layout = getActionBarLayout();
+            if (layout == null) {
+                return false;
+            }
+            Class<?> launcher = Class.forName("org.telegram.ui.expressive.ExpressiveLauncher");
+            java.lang.reflect.Method method = launcher.getMethod(
+                "openChatFromIntent",
+                INavigationLayout.class,
+                int.class,
+                long.class,
+                int.class,
+                long.class
+            );
+            Object result = method.invoke(null, layout, accountSlot, dialogId, messageId, topicId);
+            return Boolean.TRUE.equals(result);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private boolean switchingAccount;
     public void switchToAccount(int account, boolean removeAll) {
         switchToAccount(account, removeAll, obj -> new MainTabsActivity());
@@ -3067,10 +3092,15 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                         args.putInt("message_id", push_msg_id);
                     }
                     if (mainFragmentsStack.isEmpty() || MessagesController.getInstance(intentAccount[0]).checkCanOpenChat(args, mainFragmentsStack.get(mainFragmentsStack.size() - 1))) {
-                        ChatActivity fragment = new ChatActivity(args);
-                        if (getActionBarLayout().presentFragment(new INavigationLayout.NavigationParams(fragment).setNoAnimation(true))) {
+                        if (tryOpenExpressiveChat(intentAccount[0], push_user_id, push_msg_id, 0L)) {
                             pushOpened = true;
                             LaunchActivity.dismissAllWeb();
+                        } else {
+                            ChatActivity fragment = new ChatActivity(args);
+                            if (getActionBarLayout().presentFragment(new INavigationLayout.NavigationParams(fragment).setNoAnimation(true))) {
+                                pushOpened = true;
+                                LaunchActivity.dismissAllWeb();
+                            }
                         }
                     }
                 }
@@ -3103,7 +3133,10 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                             return true;
                         }
                     }
-                    if (getActionBarLayout().presentFragment(new INavigationLayout.NavigationParams(fragment).setNoAnimation(true))) {
+                    if (push_topic_id == 0 && tryOpenExpressiveChat(intentAccount[0], -push_chat_id, push_msg_id, 0L)) {
+                        pushOpened = true;
+                        LaunchActivity.dismissAllWeb();
+                    } else if (getActionBarLayout().presentFragment(new INavigationLayout.NavigationParams(fragment).setNoAnimation(true))) {
                         pushOpened = true;
                         LaunchActivity.dismissAllWeb();
                     }
@@ -4841,6 +4874,8 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                                             }
                                         }
                                     } else {
+                                        final boolean allowExpressiveLink = voicechat == null && !videochat && livestream == null && !isBot
+                                            && attachMenuBotToOpen == null && setAsAttachBot == null && TextUtils.isEmpty(text);
                                         MessagesController.getInstance(intentAccount).ensureMessagesLoaded(dialog_id, messageId == null ? 0 : messageId, new MessagesController.MessagesLoadedCallback() {
                                             @Override
                                             public void onMessagesLoaded(boolean fromCache) {
@@ -4867,6 +4902,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                                                                 AndroidUtilities.shakeViewSpring(v.getChildAt(i), 5);
                                                             }
                                                             voipLastFragment = lastFragment;
+                                                        } else if (allowExpressiveLink
+                                                            && tryOpenExpressiveChat(intentAccount, dialog_id, messageId == null ? 0 : messageId, 0L)) {
+                                                            voipLastFragment = getActionBarLayout().getLastFragment();
                                                         } else {
                                                             ChatActivity fragment = new ChatActivity(args);
                                                             getActionBarLayout().presentFragment(fragment);
@@ -5440,7 +5478,8 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                     BaseFragment lastFragment = !mainFragmentsStack.isEmpty() ? mainFragmentsStack.get(mainFragmentsStack.size() - 1) : null;
                     if (lastFragment == null || MessagesController.getInstance(intentAccount).checkCanOpenChat(args, lastFragment)) {
                         AndroidUtilities.runOnUIThread(() -> {
-                            if (!getActionBarLayout().presentFragment(new ChatActivity(args))) {
+                            boolean openedExpressive = !isBoost && tryOpenExpressiveChat(intentAccount, -channelId, messageId == null ? 0 : messageId, 0L);
+                            if (!openedExpressive && !getActionBarLayout().presentFragment(new ChatActivity(args))) {
                                 TLRPC.TL_channels_getChannels req = new TLRPC.TL_channels_getChannels();
                                 TLRPC.TL_inputChannel inputChannel = new TLRPC.TL_inputChannel();
                                 inputChannel.channel_id = channelId;
@@ -5468,7 +5507,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                                                 }
                                             }
                                             if (lastFragment == null || MessagesController.getInstance(intentAccount).checkCanOpenChat(args, lastFragment)) {
-                                                getActionBarLayout().presentFragment(new ChatActivity(args));
+                                                if (isBoost || !tryOpenExpressiveChat(intentAccount, -channelId, messageId == null ? 0 : messageId, 0L)) {
+                                                    getActionBarLayout().presentFragment(new ChatActivity(args));
+                                                }
                                             }
                                         }
                                     }
@@ -6449,8 +6490,18 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                     boolean photosEditorOpened = false, videoEditorOpened = false;
                     if (fragment != null) {
                         boolean withoutAnimation = dialogsFragment == null || videoPath != null || (photoPathsArray != null && photoPathsArray.size() > 0);
-                        getActionBarLayout().presentFragment(fragment, dialogsFragment != null, withoutAnimation, true, false);
-                        presentedFragmentWithRemoveLast = dialogsFragment != null;
+                        boolean needNativeMediaEditor = (videoPath != null && topicId == 0 && !hasSharedMediaEntries)
+                            || (photoPathsArray != null && photoPathsArray.size() > 0 && topicId == 0 && !hasSharedMediaEntries);
+                        boolean routedExpressive = !needNativeMediaEditor && tryOpenExpressiveChat(account, did, 0, topicId);
+                        if (routedExpressive) {
+                            if (dialogsFragment != null) {
+                                dialogsFragment.finishFragment();
+                            }
+                            presentedFragmentWithRemoveLast = dialogsFragment != null;
+                        } else {
+                            getActionBarLayout().presentFragment(fragment, dialogsFragment != null, withoutAnimation, true, false);
+                            presentedFragmentWithRemoveLast = dialogsFragment != null;
+                        }
                         if (videoPath != null && topicId == 0 && !hasSharedMediaEntries) {
                             fragment.openVideoEditor(videoPath, sendingText);
                             videoEditorOpened = true;

@@ -250,6 +250,9 @@ android {
 
 
 def getProps(String propName) {
+    if (project.hasProperty(propName)) {
+        return project.property(propName)
+    }
     def propsFile = rootProject.file('local.properties')
     if (propsFile.exists()) {
         def props = new Properties()

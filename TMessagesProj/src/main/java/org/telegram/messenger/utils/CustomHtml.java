@@ -4,11 +4,11 @@ import android.text.Spanned;
 import android.text.TextUtils;
 
 import org.telegram.messenger.CodeHighlighting;
-import org.telegram.ui.Components.AnimatedEmojiSpan;
-import org.telegram.ui.Components.QuoteSpan;
-import org.telegram.ui.Components.TextStyleSpan;
-import org.telegram.ui.Components.URLSpanMono;
-import org.telegram.ui.Components.URLSpanReplacement;
+import org.telegram.messenger.spans.AnimatedEmojiSpan;
+import org.telegram.messenger.spans.QuoteSpan;
+import org.telegram.messenger.spans.TextStyleSpan;
+import org.telegram.messenger.spans.URLSpanMono;
+import org.telegram.messenger.spans.URLSpanReplacement;
 
 public class CustomHtml {
 

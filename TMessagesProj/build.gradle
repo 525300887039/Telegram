@@ -104,6 +104,7 @@ android {
     ndkVersion "27.2.12479018"
 
     sourceSets.main.jniLibs.srcDirs = ['./jni/']
+    sourceSets.main.java.exclude 'org/telegram/ui/**'
 
     externalNativeBuild {
         cmake {

@@ -15,9 +15,6 @@ import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_forum;
-import org.telegram.ui.ActionBar.AlertDialog;
-import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.Components.Forum.ForumUtilities;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -150,7 +147,7 @@ public class TopicsController extends BaseController {
                     getMessagesController().putChats(topics.chats, false);
 
                     topicsIsLoading.put(chatId, 0);
-                    processTopics(chatId, ForumUtilities.monoForumTopicToTopic(topics.dialogs), messagesMap, false, loadType, topics.dialogs.size());
+                    processTopics(chatId, monoForumTopicToTopic(topics.dialogs), messagesMap, false, loadType, topics.dialogs.size());
                     sortTopics(chatId);
                     getMessagesStorage().saveTopics(-chatId, topicsByChatId.get(chatId), true, true, getConnectionsManager().getCurrentTime());
                     getMessagesStorage().putMessages(topics.messages, false, true, false, 0, false, 0, 0);
@@ -176,7 +173,7 @@ public class TopicsController extends BaseController {
                     getMessagesController().putChats(topics.chats, false);
 
                     topicsIsLoading.put(chatId, 0);
-                    processTopics(chatId, ForumUtilities.monoForumTopicToTopic(topics.dialogs), messagesMap, false, loadType, topics.count);
+                    processTopics(chatId, monoForumTopicToTopic(topics.dialogs), messagesMap, false, loadType, topics.count);
                     sortTopics(chatId);
                     getMessagesStorage().saveTopics(-chatId, topicsByChatId.get(chatId), true, true, getConnectionsManager().getCurrentTime());
                     getMessagesStorage().putMessages(topics.messages, false, true, false, 0, false, 0, 0);
@@ -536,7 +533,7 @@ public class TopicsController extends BaseController {
             if (response != null && isMonoForum) {
                 LongSparseArray<TLRPC.Message> messagesMap = new LongSparseArray<>();
                 TLRPC.TL_messages_savedDialogs dialogs = (TLRPC.TL_messages_savedDialogs) response;
-                ArrayList<TLRPC.TL_forumTopic> topics = ForumUtilities.monoForumTopicToTopic(dialogs.dialogs);
+                ArrayList<TLRPC.TL_forumTopic> topics = monoForumTopicToTopic(dialogs.dialogs);
                 for (int i = 0; i < dialogs.messages.size(); i++) {
                     messagesMap.put(dialogs.messages.get(i).id, dialogs.messages.get(i));
                 }
@@ -600,7 +597,7 @@ public class TopicsController extends BaseController {
         if (topicsMap != null) {
             TLRPC.TL_forumTopic topic = topicsMap.get(topicId);
             if (topic == null && getMessagesController().isMonoForum(-chatId)) {
-                topic = topicsMap.get(ForumUtilities.monoForumTopicIdToTopicId(topicId));
+                topic = topicsMap.get(monoForumTopicIdToTopicId(topicId));
             }
 
             return topic;
@@ -640,7 +637,7 @@ public class TopicsController extends BaseController {
         if (topicId != 0) {
             TLRPC.TL_forumTopic topic = findTopic(chat.id, topicId);
             if (topic != null) {
-                return ForumUtilities.getTopicSpannedName(topic, paint, drawableToSet, false);
+                return getTopicSpannedName(topic, paint, drawableToSet, false);
             }
         }
         return null;
@@ -861,7 +858,7 @@ public class TopicsController extends BaseController {
         });
     }
 
-    public void pinTopic(long chatId, int topicId, boolean pin, BaseFragment fragment) {
+    public void pinTopic(long chatId, int topicId, boolean pin) {
         TL_forum.TL_messages_updatePinnedForumTopic req = new TL_forum.TL_messages_updatePinnedForumTopic();
         req.peer = getMessagesController().getInputPeer(-chatId);
         req.topic_id = topicId;
@@ -878,17 +875,10 @@ public class TopicsController extends BaseController {
         ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> {
             if (error != null) {
                 if ("PINNED_TOO_MUCH".equals(error.text)) {
-                    if (fragment == null) {
-                        return;
-                    }
                     applyPinnedOrder(chatId, prevOrder);
                     AndroidUtilities.runOnUIThread(() -> {
-                        fragment.showDialog(
-                            new AlertDialog.Builder(fragment.getContext())
-                                .setTitle(LocaleController.getString(R.string.LimitReached))
-                                .setMessage(LocaleController.formatString(R.string.LimitReachedPinnedTopics, MessagesController.getInstance(currentAccount).topicsPinnedLimit))
-                                .setPositiveButton(LocaleController.getString(R.string.OK), null)
-                                .create()
+                        ExpressiveHostBridge.showToast(
+                            LocaleController.formatString(R.string.LimitReachedPinnedTopics, MessagesController.getInstance(currentAccount).topicsPinnedLimit)
                         );
                     });
                 } else if ("PINNED_TOPIC_NOT_MODIFIED".equals(error.text)) {
@@ -896,6 +886,44 @@ public class TopicsController extends BaseController {
                 }
             }
         });
+    }
+
+    public static int monoForumTopicIdToTopicId(long id) {
+        return Long.hashCode(id);
+    }
+
+    public static ArrayList<TLRPC.TL_forumTopic> monoForumTopicToTopic(ArrayList<TLRPC.savedDialog> dialogs) {
+        ArrayList<TLRPC.TL_forumTopic> result = new ArrayList<>(dialogs.size());
+        for (TLRPC.savedDialog dialog : dialogs) {
+            if (dialog instanceof TLRPC.TL_monoForumDialog) {
+                result.add(monoForumTopicToTopic((TLRPC.TL_monoForumDialog) dialog));
+            }
+        }
+        return result;
+    }
+
+    public static TLRPC.TL_forumTopic monoForumTopicToTopic(TLRPC.TL_monoForumDialog tlMonoForumDialog) {
+        final long topicId = DialogObject.getPeerDialogId(tlMonoForumDialog.peer);
+        TLRPC.TL_forumTopic result = new TLRPC.TL_forumTopic();
+        result.id = monoForumTopicIdToTopicId(topicId);
+        result.title = Long.toString(topicId);
+        result.top_message = tlMonoForumDialog.top_message;
+        result.read_inbox_max_id = tlMonoForumDialog.read_inbox_max_id;
+        result.read_outbox_max_id = tlMonoForumDialog.read_outbox_max_id;
+        result.unread_reactions_count = tlMonoForumDialog.unread_reactions_count;
+        result.unread_count = tlMonoForumDialog.unread_count;
+        result.draft = tlMonoForumDialog.draft;
+        result.notify_settings = new TLRPC.TL_peerNotifySettings();
+        result.from_id = tlMonoForumDialog.peer;
+        result.nopaid_messages_exception = tlMonoForumDialog.nopaid_messages_exception;
+        return result;
+    }
+
+    public static CharSequence getTopicSpannedName(TLRPC.ForumTopic topic, TextPaint paint, Drawable[] drawableToSet, boolean isDialog) {
+        if (topic instanceof TLRPC.TL_forumTopic) {
+            return ((TLRPC.TL_forumTopic) topic).title != null ? ((TLRPC.TL_forumTopic) topic).title : "";
+        }
+        return "";
     }
 
     public void reorderPinnedTopics(long chatId, ArrayList<Integer> topics) {

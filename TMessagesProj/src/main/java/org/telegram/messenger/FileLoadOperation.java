@@ -15,8 +15,6 @@ import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.Vector;
 import org.telegram.tgnet.tl.TL_stories;
-import org.telegram.ui.LaunchActivity;
-import org.telegram.ui.Storage.CacheModel;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -653,7 +651,7 @@ public class FileLoadOperation {
                     } catch (Exception e) {
                         FileLog.e(e, false);
                         if (AndroidUtilities.isENOSPC(e)) {
-                            LaunchActivity.checkFreeDiscSpaceStatic(1);
+                            AndroidUtilities.checkFreeDiscSpaceStatic(1);
                         } else if (AndroidUtilities.isEROFS(e)) {
                             SharedConfig.checkSdCard(cacheFileFinal);
                         }
@@ -1058,7 +1056,7 @@ public class FileLoadOperation {
                     file.close();
                 } catch (Exception e) {
                     if (AndroidUtilities.isENOSPC(e)) {
-                        LaunchActivity.checkFreeDiscSpaceStatic(1);
+                        AndroidUtilities.checkFreeDiscSpaceStatic(1);
                         FileLog.e(e, false);
                     } else if (AndroidUtilities.isEROFS(e)) {
                         SharedConfig.checkSdCard(cacheFileFinal);
@@ -1229,7 +1227,7 @@ public class FileLoadOperation {
                 } catch (Exception e) {
                     requestedBytesCount = downloadedBytes = 0;
                     if (AndroidUtilities.isENOSPC(e)) {
-                        LaunchActivity.checkFreeDiscSpaceStatic(1);
+                        AndroidUtilities.checkFreeDiscSpaceStatic(1);
                         FileLog.e(e, false);
                     } else if (AndroidUtilities.isEROFS(e)) {
                         SharedConfig.checkSdCard(cacheFileFinal);
@@ -1251,7 +1249,7 @@ public class FileLoadOperation {
             } catch (Exception e) {
                 FileLog.e(e, false);
                 if (AndroidUtilities.isENOSPC(e)) {
-                    LaunchActivity.checkFreeDiscSpaceStatic(1);
+                    AndroidUtilities.checkFreeDiscSpaceStatic(1);
                     onFail(true, -1);
                     return false;
                 } else if (AndroidUtilities.isEROFS(e)) {
@@ -1289,7 +1287,7 @@ public class FileLoadOperation {
             } catch (Exception e) {
                 FileLog.e(e, false);
                 if (AndroidUtilities.isENOSPC(e)) {
-                    LaunchActivity.checkFreeDiscSpaceStatic(1);
+                    AndroidUtilities.checkFreeDiscSpaceStatic(1);
                     onFail(true, -1);
                 } if (AndroidUtilities.isEROFS(e)) {
                     SharedConfig.checkSdCard(cacheFileFinal);
@@ -1563,10 +1561,10 @@ public class FileLoadOperation {
             }
             if (fileMetadata != null) {
                 if (cacheFileTemp != null) {
-                    FileLoader.getInstance(currentAccount).getFileDatabase().removeFiles(Collections.singletonList(new CacheModel.FileInfo(cacheFileTemp)));
+                    FileLoader.getInstance(currentAccount).getFileDatabase().removeFiles(Collections.singletonList(cacheFileTemp));
                 }
                 if (cacheFileParts != null) {
-                    FileLoader.getInstance(currentAccount).getFileDatabase().removeFiles(Collections.singletonList(new CacheModel.FileInfo(cacheFileParts)));
+                    FileLoader.getInstance(currentAccount).getFileDatabase().removeFiles(Collections.singletonList(cacheFileParts));
                 }
             }
             delegate.didPreFinishLoading(FileLoadOperation.this, cacheFileFinal);

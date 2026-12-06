@@ -49,15 +49,6 @@ import org.telegram.messenger.wallpaper.WallpaperGiftBitmapDrawable;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.Cells.ChatMessageCell;
-import org.telegram.ui.Components.AnimatedFileDrawable;
-import org.telegram.ui.Components.BackgroundGradientDrawable;
-import org.telegram.ui.Components.MotionBackgroundDrawable;
-import org.telegram.ui.Components.RLottieDiceDrawable;
-import org.telegram.ui.Components.RLottieDrawable;
-import org.telegram.ui.Components.SlotsDrawable;
-import org.telegram.ui.Components.ThemePreviewDrawable;
-import org.telegram.ui.web.WebInstantView;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -116,7 +107,6 @@ public class ImageLoader {
     private LruCache<BitmapDrawable> memCache;
     private LruCache<BitmapDrawable> wallpaperMemCache;
     private LruCache<BitmapDrawable> lottieMemCache;
-    ArrayList<AnimatedFileDrawable> cachedAnimatedFileDrawables = new ArrayList<>();
     private HashMap<String, CacheImage> imageLoadingByUrl = new HashMap<>();
     private HashMap<String, CacheImage> imageLoadingByUrlPframe = new HashMap<>();
     public ConcurrentHashMap<String, CacheImage> imageLoadingByKeys = new ConcurrentHashMap<>();
@@ -877,13 +867,7 @@ public class ImageLoader {
                 Bitmap bitmap = getStrippedPhotoBitmap(photoSize.bytes, "b");
                 onPostExecute(bitmap != null ? new BitmapDrawable(bitmap) : null);
             } else if (cacheImage.imageType == FileLoader.IMAGE_TYPE_THEME_PREVIEW) {
-                BitmapDrawable bitmapDrawable = null;
-                try {
-                    bitmapDrawable = new ThemePreviewDrawable(cacheImage.finalFilePath, (DocumentObject.ThemeDocument) cacheImage.imageLocation.document);
-                } catch (Throwable e) {
-                    FileLog.e(e);
-                }
-                onPostExecute(bitmapDrawable);
+                onPostExecute(null);
             } else if (cacheImage.imageType == FileLoader.IMAGE_TYPE_SVG || cacheImage.imageType == FileLoader.IMAGE_TYPE_SVG_WHITE) {
                 int w = AndroidUtilities.displaySize.x;
                 int h = AndroidUtilities.displaySize.y;
@@ -910,175 +894,15 @@ public class ImageLoader {
                 }
                 onPostExecute(WallpaperGiftBitmapDrawable.create(bitmap, svgResult != null ? svgResult.getGiftPatternPositions(): null));
             } else if (cacheImage.imageType == FileLoader.IMAGE_TYPE_LOTTIE) {
-                int w = Math.min(512, AndroidUtilities.dp(170.6f));
-                int h = Math.min(512, AndroidUtilities.dp(170.6f));
-                boolean precache = false;
-                boolean limitFps = false;
-                boolean lastFrameBitmap = false;
-                boolean lastFrameReactionScaleBitmap = false;
-                boolean firstFrameBitmap = false;
-                int autoRepeat = 1;
-                int[] colors = null;
-                String diceEmoji = null;
-                int fitzModifier = 0;
-                if (cacheImage.filter != null) {
-                    String[] args = cacheImage.filter.split("_");
-                    if (args.length >= 2) {
-                        float w_filter = Float.parseFloat(args[0]);
-                        float h_filter = Float.parseFloat(args[1]);
-                        w = Math.min(512, (int) (w_filter * AndroidUtilities.density));
-                        h = Math.min(512, (int) (h_filter * AndroidUtilities.density));
-                        if (w_filter <= 90 && h_filter <= 90 && !cacheImage.filter.contains("nolimit")) {
-                            w = Math.min(w, 160);
-                            h = Math.min(h, 160);
-                            limitFps = true;
-                        }
-                        if (args.length >= 3 && "pcache".equals(args[2])) {
-                            precache = true;
-                        } else {
-                            precache = cacheImage.filter.contains("pcache") || !cacheImage.filter.contains("nolimit") && SharedConfig.getDevicePerformanceClass() != SharedConfig.PERFORMANCE_CLASS_HIGH;
-                        }
-
-                        if (cacheImage.filter.contains("lastframe")) {
-                            lastFrameBitmap = true;
-                        }
-                        if (cacheImage.filter.contains("lastreactframe")) {
-                            lastFrameBitmap = true;
-                            lastFrameReactionScaleBitmap = true;
-                        }
-                        if (cacheImage.filter.contains("firstframe")) {
-                            firstFrameBitmap = true;
-                        }
-
-                    }
-
-                    if (args.length >= 3) {
-                        if ("nr".equals(args[2])) {
-                            autoRepeat = 2;
-                        } else if ("nrs".equals(args[2])) {
-                            autoRepeat = 3;
-                        } else if ("dice".equals(args[2])) {
-                            diceEmoji = args[3];
-                            autoRepeat = 2;
-                        }
-                    }
-                    if (args.length >= 5) {
-                        if ("c1".equals(args[4])) {
-                            fitzModifier = 12;
-                        } else if ("c2".equals(args[4])) {
-                            fitzModifier = 3;
-                        } else if ("c3".equals(args[4])) {
-                            fitzModifier = 4;
-                        } else if ("c4".equals(args[4])) {
-                            fitzModifier = 5;
-                        } else if ("c5".equals(args[4])) {
-                            fitzModifier = 6;
-                        }
-                    }
-                }
-                RLottieDrawable lottieDrawable;
-                if (diceEmoji != null) {
-                    if ("\uD83C\uDFB0".equals(diceEmoji)) {
-                        lottieDrawable = new SlotsDrawable(diceEmoji, w, h);
-                    } else {
-                        lottieDrawable = new RLottieDiceDrawable(diceEmoji, w, h);
-                    }
-                } else {
-                    File f = cacheImage.finalFilePath;
-                    RandomAccessFile randomAccessFile = null;
-                    boolean compressed = false;
-                    try {
-                        randomAccessFile = new RandomAccessFile(cacheImage.finalFilePath, "r");
-                        byte[] bytes;
-                        if (cacheImage.type == ImageReceiver.TYPE_THUMB) {
-                            bytes = headerThumb;
-                        } else {
-                            bytes = header;
-                        }
-                        randomAccessFile.readFully(bytes, 0, 2);
-                        if (bytes[0] == 0x1f && bytes[1] == (byte) 0x8b) {
-                            compressed = true;
-                        }
-                    } catch (Exception e) {
-                        FileLog.e(e, false);
-                    } finally {
-                        if (randomAccessFile != null) {
-                            try {
-                                randomAccessFile.close();
-                            } catch (Exception e) {
-                                FileLog.e(e);
-                            }
-                        }
-                    }
-                    if (lastFrameBitmap || firstFrameBitmap) {
-                        precache = false;
-                    }
-                    BitmapsCache.CacheOptions cacheOptions = null;
-                    if (precache || lastFrameBitmap || firstFrameBitmap) {
-                        cacheOptions = new BitmapsCache.CacheOptions();
-                        if (!lastFrameBitmap && !firstFrameBitmap) {
-                            if (cacheImage.filter != null && cacheImage.filter.contains("compress")) {
-                                cacheOptions.compressQuality = BitmapsCache.COMPRESS_QUALITY_DEFAULT;
-                            }
-                            if (cacheImage.filter != null && cacheImage.filter.contains("flbk")) {
-                                cacheOptions.fallback = true;
-                            }
-                        } else {
-                            cacheOptions.firstFrame = true;
-                        }
-                    }
-
-                    final boolean isSingleChannel = cacheImage.imageLocation != null && MessageObject.isTextColorEmoji(cacheImage.imageLocation.document);
-                    if (compressed) {
-                        lottieDrawable = new RLottieDrawable(cacheImage.finalFilePath, decompressGzip(cacheImage.finalFilePath), w, h, cacheOptions, limitFps, null, fitzModifier, isSingleChannel);
-                    } else {
-                        lottieDrawable = new RLottieDrawable(cacheImage.finalFilePath, null, w, h, cacheOptions, limitFps, null, fitzModifier, isSingleChannel);
-                    }
-                }
-                if (lastFrameBitmap || firstFrameBitmap) {
-                    loadLastFrame(lottieDrawable, h, w, lastFrameBitmap, lastFrameReactionScaleBitmap);
-                } else {
-                    lottieDrawable.setAutoRepeat(autoRepeat);
-                    onPostExecute(lottieDrawable);
-                }
+                onPostExecute(null);
             } else if (cacheImage.imageType == FileLoader.IMAGE_TYPE_ANIMATION) {
-                AnimatedFileDrawable fileDrawable;
-                long seekTo;
-                if (cacheImage.imageLocation != null) {
-                    seekTo = cacheImage.imageLocation.videoSeekTo;
-                } else {
-                    seekTo = 0;
-                }
-                boolean limitFps = false;
-                boolean precache = false;
-                boolean fistFrame = false;
-                boolean notCreateStream = false;
                 boolean pframe = false;
                 if (cacheImage.filter != null) {
                     String[] args = cacheImage.filter.split("_");
-                    if (args.length >= 2) {
-                        float w_filter = Float.parseFloat(args[0]);
-                        float h_filter = Float.parseFloat(args[1]);
-                        if (w_filter <= 90 && h_filter <= 90 && !cacheImage.filter.contains("nolimit")) {
-                            limitFps = true;
-                        }
-                    }
                     for (int i = 0; i < args.length; i++) {
-                        if ("pcache".equals(args[i])) {
-                            precache = true;
-                        }
-                        if ("firstframe".equals(args[i])) {
-                            fistFrame = true;
-                        }
-                        if ("nostream".equals(args[i])) {
-                            notCreateStream = true;
-                        }
                         if ("pframe".equals(args[i])) {
                             pframe = true;
                         }
-                    }
-                    if (fistFrame) {
-                        notCreateStream = true;
                     }
                 }
                 if (pframe) {
@@ -1099,59 +923,8 @@ public class ImageLoader {
                     }
                     return;
                 }
-                BitmapsCache.CacheOptions cacheOptions = null;
-                if (precache && !fistFrame) {
-                    cacheOptions = new BitmapsCache.CacheOptions();
-                    if (cacheImage.filter != null && cacheImage.filter.contains("compress")) {
-                        cacheOptions.compressQuality = BitmapsCache.COMPRESS_QUALITY_DEFAULT;
-                    }
-                }
-                if ((isAnimatedAvatar(cacheImage.filter) || AUTOPLAY_FILTER.equals(cacheImage.filter) || AUTOPLAY_FILTER_NONLOOP.equals(cacheImage.filter)) && !(cacheImage.imageLocation.document instanceof TLRPC.TL_documentEncrypted) && !precache) {
-                    TLRPC.Document document = cacheImage.imageLocation.document instanceof TLRPC.Document ? cacheImage.imageLocation.document : null;
-                    long size = document != null ? cacheImage.size : cacheImage.imageLocation.currentSize;
-                    int cacheType = document != null ? 1 : 0;
-                    if (cacheImage.cacheType > 1) {
-                        cacheType = cacheImage.cacheType;
-                    }
-                    fileDrawable = new AnimatedFileDrawable(cacheImage.finalFilePath, fistFrame, notCreateStream ? 0 : size, cacheImage.priority, notCreateStream ? null : document, document == null && !notCreateStream ? cacheImage.imageLocation : null, cacheImage.parentObject, seekTo, cacheImage.currentAccount, false, 0, 0, cacheOptions, cacheType, !AUTOPLAY_FILTER_NONLOOP.equals(cacheImage.filter));
-                    fileDrawable.setIsWebmSticker(MessageObject.isWebM(document) || MessageObject.isVideoSticker(document) || isAnimatedAvatar(cacheImage.filter));
-                } else {
-
-                    int w = 0;
-                    int h = 0;
-                    if (cacheImage.filter != null) {
-                        String[] args = cacheImage.filter.split("_");
-                        if (args.length >= 2) {
-                            float w_filter = Float.parseFloat(args[0]);
-                            float h_filter = Float.parseFloat(args[1]);
-                            w = (int) (w_filter * AndroidUtilities.density);
-                            h = (int) (h_filter * AndroidUtilities.density);
-                        }
-                    }
-                    boolean createDecoder = fistFrame || (cacheImage.filter != null && ("d".equals(cacheImage.filter) || cacheImage.filter.contains("_d")));
-                    TLRPC.Document document = notCreateStream ? null : cacheImage.imageLocation.document;
-                    int cacheType = document != null ? 1 : 0;
-                    if (cacheImage.cacheType > 1) {
-                        cacheType = cacheImage.cacheType;
-                    }
-                    fileDrawable = new AnimatedFileDrawable(cacheImage.finalFilePath, createDecoder, 0, cacheImage.priority, notCreateStream ? null : cacheImage.imageLocation.document, null, null, seekTo, cacheImage.currentAccount, false, w, h, cacheOptions, cacheType, true);
-                    fileDrawable.setIsWebmSticker(MessageObject.isWebM(cacheImage.imageLocation.document) || MessageObject.isVideoSticker(cacheImage.imageLocation.document) || isAnimatedAvatar(cacheImage.filter));
-                }
-                if (fistFrame) {
-                    Bitmap bitmap = fileDrawable.getFrameAtTime(0, false);
-
-                    fileDrawable.recycle();
-                    Thread.interrupted();
-                    if (bitmap == null) {
-                        onPostExecute(null);
-                    } else {
-                        onPostExecute(new BitmapDrawable(bitmap));
-                    }
-                } else {
-                    fileDrawable.setLimitFps(limitFps);
-                    Thread.interrupted();
-                    onPostExecute(fileDrawable);
-                }
+                Thread.interrupted();
+                onPostExecute(null);
             } else {
                 Long mediaId = null;
                 boolean mediaIsVideo = false;
@@ -1453,9 +1226,14 @@ public class ImageLoader {
                         if (mediaId != null && mediaThumbPath == null) {
                             if (mediaIsVideo) {
                                 if (mediaId == 0) {
-                                    AnimatedFileDrawable fileDrawable = new AnimatedFileDrawable(cacheFileFinal, true, 0, 0, null, null, null, 0, 0, true, null);
-                                    image = fileDrawable.getFrameAtTime(0, true);
-                                    fileDrawable.recycle();
+                                    MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+                                    try {
+                                        retriever.setDataSource(cacheFileFinal.getAbsolutePath());
+                                        image = retriever.getFrameAtTime(0);
+                                    } catch (Throwable ignore) {
+                                    } finally {
+                                        try { retriever.release(); } catch (Throwable ignore) {}
+                                    }
                                 } else {
                                     image = MediaStore.Video.Thumbnails.getThumbnail(ApplicationLoader.applicationContext.getContentResolver(), mediaId, MediaStore.Video.Thumbnails.MINI_KIND, opts);
                                 }
@@ -1621,21 +1399,23 @@ public class ImageLoader {
                 int color1 = ColorUtils.setAlphaComponent(wallPaper.settings.background_color, 255);
                 int color2 = ColorUtils.setAlphaComponent(wallPaper.settings.second_background_color, 255);
                 patternColor = AndroidUtilities.getAverageColor(color1, color2);
-                GradientDrawable gradientDrawable = new GradientDrawable(BackgroundGradientDrawable.getGradientOrientation(wallPaper.settings.rotation), new int[]{color1, color2});
+                GradientDrawable gradientDrawable = new GradientDrawable(getGradientOrientation(wallPaper.settings.rotation), new int[]{color1, color2});
                 gradientDrawable.setBounds(0, 0, finalBitmap.getWidth(), finalBitmap.getHeight());
                 gradientDrawable.draw(canvas);
             } else {
                 int color1 = ColorUtils.setAlphaComponent(wallPaper.settings.background_color, 255);
                 int color2 = ColorUtils.setAlphaComponent(wallPaper.settings.second_background_color, 255);
                 int color3 = ColorUtils.setAlphaComponent(wallPaper.settings.third_background_color, 255);
-                int color4 = wallPaper.settings.fourth_background_color == 0 ? 0 :  ColorUtils.setAlphaComponent(wallPaper.settings.fourth_background_color, 255);
-                patternColor = MotionBackgroundDrawable.getPatternColor(color1, color2, color3, color4);
-                MotionBackgroundDrawable motionBackgroundDrawable = new MotionBackgroundDrawable();
-                motionBackgroundDrawable.setColors(color1, color2, color3, color4);
-                motionBackgroundDrawable.setBounds(0, 0, finalBitmap.getWidth(), finalBitmap.getHeight());
-                motionBackgroundDrawable.setPatternBitmap(wallPaper.settings.intensity, bitmap);
-                motionBackgroundDrawable.draw(canvas);
-                applyPattern = false;
+                int color4 = wallPaper.settings.fourth_background_color == 0 ? 0 : ColorUtils.setAlphaComponent(wallPaper.settings.fourth_background_color, 255);
+                int avg = AndroidUtilities.getAverageColor(color3, AndroidUtilities.getAverageColor(color1, color2));
+                if (color4 != 0) {
+                    avg = AndroidUtilities.getAverageColor(color4, avg);
+                }
+                patternColor = (AndroidUtilities.getPatternColor(avg, true) & 0x00ffffff) | 0x64000000;
+                GradientDrawable gradientDrawable = new GradientDrawable(getGradientOrientation(wallPaper.settings.rotation),
+                        color4 != 0 ? new int[]{color1, color2, color3, color4} : new int[]{color1, color2, color3});
+                gradientDrawable.setBounds(0, 0, finalBitmap.getWidth(), finalBitmap.getHeight());
+                gradientDrawable.draw(canvas);
             }
 
             if (applyPattern) {
@@ -1647,76 +1427,32 @@ public class ImageLoader {
             return finalBitmap;
         }
 
-        private void loadLastFrame(RLottieDrawable lottieDrawable, int w, int h, boolean lastFrame, boolean reaction) {
-            Bitmap bitmap;
-            Canvas canvas;
-            if (lastFrame && reaction) {
-                bitmap = Bitmap.createBitmap((int) (w * ImageReceiver.ReactionLastFrame.LAST_FRAME_SCALE), (int) (h * ImageReceiver.ReactionLastFrame.LAST_FRAME_SCALE), Bitmap.Config.ARGB_8888);
-                canvas = new Canvas(bitmap);
-                canvas.scale(2f, 2f, w * ImageReceiver.ReactionLastFrame.LAST_FRAME_SCALE / 2f, h * ImageReceiver.ReactionLastFrame.LAST_FRAME_SCALE / 2f);
-            } else {
-                bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                canvas = new Canvas(bitmap);
+        private GradientDrawable.Orientation getGradientOrientation(int gradientAngle) {
+            switch (gradientAngle) {
+                case 0:
+                    return GradientDrawable.Orientation.BOTTOM_TOP;
+                case 90:
+                    return GradientDrawable.Orientation.LEFT_RIGHT;
+                case 135:
+                    return GradientDrawable.Orientation.TL_BR;
+                case 180:
+                    return GradientDrawable.Orientation.TOP_BOTTOM;
+                case 225:
+                    return GradientDrawable.Orientation.TR_BL;
+                case 270:
+                    return GradientDrawable.Orientation.RIGHT_LEFT;
+                case 315:
+                    return GradientDrawable.Orientation.BR_TL;
+                default:
+                    return GradientDrawable.Orientation.BL_TR;
             }
-
-            lottieDrawable.prepareForGenerateCache();
-            Bitmap currentBitmap = Bitmap.createBitmap(lottieDrawable.getIntrinsicWidth(), lottieDrawable.getIntrinsicHeight(), Bitmap.Config.ARGB_8888);
-            lottieDrawable.setGeneratingFrame(lastFrame ? lottieDrawable.getFramesCount() - 1 : 0);
-            lottieDrawable.getNextFrame(currentBitmap);
-            lottieDrawable.releaseForGenerateCache();
-            canvas.save();
-            if (!(lastFrame && reaction)) {
-                canvas.scale(currentBitmap.getWidth() / w, currentBitmap.getHeight() / h, w / 2f, h / 2f);
-            }
-            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-            paint.setFilterBitmap(true);
-            BitmapDrawable bitmapDrawable = null;
-            if (lastFrame && reaction) {
-                canvas.drawBitmap(currentBitmap, (bitmap.getWidth() - currentBitmap.getWidth()) / 2f, (bitmap.getHeight() - currentBitmap.getHeight()) / 2f, paint);
-                bitmapDrawable = new ImageReceiver.ReactionLastFrame(bitmap);
-            } else {
-                canvas.drawBitmap(currentBitmap, 0, 0, paint);
-                bitmapDrawable = new BitmapDrawable(bitmap);
-            }
-
-            lottieDrawable.recycle(false);
-            currentBitmap.recycle();
-            onPostExecute(bitmapDrawable);
         }
 
         private void onPostExecute(final Drawable drawable) {
             AndroidUtilities.runOnUIThread(() -> {
                 Drawable toSet = null;
                 String decrementKey = null;
-                if (drawable instanceof RLottieDrawable) {
-                    RLottieDrawable lottieDrawable = (RLottieDrawable) drawable;
-                    toSet = lottieMemCache.get(cacheImage.key);
-                    if (toSet == null) {
-                        lottieMemCache.put(cacheImage.key, lottieDrawable);
-                        toSet = lottieDrawable;
-                    } else {
-                        lottieDrawable.recycle(false);
-                    }
-                    if (toSet != null) {
-                        incrementUseCount(cacheImage.key);
-                        decrementKey = cacheImage.key;
-                    }
-                } else if (drawable instanceof AnimatedFileDrawable) {
-                    AnimatedFileDrawable animatedFileDrawable = (AnimatedFileDrawable) drawable;
-                    if (animatedFileDrawable.isWebmSticker) {
-                        toSet = getFromLottieCache(cacheImage.key);
-                        if (toSet == null) {
-                            lottieMemCache.put(cacheImage.key, animatedFileDrawable);
-                            toSet = animatedFileDrawable;
-                        } else {
-                            animatedFileDrawable.recycle();
-                        }
-                        incrementUseCount(cacheImage.key);
-                        decrementKey = cacheImage.key;
-                    } else {
-                        toSet = drawable;
-                    }
-                } else if (drawable instanceof BitmapDrawable) {
+                if (drawable instanceof BitmapDrawable) {
                     BitmapDrawable bitmapDrawable = (BitmapDrawable) drawable;
                     toSet = getFromMemCache(cacheImage.key);
                     boolean incrementUseCount = true;
@@ -1981,30 +1717,9 @@ public class ImageLoader {
                 final ArrayList<ImageReceiver> finalImageReceiverArray = new ArrayList<>(imageReceiverArray);
                 final ArrayList<Integer> finalImageReceiverGuidsArray = new ArrayList<>(imageReceiverGuidsArray);
                 AndroidUtilities.runOnUIThread(() -> {
-                    if (image instanceof AnimatedFileDrawable && !((AnimatedFileDrawable) image).isWebmSticker) {
-                        boolean imageSet = false;
-                        AnimatedFileDrawable fileDrawable = (AnimatedFileDrawable) image;
-                        for (int a = 0; a < finalImageReceiverArray.size(); a++) {
-                            ImageReceiver imgView = finalImageReceiverArray.get(a);
-                            AnimatedFileDrawable toSet = (a == 0 ? fileDrawable : fileDrawable.makeCopy());
-                            if (imgView.setImageBitmapByKey(toSet, key, type, false, finalImageReceiverGuidsArray.get(a))) {
-                                if (toSet == fileDrawable) {
-                                    imageSet = true;
-                                }
-                            } else {
-                                if (toSet != fileDrawable) {
-                                    toSet.recycle();
-                                }
-                            }
-                        }
-                        if (!imageSet) {
-                            fileDrawable.recycle();
-                        }
-                    } else {
-                        for (int a = 0; a < finalImageReceiverArray.size(); a++) {
-                            ImageReceiver imgView = finalImageReceiverArray.get(a);
-                            imgView.setImageBitmapByKey(image, key, types.get(a), false, finalImageReceiverGuidsArray.get(a));
-                        }
+                    for (int a = 0; a < finalImageReceiverArray.size(); a++) {
+                        ImageReceiver imgView = finalImageReceiverArray.get(a);
+                        imgView.setImageBitmapByKey(image, key, types.get(a), false, finalImageReceiverGuidsArray.get(a));
                     }
                     if (decrementKey != null) {
                         decrementUseCount(decrementKey);
@@ -2120,26 +1835,11 @@ public class ImageLoader {
 
             @Override
             public BitmapDrawable put(String key, BitmapDrawable value) {
-                if (value instanceof AnimatedFileDrawable) {
-                    cachedAnimatedFileDrawables.add((AnimatedFileDrawable) value);
-                }
                 return super.put(key, value);
             }
 
             @Override
             protected void entryRemoved(boolean evicted, String key, final BitmapDrawable oldValue, BitmapDrawable newValue) {
-                final Integer count = bitmapUseCounts.get(key);
-                if (oldValue instanceof AnimatedFileDrawable) {
-                    cachedAnimatedFileDrawables.remove((AnimatedFileDrawable) oldValue);
-                }
-                if (count == null || count == 0) {
-                    if (oldValue instanceof AnimatedFileDrawable) {
-                        ((AnimatedFileDrawable) oldValue).recycle();
-                    }
-                    if (oldValue instanceof RLottieDrawable) {
-                        ((RLottieDrawable) oldValue).recycle(false);
-                    }
-                }
             }
         };
 
@@ -2329,11 +2029,6 @@ public class ImageLoader {
     }
 
     private int sizeOfBitmapDrawable(BitmapDrawable value) {
-        if (value instanceof AnimatedFileDrawable) {
-            return ((AnimatedFileDrawable) value).estimateSizeInCache();
-        } if (value instanceof RLottieDrawable) {
-            return ((RLottieDrawable) value).estimateSizeInCache();
-        }
         return value.getBitmap().getByteCount();
     }
 
@@ -2812,7 +2507,6 @@ public class ImageLoader {
         if (imageReceiver == null) {
             return;
         }
-        WebInstantView.cancelLoadPhoto(imageReceiver);
         ArrayList<Runnable> runnables = imageReceiver.getLoadingOperations();
         if (!runnables.isEmpty()) {
             for (int i = 0; i < runnables.size(); i++) {
@@ -3353,22 +3047,13 @@ public class ImageLoader {
                     }
                 }
             }
-            boolean hasBitmap = true;
-            if (drawable instanceof RLottieDrawable) {
-                hasBitmap = ((RLottieDrawable) drawable).hasBitmap();
-            } else if (drawable instanceof AnimatedFileDrawable) {
-                hasBitmap = ((AnimatedFileDrawable) drawable).hasBitmap();
-            }
-            if (hasBitmap && drawable != null) {
+            if (drawable != null) {
                 cancelLoadingForImageReceiver(imageReceiver, true);
                 imageReceiver.setImageBitmapByKey(drawable, mediaKey, ImageReceiver.TYPE_MEDIA, true, guid);
                 imageSet = true;
                 if (!imageReceiver.isForcePreview()) {
                     return;
                 }
-            } else if (drawable != null) {
-                mediaSet = true;
-                imageReceiver.setImageBitmapByKey(drawable, mediaKey, ImageReceiver.TYPE_MEDIA, true, guid);
             }
         }
         String imageKey = imageReceiver.getImageKey();
@@ -3650,14 +3335,7 @@ public class ImageLoader {
     }
 
     private BitmapDrawable getFromLottieCache(String imageKey) {
-        BitmapDrawable drawable = lottieMemCache.get(imageKey);
-        if (drawable instanceof AnimatedFileDrawable) {
-            if (((AnimatedFileDrawable) drawable).isRecycled()) {
-                lottieMemCache.remove(imageKey);
-                drawable = null;
-            }
-        }
-        return drawable;
+        return lottieMemCache.get(imageKey);
     }
 
     private boolean useLottieMemCache(ImageLocation imageLocation, String key) {
@@ -4571,7 +4249,7 @@ public class ImageLoader {
             if (file.exists() && message.grouped_id == 0) {
                 int h = photoSize.h;
                 int w = photoSize.w;
-                PointF point = ChatMessageCell.getMessageSize(w, h);
+                PointF point = getMessageThumbSize(w, h);
                 String key = String.format(Locale.US, "%d_%d@%d_%d_b", photoSize.location.volume_id, photoSize.location.local_id, (int) (point.x / AndroidUtilities.density), (int) (point.y / AndroidUtilities.density));
                 if (!getInstance().isInMemCache(key, false)) {
                     Bitmap bitmap = ImageLoader.loadBitmap(file.getPath(), null, (int) (point.x / AndroidUtilities.density), (int) (point.y / AndroidUtilities.density), false);
@@ -4607,7 +4285,7 @@ public class ImageLoader {
                         }
                     }
 
-                    PointF point = ChatMessageCell.getMessageSize(w, h);
+                    PointF point = getMessageThumbSize(w, h);
                     String key = String.format(Locale.US, "%s_false@%d_%d_b", ImageLocation.getStrippedKey(message, message, size), (int) (point.x / AndroidUtilities.density), (int) (point.y / AndroidUtilities.density));
                     if (!getInstance().isInMemCache(key, false)) {
                         Bitmap b = getStrippedPhotoBitmap(size.bytes, null);
@@ -4627,10 +4305,47 @@ public class ImageLoader {
         return null;
     }
 
-    public void onFragmentStackChanged() {
-        for (int i = 0; i < cachedAnimatedFileDrawables.size(); i++) {
-            cachedAnimatedFileDrawables.get(i).repeatCount = 0;
+    private static PointF getMessageThumbSize(int imageW, int imageH) {
+        int photoWidth;
+        if (AndroidUtilities.isTablet()) {
+            photoWidth = (int) (AndroidUtilities.getMinTabletSide() * 0.7f);
+        } else if (imageW >= imageH) {
+            photoWidth = Math.min(AndroidUtilities.displaySize.x, AndroidUtilities.displaySize.y) - AndroidUtilities.dp(64);
+        } else {
+            photoWidth = (int) (Math.min(AndroidUtilities.displaySize.x, AndroidUtilities.displaySize.y) * 0.7f);
         }
+        int photoHeight = photoWidth + AndroidUtilities.dp(100);
+        if (photoWidth > AndroidUtilities.getPhotoSize()) {
+            photoWidth = AndroidUtilities.getPhotoSize();
+        }
+        if (photoHeight > AndroidUtilities.getPhotoSize()) {
+            photoHeight = AndroidUtilities.getPhotoSize();
+        }
+        float scale = (float) imageW / (float) photoWidth;
+        int w = (int) (imageW / scale);
+        int h = (int) (imageH / scale);
+        if (w == 0) {
+            w = AndroidUtilities.dp(150);
+        }
+        if (h == 0) {
+            h = AndroidUtilities.dp(150);
+        }
+        if (h > photoHeight) {
+            float scale2 = h;
+            h = photoHeight;
+            scale2 /= h;
+            w = (int) (w / scale2);
+        } else if (h < AndroidUtilities.dp(120)) {
+            h = AndroidUtilities.dp(120);
+            float hScale = (float) imageH / h;
+            if (imageW / hScale < photoWidth) {
+                w = (int) (imageW / hScale);
+            }
+        }
+        return new PointF(w, h);
+    }
+
+    public void onFragmentStackChanged() {
     }
 
     public DispatchQueuePriority getCacheOutQueue() {

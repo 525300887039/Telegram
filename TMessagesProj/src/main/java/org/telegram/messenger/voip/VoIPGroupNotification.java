@@ -34,10 +34,6 @@ import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_phone;
-import org.telegram.ui.Components.voip.VoIPHelper;
-import org.telegram.ui.GroupCallSheet;
-import org.telegram.ui.LaunchActivity;
-import org.telegram.ui.VoIPFragment;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -111,9 +107,6 @@ public class VoIPGroupNotification {
         public void destroy() {
             if (destroyed) return;
             destroyed = true;
-            if (VoIPFragment.getInstance() != null) {
-                VoIPFragment.getInstance().onStateChanged(getCallState());
-            }
         }
 
         @Override
@@ -335,12 +328,6 @@ public class VoIPGroupNotification {
         final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         nm.cancel(VoIPService.ID_INCOMING_CALL_PRENOTIFICATION);
         VoIPPreNotificationService.stopRinging();
-
-        Activity activity = AndroidUtilities.findActivity(ApplicationLoader.applicationContext);
-        if (activity == null) activity = LaunchActivity.instance;
-        if (activity != null) {
-            VoIPFragment.show(activity, account);
-        }
     }
 
     public static void answer(Context context, int account, int msg_id) {
@@ -351,16 +338,10 @@ public class VoIPGroupNotification {
         if (currentState == null || currentState.msg_id != msg_id) {
             return;
         }
-        final TLRPC.GroupCall groupCall = currentState.groupCall;
-        final boolean video = currentState.isCallingVideo();
         currentState = null;
         currentCallId = 0;
         final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         nm.cancel(VoIPService.ID_INCOMING_CALL_PRENOTIFICATION);
-
-        final TLRPC.TL_inputGroupCallInviteMessage call = new TLRPC.TL_inputGroupCallInviteMessage();
-        call.msg_id = msg_id;
-        VoIPHelper.joinConference(LaunchActivity.instance, account, call, video, groupCall);
     }
 
     public static void decline(Context context, int account, int msg_id) {
@@ -380,10 +361,6 @@ public class VoIPGroupNotification {
                 MessagesController.getInstance(account).processUpdates((TLRPC.Updates) res, false);
             }
         });
-
-        if (VoIPFragment.getInstance() != null) {
-            VoIPFragment.getInstance().finish();
-        }
     }
 
     public static void hide(Context context) {
@@ -402,10 +379,6 @@ public class VoIPGroupNotification {
         final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         nm.cancel(VoIPService.ID_INCOMING_CALL_PRENOTIFICATION);
         VoIPPreNotificationService.stopRinging();
-
-        if (VoIPFragment.getInstance() != null) {
-            VoIPFragment.getInstance().finish();
-        }
     }
     public static void hideByCallId(Context context, int currentAccount, long call_id) {
         if (currentState == null || currentState.currentAccount != currentAccount || currentState.call_id != call_id) {
@@ -419,10 +392,6 @@ public class VoIPGroupNotification {
         final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         nm.cancel(VoIPService.ID_INCOMING_CALL_PRENOTIFICATION);
         VoIPPreNotificationService.stopRinging();
-
-        if (VoIPFragment.getInstance() != null) {
-            VoIPFragment.getInstance().finish();
-        }
     }
 
 }

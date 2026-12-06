@@ -4,8 +4,6 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 
-import org.telegram.ui.LaunchActivity;
-
 /**
  * Cross-module entry point resolver from :TMessagesProj to standalone Compose host
  * {@code org.telegram.ui.expressive.ExpressiveActivity} in :TMessagesProj_App.
@@ -37,6 +35,6 @@ public final class ExpressiveEntryIntent {
             }
         } catch (Throwable ignore) {
         }
-        return LaunchActivity.class;
+        return Activity.class;
     }
 }

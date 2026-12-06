@@ -74,14 +74,6 @@ import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_keyboard;
-import org.telegram.ui.ActionBar.Theme;
-import org.telegram.ui.BubbleActivity;
-import org.telegram.ui.Components.AvatarDrawable;
-import org.telegram.ui.Components.Forum.ForumUtilities;
-import org.telegram.ui.Components.spoilers.SpoilerEffect;
-import org.telegram.ui.LaunchActivity;
-import org.telegram.ui.PopupNotificationActivity;
-import org.telegram.ui.Stories.recorder.StoryEntry;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -161,8 +153,6 @@ public class NotificationsController extends BaseController implements Notificat
 
     private int notificationId;
     private String notificationGroup;
-
-    private SpoilerEffect mediaSpoilerEffect = new SpoilerEffect();
 
     public static final int SETTING_SOUND_ON = 0;
     public static final int SETTING_SOUND_OFF = 1;
@@ -5369,12 +5359,6 @@ public class NotificationsController extends BaseController implements Notificat
                                             Utilities.stackBlurBitmap(scaledBitmap, 5);
                                             blurBitmap.recycle();
 
-                                            Canvas canvas = new Canvas(scaledBitmap);
-                                            int sColor = Color.WHITE;
-                                            mediaSpoilerEffect.setColor(ColorUtils.setAlphaComponent(sColor, (int) (Color.alpha(sColor) * 0.325f)));
-                                            mediaSpoilerEffect.setBounds(0, 0, scaledBitmap.getWidth(), scaledBitmap.getHeight());
-                                            mediaSpoilerEffect.draw(canvas);
-
                                             FileOutputStream fos = new FileOutputStream(blurredAttach);
                                             scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 100, fos);
                                             fos.close();
@@ -5854,7 +5838,7 @@ public class NotificationsController extends BaseController implements Notificat
                     BitmapFactory.Options opts = new BitmapFactory.Options();
                     opts.inJustDecodeBounds = true;
                     BitmapFactory.decodeFile(path, opts);
-                    opts.inSampleSize = StoryEntry.calculateInSampleSize(opts, (int) (sz * s), (int) (sz * s));
+                    opts.inSampleSize = calculateInSampleSize(opts, (int) (sz * s), (int) (sz * s));
                     opts.inJustDecodeBounds = false;
                     opts.inDither = true;
                     Bitmap avatarBitmap = BitmapFactory.decodeFile(path, opts);
@@ -5871,8 +5855,8 @@ public class NotificationsController extends BaseController implements Notificat
                 } else if (obj instanceof TLRPC.User) {
                     TLRPC.User user = (TLRPC.User) obj;
                     int[] colors = new int[] {
-                        Theme.getColor(Theme.keys_avatar_background[AvatarDrawable.getColorIndex(user.id)]),
-                        Theme.getColor(Theme.keys_avatar_background2[AvatarDrawable.getColorIndex(user.id)])
+                        ThemePalette.getColor(ThemePalette.keys_avatar_background[ThemePalette.getAvatarColorIndex(user.id)]),
+                        ThemePalette.getColor(ThemePalette.keys_avatar_background2[ThemePalette.getAvatarColorIndex(user.id)])
                     };
                     LinearGradient shader = new LinearGradient(x, y, x, y + sz * s, colors, new float[] {0, 1}, Shader.TileMode.CLAMP);
                     paint.setShader(shader);
@@ -5885,7 +5869,7 @@ public class NotificationsController extends BaseController implements Notificat
                         textPaint.setColor(0xFFFFFFFF);
                     }
                     StringBuilder string = new StringBuilder();
-                    AvatarDrawable.getAvatarSymbols(user.first_name, user.last_name, null, string);
+                    ThemePalette.getAvatarSymbols(user.first_name, user.last_name, null, string);
                     String text = string.toString();
 
                     textPaint.getTextBounds(text, 0, text.length(), rect);
@@ -6390,15 +6374,31 @@ public class NotificationsController extends BaseController implements Notificat
         }
     }
 
+    private static int calculateInSampleSize(BitmapFactory.Options options, int reqWidth, int reqHeight) {
+        final int height = options.outHeight;
+        final int width = options.outWidth;
+        int inSampleSize = 1;
+        if (height > reqHeight || width > reqWidth) {
+            final int heightRatio = (int) Math.ceil((float) height / (float) reqHeight);
+            final int widthRatio = (int) Math.ceil((float) width / (float) reqWidth);
+            inSampleSize = Math.min(heightRatio, widthRatio);
+        }
+        return Math.max(1, (int) Math.pow(inSampleSize, Math.floor(Math.log(inSampleSize) / Math.log(2))));
+    }
+
     private String getTitle(TLRPC.Chat chat) {
         if (chat == null) {
             return null;
         }
 
-        if (chat.monoforum) {
-            return ForumUtilities.getMonoForumTitle(currentAccount, chat);
-        } else {
-            return chat.title;
+        if (ChatObject.isMonoForum(chat)) {
+            TLRPC.Chat mfChat = getMessagesController().getChat(chat.linked_monoforum_id);
+            if (mfChat != null) {
+                return LocaleController.formatString(R.string.MonoforumTitle, mfChat.title);
+            }
+        } else if (chat.linked_monoforum_id != 0) {
+            return LocaleController.formatString(R.string.MonoforumTitle, chat.title);
         }
+        return chat.title;
     }
 }

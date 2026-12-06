@@ -30,9 +30,8 @@ import android.view.ViewGroup;
 import android.widget.TextView;
 
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.Components.AnimatedEmojiDrawable;
-import org.telegram.ui.Components.AnimatedEmojiSpan;
-import org.telegram.ui.Components.ColoredImageSpan;
+import org.telegram.messenger.spans.AnimatedEmojiSpan;
+import org.telegram.messenger.spans.ColoredImageSpan;
 
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -724,7 +723,7 @@ public class Emoji {
     }
 
     public static CharSequence replaceWithRestrictedEmoji(CharSequence cs, Paint.FontMetricsInt fontMetrics, Runnable update) {
-        return replaceWithRestrictedEmoji(cs, fontMetrics, AnimatedEmojiDrawable.CACHE_TYPE_STANDARD_EMOJI, update);
+        return replaceWithRestrictedEmoji(cs, fontMetrics, 20, update);
     }
 
     public static CharSequence replaceWithRestrictedEmoji(CharSequence cs, Paint.FontMetricsInt fontMetrics, int cacheType, Runnable update) {

@@ -5,10 +5,11 @@ import static org.telegram.messenger.NotificationsController.TYPE_REACTIONS_MESS
 import static org.telegram.messenger.NotificationsController.TYPE_REACTIONS_STORIES;
 
 import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.media.RingtoneManager;
 
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.NotificationsSoundActivity;
 
 public class NotificationsSettingsFacade {
 
@@ -25,6 +26,28 @@ public class NotificationsSettingsFacade {
         this.currentAccount = currentAccount;
     }
 
+
+    private static String findRingtonePathByName(String title) {
+        if (title == null || ApplicationLoader.applicationContext == null) {
+            return null;
+        }
+        try {
+            RingtoneManager manager = new RingtoneManager(ApplicationLoader.applicationContext);
+            manager.setType(RingtoneManager.TYPE_NOTIFICATION);
+            try (Cursor cursor = manager.getCursor()) {
+                while (cursor != null && cursor.moveToNext()) {
+                    String notificationTitle = cursor.getString(RingtoneManager.TITLE_COLUMN_INDEX);
+                    String notificationUri = cursor.getString(RingtoneManager.URI_COLUMN_INDEX) + "/" + cursor.getString(RingtoneManager.ID_COLUMN_INDEX);
+                    if (title.equalsIgnoreCase(notificationTitle)) {
+                        return notificationUri;
+                    }
+                }
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+        return null;
+    }
 
     public boolean isDefault(long dialogId, long topicId) {
         String key = NotificationsController.getSharedPrefKey(dialogId, topicId, true);
@@ -228,7 +251,7 @@ public class NotificationsSettingsFacade {
             } else if ("NoSound".equalsIgnoreCase(localSound.data)) {
                 settings = new TLRPC.TL_notificationSoundNone();
             } else {
-                String path = NotificationsSoundActivity.findRingtonePathByName(localSound.title);
+                String path = findRingtonePathByName(localSound.title);
                 if (path == null) {
 //                    settings = new TLRPC.TL_notificationSoundDefault();
                     return;

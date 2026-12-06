@@ -25,8 +25,6 @@ import org.telegram.tgnet.TLClassStore;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_update;
-import org.telegram.ui.AccountFrozenAlert;
-import org.telegram.ui.ActionBar.AlertDialog;
 
 import java.io.File;
 import java.math.BigInteger;
@@ -1927,11 +1925,12 @@ public class SecretChatHelper extends BaseController {
             return;
         }
         if (getMessagesController().isFrozen()) {
-            AccountFrozenAlert.show(currentAccount);
+            ExpressiveHostBridge.showToast(LocaleController.getString(R.string.ErrorOccurred));
             return;
         }
         startingSecretChat = true;
-        AlertDialog progressDialog = new AlertDialog(context, AlertDialog.ALERT_TYPE_SPINNER);
+        android.app.ProgressDialog progressDialog = new android.app.ProgressDialog(context);
+        progressDialog.setMessage(LocaleController.getString(R.string.Loading));
         TLRPC.TL_messages_getDhConfig req = new TLRPC.TL_messages_getDhConfig();
         req.random_length = 256;
         req.version = getMessagesStorage().getLastSecretVersion();
@@ -2019,7 +2018,7 @@ public class SecretChatHelper extends BaseController {
                                 } catch (Exception e) {
                                     FileLog.e(e);
                                 }
-                                AlertDialog.Builder builder = new AlertDialog.Builder(context);
+                                android.app.AlertDialog.Builder builder = new android.app.AlertDialog.Builder(context);
                                 builder.setTitle(LocaleController.getString(R.string.AppName));
                                 builder.setMessage(LocaleController.getString(R.string.CreateEncryptedChatError));
                                 builder.setPositiveButton(LocaleController.getString(R.string.OK), null);

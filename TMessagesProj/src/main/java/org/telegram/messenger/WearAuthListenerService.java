@@ -7,8 +7,6 @@ import androidx.annotation.NonNull;
 import com.google.android.gms.wearable.MessageEvent;
 import com.google.android.gms.wearable.WearableListenerService;
 
-import org.telegram.ui.WearAuthSheet;
-
 public class WearAuthListenerService extends WearableListenerService {
 
     public static final String PATH_OFFER = "/tg-wear-auth/offer";
@@ -33,11 +31,9 @@ public class WearAuthListenerService extends WearableListenerService {
             switch (path) {
                 case PATH_OFFER:
                     FileLog.d("wear-auth: offer from " + node + " (" + data.length + " bytes)");
-                    WearAuthSheet.onOfferReceived(data, node);
                     break;
                 case PATH_CANCEL:
                     FileLog.d("wear-auth: cancel from " + node);
-                    WearAuthSheet.onCancelReceived();
                     break;
                 default:
                     FileLog.d("wear-auth: unexpected path " + path);

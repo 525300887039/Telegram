@@ -12,7 +12,6 @@ import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_phone;
-import org.telegram.ui.Components.voip.VoIPHelper;
 
 import java.io.File;
 import java.util.HashMap;
@@ -36,7 +35,7 @@ public class VoIPDebugToSend {
     public void push(long callId, long access_hash, Instance.FinalState state, String logPath) {
         if (TextUtils.isEmpty(state.debugLog)) {
             try {
-                state.debugLog = getStringFromFile(VoIPHelper.getLogFilePath("" + callId, true));
+                state.debugLog = getStringFromFile(VoIPController.getLogFilePath("" + callId, true));
             } catch (Exception e) {
                 e.printStackTrace();
             }

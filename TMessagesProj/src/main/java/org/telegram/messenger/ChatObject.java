@@ -28,7 +28,6 @@ import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_communities;
 import org.telegram.tgnet.tl.TL_phone;
 import org.telegram.tgnet.tl.TL_update;
-import org.telegram.ui.GroupCallActivity;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
@@ -1534,7 +1533,7 @@ public class ChatObject {
                 }
             }
 
-            if (!GroupCallActivity.isLandscapeMode && visibleVideoParticipants.size() % 2 == 1) {
+            if (visibleVideoParticipants.size() % 2 == 1 && wideVideoIndex >= 0 && wideVideoIndex < visibleVideoParticipants.size()) {
                 VideoParticipant videoParticipant = visibleVideoParticipants.remove(wideVideoIndex);
                 visibleVideoParticipants.add(videoParticipant);
             }
@@ -2111,7 +2110,7 @@ public class ChatObject {
     }
 
     public static boolean hasStories(TLRPC.Chat chat) {
-        return chat != null && MessagesController.getInstance(UserConfig.selectedAccount).getStoriesController().hasStories(-chat.id);
+        return false;
     }
 
     public static boolean isMegagroup(int currentAccount, long chatId) {
@@ -2560,7 +2559,7 @@ public class ChatObject {
         private void setAspectRatio(float aspectRatio, Call call) {
             if (this.aspectRatio != aspectRatio) {
                 this.aspectRatio = aspectRatio;
-                if (!GroupCallActivity.isLandscapeMode && call.visibleVideoParticipants.size() % 2 == 1) {
+                if (call.visibleVideoParticipants.size() % 2 == 1) {
                     call.updateVisibleParticipants();
                 }
             }

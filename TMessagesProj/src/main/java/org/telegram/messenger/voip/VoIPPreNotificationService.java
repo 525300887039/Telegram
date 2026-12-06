@@ -10,6 +10,7 @@ import android.app.Person;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
@@ -38,10 +39,6 @@ import org.telegram.messenger.XiaomiUtilities;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_phone;
-import org.telegram.ui.Components.PermissionRequest;
-import org.telegram.ui.LaunchActivity;
-import org.telegram.ui.VoIPFragment;
-import org.telegram.ui.VoIPPermissionActivity;
 
 import java.util.ArrayList;
 
@@ -106,9 +103,6 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
         public void destroy() {
             if (destroyed) return;
             destroyed = true;
-            if (VoIPFragment.getInstance() != null) {
-                VoIPFragment.getInstance().onStateChanged(getCallState());
-            }
         }
 
         @Override
@@ -500,14 +494,16 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
         } else {
             pendingVoIP.putExtra("openFragment", true);
             if (
-                !PermissionRequest.hasPermission(Manifest.permission.RECORD_AUDIO) ||
-                isVideo() && !PermissionRequest.hasPermission(Manifest.permission.CAMERA)
+                Build.VERSION.SDK_INT >= 23 && (
+                    context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
+                    isVideo() && context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+                )
             ) {
                 try {
-                    PendingIntent.getActivity(context, 0, new Intent(context, VoIPPermissionActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_ONE_SHOT).send();
+                    PendingIntent.getActivity(context, 0, ExpressiveEntryIntent.createMainIntent(context).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_ONE_SHOT).send();
                 } catch (Exception x) {
                     if (BuildVars.LOGS_ENABLED) {
-                        FileLog.e("Error starting permission activity", x);
+                        FileLog.e("Error starting main activity", x);
                     }
                 }
                 return;
@@ -583,17 +579,6 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
             for (int i = 0; i < UserConfig.MAX_ACCOUNT_COUNT; ++i) {
                 MessagesController.getInstance(i).ignoreSetOnline = false;
             }
-            AndroidUtilities.runOnUIThread(() -> {
-                final LaunchActivity activity = LaunchActivity.instance;
-                if (activity != null && activity.voipLaunchedInBackground && VoIPService.getSharedInstance() == null) {
-                    activity.voipLaunchedInBackground = false;
-                    final VoIPFragment fragment = VoIPFragment.getInstance();
-                    if (fragment != null) {
-                        fragment.finish();
-                    }
-                    activity.moveTaskToBack(true);
-                }
-            });
         }
     }
 

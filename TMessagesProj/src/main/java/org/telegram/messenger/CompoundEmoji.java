@@ -13,9 +13,6 @@ import android.util.Pair;
 import android.util.SparseArray;
 import android.view.View;
 
-import org.telegram.ui.Components.AnimatedFloat;
-import org.telegram.ui.Components.CubicBezierInterpolator;
-
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -168,7 +165,6 @@ public class CompoundEmoji {
         private static Rect rect = new Rect();
 
         private View parent;
-        private AnimatedFloat leftUpdateT, rightUpdateT;
         private DrawableInfo newLeft, newRight;
 
         public CompoundEmojiDrawable(DrawableInfo left, DrawableInfo right) {
@@ -205,35 +201,17 @@ public class CompoundEmoji {
 
             if (!canvas.quickReject(b.left, b.top, b.right, b.bottom, Canvas.EdgeType.AA)) {
                 if (newLeft != null) {
-                    if (leftUpdateT == null) {
-                        leftUpdateT = new AnimatedFloat(0, this::invalidate, 0, 320, CubicBezierInterpolator.EASE_OUT);
-                    }
-                    float t = leftUpdateT.set(1);
-
-                    drawDrawableInfo(canvas, newLeft, b, Math.min(1, 1.5f * t));
-                    drawDrawableInfo(canvas, left, b, 1f - t);
-
-                    if (t >= 1) {
-                        left = newLeft;
-                        newLeft = null;
-                    }
+                    drawDrawableInfo(canvas, newLeft, b, 1f);
+                    left = newLeft;
+                    newLeft = null;
                 } else {
                     drawDrawableInfo(canvas, left, b, 1);
                 }
 
                 if (newRight != null) {
-                    if (rightUpdateT == null) {
-                        rightUpdateT = new AnimatedFloat(0, this::invalidate, 0, 320, CubicBezierInterpolator.EASE_OUT);
-                    }
-                    float t = rightUpdateT.set(1);
-
-                    drawDrawableInfo(canvas, newRight, b, Math.min(1, 1.5f * t));
-                    drawDrawableInfo(canvas, right, b, 1f - t);
-
-                    if (t >= 1) {
-                        right = newRight;
-                        newRight = null;
-                    }
+                    drawDrawableInfo(canvas, newRight, b, 1f);
+                    right = newRight;
+                    newRight = null;
                 } else {
                     drawDrawableInfo(canvas, right, b, 1);
                 }
@@ -253,18 +231,12 @@ public class CompoundEmoji {
                     left = newLeft;
                 }
                 newLeft = left.updateSkin(skinTone1);
-                if (leftUpdateT != null) {
-                    leftUpdateT.set(0, true);
-                }
             }
             if (right.skin != skinTone2) {
                 if (newRight != null) {
                     right = newRight;
                 }
                 newRight = right.updateSkin(skinTone2);
-                if (rightUpdateT != null) {
-                    rightUpdateT.set(0, true);
-                }
             }
             invalidate();
         }

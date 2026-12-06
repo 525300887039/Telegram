@@ -4,7 +4,6 @@ import android.graphics.Paint;
 import android.graphics.Path;
 
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.ActionBar.Theme;
 
 import java.util.ArrayList;
 
@@ -14,13 +13,9 @@ public class DocumentObject {
 
         public TLRPC.ThemeSettings themeSettings;
         public TLRPC.Document wallpaper;
-        public Theme.ThemeInfo baseTheme;
-        public Theme.ThemeAccent accent;
 
         public ThemeDocument(TLRPC.ThemeSettings settings) {
             themeSettings = settings;
-            baseTheme = Theme.getTheme(Theme.getBaseThemeKey(settings));
-            accent = baseTheme.createNewAccent(settings);
             if (themeSettings.wallpaper instanceof TLRPC.TL_wallPaper) {
                 TLRPC.TL_wallPaper object = (TLRPC.TL_wallPaper) themeSettings.wallpaper;
                 wallpaper = object.document;
@@ -87,7 +82,7 @@ public class DocumentObject {
         return getCircleThumb(radius, colorKey, null, alpha);
     }
 
-    public static SvgHelper.SvgDrawable getCircleThumb(float radius, int colorKey, Theme.ResourcesProvider resourcesProvider, float alpha) {
+    public static SvgHelper.SvgDrawable getCircleThumb(float radius, int colorKey, ThemePalette.ResourcesProvider resourcesProvider, float alpha) {
         try {
             SvgHelper.SvgDrawable drawable = new SvgHelper.SvgDrawable();
             SvgHelper.Circle circle = new SvgHelper.Circle(256, 256, radius * 512);
@@ -120,7 +115,7 @@ public class DocumentObject {
         return drawable;
     }
 
-    public static SvgHelper.SvgDrawable getSvgThumb(TLRPC.Document document, int colorKey, float alpha, float zoom, Theme.ResourcesProvider resourcesProvider) {
+    public static SvgHelper.SvgDrawable getSvgThumb(TLRPC.Document document, int colorKey, float alpha, float zoom, ThemePalette.ResourcesProvider resourcesProvider) {
         if (document == null) {
             return null;
         }

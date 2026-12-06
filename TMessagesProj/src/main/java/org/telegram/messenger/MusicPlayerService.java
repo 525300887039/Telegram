@@ -42,10 +42,6 @@ import com.google.android.exoplayer2.C;
 import org.telegram.messenger.audioinfo.AudioInfo;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.ActionBar.Theme;
-import org.telegram.ui.Components.AudioPlayerAlert;
-import org.telegram.ui.Components.AvatarDrawable;
-import org.telegram.ui.LaunchActivity;
 
 import java.io.File;
 
@@ -200,9 +196,6 @@ public class MusicPlayerService extends Service implements NotificationCenter.No
                     if (NOTIFY_REPEAT.equals(action)) {
                         SharedConfig.setRepeatMode((SharedConfig.repeatMode + 1) % 3);
                         updateRepeatMode();
-                        if (AudioPlayerAlert.instance != null) {
-                            AudioPlayerAlert.instance.updateRepeatButton();
-                        }
                     } else if (NOTIFY_SHUFFLE.equals(action)) {
                         if (SharedConfig.shuffleMusic) {
                             MediaController.getInstance().setPlaybackOrderType(0);
@@ -210,9 +203,6 @@ public class MusicPlayerService extends Service implements NotificationCenter.No
                             MediaController.getInstance().setPlaybackOrderType(2);
                         }
                         updateShuffleMode();
-                        if (AudioPlayerAlert.instance != null) {
-                            AudioPlayerAlert.instance.updateRepeatButton();
-                        }
                     }
                     MessageObject messageObject = MediaController.getInstance().getPlayingMessageObject();
                     if (messageObject != null) {
@@ -334,17 +324,7 @@ public class MusicPlayerService extends Service implements NotificationCenter.No
             FileLog.e(e);
         }
         if (!big) {
-            Theme.createDialogsResources(this);
-            AvatarDrawable placeholder;
-            if (userOrChat instanceof TLRPC.User) {
-                placeholder = new AvatarDrawable((TLRPC.User) userOrChat);
-            } else {
-                placeholder = new AvatarDrawable((TLRPC.Chat) userOrChat);
-            }
-            placeholder.setRoundRadius(1);
             bitmap = Bitmap.createBitmap(AndroidUtilities.dp(size), AndroidUtilities.dp(size), Bitmap.Config.ARGB_8888);
-            placeholder.setBounds(0, 0, bitmap.getWidth(), bitmap.getHeight());
-            placeholder.draw(new Canvas(bitmap));
         }
         return bitmap;
     }

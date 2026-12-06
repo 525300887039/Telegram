@@ -14,19 +14,14 @@ import static org.telegram.messenger.NotificationsController.TYPE_CHANNEL;
 import static org.telegram.messenger.NotificationsController.TYPE_PRIVATE;
 import static org.telegram.messenger.NotificationsController.TYPE_REACTIONS_MESSAGES;
 import static org.telegram.messenger.Utilities.tryParseLong;
-import static org.telegram.ui.Stars.StarsController.findAttribute;
-import static org.telegram.ui.Stories.HighlightMessageSheet.parseTiers;
-import static org.telegram.ui.Stories.HighlightMessageSheet.parseTiersString;
-import static org.telegram.ui.Stories.HighlightMessageSheet.tiersEqual;
-import static org.telegram.ui.Stories.HighlightMessageSheet.tiersToString;
 
 import android.Manifest;
 import android.app.Activity;
-import android.appwidget.AppWidgetManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.graphics.Paint;
 import android.location.Location;
 import android.os.Build;
@@ -40,8 +35,6 @@ import android.util.Pair;
 import android.util.SparseArray;
 import android.util.SparseBooleanArray;
 import android.util.SparseIntArray;
-import android.view.Gravity;
-import android.widget.FrameLayout;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -81,43 +74,6 @@ import org.telegram.tgnet.tl.TL_stars;
 import org.telegram.tgnet.tl.TL_stories;
 import org.telegram.tgnet.tl.TL_chatlists;
 import org.telegram.tgnet.tl.TL_update;
-import org.telegram.ui.ActionBar.ActionBarLayout;
-import org.telegram.ui.ActionBar.AlertDialog;
-import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.ActionBar.Theme;
-import org.telegram.ui.Business.QuickRepliesController;
-import org.telegram.ui.Cells.CheckBoxCell;
-import org.telegram.ui.ChatActivity;
-import org.telegram.ui.ChatReactionsEditActivity;
-import org.telegram.ui.ChatRightsEditActivity;
-import org.telegram.ui.Components.AlertsCreator;
-import org.telegram.ui.Components.AnimatedEmojiDrawable;
-import org.telegram.ui.Components.BulletinFactory;
-import org.telegram.ui.Components.ImageUpdater;
-import org.telegram.ui.Components.JoinCallAlert;
-import org.telegram.ui.Components.LayoutHelper;
-import org.telegram.ui.Components.MotionBackgroundDrawable;
-import org.telegram.ui.Components.Premium.LimitReachedBottomSheet;
-import org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble;
-import org.telegram.ui.Components.SwipeGestureSettingsView;
-import org.telegram.ui.Components.TranscribeButton;
-import org.telegram.ui.DialogsActivity;
-import org.telegram.ui.EditWidgetActivity;
-import org.telegram.ui.LaunchActivity;
-import org.telegram.ui.MainTabsActivity;
-import org.telegram.ui.PremiumPreviewFragment;
-import org.telegram.ui.ProfileActivity;
-import org.telegram.ui.SecretMediaViewer;
-import org.telegram.ui.Stars.BotStarsController;
-import org.telegram.ui.Stars.StarsController;
-import org.telegram.ui.Stories.StoriesController;
-import org.telegram.ui.ThemeActivity;
-import org.telegram.ui.TopicsFragment;
-import org.telegram.ui.bots.BotWebViewAttachedSheet;
-import org.telegram.ui.bots.BotWebViewSheet;
-import org.telegram.ui.bots.WebViewRequestProps;
-import org.telegram.ui.community.CommunityChatType;
-import org.telegram.ui.community.CommunityUtils;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -191,13 +147,9 @@ public class MessagesController extends BaseController implements NotificationCe
     public int stealthModeFuture;
     public int stealthModePast;
     public int stealthModeCooldown;
-    public StoriesController storiesController;
-    public SavedMessagesController savedMessagesController;
-    public UnconfirmedAuthController unconfirmedAuthController;
     private boolean hasArchivedChats;
     private boolean hasStories;
     public long storiesChangelogUserId = 777000;
-    private ChannelBoostsController channelBoostsControler;
     public long giveawayAddPeersMax = 10;
     public long giveawayPeriodMax = 7;
     public long giveawayCountriesMax = 10;
@@ -220,17 +172,214 @@ public class MessagesController extends BaseController implements NotificationCe
         }
     }
 
-    public ChannelBoostsController getBoostsController() {
-        if (channelBoostsControler != null) {
-            return channelBoostsControler;
+    private static final int SWIPE_GESTURE_FOLDERS = 5;
+    private static final int CHAT_REACTIONS_SELECT_TYPE_ALL = 0;
+    private static final int CHAT_REACTIONS_SELECT_TYPE_NONE = 2;
+
+    private static <T extends TL_stars.StarGiftAttribute> T findAttribute(ArrayList<TL_stars.StarGiftAttribute> attributes, Class<T> clazz) {
+        if (attributes == null) {
+            return null;
         }
-        synchronized (lockObjects[currentAccount]) {
-            if (channelBoostsControler != null) {
-                return channelBoostsControler;
+        for (TL_stars.StarGiftAttribute attribute : attributes) {
+            if (clazz.isInstance(attribute)) {
+                return clazz.cast(attribute);
             }
-            channelBoostsControler = new ChannelBoostsController(currentAccount);
         }
-        return channelBoostsControler;
+        return null;
+    }
+
+    private static int[] getDefaultTiers() {
+        return new int[] {
+            10_000,     3600,        400,         20,          0xFF5B6676, 0xFF7B899D, 0xFF252C36,
+            2_000,      1800,        280,         10,          0xFFE14741, 0xFFE96139, 0xFF8B0503,
+            500,        900,         200,         7,           0xFFED771E, 0xFFED771E, 0xFF9B3100,
+            250,        600,         150,         4,           0xFFE29A09, 0xFFE29A09, 0xFF9A3E00,
+            100,        300,         110,         3,           0xFF40A920, 0xFF40A920, 0xFF176200,
+            50,         120,         80,          2,           0xFF46A3EB, 0xFF46A3EB, 0xFF00508E,
+            10,         60,          60,          1,           0xFF955CDB, 0xFF955CDB, 0xFF49079B,
+            0,          30,          30,          0,           0xFF955CDB, 0xFF955CDB, 0xFF49079B
+        };
+    }
+
+    private static int[] parseTiers(TLRPC.TL_jsonArray arr) {
+        final int[] tiers = new int[arr.value.size() * 7];
+        for (int i = 0; i < arr.value.size(); ++i) {
+            final TLRPC.JSONValue value = arr.value.get(i);
+            if (!(value instanceof TLRPC.TL_jsonObject)) continue;
+            final TLRPC.TL_jsonObject obj = (TLRPC.TL_jsonObject) value;
+            for (TLRPC.TL_jsonObjectValue kv : obj.value) {
+                if (kv.value instanceof TLRPC.TL_jsonNumber) {
+                    final int num = (int) ((TLRPC.TL_jsonNumber) kv.value).value;
+                    int option = -1;
+                    switch (kv.key) {
+                        case "stars":           option = 0; break;
+                        case "pin_period":      option = 1; break;
+                        case "text_length_max": option = 2; break;
+                        case "emoji_max":       option = 3; break;
+                    }
+                    if (option >= 0) {
+                        tiers[i * 7 + option] = num;
+                    }
+                } else if (kv.value instanceof TLRPC.TL_jsonString) {
+                    final String str = ((TLRPC.TL_jsonString) kv.value).value;
+                    int option = -1;
+                    switch (kv.key) {
+                        case "color1":   option = 4; break;
+                        case "color2":   option = 5; break;
+                        case "color_bg": option = 6; break;
+                    }
+                    if (option >= 0) {
+                        try {
+                            int color = (int) Long.parseLong("FF" + str, 16);
+                            tiers[i * 7 + option] = color;
+                        } catch (Exception e) {
+                            FileLog.e(e);
+                        }
+                    }
+                }
+            }
+        }
+        return tiers;
+    }
+
+    private static boolean tiersEqual(int[] a, int[] b) {
+        if (a == null && b == null) return true;
+        if (a == null || b == null) return false;
+        if (a.length != b.length) return false;
+        for (int i = 0; i < a.length; ++i) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int[] parseTiersString(String str) {
+        if (str == null || str.length() == 0) {
+            return getDefaultTiers();
+        }
+        try {
+            return Arrays.stream(str.split(","))
+                .mapToInt(Integer::parseInt)
+                .toArray();
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+        return getDefaultTiers();
+    }
+
+    private static String tiersToString(int[] tiers) {
+        return Arrays.stream(tiers)
+                .mapToObj(String::valueOf)
+                .collect(Collectors.joining(","));
+    }
+
+    private static int serverStringToFeatureType(String s) {
+        switch (s) {
+            case "double_limits": return 0;
+            case "more_upload": return 1;
+            case "faster_download": return 2;
+            case "no_ads": return 3;
+            case "infinite_reactions": return 4;
+            case "premium_stickers": return 5;
+            case "profile_badge": return 6;
+            case "animated_userpics": return 7;
+            case "voice_to_text": return 8;
+            case "advanced_chat_management": return 9;
+            case "app_icons": return 10;
+            case "animated_emoji": return 11;
+            case "emoji_status": return 12;
+            case "translations": return 13;
+            case "stories": return 14;
+            case "stories__stealth_mode": return 15;
+            case "stories__permanent_views_history": return 16;
+            case "stories__expiration_durations": return 17;
+            case "stories__save_stories_to_gallery": return 18;
+            case "stories__links_and_formatting": return 19;
+            case "stories__priority_order": return 20;
+            case "stories__caption": return 21;
+            case "wallpapers": return 22;
+            case "peer_colors": return 23;
+            case "saved_tags": return 24;
+            case "stories__quality": return 25;
+            case "last_seen": return 26;
+            case "message_privacy": return 27;
+            case "business": return 28;
+            case "business_location": return 29;
+            case "business_hours": return 30;
+            case "quick_replies": return 31;
+            case "greeting_message": return 32;
+            case "away_message": return 33;
+            case "business_bots": return 34;
+            case "folder_tags": return 35;
+            case "business_intro": return 36;
+            case "business_links": return 37;
+            case "effects": return 38;
+            case "todo": return 39;
+            case "gifts": return 40;
+            case "pm_noforwards": return 41;
+            case "ai_compose": return 42;
+            case "rich_formatting": return 43;
+        }
+        return -1;
+    }
+
+    private static TLRPC.TL_chatAdminRights emptyAdminRights(boolean value) {
+        TLRPC.TL_chatAdminRights adminRights = new TLRPC.TL_chatAdminRights();
+        adminRights.change_info = adminRights.post_messages = adminRights.edit_messages
+            = adminRights.delete_messages = adminRights.ban_users = adminRights.invite_users
+            = adminRights.pin_messages = adminRights.add_admins = adminRights.manage_call
+            = adminRights.manage_topics = adminRights.post_stories = adminRights.edit_stories
+            = adminRights.delete_stories
+            = adminRights.manage_direct_messages
+            = adminRights.manage_welcome_messages
+            = adminRights.manage_ranks = adminRights.manage_linked_peers = value;
+        return adminRights;
+    }
+
+    private static boolean isWallpaperDark(int color1, int color2, int color3, int color4) {
+        int averageColor = AndroidUtilities.getAverageColor(color1, color2);
+        if (color3 != 0) {
+            averageColor = AndroidUtilities.getAverageColor(averageColor, color3);
+        }
+        if (color4 != 0) {
+            averageColor = AndroidUtilities.getAverageColor(averageColor, color4);
+        }
+        float[] hsb = AndroidUtilities.RGBtoHSB(Color.red(averageColor), Color.green(averageColor), Color.blue(averageColor));
+        return hsb[2] < 0.3f;
+    }
+
+    private static final class MessageId {
+        public final long did;
+        public final int mid;
+
+        private MessageId(long did, int mid) {
+            this.did = did;
+            this.mid = mid;
+        }
+
+        public static MessageId from(long did, int mid) {
+            return new MessageId(did, mid);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof MessageId)) return false;
+            MessageId that = (MessageId) o;
+            return did == that.did && mid == that.mid;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(did, mid);
+        }
+    }
+
+    private static void showErrorToast(TLRPC.TL_error error) {
+        if (error != null && !TextUtils.isEmpty(error.text)) {
+            ExpressiveHostBridge.showToast(error.text);
+        }
     }
 
     class ChatlistUpdatesStat {
@@ -392,9 +541,6 @@ public class MessagesController extends BaseController implements NotificationCe
     public int secretWebpagePreview;
     public boolean suggestContacts = true;
 
-    private volatile static long lastThemeCheckTime;
-    private Runnable themeCheckRunnable = Theme::checkAutoNightThemeConditions;
-
     private volatile static long lastPasswordCheckTime;
     private Runnable passwordCheckRunnable = () -> getUserConfig().checkSavedPassword();
 
@@ -405,10 +551,8 @@ public class MessagesController extends BaseController implements NotificationCe
     private String uploadingAvatar;
     private final LongSparseArray<ArrayList<MessageObject>> welcomeMessages = new LongSparseArray<>();
 
-    private HashMap<String, Object> uploadingThemes = new HashMap<>();
-
     public String uploadingWallpaper;
-    public Theme.OverrideWallpaperInfo uploadingWallpaperInfo;
+    public ThemePalette.OverrideWallpaperInfo uploadingWallpaperInfo;
 
     private UserNameResolver userNameResolver;
 
@@ -870,7 +1014,6 @@ public class MessagesController extends BaseController implements NotificationCe
 
         getMessagesStorage().saveDialogFiltersOrder();
         getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);
-        getStoriesController().onPremiumChanged();
     }
 
     public void lockFiltersInternal() {
@@ -1078,8 +1221,6 @@ public class MessagesController extends BaseController implements NotificationCe
             });
         });
     }
-
-    public SparseArray<ImageUpdater> photoSuggestion = new SparseArray<>();
 
     public String getFullName(long dialogId) {
         if (dialogId > 0) {
@@ -2564,8 +2705,8 @@ public class MessagesController extends BaseController implements NotificationCe
             dialogFilters.add(filter);
         }
         dialogFiltersById.put(filter.id, filter);
-        if (dialogFilters.size() == 1 && SharedConfig.getChatSwipeAction(currentAccount) != SwipeGestureSettingsView.SWIPE_GESTURE_FOLDERS) {
-            SharedConfig.updateChatListSwipeSetting(SwipeGestureSettingsView.SWIPE_GESTURE_FOLDERS);
+        if (dialogFilters.size() == 1 && SharedConfig.getChatSwipeAction(currentAccount) != SWIPE_GESTURE_FOLDERS) {
+            SharedConfig.updateChatListSwipeSetting(SWIPE_GESTURE_FOLDERS);
         }
         lockFiltersInternal();
     }
@@ -5315,12 +5456,12 @@ public class MessagesController extends BaseController implements NotificationCe
         public int groupLvl;
         private final int[] colors = new int[6];
         private final int[] darkColors = new int[6];
-        public int getColor(int i, Theme.ResourcesProvider resourcesProvider) {
+        public int getColor(int i, ThemePalette.ResourcesProvider resourcesProvider) {
             if (i < 0 || i > 5) return 0;
             if (isDefaultName && id >= 0 && id < 7) {
-                return Theme.getColor(Theme.keys_avatar_nameInMessage[id], resourcesProvider);
+                return ThemePalette.getColor(ThemePalette.keys_avatar_nameInMessage[id], resourcesProvider);
             }
-            final boolean isDark = resourcesProvider != null ? resourcesProvider.isDark() : Theme.isCurrentThemeDark();
+            final boolean isDark = resourcesProvider != null ? resourcesProvider.isDark() : ThemePalette.isCurrentThemeDark();
             return (isDark ? darkColors : colors)[i];
         }
         public int getLvl(boolean isGroup) {
@@ -5345,19 +5486,19 @@ public class MessagesController extends BaseController implements NotificationCe
             return (isDark ? darkColors : colors)[5];
         }
         public int getColor1() {
-            return (Theme.isCurrentThemeDark() ? darkColors : colors)[0];
+            return (ThemePalette.isCurrentThemeDark() ? darkColors : colors)[0];
         }
         public int getColor2() {
-            return (Theme.isCurrentThemeDark() ? darkColors : colors)[1];
+            return (ThemePalette.isCurrentThemeDark() ? darkColors : colors)[1];
         }
         public int getColor3() {
-            return (Theme.isCurrentThemeDark() ? darkColors : colors)[2];
+            return (ThemePalette.isCurrentThemeDark() ? darkColors : colors)[2];
         }
         public int getColor4() {
-            return (Theme.isCurrentThemeDark() ? darkColors : colors)[3];
+            return (ThemePalette.isCurrentThemeDark() ? darkColors : colors)[3];
         }
         public int getColor5() {
-            return (Theme.isCurrentThemeDark() ? darkColors : colors)[4];
+            return (ThemePalette.isCurrentThemeDark() ? darkColors : colors)[4];
         }
         public boolean hasColor2() {
             return getColor2() != getColor1();
@@ -5615,7 +5756,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 s = ((TLRPC.TL_jsonString) value.get(i)).value;
             }
             if (s != null) {
-                int type = PremiumPreviewFragment.serverStringToFeatureType(s);
+                int type = serverStringToFeatureType(s);
                 if (type >= 0) {
                     array.put(type, i);
                     if (stringBuilder.length() > 0) {
@@ -5734,8 +5875,6 @@ public class MessagesController extends BaseController implements NotificationCe
                     LocaleController.getInstance().loadRemoteLanguages(currentAccount);
                 }
             }
-            Theme.loadRemoteThemes(currentAccount, false);
-            Theme.checkCurrentRemoteTheme(false);
 
             if (config.static_maps_provider == null) {
                 config.static_maps_provider = "telegram";
@@ -6153,18 +6292,17 @@ public class MessagesController extends BaseController implements NotificationCe
                 TL_account.uploadWallPaper req = new TL_account.uploadWallPaper();
                 req.file = file;
                 req.mime_type = "image/jpeg";
-                Theme.OverrideWallpaperInfo overrideWallpaperInfo = uploadingWallpaperInfo;
-                String uploadingWallpaperFinal = uploadingWallpaper;
+                ThemePalette.OverrideWallpaperInfo overrideWallpaperInfo = uploadingWallpaperInfo;
                 TLRPC.TL_wallPaperSettings settings = new TLRPC.TL_wallPaperSettings();
-                settings.blur = overrideWallpaperInfo.isBlurred;
-                settings.motion = overrideWallpaperInfo.isMotion;
+                if (overrideWallpaperInfo != null) {
+                    settings.blur = overrideWallpaperInfo.isBlurred;
+                    settings.motion = overrideWallpaperInfo.isMotion;
+                }
                 req.settings = settings;
-                uploadingWallpaperInfo.uploadingProgress = 1f;
-                uploadingWallpaperInfo.requestIds = new ArrayList<>();
-                uploadingWallpaperInfo.requestIds.add(getConnectionsManager().sendRequest(req, (response, error) -> {
+                getConnectionsManager().sendRequest(req, (response, error) -> {
                     TLRPC.WallPaper wallPaper = (TLRPC.WallPaper) response;
-                    File path = new File(ApplicationLoader.getFilesDirFixed(), overrideWallpaperInfo.originalFileName);
-                    if (wallPaper != null) {
+                    File path = overrideWallpaperInfo != null ? new File(ApplicationLoader.getFilesDirFixed(), overrideWallpaperInfo.originalFileName) : null;
+                    if (wallPaper != null && path != null) {
                         try {
                             AndroidUtilities.copyFile(path, getFileLoader().getPathToAttach(wallPaper.document, true));
                         } catch (Exception ignore) {
@@ -6172,205 +6310,25 @@ public class MessagesController extends BaseController implements NotificationCe
                         }
                     }
                     AndroidUtilities.runOnUIThread(() -> {
-                        if (uploadingWallpaper != null && uploadingWallpaperInfo.requestIds != null && wallPaper != null) {
+                        if (uploadingWallpaper != null && wallPaper != null) {
                             wallPaper.settings = settings;
                             wallPaper.flags |= 4;
-                            overrideWallpaperInfo.slug = wallPaper.slug;
-                            overrideWallpaperInfo.saveOverrideWallpaper();
+                            if (overrideWallpaperInfo != null) {
+                                overrideWallpaperInfo.slug = wallPaper.slug;
+                            }
                             ArrayList<TLRPC.WallPaper> wallpapers = new ArrayList<>();
                             wallpapers.add(wallPaper);
                             getMessagesStorage().putWallpapers(wallpapers, 2);
                             TLRPC.PhotoSize image = FileLoader.getClosestPhotoSizeWithSize(wallPaper.document.thumbs, 320);
-                            if (image != null) {
+                            if (image != null && path != null) {
                                 String newKey = image.location.volume_id + "_" + image.location.local_id + "@100_100";
                                 String oldKey = Utilities.MD5(path.getAbsolutePath()) + "@100_100";
                                 ImageLoader.getInstance().replaceImageInCache(oldKey, newKey, ImageLocation.getForDocument(image, wallPaper.document), false);
                             }
                             NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.wallpapersNeedReload, wallPaper.slug);
-                            if (uploadingWallpaperInfo.requestIds != null && overrideWallpaperInfo.dialogId != 0) {
-                                uploadingWallpaperInfo.requestIds.add(ChatThemeController.getInstance(currentAccount).setWallpaperToPeer(overrideWallpaperInfo.dialogId, uploadingWallpaperFinal, overrideWallpaperInfo, null, null));
-                            }
                         }
                     });
-                }));
-            } else {
-                Object object = uploadingThemes.get(location);
-                Theme.ThemeInfo themeInfo;
-                Theme.ThemeAccent accent;
-
-                TLRPC.InputFile uploadedThumb;
-                TLRPC.InputFile uploadedFile;
-                if (object instanceof Theme.ThemeInfo) {
-                    themeInfo = (Theme.ThemeInfo) object;
-                    accent = null;
-                    if (location.equals(themeInfo.uploadingThumb)) {
-                        themeInfo.uploadedThumb = file;
-                        themeInfo.uploadingThumb = null;
-                    } else if (location.equals(themeInfo.uploadingFile)) {
-                        themeInfo.uploadedFile = file;
-                        themeInfo.uploadingFile = null;
-                    }
-                    uploadedThumb = themeInfo.uploadedThumb;
-                    uploadedFile = themeInfo.uploadedFile;
-                } else if (object instanceof Theme.ThemeAccent) {
-                    accent = (Theme.ThemeAccent) object;
-                    if (location.equals(accent.uploadingThumb)) {
-                        accent.uploadedThumb = file;
-                        accent.uploadingThumb = null;
-                    } else if (location.equals(accent.uploadingFile)) {
-                        accent.uploadedFile = file;
-                        accent.uploadingFile = null;
-                    }
-                    themeInfo = accent.parentTheme;
-                    uploadedThumb = accent.uploadedThumb;
-                    uploadedFile = accent.uploadedFile;
-                } else {
-                    themeInfo = null;
-                    accent = null;
-                    uploadedThumb = null;
-                    uploadedFile = null;
-                }
-                uploadingThemes.remove(location);
-
-                if (uploadedFile != null && uploadedThumb != null) {
-                    File f = new File(location);
-                    TL_account.uploadTheme req = new TL_account.uploadTheme();
-                    req.mime_type = "application/x-tgtheme-android";
-                    req.file_name = "theme.attheme";
-                    req.file = uploadedFile;
-                    req.file.name = "theme.attheme";
-                    req.thumb = uploadedThumb;
-                    req.thumb.name = "theme-preview.jpg";
-                    req.flags |= 1;
-                    TLRPC.TL_theme info;
-                    TLRPC.TL_inputThemeSettings settings;
-                    if (accent != null) {
-                        accent.uploadedFile = null;
-                        accent.uploadedThumb = null;
-                        info = accent.info;
-                        settings = new TLRPC.TL_inputThemeSettings();
-                        settings.base_theme = Theme.getBaseThemeByKey(themeInfo.name);
-                        settings.accent_color = accent.accentColor;
-                        if (accent.accentColor2 != 0) {
-                            settings.flags |= 8;
-                            settings.outbox_accent_color = accent.accentColor2;
-                        }
-                        if (accent.myMessagesAccentColor != 0) {
-                            settings.message_colors.add(accent.myMessagesAccentColor);
-                            settings.flags |= 1;
-                            if (accent.myMessagesGradientAccentColor1 != 0) {
-                                settings.message_colors.add(accent.myMessagesGradientAccentColor1);
-                                if (accent.myMessagesGradientAccentColor2 != 0) {
-                                    settings.message_colors.add(accent.myMessagesGradientAccentColor2);
-                                    if (accent.myMessagesGradientAccentColor3 != 0) {
-                                        settings.message_colors.add(accent.myMessagesGradientAccentColor3);
-                                    }
-                                }
-                            }
-                            settings.message_colors_animated = accent.myMessagesAnimated;
-                        }
-                        settings.flags |= 2;
-                        settings.wallpaper_settings = new TLRPC.TL_wallPaperSettings();
-                        if (!TextUtils.isEmpty(accent.patternSlug)) {
-                            TLRPC.TL_inputWallPaperSlug inputWallPaperSlug = new TLRPC.TL_inputWallPaperSlug();
-                            inputWallPaperSlug.slug = accent.patternSlug;
-                            settings.wallpaper = inputWallPaperSlug;
-                            settings.wallpaper_settings.intensity = (int) (accent.patternIntensity * 100);
-                            settings.wallpaper_settings.flags |= 8;
-                        } else {
-                            TLRPC.TL_inputWallPaperNoFile inputWallPaperNoFile = new TLRPC.TL_inputWallPaperNoFile();
-                            inputWallPaperNoFile.id = 0;
-                            settings.wallpaper = inputWallPaperNoFile;
-                        }
-                        settings.wallpaper_settings.motion = accent.patternMotion;
-                        if (accent.backgroundOverrideColor != 0) {
-                            settings.wallpaper_settings.background_color = (int) accent.backgroundOverrideColor;
-                            settings.wallpaper_settings.flags |= 1;
-                        }
-                        if (accent.backgroundGradientOverrideColor1 != 0) {
-                            settings.wallpaper_settings.second_background_color = (int) accent.backgroundGradientOverrideColor1;
-                            settings.wallpaper_settings.flags |= 16;
-                            settings.wallpaper_settings.rotation = AndroidUtilities.getWallpaperRotation(accent.backgroundRotation, true);
-                        }
-                        if (accent.backgroundGradientOverrideColor2 != 0) {
-                            settings.wallpaper_settings.third_background_color = (int) accent.backgroundGradientOverrideColor2;
-                            settings.wallpaper_settings.flags |= 32;
-                        }
-                        if (accent.backgroundGradientOverrideColor3 != 0) {
-                            settings.wallpaper_settings.fourth_background_color = (int) accent.backgroundGradientOverrideColor3;
-                            settings.wallpaper_settings.flags |= 64;
-                        }
-                    } else {
-                        themeInfo.uploadedFile = null;
-                        themeInfo.uploadedThumb = null;
-                        info = themeInfo.info;
-                        settings = null;
-                    }
-                    getConnectionsManager().sendRequest(req, (response, error) -> {
-                        String title = info != null ? info.title : themeInfo.getName();
-                        int index = title.lastIndexOf(".attheme");
-                        String n = index > 0 ? title.substring(0, index) : title;
-                        if (response != null) {
-                            TLRPC.Document document = (TLRPC.Document) response;
-                            TLRPC.TL_inputDocument inputDocument = new TLRPC.TL_inputDocument();
-                            inputDocument.access_hash = document.access_hash;
-                            inputDocument.id = document.id;
-                            inputDocument.file_reference = document.file_reference;
-                            if (info == null || !info.creator) {
-                                TL_account.createTheme req2 = new TL_account.createTheme();
-                                req2.document = inputDocument;
-                                req2.flags |= 4;
-                                req2.slug = info != null && !TextUtils.isEmpty(info.slug) ? info.slug : "";
-                                req2.title = n;
-                                if (settings != null) {
-                                    req2.settings = settings;
-                                    req2.flags |= 8;
-                                }
-                                getConnectionsManager().sendRequest(req2, (response1, error1) -> AndroidUtilities.runOnUIThread(() -> {
-                                    if (response1 instanceof TLRPC.TL_theme) {
-                                        Theme.setThemeUploadInfo(themeInfo, accent, (TLRPC.TL_theme) response1, currentAccount, false);
-                                        installTheme(themeInfo, accent, themeInfo == Theme.getCurrentNightTheme());
-                                        getNotificationCenter().postNotificationName(NotificationCenter.themeUploadedToServer, themeInfo, accent);
-                                    } else {
-                                        getNotificationCenter().postNotificationName(NotificationCenter.themeUploadError, themeInfo, accent);
-                                    }
-                                }));
-                            } else {
-                                TL_account.updateTheme req2 = new TL_account.updateTheme();
-                                TLRPC.TL_inputTheme inputTheme = new TLRPC.TL_inputTheme();
-                                inputTheme.id = info.id;
-                                inputTheme.access_hash = info.access_hash;
-                                req2.theme = inputTheme;
-
-                                req2.slug = info.slug;
-                                req2.flags |= 1;
-
-                                req2.title = n;
-                                req2.flags |= 2;
-
-                                req2.document = inputDocument;
-                                req2.flags |= 4;
-
-                                if (settings != null) {
-                                    req2.settings = settings;
-                                    req2.flags |= 8;
-                                }
-
-                                req2.format = "android";
-                                getConnectionsManager().sendRequest(req2, (response1, error1) -> AndroidUtilities.runOnUIThread(() -> {
-                                    if (response1 instanceof TLRPC.TL_theme) {
-                                        Theme.setThemeUploadInfo(themeInfo, accent, (TLRPC.TL_theme) response1, currentAccount, false);
-                                        getNotificationCenter().postNotificationName(NotificationCenter.themeUploadedToServer, themeInfo, accent);
-                                    } else {
-                                        getNotificationCenter().postNotificationName(NotificationCenter.themeUploadError, themeInfo, accent);
-                                    }
-                                }));
-                            }
-                        } else {
-                            AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.themeUploadError, themeInfo, accent));
-                        }
-                    });
-                }
+                });
             }
         } else if (id == NotificationCenter.fileUploadFailed) {
             String location = (String) args[0];
@@ -6379,26 +6337,9 @@ public class MessagesController extends BaseController implements NotificationCe
             } else if (uploadingWallpaper != null && uploadingWallpaper.equals(location)) {
                 uploadingWallpaper = null;
                 uploadingWallpaperInfo = null;
-            } else {
-                Object object = uploadingThemes.remove(location);
-                if (object instanceof Theme.ThemeInfo) {
-                    Theme.ThemeInfo themeInfo = (Theme.ThemeInfo) object;
-                    themeInfo.uploadedFile = null;
-                    themeInfo.uploadedThumb = null;
-                    getNotificationCenter().postNotificationName(NotificationCenter.themeUploadError, themeInfo, null);
-                } else if (object instanceof Theme.ThemeAccent) {
-                    Theme.ThemeAccent accent = (Theme.ThemeAccent) object;
-                    accent.uploadingThumb = null;
-                    getNotificationCenter().postNotificationName(NotificationCenter.themeUploadError, accent.parentTheme, accent);
-                }
             }
         } if (id == NotificationCenter.fileUploadProgressChanged) {
-            String location = (String) args[0];
-            if (uploadingWallpaper != null && uploadingWallpaper.equals(location)) {
-                Long loadedSize = (Long) args[1];
-                Long totalSize = (Long) args[2];
-                uploadingWallpaperInfo.uploadingProgress = loadedSize / (float) totalSize;
-            }
+            // Upload progress UI removed for decoupled messenger.
         } else if (id == NotificationCenter.messageReceivedByServer) {
             Boolean scheduled = (Boolean) args[6];
             if (scheduled) {
@@ -6463,19 +6404,9 @@ public class MessagesController extends BaseController implements NotificationCe
         getSecretChatHelper().cleanup();
         getLocationController().cleanup();
         getMediaDataController().cleanup();
-        getColorPalette().cleanup();
         getTranslateController().cleanup();
-        getSavedMessagesController().cleanup();
-        if (storiesController != null) {
-            storiesController.cleanup();
-        }
-        if (unconfirmedAuthController != null) {
-            unconfirmedAuthController.cleanup();
-        }
 
         showFiltersTooltip = false;
-
-        DialogsActivity.dialogsLoaded[currentAccount] = false;
 
         SharedPreferences.Editor editor = notificationsPreferences.edit();
         editor.clear().commit();
@@ -6486,9 +6417,6 @@ public class MessagesController extends BaseController implements NotificationCe
 
         SharedPreferences preferences = ApplicationLoader.applicationContext.getSharedPreferences("shortcut_widget", Activity.MODE_PRIVATE);
         SharedPreferences.Editor widgetEditor = null;
-        AppWidgetManager appWidgetManager = null;
-        ArrayList<Integer> chatsWidgets = null;
-        ArrayList<Integer> contactsWidgets = null;
         Map<String, ?> values = preferences.getAll();
         for (Map.Entry<String, ?> entry : values.entrySet()) {
             String key = entry.getKey();
@@ -6498,35 +6426,13 @@ public class MessagesController extends BaseController implements NotificationCe
                     int widgetId = Utilities.parseInt(key);
                     if (widgetEditor == null) {
                         widgetEditor = preferences.edit();
-                        appWidgetManager = AppWidgetManager.getInstance(ApplicationLoader.applicationContext);
                     }
                     widgetEditor.putBoolean("deleted" + widgetId, true);
-                    if (preferences.getInt("type" + widgetId, 0) == EditWidgetActivity.TYPE_CHATS) {
-                        if (chatsWidgets == null) {
-                            chatsWidgets = new ArrayList<>();
-                        }
-                        chatsWidgets.add(widgetId);
-                    } else {
-                        if (contactsWidgets == null) {
-                            contactsWidgets = new ArrayList<>();
-                        }
-                        contactsWidgets.add(widgetId);
-                    }
                 }
             }
         }
         if (widgetEditor != null) {
             widgetEditor.commit();
-        }
-        if (chatsWidgets != null) {
-            for (int a = 0, N = chatsWidgets.size(); a < N; a++) {
-                ChatsWidgetProvider.updateWidget(ApplicationLoader.applicationContext, appWidgetManager, chatsWidgets.get(a));
-            }
-        }
-        if (contactsWidgets != null) {
-            for (int a = 0, N = contactsWidgets.size(); a < N; a++) {
-                ContactsWidgetProvider.updateWidget(ApplicationLoader.applicationContext, appWidgetManager, contactsWidgets.get(a));
-            }
         }
 
         lastScheduledServerQueryTime.clear();
@@ -6668,7 +6574,6 @@ public class MessagesController extends BaseController implements NotificationCe
         uploadingAvatar = null;
         uploadingWallpaper = null;
         uploadingWallpaperInfo = null;
-        uploadingThemes.clear();
         gettingChatInviters.clear();
         statusRequest = 0;
         statusSettingState = 0;
@@ -7680,8 +7585,6 @@ public class MessagesController extends BaseController implements NotificationCe
                 TLRPC.TL_messages_chatFull res = (TLRPC.TL_messages_chatFull) response;
                 getMessagesStorage().putUsersAndChats(res.users, res.chats, true, true);
                 getMessagesStorage().updateChatInfo(res.full_chat, false);
-                getStoriesController().updateStoriesFromFullPeer(dialogId, res.full_chat.stories);
-                ChatThemeController.getInstance(currentAccount).saveChatWallpaper(-chatId, res.full_chat.wallpaper);
                 if (ChatObject.isChannel(chat)) {
                     Integer value = dialogs_read_inbox_max.get(dialogId);
                     if (value == null) {
@@ -7806,8 +7709,6 @@ public class MessagesController extends BaseController implements NotificationCe
                 putChats(res.chats, false);
                 res.full_user.user = getUser(res.full_user.id);
                 getMessagesStorage().updateUserInfo(userFull, false);
-                getStoriesController().updateStoriesFromFullPeer(dialogId, userFull.stories);
-                ChatThemeController.getInstance(currentAccount).saveChatWallpaper(res.full_user.id, res.full_user.wallpaper);
 
                 if (whenReceivedFullUser != null) {
                     whenReceivedFullUser.run(userFull);
@@ -7835,7 +7736,6 @@ public class MessagesController extends BaseController implements NotificationCe
                     }
                     fullUsers.put(user.id, userFull);
                     getTranslateController().updateDialogFull(user.id);
-                    StarsController.getInstance(currentAccount).invalidateProfileGifts(userFull);
                     loadingFullUsers.remove(user.id);
                     loadedFullUsers.put(user.id, System.currentTimeMillis());
                     String names = user.first_name + user.last_name + UserObject.getPublicUsername(user);
@@ -7879,8 +7779,8 @@ public class MessagesController extends BaseController implements NotificationCe
         if (mids.isEmpty()) {
             return;
         }
-        final boolean scheduled = mode == ChatActivity.MODE_SCHEDULED;
-        final boolean saved = mode == ChatActivity.MODE_SAVED;
+        final boolean scheduled = mode == ChatMode.MODE_SCHEDULED;
+        final boolean saved = mode == ChatMode.MODE_SAVED;
         TLObject request;
         ArrayList<Integer> result = new ArrayList<>();
         TLRPC.Chat chat;
@@ -8297,19 +8197,9 @@ public class MessagesController extends BaseController implements NotificationCe
                     }
                 }
                 if (taskMedia != null) {
-                    final boolean checkViewer = SecretMediaViewer.hasInstance() && SecretMediaViewer.getInstance().isVisible();
-                    final MessageObject viewerObject = checkViewer ? SecretMediaViewer.getInstance().getCurrentMessageObject() : null;
                     for (int a = 0, N = taskMedia.size(); a < N; a++) {
                         long dialogId = taskMedia.keyAt(a);
                         ArrayList<Integer> mids = taskMedia.valueAt(a);
-                        if (checkViewer && viewerObject != null && viewerObject.currentAccount == currentAccount && viewerObject.getDialogId() == dialogId && mids.contains(viewerObject.getId())) {
-                            final int id = viewerObject.getId();
-                            mids.remove((Integer) id);
-                            viewerObject.forceExpired = true;
-                            final long taskId = createDeleteShowOnceTask(dialogId, id);
-                            SecretMediaViewer.getInstance().setOnClose(() -> doDeleteShowOnceTask(taskId, dialogId, id));
-                            getNotificationCenter().postNotificationName(NotificationCenter.updateMessageMedia, viewerObject.messageOwner);
-                        }
                         if (!mids.isEmpty()) {
                             getMessagesStorage().emptyMessagesMedia(dialogId, mids);
                         }
@@ -8740,11 +8630,11 @@ public class MessagesController extends BaseController implements NotificationCe
         });
     }
 
-    public void setParticipantBannedRole(long chatId, TLRPC.User user, TLRPC.Chat chat, TLRPC.TL_chatBannedRights rights, boolean isChannel, BaseFragment parentFragment) {
+    public void setParticipantBannedRole(long chatId, TLRPC.User user, TLRPC.Chat chat, TLRPC.TL_chatBannedRights rights, boolean isChannel, Object parentFragment) {
         setParticipantBannedRole(chatId, user, chat, rights, isChannel, parentFragment, null);
     }
 
-    public void setParticipantBannedRole(long chatId, TLRPC.User user, TLRPC.Chat chat, TLRPC.TL_chatBannedRights rights, boolean isChannel, BaseFragment parentFragment, Runnable whenDone) {
+    public void setParticipantBannedRole(long chatId, TLRPC.User user, TLRPC.Chat chat, TLRPC.TL_chatBannedRights rights, boolean isChannel, Object parentFragment, Runnable whenDone) {
         if (user == null && chat == null || rights == null) {
             return;
         }
@@ -8764,7 +8654,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     AndroidUtilities.runOnUIThread(whenDone);
                 }
             } else {
-                AndroidUtilities.runOnUIThread(() -> AlertsCreator.processError(currentAccount, error, parentFragment, req, isChannel));
+                AndroidUtilities.runOnUIThread(() -> showErrorToast(error));
             }
         });
     }
@@ -8793,7 +8683,7 @@ public class MessagesController extends BaseController implements NotificationCe
         });
     }
 
-    public void setDefaultBannedRole(long chatId, TLRPC.TL_chatBannedRights rights, boolean isChannel, BaseFragment parentFragment) {
+    public void setDefaultBannedRole(long chatId, TLRPC.TL_chatBannedRights rights, boolean isChannel, Object parentFragment) {
         if (rights == null) {
             return;
         }
@@ -8804,21 +8694,20 @@ public class MessagesController extends BaseController implements NotificationCe
             if (error == null) {
                 AndroidUtilities.runOnUIThread(() -> loadFullChat(chatId, 0, true), 1000);
             } else {
-                AlertsCreator.processError(currentAccount, error, parentFragment, req, isChannel);
+                showErrorToast(error);
             }
         });
     }
 
-    public void setUserAdminRole(long chatId, TLRPC.User user, TLRPC.TL_chatAdminRights rights, String rank, boolean isChannel, BaseFragment parentFragment, boolean addingNew, boolean forceAdmin, String botHash, Runnable onSuccess) {
+    public void setUserAdminRole(long chatId, TLRPC.User user, TLRPC.TL_chatAdminRights rights, String rank, boolean isChannel, Object parentFragment, boolean addingNew, boolean forceAdmin, String botHash, Runnable onSuccess) {
         setUserAdminRole(chatId, user, rights, rank, isChannel, parentFragment, addingNew, forceAdmin, botHash, onSuccess, null);
     }
 
-    public void setUserAdminRole(long chatId, TLRPC.User user, TLRPC.TL_chatAdminRights rights, String rank, boolean isChannel, BaseFragment parentFragment, boolean addingNew, boolean forceAdmin, String botHash, Runnable onSuccess, ErrorDelegate onError) {
+    public void setUserAdminRole(long chatId, TLRPC.User user, TLRPC.TL_chatAdminRights rights, String rank, boolean isChannel, Object parentFragment, boolean addingNew, boolean forceAdmin, String botHash, Runnable onSuccess, ErrorDelegate onError) {
         if (user == null || rights == null) {
             return;
         }
         TLRPC.Chat chat = getChat(chatId);
-        final boolean isCommunity = ChatObject.isCommunity(chat);
         if (ChatObject.isChannel(chat)) {
             TLRPC.TL_channels_editAdmin req = new TLRPC.TL_channels_editAdmin();
             req.channel = getInputChannel(chat);
@@ -8838,21 +8727,16 @@ public class MessagesController extends BaseController implements NotificationCe
                         }
                     }, 1000);
                 } else {
-                    if (error != null && "USER_PRIVACY_RESTRICTED".equals(error.text) && !ChatObject.isCommunity(chat) && ChatObject.canUserDoAdminAction(chat, ChatObject.ACTION_INVITE)) {
+                    if ("USER_PRIVACY_RESTRICTED".equals(error.text) && !ChatObject.isCommunity(chat) && ChatObject.canUserDoAdminAction(chat, ChatObject.ACTION_INVITE)) {
                         AndroidUtilities.runOnUIThread(() -> {
-                            BaseFragment lastFragment = LaunchActivity.getLastFragment();
-                            if (lastFragment != null && lastFragment.getParentActivity() != null) {
-                                LimitReachedBottomSheet restricterdUsersBottomSheet = new LimitReachedBottomSheet(lastFragment, lastFragment.getParentActivity(), LimitReachedBottomSheet.TYPE_ADD_MEMBERS_RESTRICTED, currentAccount, null);
-                                ArrayList<TLRPC.User> users = new ArrayList<TLRPC.User>();
-                                users.add(user);
-                                restricterdUsersBottomSheet.setRestrictedUsers(chat, users, null, null, null);
-                                restricterdUsersBottomSheet.show();
+                            showErrorToast(error);
+                            if (onError != null) {
+                                onError.run(error);
                             }
-                            onError.run(error);
                         });
                         return;
                     }
-                    AndroidUtilities.runOnUIThread(() -> AlertsCreator.processError(currentAccount, error, parentFragment, req, isChannel, isCommunity));
+                    AndroidUtilities.runOnUIThread(() -> showErrorToast(error));
                     if (onError != null) {
                         AndroidUtilities.runOnUIThread(() -> onError.run(error));
                     }
@@ -8877,7 +8761,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         }
                     }, 1000);
                 } else {
-                    AndroidUtilities.runOnUIThread(() -> AlertsCreator.processError(currentAccount, error, parentFragment, req, false));
+                    AndroidUtilities.runOnUIThread(() -> showErrorToast(error));
                     if (onError != null) {
                         AndroidUtilities.runOnUIThread(() -> onError.run(error));
                     }
@@ -9043,101 +8927,10 @@ public class MessagesController extends BaseController implements NotificationCe
         getFileLoader().uploadFile(uploadingAvatar, false, true, ConnectionsManager.FileTypePhoto);
     }
 
-    public void saveTheme(Theme.ThemeInfo themeInfo, Theme.ThemeAccent accent, boolean night, boolean unsave) {
-        TLRPC.TL_theme info = accent != null ? accent.info : themeInfo.info;
-        if (info != null) {
-            TL_account.saveTheme req = new TL_account.saveTheme();
-            TLRPC.TL_inputTheme inputTheme = new TLRPC.TL_inputTheme();
-            inputTheme.id = info.id;
-            inputTheme.access_hash = info.access_hash;
-            req.theme = inputTheme;
-            req.unsave = unsave;
-            getConnectionsManager().sendRequest(req, (response, error) -> {
-
-            });
-            getConnectionsManager().resumeNetworkMaybe();
-        }
-        if (!unsave) {
-            installTheme(themeInfo, accent, night);
-        }
-    }
-
-    public void installTheme(Theme.ThemeInfo themeInfo, Theme.ThemeAccent accent, boolean night) {
-        TLRPC.TL_theme info = accent != null ? accent.info : themeInfo.info;
-        String slug = accent != null ? accent.patternSlug : themeInfo.slug;
-        boolean isBlured = accent == null && themeInfo.isBlured;
-        boolean isMotion = accent != null ? accent.patternMotion : themeInfo.isMotion;
-
-        TL_account.installTheme req = new TL_account.installTheme();
-        req.dark = night;
-        if (info != null) {
-            req.format = "android";
-            TLRPC.TL_inputTheme inputTheme = new TLRPC.TL_inputTheme();
-            inputTheme.id = info.id;
-            inputTheme.access_hash = info.access_hash;
-            req.theme = inputTheme;
-            req.flags |= 2;
-        }
-        getConnectionsManager().sendRequest(req, (response, error) -> {
-
-        });
-
-        if (!TextUtils.isEmpty(slug)) {
-            TL_account.installWallPaper req2 = new TL_account.installWallPaper();
-            TLRPC.TL_inputWallPaperSlug inputWallPaperSlug = new TLRPC.TL_inputWallPaperSlug();
-            inputWallPaperSlug.slug = slug;
-            req2.wallpaper = inputWallPaperSlug;
-            req2.settings = new TLRPC.TL_wallPaperSettings();
-            req2.settings.blur = isBlured;
-            req2.settings.motion = isMotion;
-            getConnectionsManager().sendRequest(req2, (response, error) -> {
-
-            });
-        }
-    }
-
-    public void saveThemeToServer(Theme.ThemeInfo themeInfo, Theme.ThemeAccent accent) {
-        if (themeInfo == null) {
+    public void saveWallpaperToServer(File path, ThemePalette.OverrideWallpaperInfo info, boolean install, long taskId) {
+        if (info == null) {
             return;
         }
-        String key;
-        File pathToWallpaper;
-        if (accent != null) {
-            key = accent.saveToFile().getAbsolutePath();
-            pathToWallpaper = accent.getPathToWallpaper();
-        } else {
-            key = themeInfo.pathToFile;
-            pathToWallpaper = null;
-        }
-        if (key == null) {
-            return;
-        }
-        if (uploadingThemes.containsKey(key)) {
-            return;
-        }
-        uploadingThemes.put(key, accent != null ? accent : themeInfo);
-        Utilities.globalQueue.postRunnable(() -> {
-            String thumbPath = Theme.createThemePreviewImage(key, pathToWallpaper != null ? pathToWallpaper.getAbsolutePath() : null, accent);
-            AndroidUtilities.runOnUIThread(() -> {
-                if (thumbPath == null) {
-                    uploadingThemes.remove(key);
-                    return;
-                }
-                uploadingThemes.put(thumbPath, accent != null ? accent : themeInfo);
-                if (accent == null) {
-                    themeInfo.uploadingFile = key;
-                    themeInfo.uploadingThumb = thumbPath;
-                } else {
-                    accent.uploadingFile = key;
-                    accent.uploadingThumb = thumbPath;
-                }
-                getFileLoader().uploadFile(key, false, true, ConnectionsManager.FileTypeFile);
-                getFileLoader().uploadFile(thumbPath, false, true, ConnectionsManager.FileTypePhoto);
-            });
-        });
-    }
-
-    public void saveWallpaperToServer(File path, Theme.OverrideWallpaperInfo info, boolean install, long taskId) {
         if (uploadingWallpaper != null) {
             File finalPath = new File(ApplicationLoader.getFilesDirFixed(), info.originalFileName);
             if (path != null && (path.getAbsolutePath().equals(uploadingWallpaper) || path.equals(finalPath))) {
@@ -9148,11 +8941,14 @@ public class MessagesController extends BaseController implements NotificationCe
             uploadingWallpaper = null;
             uploadingWallpaperInfo = null;
         }
+        final boolean isDefault = "d".equals(info.slug);
+        final boolean isColor = "c".equals(info.slug);
+        final boolean isTheme = "t".equals(info.slug);
         if (path != null) {
             uploadingWallpaper = path.getAbsolutePath();
             uploadingWallpaperInfo = info;
             getFileLoader().uploadFile(uploadingWallpaper, false, true, ConnectionsManager.FileTypePhoto);
-        } else if (!info.isDefault() && !info.isColor() && info.wallpaperId > 0 && !info.isTheme()) {
+        } else if (!isDefault && !isColor && info.wallpaperId > 0 && !isTheme) {
             TLRPC.InputWallPaper inputWallPaper = getInputWallpaper(info);
             TLRPC.TL_wallPaperSettings settings = getWallpaperSetting(info);
 
@@ -9195,9 +8991,9 @@ public class MessagesController extends BaseController implements NotificationCe
 
             getConnectionsManager().sendRequest(req, (response, error) -> getMessagesStorage().removePendingTask(newTaskId));
         }
-        if ((info.isColor() || info.gradientColor2 != 0) && info.wallpaperId <= 0) {
+        if ((isColor || info.gradientColor2 != 0) && info.wallpaperId <= 0) {
             TLRPC.WallPaper wallPaper;
-            if (info.isColor()) {
+            if (isColor) {
                 wallPaper = new TLRPC.TL_wallPaperNoFile();
             } else {
                 wallPaper = new TLRPC.TL_wallPaper();
@@ -9212,7 +9008,7 @@ public class MessagesController extends BaseController implements NotificationCe
             } else {
                 wallPaper.id = info.wallpaperId;
             }
-            wallPaper.dark = MotionBackgroundDrawable.isDark(info.color, info.gradientColor1, info.gradientColor2, info.gradientColor3);
+            wallPaper.dark = isWallpaperDark(info.color, info.gradientColor1, info.gradientColor2, info.gradientColor3);
             wallPaper.flags |= 4;
             wallPaper.settings = new TLRPC.TL_wallPaperSettings();
             wallPaper.settings.blur = info.isBlurred;
@@ -9243,7 +9039,7 @@ public class MessagesController extends BaseController implements NotificationCe
         }
     }
 
-    public static TLRPC.TL_wallPaperSettings getWallpaperSetting(Theme.OverrideWallpaperInfo info) {
+    public static TLRPC.TL_wallPaperSettings getWallpaperSetting(ThemePalette.OverrideWallpaperInfo info) {
         TLRPC.TL_wallPaperSettings settings = new TLRPC.TL_wallPaperSettings();
         settings.blur = info.isBlurred;
         settings.motion = info.isMotion;
@@ -9272,7 +9068,7 @@ public class MessagesController extends BaseController implements NotificationCe
         return settings;
     }
 
-    public static TLRPC.InputWallPaper getInputWallpaper(Theme.OverrideWallpaperInfo info) {
+    public static TLRPC.InputWallPaper getInputWallpaper(ThemePalette.OverrideWallpaperInfo info) {
         TLRPC.InputWallPaper inputWallPaper;
         if (info.wallpaperId > 0) {
             TLRPC.TL_inputWallPaper inputWallPaperId = new TLRPC.TL_inputWallPaper();
@@ -9318,13 +9114,13 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void deleteMessages(ArrayList<Integer> messages, ArrayList<Long> randoms, TLRPC.EncryptedChat encryptedChat, long dialogId, boolean forAll, int mode, boolean cacheOnly, long taskId, TLObject taskRequest, int topicId, boolean movedToScheduled, int movedToScheduledMessageId) {
-        final boolean scheduled = mode == ChatActivity.MODE_SCHEDULED;
-        final boolean quickReplies = mode == ChatActivity.MODE_QUICK_REPLIES;
-        final boolean welcomeMessages = mode == ChatActivity.MODE_WELCOME_MESSAGES;
+        final boolean scheduled = mode == ChatMode.MODE_SCHEDULED;
+        final boolean quickReplies = mode == ChatMode.MODE_QUICK_REPLIES;
+        final boolean welcomeMessages = mode == ChatMode.MODE_WELCOME_MESSAGES;
         if ((messages == null || messages.isEmpty()) && taskId == 0) {
             return;
         }
-        if (taskId == 0 && mode == ChatActivity.MODE_DEFAULT && messages != null) {
+        if (taskId == 0 && mode == ChatMode.MODE_DEFAULT && messages != null) {
             PrivacyControls.registerLocalDeletion(currentAccount, dialogId, messages);
         }
         ArrayList<Integer> toSend = null;
@@ -9346,14 +9142,11 @@ public class MessagesController extends BaseController implements NotificationCe
                 }
             }
             if (scheduled) {
-                getMessagesStorage().markMessagesAsDeleted(dialogId, messages, true, false, ChatActivity.MODE_SCHEDULED, 0);
+                getMessagesStorage().markMessagesAsDeleted(dialogId, messages, true, false, ChatMode.MODE_SCHEDULED, 0);
             } else if (quickReplies) {
-                if (mode == ChatActivity.MODE_QUICK_REPLIES) {
-                    QuickRepliesController.getInstance(currentAccount).deleteLocalMessages(messages);
-                }
-                getMessagesStorage().markMessagesAsDeleted(dialogId, messages, true, false, ChatActivity.MODE_QUICK_REPLIES, topicId);
+                getMessagesStorage().markMessagesAsDeleted(dialogId, messages, true, false, ChatMode.MODE_QUICK_REPLIES, topicId);
             } else if (welcomeMessages) {
-                getMessagesStorage().markMessagesAsDeleted(dialogId, messages, true, false, ChatActivity.MODE_WELCOME_MESSAGES, topicId);
+                getMessagesStorage().markMessagesAsDeleted(dialogId, messages, true, false, ChatMode.MODE_WELCOME_MESSAGES, topicId);
             } else {
                 if (channelId == 0) {
                     for (int a = 0; a < messages.size(); a++) {
@@ -9542,7 +9335,7 @@ public class MessagesController extends BaseController implements NotificationCe
 
         markDialogMessageAsDeleted(dialogId, messages);
         getMessagesStorage().deleteEphemeralMessages(dialogId, ephemeralMessage.getEphemeralId());
-        getMessagesStorage().markMessagesAsDeleted(dialogId, messages, true, true, ephemeralMessage.isWelcomeMessage() ? ChatActivity.MODE_WELCOME_MESSAGES : 0, topicId);
+        getMessagesStorage().markMessagesAsDeleted(dialogId, messages, true, true, ephemeralMessage.isWelcomeMessage() ? ChatMode.MODE_WELCOME_MESSAGES : 0, topicId);
         getMessagesStorage().updateDialogsWithDeletedMessages(dialogId, channelId, messages, null);
         getNotificationCenter().postNotificationName(NotificationCenter.messagesDeleted, messages, channelId, false, false, false, 0);
 
@@ -9749,15 +9542,22 @@ public class MessagesController extends BaseController implements NotificationCe
         final CommunityPeersDialog result = new CommunityPeersDialog();
 
         for (CommunityPeerDialog peer : peers) {
-            final CommunityChatType type = CommunityUtils.getCommunityChatType(peer.chat, peer.user, peer.dialog, peer.peer);
-            if (type == CommunityChatType.YouAreIn) {
-                result.chatsYouAreIn.add(peer);
-            } else if (type == CommunityChatType.YouCanView) {
-                result.chatsYouCanView.add(peer);
-            } else if (type == CommunityChatType.HiddenUnavailable) {
-                result.chatsOther.add(peer);
-            } else if (type == CommunityChatType.YouCanSendJoinRequest) {
-                result.chatsYouCanJoin.add(peer);
+            if (peer.user != null) {
+                if (peer.dialog != null) {
+                    result.chatsYouAreIn.add(peer);
+                } else {
+                    result.chatsYouCanView.add(peer);
+                }
+            } else if (peer.chat != null && peer.peer != null) {
+                if (ChatObject.isInChat(peer.chat)) {
+                    result.chatsYouAreIn.add(peer);
+                } else if (ChatObject.isPublic(peer.chat) || peer.peer.can_view_history) {
+                    result.chatsYouCanView.add(peer);
+                } else if (ChatObject.isCommunityPeerHidden(peer.peer)) {
+                    result.chatsOther.add(peer);
+                } else {
+                    result.chatsYouCanJoin.add(peer);
+                }
             }
         }
 
@@ -10056,9 +9856,6 @@ public class MessagesController extends BaseController implements NotificationCe
 
     protected void deleteDialog(long did, int first, int onlyHistory, int max_id, boolean revoke, TLRPC.InputPeer peer, long taskId) {
         if (onlyHistory == 2) {
-            if (did == getUserConfig().getClientUserId()) {
-                getSavedMessagesController().deleteAllDialogs();
-            }
             getMessagesStorage().deleteDialog(did, onlyHistory);
             return;
         }
@@ -10084,9 +9881,6 @@ public class MessagesController extends BaseController implements NotificationCe
         if (first == 1 && max_id == 0) {
             TLRPC.InputPeer peerFinal = peer;
             getMessagesStorage().getDialogMaxMessageId(did, (param) -> {
-                if (did == getUserConfig().getClientUserId()) {
-                    getSavedMessagesController().deleteAllDialogs();
-                }
                 deleteDialog(did, 2, onlyHistory, Math.max(0, param), revoke, peerFinal, taskId);
                 checkIfFolderEmpty(1);
             });
@@ -10102,15 +9896,11 @@ public class MessagesController extends BaseController implements NotificationCe
                 FileLog.d("delete dialog with id " + did);
             }
             boolean isPromoDialog = false;
-            if (did == getUserConfig().getClientUserId()) {
-                getSavedMessagesController().deleteAllDialogs();
-            }
             getMessagesStorage().deleteDialog(did, onlyHistory);
             TLRPC.Dialog dialog = dialogs_dict.get(did);
             if (onlyHistory == 0 || onlyHistory == 3) {
                 getNotificationCenter().postNotificationName(NotificationCenter.dialogDeleted, did, 0);
                 getNotificationsController().deleteNotificationChannel(did, 0);
-                JoinCallAlert.processDeletedChat(currentAccount, did);
             }
             if (onlyHistory == 0) {
                 getMediaDataController().cleanDraft(did, 0, false);
@@ -10328,17 +10118,6 @@ public class MessagesController extends BaseController implements NotificationCe
             req.peer = getInputPeer(did);
             req.parent_peer = monoForumPeer;
             if (input_max_id == 0 && monoForumDid == 0) {
-                SavedMessagesController.SavedDialog dialog = null;
-                for (int i = 0; i < getSavedMessagesController().allDialogs.size(); ++i) {
-                    if (getSavedMessagesController().allDialogs.get(i).dialogId == did) {
-                        dialog = getSavedMessagesController().allDialogs.get(i);
-                        break;
-                    }
-                }
-                if (dialog != null) {
-                    max_id[0] = Math.max(max_id[0], dialog.top_message_id);
-                    getSavedMessagesController().deleteDialog(did);
-                }
                 req.max_id = max_id[0] <= 0 ? Integer.MAX_VALUE : max_id[0];
             }
             getConnectionsManager().sendRequest(req, (response, error) -> {
@@ -10498,7 +10277,6 @@ public class MessagesController extends BaseController implements NotificationCe
                 if (fullUsers.get(user.id) == null) {
                     fullUsers.put(user.id, info);
                     getTranslateController().updateDialogFull(user.id);
-                    StarsController.getInstance(currentAccount).invalidateProfileGifts(info);
 
                     int index = blockePeers.indexOfKey(user.id);
                     if (info.blocked) {
@@ -10818,10 +10596,6 @@ public class MessagesController extends BaseController implements NotificationCe
             if (updated) {
                 AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, UPDATE_MASK_USER_PRINT));
             }
-        }
-        if (Theme.selectedAutoNightType == Theme.AUTO_NIGHT_TYPE_SCHEDULED && Math.abs(currentTime - lastThemeCheckTime) >= 60) {
-            AndroidUtilities.runOnUIThread(themeCheckRunnable);
-            lastThemeCheckTime = currentTime;
         }
         if (getUserConfig().savedPasswordHash != null && Math.abs(currentTime - lastPasswordCheckTime) >= 60) {
             AndroidUtilities.runOnUIThread(passwordCheckRunnable);
@@ -11346,7 +11120,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     }
                 }
                 if (text != null) {
-                    Paint paint = Theme.dialogs_messageNamePaint;
+                    Paint paint = ThemePalette.dialogs_messageNamePaint[0];
                     if (paint == null) {
                         paint = new Paint();
                         paint.setTypeface(AndroidUtilities.bold());
@@ -11528,12 +11302,12 @@ public class MessagesController extends BaseController implements NotificationCe
         if (BuildVars.LOGS_ENABLED && loaderLogger == null && mode == 0) {
             loaderLogger = new Timer("MessageLoaderLogger dialogId=" + dialogId + " index=" + loadIndex + " count=" + count);
         }
-        if ((threadMessageId == 0 || isTopic || mode == ChatActivity.MODE_SUGGESTIONS || mode == ChatActivity.MODE_SAVED || mode == ChatActivity.MODE_QUICK_REPLIES || mode == ChatActivity.MODE_WELCOME_MESSAGES) && mode != ChatActivity.MODE_PINNED && (fromCache || DialogObject.isEncryptedDialog(dialogId))) {
+        if ((threadMessageId == 0 || isTopic || mode == ChatMode.MODE_SUGGESTIONS || mode == ChatMode.MODE_SAVED || mode == ChatMode.MODE_QUICK_REPLIES || mode == ChatMode.MODE_WELCOME_MESSAGES) && mode != ChatMode.MODE_PINNED && (fromCache || DialogObject.isEncryptedDialog(dialogId))) {
             getMessagesStorage().getMessages(dialogId, mergeDialogId, loadInfo, count, max_id, offset_date, minDate, classGuid, load_type, mode, threadMessageId, loadIndex, processMessages, isTopic, loaderLogger);
         } else {
             final TLRPC.Chat chat = dialogId < 0 ? getChat(-dialogId): null;
 
-            if (mode == ChatActivity.MODE_WELCOME_MESSAGES) {
+            if (mode == ChatMode.MODE_WELCOME_MESSAGES) {
                 TL_ephemeral.TL_getWelcomeMessages req = new TL_ephemeral.TL_getWelcomeMessages();
                 req.peer = getInputPeer(dialogId);
                 req.hash = hash;
@@ -11551,7 +11325,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     }
                 });
                 getConnectionsManager().bindRequestToGuid(reqId, classGuid);
-            } else if (mode == ChatActivity.MODE_QUICK_REPLIES) {
+            } else if (mode == ChatMode.MODE_QUICK_REPLIES) {
                 TLRPC.TL_messages_getQuickReplyMessages req = new TLRPC.TL_messages_getQuickReplyMessages();
                 req.shortcut_id = (int) threadMessageId;
                 req.hash = hash;
@@ -11570,7 +11344,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 });
                 getConnectionsManager().bindRequestToGuid(reqId, classGuid);
             } else if (threadMessageId != 0) {
-                if (mode == ChatActivity.MODE_SAVED || ChatObject.isMonoForum(chat)) {
+                if (mode == ChatMode.MODE_SAVED || ChatObject.isMonoForum(chat)) {
                     TLRPC.TL_messages_getSavedHistory req = new TLRPC.TL_messages_getSavedHistory();
                     req.peer = getInputPeer(threadMessageId);
                     if (ChatObject.isMonoForum(chat)) {
@@ -11691,8 +11465,8 @@ public class MessagesController extends BaseController implements NotificationCe
                     }
                 });
                 getConnectionsManager().bindRequestToGuid(reqId, classGuid);
-            } else if (mode == ChatActivity.MODE_PINNED) {
-            } else if (mode == ChatActivity.MODE_SCHEDULED) {
+            } else if (mode == ChatMode.MODE_PINNED) {
+            } else if (mode == ChatMode.MODE_SCHEDULED) {
                 final TLRPC.TL_messages_getScheduledHistory req = new TLRPC.TL_messages_getScheduledHistory();
                 req.peer = getInputPeer(dialogId);
                 req.hash = hash;
@@ -11801,8 +11575,8 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void reloadWebPages(final long dialogId, HashMap<String, ArrayList<MessageObject>> webpagesToReload, int mode) {
-        final boolean scheduled = mode == ChatActivity.MODE_SCHEDULED;
-        final boolean saved = mode == ChatActivity.MODE_SAVED;
+        final boolean scheduled = mode == ChatMode.MODE_SCHEDULED;
+        final boolean saved = mode == ChatMode.MODE_SAVED;
         HashMap<String, ArrayList<MessageObject>> map;
         LongSparseArray<ArrayList<MessageObject>> array;
         if (scheduled) {
@@ -11960,7 +11734,7 @@ public class MessagesController extends BaseController implements NotificationCe
         }
         final boolean isInitialLoading = offset_date == 0 && max_id == 0;
         final ArrayList<TLRPC.Message> localArchivedMessages;
-        if ((SharedConfig.antiDeleteEnabled || SharedConfig.repeatViewOnceEnabled) && mode == ChatActivity.MODE_DEFAULT && PrivacyControls.isSupportedDialog(dialogId)) {
+        if ((SharedConfig.antiDeleteEnabled || SharedConfig.repeatViewOnceEnabled) && mode == ChatMode.MODE_DEFAULT && PrivacyControls.isSupportedDialog(dialogId)) {
             localArchivedMessages = LocalMessageArchive.getInstance(currentAccount).loadMessages(dialogId, messagesRes.messages, max_id, count, threadMessageId);
         } else {
             localArchivedMessages = new ArrayList<>();
@@ -11978,31 +11752,31 @@ public class MessagesController extends BaseController implements NotificationCe
             extendUserChatFromMessage(dialogId, c, messagesRes.messages);
             chatsDict.put(c.id, c);
         }
-        if (mode == ChatActivity.MODE_SCHEDULED) {
+        if (mode == ChatMode.MODE_SCHEDULED) {
             reload = ((SystemClock.elapsedRealtime() - lastScheduledServerQueryTime.get(dialogId, 0L)) > 60 * 1000);
-        } else if (mode == ChatActivity.MODE_QUICK_REPLIES) {
+        } else if (mode == ChatMode.MODE_QUICK_REPLIES) {
             reload = ((SystemClock.elapsedRealtime() - lastQuickReplyServerQueryTime.get(threadMessageId, 0L)) > 60 * 1000);
-        } else if (mode == ChatActivity.MODE_WELCOME_MESSAGES) {
+        } else if (mode == ChatMode.MODE_WELCOME_MESSAGES) {
             reload = ((SystemClock.elapsedRealtime() - lastWelcomeMessagesServerQueryTime.get(dialogId, 0L)) > 60 * 1000);
-        } else if (mode == ChatActivity.MODE_SAVED) {
+        } else if (mode == ChatMode.MODE_SAVED) {
             reload = resCount == 0 && (!isInitialLoading || (SystemClock.elapsedRealtime() - lastSavedServerQueryTime.get(threadMessageId, 0L)) > 60 * 1000 || isCache);
         } else {
             reload = resCount == 0 && (!isInitialLoading || (SystemClock.elapsedRealtime() - lastServerQueryTime.get(dialogId, 0L)) > 60 * 1000 || (isCache && isTopic));
         }
         if (!DialogObject.isEncryptedDialog(dialogId) && isCache && reload) {
-            if (mode == ChatActivity.MODE_SCHEDULED) {
+            if (mode == ChatMode.MODE_SCHEDULED) {
                 lastScheduledServerQueryTime.put(dialogId, SystemClock.elapsedRealtime());
-            } else if (mode == ChatActivity.MODE_QUICK_REPLIES) {
+            } else if (mode == ChatMode.MODE_QUICK_REPLIES) {
                 lastQuickReplyServerQueryTime.put(threadMessageId, SystemClock.elapsedRealtime());
-            } else if (mode == ChatActivity.MODE_WELCOME_MESSAGES) {
+            } else if (mode == ChatMode.MODE_WELCOME_MESSAGES) {
                 lastWelcomeMessagesServerQueryTime.put(dialogId, SystemClock.elapsedRealtime());
-            } else if (mode == ChatActivity.MODE_SAVED) {
+            } else if (mode == ChatMode.MODE_SAVED) {
                 lastSavedServerQueryTime.put(threadMessageId, SystemClock.elapsedRealtime());
-            } else if (mode == ChatActivity.MODE_DEFAULT) {
+            } else if (mode == ChatMode.MODE_DEFAULT) {
                 lastServerQueryTime.put(dialogId, SystemClock.elapsedRealtime());
             }
             long hash = 0;
-            if (mode == ChatActivity.MODE_SCHEDULED) {
+            if (mode == ChatMode.MODE_SCHEDULED) {
                 for (int a = 0, N = messagesRes.messages.size(); a < N; a++) {
                     TLRPC.Message message = messagesRes.messages.get(a);
                     if (message.id < 0) {
@@ -12012,7 +11786,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     hash = MediaDataController.calcHash(hash, message.edit_date);
                     hash = MediaDataController.calcHash(hash, message.date);
                 }
-            } else if (mode == ChatActivity.MODE_DEFAULT || mode == ChatActivity.MODE_SAVED) {
+            } else if (mode == ChatMode.MODE_DEFAULT || mode == ChatMode.MODE_SAVED) {
                 final boolean includePeers = true;
                 for (int a = 0, N = messagesRes.messages.size(); a < N; a++) {
                     TLRPC.Message message = messagesRes.messages.get(a);
@@ -12032,7 +11806,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     }
                     hash = MediaDataController.calcHash(hash, date);
                 }
-            } else if (mode == ChatActivity.MODE_QUICK_REPLIES) {
+            } else if (mode == ChatMode.MODE_QUICK_REPLIES) {
                 for (int a = 0, N = messagesRes.messages.size(); a < N; a++) {
                     TLRPC.Message message = messagesRes.messages.get(a);
                     if (message.id < 0) {
@@ -12088,11 +11862,8 @@ public class MessagesController extends BaseController implements NotificationCe
                     }
                 }
             }
-            if (threadMessageId == 0 || isTopic || mode == ChatActivity.MODE_SUGGESTIONS || mode == ChatActivity.MODE_SAVED || mode == ChatActivity.MODE_QUICK_REPLIES || mode == ChatActivity.MODE_WELCOME_MESSAGES) {
+            if (threadMessageId == 0 || isTopic || mode == ChatMode.MODE_SUGGESTIONS || mode == ChatMode.MODE_SAVED || mode == ChatMode.MODE_QUICK_REPLIES || mode == ChatMode.MODE_WELCOME_MESSAGES) {
                 getMessagesStorage().putMessages(messagesRes, dialogId, load_type, max_id, createDialog, mode, threadMessageId);
-            }
-            if (mode == ChatActivity.MODE_SAVED) {
-                getSavedMessagesController().update(threadMessageId, messagesRes);
             }
         }
 
@@ -12111,7 +11882,7 @@ public class MessagesController extends BaseController implements NotificationCe
         for (int a = 0; a < size; a++) {
             final TLRPC.Message message = messagesRes.messages.get(a);
             message.dialog_id = dialogId;
-            final MessageObject messageObject = new MessageObject(currentAccount, message, usersDict, chatsDict, true, false, mode == ChatActivity.MODE_SAVED);
+            final MessageObject messageObject = new MessageObject(currentAccount, message, usersDict, chatsDict, true, false, mode == ChatMode.MODE_SAVED);
             messageObject.locallyArchivedDeleted = localArchivedMessageIds.contains(message.id);
             messageObject.scheduled = mode == 1;
             objects.add(messageObject);
@@ -12151,20 +11922,20 @@ public class MessagesController extends BaseController implements NotificationCe
             FileLog.d("process time=" + (SystemClock.elapsedRealtime() - startProcessTime) +  " count=" + objects.size() + " for dialog  " + dialogId);
         }
 
-        if (mode == ChatActivity.MODE_WELCOME_MESSAGES) {
+        if (mode == ChatMode.MODE_WELCOME_MESSAGES) {
             Collections.sort(objects, (a, b) -> b.getId() - a.getId());
             if (!objects.isEmpty()) {
                 objects.get(objects.size() - 1).messageOwner.welcomeTemplateFirst = true;
                 welcomeMessages.put(dialogId, objects);
             }
-        } else if (mode == ChatActivity.MODE_SCHEDULED) {
+        } else if (mode == ChatMode.MODE_SCHEDULED) {
             Collections.sort(objects, (o1, o2) -> {
                 if (o1.messageOwner.date == o2.messageOwner.date && o1.getId() >= 0 && o2.getId() >= 0) {
                     return o2.getId() - o1.getId();
                 }
                 return o2.messageOwner.date - o1.messageOwner.date;
             });
-        } else if (mode == ChatActivity.MODE_QUICK_REPLIES) {
+        } else if (mode == ChatMode.MODE_QUICK_REPLIES) {
             Collections.sort(objects, (a, b) -> b.getId() - a.getId());
             for (int i = 0; i < objects.size(); ++i) {
                 MessageObject msg = objects.get(i);
@@ -12201,9 +11972,6 @@ public class MessagesController extends BaseController implements NotificationCe
             putUsers(messagesRes.users, isCache);
             putChats(messagesRes.chats, isCache);
 
-            if (messagesRes.animatedEmoji != null && needProcess) {
-                AnimatedEmojiDrawable.getDocumentFetcher(currentAccount).processDocuments(messagesRes.animatedEmoji);
-            }
             int first_unread_final;
             if (mode == 1) {
                 first_unread_final = 0;
@@ -12225,7 +11993,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 getNotificationCenter().postNotificationName(NotificationCenter.scheduledMessagesUpdated, dialogId, objects.size(), false);
             }
 
-            if (!DialogObject.isEncryptedDialog(dialogId) && mode != ChatActivity.MODE_QUICK_REPLIES) {
+            if (!DialogObject.isEncryptedDialog(dialogId) && mode != ChatMode.MODE_QUICK_REPLIES) {
                 int finalFirst_unread_final = first_unread_final;
                 Timer.Task t5 = Timer.start(loaderLogger, "loadReplyMessagesForMessages");
                 getMediaDataController().loadReplyMessagesForMessages(objects, dialogId, mode, threadMessageId, () -> {
@@ -12253,9 +12021,9 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void forceNoReload(long dialogId, int mode) {
-        if (mode == ChatActivity.MODE_SCHEDULED) {
+        if (mode == ChatMode.MODE_SCHEDULED) {
             lastScheduledServerQueryTime.put(dialogId, SystemClock.elapsedRealtime());
-        } else if (mode == ChatActivity.MODE_DEFAULT) {
+        } else if (mode == ChatMode.MODE_DEFAULT) {
             lastServerQueryTime.put(dialogId, SystemClock.elapsedRealtime());
         }
     }
@@ -12364,7 +12132,7 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void checkArchiveFolder() {
-        if (!hasArchivedChats && !getStoriesController().hasHiddenStories()) {
+        if (!hasArchivedChats) {
             removeFolder(1);
         } else {
             boolean[] created = new boolean[]{false};
@@ -15040,7 +14808,7 @@ public class MessagesController extends BaseController implements NotificationCe
 
         TLRPC.Chat chat = getChat(communityId);
         if (chat != null) {
-            chat.collapsed_in_dialogs = CommunityUtils.COLLAPSED_SUPPORT && collapsed;
+            chat.collapsed_in_dialogs = collapsed;
             putChat(chat, true);
 
             sortDialogs(null);
@@ -15067,7 +14835,7 @@ public class MessagesController extends BaseController implements NotificationCe
         });
     }
 
-    public int createChat(String title, ArrayList<Long> selectedContacts, String about, int type, boolean forImport, Location location, String locationAddress, int ttlPeriod, BaseFragment fragment) {
+    public int createChat(String title, ArrayList<Long> selectedContacts, String about, int type, boolean forImport, Location location, String locationAddress, int ttlPeriod, Object fragment) {
         if (type == ChatObject.CHAT_TYPE_CHAT && !forImport) {
             TLRPC.TL_messages_createChat req = new TLRPC.TL_messages_createChat();
             req.title = title;
@@ -15085,7 +14853,7 @@ public class MessagesController extends BaseController implements NotificationCe
             return getConnectionsManager().sendRequest(req, (response, error) -> {
                 if (error != null) {
                     AndroidUtilities.runOnUIThread(() -> {
-                        AlertsCreator.processError(currentAccount, error, fragment, req);
+                        showErrorToast(error);
                         getNotificationCenter().postNotificationName(NotificationCenter.chatDidFailCreate);
                     });
                     return;
@@ -15098,7 +14866,6 @@ public class MessagesController extends BaseController implements NotificationCe
                         putChats(res.updates.chats, false);
                         if (res.updates.chats != null && !res.updates.chats.isEmpty()) {
                             getNotificationCenter().postNotificationName(NotificationCenter.chatDidCreated, res.updates.chats.get(0).id);
-                            AlertsCreator.checkRestrictedInviteUsers(currentAccount, res.updates.chats.get(0), res);
                         } else {
                             getNotificationCenter().postNotificationName(NotificationCenter.chatDidFailCreate);
                         }
@@ -15126,7 +14893,7 @@ public class MessagesController extends BaseController implements NotificationCe
             return getConnectionsManager().sendRequest(req, (response, error) -> {
                 if (error != null) {
                     AndroidUtilities.runOnUIThread(() -> {
-                        AlertsCreator.processError(currentAccount, error, fragment, req);
+                        showErrorToast(error);
                         getNotificationCenter().postNotificationName(NotificationCenter.chatDidFailCreate);
                     });
                     return;
@@ -15147,27 +14914,15 @@ public class MessagesController extends BaseController implements NotificationCe
         return 0;
     }
 
-    public void convertToMegaGroup(Context context, long chatId, BaseFragment fragment, MessagesStorage.LongCallback convertRunnable) {
+    public void convertToMegaGroup(Context context, long chatId, Object fragment, MessagesStorage.LongCallback convertRunnable) {
         convertToMegaGroup(context, chatId, fragment, convertRunnable, null);
     }
 
-    public void convertToMegaGroup(Context context, long chatId, BaseFragment fragment, MessagesStorage.LongCallback convertRunnable, Runnable errorRunnable) {
+    public void convertToMegaGroup(Context context, long chatId, Object fragment, MessagesStorage.LongCallback convertRunnable, Runnable errorRunnable) {
         TLRPC.TL_messages_migrateChat req = new TLRPC.TL_messages_migrateChat();
         req.chat_id = chatId;
-        AlertDialog progressDialog = context != null ? new AlertDialog(context, AlertDialog.ALERT_TYPE_SPINNER) : null;
-        int reqId = getConnectionsManager().sendRequest(req, (response, error) -> {
+        getConnectionsManager().sendRequest(req, (response, error) -> {
             if (error == null) {
-                if (context != null) {
-                    AndroidUtilities.runOnUIThread(() -> {
-                        if (!((Activity) context).isFinishing()) {
-                            try {
-                                progressDialog.dismiss();
-                            } catch (Exception e) {
-                                FileLog.e(e);
-                            }
-                        }
-                    });
-                }
                 TLRPC.Updates updates = (TLRPC.Updates) response;
                 processUpdates((TLRPC.Updates) response, false);
                 AndroidUtilities.runOnUIThread(() -> {
@@ -15205,45 +14960,18 @@ public class MessagesController extends BaseController implements NotificationCe
                         convertRunnable.run(0);
                     }
                     if (context != null) {
-                        if (!((Activity) context).isFinishing()) {
-                            try {
-                                progressDialog.dismiss();
-                            } catch (Exception e) {
-                                FileLog.e(e);
-                            }
-                            AlertsCreator.processError(currentAccount, error, fragment, req, false);
-                        }
+                        showErrorToast(error);
                     }
                 });
             }
         });
-        if (progressDialog != null) {
-            progressDialog.setOnCancelListener(dialog -> getConnectionsManager().cancelRequest(reqId, true));
-            try {
-                progressDialog.show();
-            } catch (Exception ignore) {
-
-            }
-        }
     }
 
-    public void convertToGigaGroup(final Context context, TLRPC.Chat chat, BaseFragment fragment, MessagesStorage.BooleanCallback convertRunnable) {
+    public void convertToGigaGroup(final Context context, TLRPC.Chat chat, Object fragment, MessagesStorage.BooleanCallback convertRunnable) {
         TLRPC.TL_channels_convertToGigagroup req = new TLRPC.TL_channels_convertToGigagroup();
         req.channel = getInputChannel(chat);
-        AlertDialog progressDialog = context != null ? new AlertDialog(context, AlertDialog.ALERT_TYPE_SPINNER) : null;
-        int reqId = getConnectionsManager().sendRequest(req, (response, error) -> {
+        getConnectionsManager().sendRequest(req, (response, error) -> {
             if (error == null) {
-                if (context != null) {
-                    AndroidUtilities.runOnUIThread(() -> {
-                        if (!((Activity) context).isFinishing()) {
-                            try {
-                                progressDialog.dismiss();
-                            } catch (Exception e) {
-                                FileLog.e(e);
-                            }
-                        }
-                    });
-                }
                 TLRPC.Updates updates = (TLRPC.Updates) response;
                 processUpdates((TLRPC.Updates) response, false);
                 AndroidUtilities.runOnUIThread(() -> {
@@ -15257,29 +14985,14 @@ public class MessagesController extends BaseController implements NotificationCe
                         convertRunnable.run(false);
                     }
                     if (context != null) {
-                        if (!((Activity) context).isFinishing()) {
-                            try {
-                                progressDialog.dismiss();
-                            } catch (Exception e) {
-                                FileLog.e(e);
-                            }
-                            AlertsCreator.processError(currentAccount, error, fragment, req, false);
-                        }
+                        showErrorToast(error);
                     }
                 });
             }
         });
-        if (progressDialog != null) {
-            progressDialog.setOnCancelListener(dialog -> getConnectionsManager().cancelRequest(reqId, true));
-            try {
-                progressDialog.showDelayed(400);
-            } catch (Exception ignore) {
-
-            }
-        }
     }
 
-    public void addUsersToChannel(long chatId, ArrayList<TLRPC.InputUser> users, BaseFragment fragment) {
+    public void addUsersToChannel(long chatId, ArrayList<TLRPC.InputUser> users, Object fragment) {
         if (users == null || users.isEmpty()) {
             return;
         }
@@ -15288,7 +15001,7 @@ public class MessagesController extends BaseController implements NotificationCe
         req.users = users;
         getConnectionsManager().sendRequest(req, (response, error) -> {
             if (error != null) {
-                AndroidUtilities.runOnUIThread(() -> AlertsCreator.processError(currentAccount, error, fragment, req, true));
+                AndroidUtilities.runOnUIThread(() -> showErrorToast(error));
                 return;
             }
             if (response instanceof TLRPC.TL_messages_invitedUsers) {
@@ -15297,7 +15010,6 @@ public class MessagesController extends BaseController implements NotificationCe
                 AndroidUtilities.runOnUIThread(() -> {
                     putUsers(res.updates.users, false);
                     putChats(res.updates.chats, false);
-                    AlertsCreator.checkRestrictedInviteUsers(currentAccount, getChat(chatId), res);
                 });
             }
         });
@@ -15501,7 +15213,7 @@ public class MessagesController extends BaseController implements NotificationCe
         }, ConnectionsManager.RequestFlagInvokeAfter);
     }
 
-    public void updateChannelUserName(BaseFragment fragment, long chatId, String userName, Runnable runnable, Runnable onError) {
+    public void updateChannelUserName(Object fragment, long chatId, String userName, Runnable runnable, Runnable onError) {
         TLRPC.TL_channels_updateUsername req = new TLRPC.TL_channels_updateUsername();
         req.channel = getInputChannel(chatId);
         req.username = userName;
@@ -15543,7 +15255,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     }
                 });
             } else {
-                AlertsCreator.processError(UserConfig.selectedAccount, error, fragment, req);
+                showErrorToast(error);
                 if (onError != null) {
                     onError.run();
                 }
@@ -15572,7 +15284,7 @@ public class MessagesController extends BaseController implements NotificationCe
         return joiningToChannels.contains(chatId);
     }
 
-    public void addUserToChat(long chatId, TLRPC.User user, int forwardCount, String botHash, BaseFragment fragment, Runnable onFinishRunnable) {
+    public void addUserToChat(long chatId, TLRPC.User user, int forwardCount, String botHash, Object fragment, Runnable onFinishRunnable) {
         addUserToChat(chatId, user, forwardCount, botHash, fragment, false, onFinishRunnable, null);
     }
 
@@ -15581,7 +15293,7 @@ public class MessagesController extends BaseController implements NotificationCe
         public boolean run(TLRPC.TL_error error);
     }
 
-    public void addUsersToChat(TLRPC.Chat currentChat, BaseFragment baseFragment, ArrayList<TLRPC.User> users, int fwdCount, Consumer<TLRPC.User> onAddUser, Consumer<TLRPC.User> onRestricted, Runnable onComplete) {
+    public void addUsersToChat(TLRPC.Chat currentChat, Object baseFragment, ArrayList<TLRPC.User> users, int fwdCount, Consumer<TLRPC.User> onAddUser, Consumer<TLRPC.User> onRestricted, Runnable onComplete) {
         final int count = users.size();
         final int[] processed = new int[1];
         processed[0] = 0;
@@ -15605,11 +15317,6 @@ public class MessagesController extends BaseController implements NotificationCe
                 }
                 processed[0]++;
                 if (processed[0] >= count) {
-                    if (!totalInvitedUsers.missing_invitees.isEmpty()) {
-                        AndroidUtilities.runOnUIThread(() -> {
-                            AlertsCreator.checkRestrictedInviteUsers(currentAccount, currentChat, totalInvitedUsers);
-                        });
-                    }
                     if (onComplete != null) {
                         onComplete.run();
                     }
@@ -15625,7 +15332,7 @@ public class MessagesController extends BaseController implements NotificationCe
         TLRPC.User user,
         int forwardCount,
         String botHash,
-        BaseFragment fragment,
+        Object fragment,
         boolean ignoreIfAlreadyExists,
         Runnable onFinishRunnable,
         ErrorDelegate onError
@@ -15638,7 +15345,7 @@ public class MessagesController extends BaseController implements NotificationCe
         TLRPC.User user,
         int forwardCount,
         String botHash,
-        BaseFragment fragment,
+        Object fragment,
         boolean ignoreIfAlreadyExists,
         Runnable onFinishRunnable,
         ErrorDelegate onError,
@@ -15726,8 +15433,6 @@ public class MessagesController extends BaseController implements NotificationCe
                     AndroidUtilities.runOnUIThread(() -> {
                         if (processInvitedUsers != null) {
                             processInvitedUsers.run(invitedUsers);
-                        } else {
-                            AlertsCreator.checkRestrictedInviteUsers(currentAccount, getChat(chatId), invitedUsers);
                         }
                     });
                     return;
@@ -15747,13 +15452,13 @@ public class MessagesController extends BaseController implements NotificationCe
                     AndroidUtilities.runOnUIThread(() -> {
                         boolean handleErrors = onError.run(error);
                         if (handleErrors) {
-                            AlertsCreator.processError(currentAccount, error, fragment, request, isChannel && !isMegagroup);
+                            showErrorToast(error);
                         }
                     });
                 }
                 AndroidUtilities.runOnUIThread(() -> {
                     if (onError == null) {
-                        AlertsCreator.processError(currentAccount, error, fragment, request, isChannel && !isMegagroup);
+                        showErrorToast(error);
                     }
                     if (isChannel && inputUser instanceof TLRPC.TL_inputUserSelf) {
                         getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, UPDATE_MASK_CHAT);
@@ -15770,11 +15475,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 updates = ((TLRPC.TL_chatInviteJoinResultOk) response).updates;
             } else if (response instanceof TLRPC.TL_chatInviteJoinResultWebView) {
                 final TLRPC.TL_chatInviteJoinResultWebView resultWebView = (TLRPC.TL_chatInviteJoinResultWebView) response;
-                AndroidUtilities.runOnUIThread(() -> {
-                    putUsers(resultWebView.users, false);
-                    BotGuardHelper.getInstance(currentAccount).openGuardBotWebApp(-chatId,
-                        resultWebView.bot_id, resultWebView.query_id);
-                });
+                AndroidUtilities.runOnUIThread(() -> putUsers(resultWebView.users, false));
 
                 return;
             } else if (response instanceof TLRPC.TL_messages_invitedUsers) {
@@ -15808,8 +15509,6 @@ public class MessagesController extends BaseController implements NotificationCe
                     putChats(updates.chats, false);
                     if (processInvitedUsers != null) {
                         processInvitedUsers.run(invitedUsers);
-                    } else {
-                        AlertsCreator.checkRestrictedInviteUsers(currentAccount, getChat(chatId), invitedUsers);
                     }
                 });
                 return;
@@ -16164,32 +15863,17 @@ public class MessagesController extends BaseController implements NotificationCe
         getUserConfig().clearConfig();
         SharedPrefsHelper.cleanupAccount(currentAccount);
 
-        boolean shouldHandle = true;
-        ArrayList<NotificationCenter.NotificationCenterDelegate> observers = getNotificationCenter().getObservers(NotificationCenter.appDidLogout);
-        if (observers != null) {
-            for (int a = 0, N = observers.size(); a < N; a++) {
-                if (observers.get(a) instanceof LaunchActivity) {
-                    shouldHandle = false;
+        if (UserConfig.selectedAccount == currentAccount) {
+            int account = -1;
+            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                if (UserConfig.getInstance(a).isClientActivated()) {
+                    account = a;
                     break;
                 }
             }
-        }
-        if (shouldHandle) {
-            if (UserConfig.selectedAccount == currentAccount) {
-                int account = -1;
-                for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-                    if (UserConfig.getInstance(a).isClientActivated()) {
-                        account = a;
-                        break;
-                    }
-                }
-                if (account != -1) {
-                    UserConfig.selectedAccount = account;
-                    UserConfig.getInstance(0).saveConfig(false);
-                    if (LaunchActivity.instance != null) {
-                        LaunchActivity.instance.clearFragments();
-                    }
-                }
+            if (account != -1) {
+                UserConfig.selectedAccount = account;
+                UserConfig.getInstance(0).saveConfig(false);
             }
         }
         getNotificationCenter().postNotificationName(NotificationCenter.appDidLogout);
@@ -16923,7 +16607,6 @@ public class MessagesController extends BaseController implements NotificationCe
                         loadedFullUsers.clear();
                         loadedFullChats.clear();
                         resetDialogs(true, getMessagesStorage().getLastSeqValue(), res.pts, date, qts);
-                        getStoriesController().cleanup();
                     });
                 } else {
                     if (res instanceof TLRPC.TL_updates_differenceSlice) {
@@ -18926,12 +18609,8 @@ public class MessagesController extends BaseController implements NotificationCe
                 if (uid == 0) {
                     uid = userId;
                 }
-                if (action instanceof TLRPC.TL_sendMessageTextDraftAction) {
-                    AndroidUtilities.runOnUIThread(() -> BotForumHelper.getInstance(currentAccount)
-                        .onBotForumDraftUpdate(userId, threadId, (TLRPC.TL_sendMessageTextDraftAction) action));
-                } else if (action instanceof TLRPC.TL_sendMessageRichMessageDraftAction) {
-                    AndroidUtilities.runOnUIThread(() -> BotForumHelper.getInstance(currentAccount)
-                        .onBotForumDraftUpdate(userId, threadId, (TLRPC.TL_sendMessageRichMessageDraftAction) action));
+                if (action instanceof TLRPC.TL_sendMessageTextDraftAction || action instanceof TLRPC.TL_sendMessageRichMessageDraftAction) {
+                    // Legacy BotForumHelper draft forwarding removed.
                 } else if (action instanceof TLRPC.TL_sendMessageHistoryImportAction) {
                     if (importingActions == null) {
                         importingActions = new LongSparseIntArray();
@@ -19013,8 +18692,6 @@ public class MessagesController extends BaseController implements NotificationCe
                     chatInfoToUpdate = new ArrayList<>();
                 }
                 chatInfoToUpdate.add(update.participants);
-            } else if (baseUpdate instanceof TL_stories.TL_updateStory) {
-                getStoriesController().processUpdate((TL_stories.TL_updateStory) baseUpdate);
             } else if (baseUpdate instanceof TL_update.TL_updateUserStatus) {
                 interfaceUpdateMask |= UPDATE_MASK_STATUS;
                 if (updatesOnMainThread == null) {
@@ -19068,10 +18745,6 @@ public class MessagesController extends BaseController implements NotificationCe
                     updatesOnMainThread = new ArrayList<>();
                 }
                 updatesOnMainThread.add(baseUpdate);
-            } else if (baseUpdate instanceof TL_stories.TL_updateReadStories) {
-                TL_stories.TL_updateReadStories updateReadStories = (TL_stories.TL_updateReadStories) baseUpdate;
-                long dialogId = DialogObject.getPeerDialogId(updateReadStories.peer);
-                getStoriesController().markStoriesAsReadFromServer(dialogId, updateReadStories.max_id);
             } else if (baseUpdate instanceof TL_update.TL_updatePeerSettings) {
                 TL_update.TL_updatePeerSettings update = (TL_update.TL_updatePeerSettings) baseUpdate;
                 if (contactsIds == null) {
@@ -19201,7 +18874,6 @@ public class MessagesController extends BaseController implements NotificationCe
                         blockePeers.delete(id);
                     }
                     getNotificationCenter().postNotificationName(NotificationCenter.blockedUsersDidLoad);
-                    getStoriesController().updateBlockUser(id, finalUpdate.blocked_my_stories_from, false);
                 }));
             } else if (baseUpdate instanceof TL_update.TL_updateServiceNotification) {
                 TL_update.TL_updateServiceNotification update = (TL_update.TL_updateServiceNotification) baseUpdate;
@@ -19817,12 +19489,12 @@ public class MessagesController extends BaseController implements NotificationCe
             for (int a = 0, N = ephemeralUpdates.welcomeMessagesToAdd.convertedByDialog.size(); a < N; a++) {
                 getMessagesStorage().putMessages(
                     ephemeralUpdates.welcomeMessagesToAdd.convertedByDialog.valueAt(a),
-                    ephemeralUpdates.welcomeMessagesToAdd.convertedByDialog.keyAt(a), -2, 0, false, ChatActivity.MODE_WELCOME_MESSAGES, 0);
+                    ephemeralUpdates.welcomeMessagesToAdd.convertedByDialog.keyAt(a), -2, 0, false, ChatMode.MODE_WELCOME_MESSAGES, 0);
             }
             for (int a = 0, N = ephemeralUpdates.welcomeMessagesToEdit.convertedByDialog.size(); a < N; a++) {
                 getMessagesStorage().putMessages(
                     ephemeralUpdates.welcomeMessagesToEdit.convertedByDialog.valueAt(a),
-                    ephemeralUpdates.welcomeMessagesToEdit.convertedByDialog.keyAt(a), -2, 0, false, ChatActivity.MODE_WELCOME_MESSAGES, 0);
+                    ephemeralUpdates.welcomeMessagesToEdit.convertedByDialog.keyAt(a), -2, 0, false, ChatMode.MODE_WELCOME_MESSAGES, 0);
             }
         }
         if (ephemeralMessagesDeletedArr != null) {
@@ -19912,12 +19584,6 @@ public class MessagesController extends BaseController implements NotificationCe
                         } else if (update.key instanceof TLRPC.TL_privacyKeyStarGiftsAutoSave) {
                             getContactsController().setPrivacyRules(update.rules, ContactsController.PRIVACY_RULES_TYPE_GIFTS);
                         }
-                    } else if (baseUpdate instanceof TL_update.TL_updateStarGiftAuctionState) {
-                        GiftAuctionController.getInstance(currentAccount).processUpdate((TL_update.TL_updateStarGiftAuctionState) baseUpdate);
-                    } else if (baseUpdate instanceof TL_update.TL_updateStarGiftAuctionUserState) {
-                        GiftAuctionController.getInstance(currentAccount).processUpdate((TL_update.TL_updateStarGiftAuctionUserState) baseUpdate);
-                    } else if (baseUpdate instanceof TL_update.TL_updateStarsRevenueStatus) {
-                        BotStarsController.getInstance(currentAccount).onUpdate((TL_update.TL_updateStarsRevenueStatus) baseUpdate);
                     } else if (baseUpdate instanceof TL_update.TL_updateUserStatus) {
                         TL_update.TL_updateUserStatus update = (TL_update.TL_updateUserStatus) baseUpdate;
                         TLRPC.User currentUser = getUser(update.user_id);
@@ -19940,16 +19606,6 @@ public class MessagesController extends BaseController implements NotificationCe
                         if (update.user_id == getUserConfig().getClientUserId()) {
                             getNotificationsController().setLastOnlineFromOtherDevice(update.status.expires);
                         }
-                    } else if (baseUpdate instanceof TL_update.TL_updateMonoForumNoPaidException) {
-                        TL_update.TL_updateMonoForumNoPaidException update = (TL_update.TL_updateMonoForumNoPaidException) baseUpdate;
-                        StarsController.getInstance(currentAccount).processUpdateMonoForumNoPaidException(
-                            update.channel_id,
-                            DialogObject.getPeerDialogId(update.saved_peer_id),
-                            update.exception
-                        );
-                    } else if (baseUpdate instanceof TL_update.TL_updatePeerWallpaper) {
-                        TL_update.TL_updatePeerWallpaper update = (TL_update.TL_updatePeerWallpaper) baseUpdate;
-                        ChatThemeController.getInstance(currentAccount).processUpdate(update);
                     } else if (baseUpdate instanceof TL_update.TL_updateUserEmojiStatus) {
                         TL_update.TL_updateUserEmojiStatus update = (TL_update.TL_updateUserEmojiStatus) baseUpdate;
                         TLRPC.User currentUser = getUser(update.user_id);
@@ -20068,7 +19724,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         msg.date = getConnectionsManager().getCurrentTime();
                         TLRPC.User user = getMessagesController().getUser(msg.dialog_id);
                         if (user != null && getNotificationsSettings(currentAccount).getBoolean("EnableReactionsPreview", true)) {
-                            ReactionsLayoutInBubble.VisibleReaction reaction = ReactionsLayoutInBubble.VisibleReaction.fromTL(update.reaction).flatten();
+                            VisibleReaction reaction = VisibleReaction.fromTL(update.reaction).flatten();
                             if (reaction.emojicon != null) {
                                 msg.message = LocaleController.formatString(R.string.PushReactStory, UserObject.getFirstName(user), reaction.emojicon);
                             } else {
@@ -20088,11 +19744,6 @@ public class MessagesController extends BaseController implements NotificationCe
                         }
                         messageObjects.add(message);
                         getNotificationsController().processNewMessages(messageObjects, true, false, null);
-                    } else if (baseUpdate instanceof TL_update.TL_updateStarsBalance) {
-                        TL_update.TL_updateStarsBalance update = (TL_update.TL_updateStarsBalance) baseUpdate;
-                        final boolean ton = update.balance instanceof TL_stars.TL_starsTonAmount;
-                        StarsController.getInstance(currentAccount, ton).updateBalance(update.balance);
-                        StarsController.getInstance(currentAccount, ton).invalidateTransactions(false);
                     } else if (baseUpdate instanceof TL_update.TL_updateUser) {
                         TL_update.TL_updateUser update = (TL_update.TL_updateUser) baseUpdate;
                         TLRPC.User currentUser = getUser(update.user_id);
@@ -20244,10 +19895,6 @@ public class MessagesController extends BaseController implements NotificationCe
                             }
                             getMessagesStorage().updateMutedDialogsFiltersCounters();
                         }
-                    } else if (baseUpdate instanceof TL_update.TL_updateNewAuthorization) {
-                        getUnconfirmedAuthController().processUpdate((TL_update.TL_updateNewAuthorization) baseUpdate);
-                    } else if (baseUpdate instanceof TL_update.TL_updateNewBotConnection) {
-                        getUnconfirmedAuthController().processUpdate((TL_update.TL_updateNewBotConnection) baseUpdate);
                     } else if (baseUpdate instanceof TL_update.TL_updateChannel) {
                         TL_update.TL_updateChannel update = (TL_update.TL_updateChannel) baseUpdate;
                         TLRPC.Dialog dialog = dialogs_dict.get(-update.channel_id);
@@ -20365,9 +20012,6 @@ public class MessagesController extends BaseController implements NotificationCe
                             DialogObject.getPeerDialogId(update.saved_peer_id): update.top_msg_id;
 
                         getMediaDataController().saveDraft(did, threadId, update.draft, null, true);
-                    } else if (baseUpdate instanceof TL_stories.TL_updateStoriesStealthMode) {
-                        TL_stories.TL_updateStoriesStealthMode storiesStealthModeUpdate = (TL_stories.TL_updateStoriesStealthMode) baseUpdate;
-                        getStoriesController().setStealthMode(storiesStealthModeUpdate.stealth_mode);
                     } else if (baseUpdate instanceof TL_update.TL_updateReadFeaturedStickers) {
                         getMediaDataController().markFeaturedStickersAsRead(false, false);
                     } else if (baseUpdate instanceof TL_update.TL_updateReadFeaturedEmojiStickers) {
@@ -20592,19 +20236,10 @@ public class MessagesController extends BaseController implements NotificationCe
                     } else if (baseUpdate instanceof TL_update.TL_updateMessageReactions) {
                         TL_update.TL_updateMessageReactions update = (TL_update.TL_updateMessageReactions) baseUpdate;
                         long dialogId = MessageObject.getPeerId(update.peer);
-                        long pendingPaid = StarsController.getInstance(currentAccount).getPendingPaidReactions(dialogId, update.msg_id);
-                        if (pendingPaid != 0) {
-                            final StarsController starsController = StarsController.getInstance(currentAccount);
-                            MessageObject.addPaidReactions(currentAccount, update.reactions, (int) pendingPaid, starsController.getPaidReactionsDialogId(StarsController.MessageId.from(dialogId, update.msg_id), update.reactions), true);
-                        }
                         getNotificationCenter().postNotificationName(NotificationCenter.didUpdateReactions, dialogId, update.msg_id, update.reactions);
                     } else if (baseUpdate instanceof TL_update.TL_updateMessageExtendedMedia) {
                         TL_update.TL_updateMessageExtendedMedia extendedMedia = (TL_update.TL_updateMessageExtendedMedia) baseUpdate;
                         getNotificationCenter().postNotificationName(NotificationCenter.didUpdateExtendedMedia, DialogObject.getPeerDialogId(extendedMedia.peer), extendedMedia.msg_id, extendedMedia.extended_media);
-                    } else if (baseUpdate instanceof TL_update.TL_updateTheme) {
-                        TL_update.TL_updateTheme update = (TL_update.TL_updateTheme) baseUpdate;
-                        TLRPC.TL_theme theme = (TLRPC.TL_theme) update.theme;
-                        Theme.setThemeUploadInfo(null, null, theme, currentAccount, true);
                     } else if (baseUpdate instanceof TL_update.TL_updateDialogFilter) {
                         loadRemoteFilters(true);
                     } else if (baseUpdate instanceof TL_update.TL_updateDialogFilterOrder) {
@@ -20618,9 +20253,6 @@ public class MessagesController extends BaseController implements NotificationCe
                         getNotificationCenter().postNotificationName(NotificationCenter.webViewResultSent, resultSent.query_id);
                     } else if (baseUpdate instanceof TL_update.TL_updateAttachMenuBots) {
                         getMediaDataController().loadAttachMenuBots(false, true);
-                    } else if (baseUpdate instanceof TL_update.TL_updateJoinChatWebViewDecision) {
-                        TL_update.TL_updateJoinChatWebViewDecision update = (TL_update.TL_updateJoinChatWebViewDecision) baseUpdate;
-                        BotGuardHelper.getInstance(currentAccount).closeGuardBotWebApp(DialogObject.getPeerDialogId(update.peer), update.query_id, update.result);
                     } else if (baseUpdate instanceof TL_bots.TL_updateBotMenuButton) {
                         TL_bots.TL_updateBotMenuButton updateBotMenuButton = (TL_bots.TL_updateBotMenuButton) baseUpdate;
                         getNotificationCenter().postNotificationName(NotificationCenter.updateBotMenuButton, updateBotMenuButton.bot_id, updateBotMenuButton.button);
@@ -20704,15 +20336,9 @@ public class MessagesController extends BaseController implements NotificationCe
                         }
 
                         if (!(update.pending && TextUtils.isEmpty(update.text))) {
-                            if (update.pending || !TranscribeButton.finishTranscription(null, update.transcription_id, update.text)) {
-                                getMessagesStorage().updateMessageVoiceTranscription(DialogObject.getPeerDialogId(update.peer), update.msg_id, update.text, update.transcription_id, !update.pending);
-                                getNotificationCenter().postNotificationName(NotificationCenter.voiceTranscriptionUpdate, null, (Long) update.transcription_id, (String) update.text, null, (Boolean) !update.pending);
-                            }
+                            getMessagesStorage().updateMessageVoiceTranscription(DialogObject.getPeerDialogId(update.peer), update.msg_id, update.text, update.transcription_id, !update.pending);
+                            getNotificationCenter().postNotificationName(NotificationCenter.voiceTranscriptionUpdate, null, (Long) update.transcription_id, (String) update.text, null, (Boolean) !update.pending);
                         }
-                    } else if (baseUpdate instanceof TL_update.TL_updateSentStoryReaction) {
-                        TL_update.TL_updateSentStoryReaction updateReaction = (TL_update.TL_updateSentStoryReaction) baseUpdate;
-                        long dialogId = DialogObject.getPeerDialogId(updateReaction.peer);
-                        getStoriesController().updateStoryReaction(dialogId, updateReaction.story_id, updateReaction.reaction);
                     } else if (baseUpdate instanceof TL_update.TL_updateChannelViewForumAsMessages) {
                         TL_update.TL_updateChannelViewForumAsMessages update = (TL_update.TL_updateChannelViewForumAsMessages) baseUpdate;
                         TLRPC.ChatFull chatFull = getChatFull(update.channel_id);
@@ -20738,10 +20364,6 @@ public class MessagesController extends BaseController implements NotificationCe
                         } else {
                             getMessagesStorage().setDialogViewThreadAsMessages(-update.channel_id, update.enabled);
                         }
-                    } else if (baseUpdate instanceof TL_update.TL_updatePinnedSavedDialogs || baseUpdate instanceof TL_update.TL_updateSavedDialogPinned) {
-                        getSavedMessagesController().processUpdate(baseUpdate);
-                    } else if (QuickRepliesController.getInstance(currentAccount).processUpdate(baseUpdate, null, 0)) {
-
                     } else if (baseUpdate instanceof TL_update.TL_updatePaidReactionPrivacy) {
                         TL_update.TL_updatePaidReactionPrivacy upd = (TL_update.TL_updatePaidReactionPrivacy) baseUpdate;
                         mainPreferences.edit()
@@ -20828,11 +20450,11 @@ public class MessagesController extends BaseController implements NotificationCe
                     LongSparseArray<ArrayList<MessageObject>> array;
                     int mode = 0;
                     if (i == 1) {
-                        mode = ChatActivity.MODE_SCHEDULED;
+                        mode = ChatMode.MODE_SCHEDULED;
                         map = reloadingScheduledWebpages;
                         array = reloadingScheduledWebpagesPending;
                     } else if (i == 2) {
-                        mode = ChatActivity.MODE_SAVED;
+                        mode = ChatMode.MODE_SAVED;
                         map = reloadingSavedWebpages;
                         array = reloadingSavedWebpagesPending;
                     } else {
@@ -20903,7 +20525,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 for (int a = 0, size = scheduledMessagesFinal.size(); a < size; a++) {
                     long key = scheduledMessagesFinal.keyAt(a);
                     ArrayList<MessageObject> value = scheduledMessagesFinal.valueAt(a);
-                    updateInterfaceWithMessages(key, value, ChatActivity.MODE_SCHEDULED);
+                    updateInterfaceWithMessages(key, value, ChatMode.MODE_SCHEDULED);
                 }
             }
             if (editingMessagesFinal != null) {
@@ -20958,7 +20580,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 for (int a = 0, N = ephemeralUpdatesFinal.welcomeMessagesToAdd.objectsByDialog.size(); a < N; a++) {
                     getNotificationCenter().postNotificationName(NotificationCenter.didReceiveNewMessages,
                         ephemeralUpdatesFinal.welcomeMessagesToAdd.objectsByDialog.keyAt(a),
-                        ephemeralUpdatesFinal.welcomeMessagesToAdd.objectsByDialog.valueAt(a), false, ChatActivity.MODE_WELCOME_MESSAGES);
+                        ephemeralUpdatesFinal.welcomeMessagesToAdd.objectsByDialog.valueAt(a), false, ChatMode.MODE_WELCOME_MESSAGES);
                 }
                 for (int a = 0, N = ephemeralUpdatesFinal.welcomeMessagesToEdit.objectsByDialog.size(); a < N; a++) {
                     getNotificationCenter().postNotificationName(NotificationCenter.replaceMessagesObjects,
@@ -21237,7 +20859,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 long topicId = deletedQuickReplyMessages.keyAt(a);
                 ArrayList<Integer> ids = deletedQuickReplyMessages.valueAt(a);
                 getMessagesStorage().getStorageQueue().postRunnable(() -> {
-                    ArrayList<Long> dialogIds = getMessagesStorage().markMessagesAsDeleted(selfId, ids, false, true, ChatActivity.MODE_QUICK_REPLIES, (int) topicId);
+                    ArrayList<Long> dialogIds = getMessagesStorage().markMessagesAsDeleted(selfId, ids, false, true, ChatMode.MODE_QUICK_REPLIES, (int) topicId);
                     getMessagesStorage().updateDialogsWithDeletedMessages(selfId, -selfId, ids, dialogIds);
                 });
             }
@@ -21246,7 +20868,7 @@ public class MessagesController extends BaseController implements NotificationCe
             for (int a = 0, size = scheduledDeletedMessages.size(); a < size; a++) {
                 long key = scheduledDeletedMessages.keyAt(a);
                 ArrayList<Integer> arrayList = scheduledDeletedMessages.valueAt(a);
-                getMessagesStorage().markMessagesAsDeleted(key, arrayList, true, false, ChatActivity.MODE_SCHEDULED, 0);
+                getMessagesStorage().markMessagesAsDeleted(key, arrayList, true, false, ChatMode.MODE_SCHEDULED, 0);
             }
         }
         if (clearHistoryMessages != null) {
@@ -21896,9 +21518,9 @@ public class MessagesController extends BaseController implements NotificationCe
         if (messages == null || messages.isEmpty()) {
             return false;
         }
-        final boolean scheduled = mode == ChatActivity.MODE_SCHEDULED;
-        final boolean quickReplies = mode == ChatActivity.MODE_QUICK_REPLIES;
-        final boolean welcomeMessages = mode == ChatActivity.MODE_WELCOME_MESSAGES;
+        final boolean scheduled = mode == ChatMode.MODE_SCHEDULED;
+        final boolean quickReplies = mode == ChatMode.MODE_QUICK_REPLIES;
+        final boolean welcomeMessages = mode == ChatMode.MODE_WELCOME_MESSAGES;
 
         boolean isEncryptedChat = DialogObject.isEncryptedDialog(dialogId);
         MessageObject lastMessage = null;
@@ -21944,9 +21566,6 @@ public class MessagesController extends BaseController implements NotificationCe
             }
         }
         getMediaDataController().loadReplyMessagesForMessages(messages, dialogId, mode, 0, null, 0, null);
-        if (mode == ChatActivity.MODE_QUICK_REPLIES) {
-            QuickRepliesController.getInstance(currentAccount).checkLocalMessages(messages);
-        }
         getNotificationCenter().postNotificationName(NotificationCenter.didReceiveNewMessages, dialogId, messages, scheduled, mode);
 
         if (lastMessage == null || scheduled) {
@@ -22649,7 +22268,7 @@ public class MessagesController extends BaseController implements NotificationCe
         return false;
     }
 
-    public void checkSensitive(BaseFragment fragment, long did, Runnable done, Runnable canceled) {
+    public void checkSensitive(Object fragment, long did, Runnable done, Runnable canceled) {
         ArrayList<TLRPC.RestrictionReason> reasons = null;
         if (did < 0) {
             TLRPC.Chat chat = getChat(-did);
@@ -22664,142 +22283,48 @@ public class MessagesController extends BaseController implements NotificationCe
             }
             return;
         }
-        Context _context0 = fragment.getContext();
-        if (_context0 == null) _context0 = AndroidUtilities.findActivity(LaunchActivity.instance);
-        if (_context0 == null) _context0 = LaunchActivity.instance;
-        if (_context0 == null) _context0 = ApplicationLoader.applicationContext;
-        final Context context0 = _context0;
-        final AlertDialog progressDialog = context0 == null ? null : new AlertDialog(context0, AlertDialog.ALERT_TYPE_SPINNER);
-        if (progressDialog != null) {
-            progressDialog.showDelayed(200);
+        ExpressiveHostBridge.showToast(getString(R.string.MessageShowSensitiveContentChannelTextClosed));
+        if (canceled != null) {
+            canceled.run();
         }
-        getContentSettings(settings -> {
-            if (progressDialog != null) {
-                progressDialog.dismissUnless(200);
-            }
-            Context _context1 = fragment.getContext();
-            if (_context1 == null) _context1 = AndroidUtilities.findActivity(LaunchActivity.instance);
-            if (_context1 == null) _context1 = LaunchActivity.instance;
-            if (_context1 == null) _context1 = ApplicationLoader.applicationContext;
-            final Context context = _context1;
-            final BaseFragment lastFragment0 = LaunchActivity.getSafeLastFragment();
-            final Theme.ResourcesProvider resourcesProvider = lastFragment0 == null ? null : lastFragment0.getResourceProvider();
-
-            final boolean[] always = new boolean[1];
-            final FrameLayout frameLayout = new FrameLayout(context);
-            final boolean needsVerification = config.needAgeVideoVerification.get() && !TextUtils.isEmpty(verifyAgeBotUsername);
-            final boolean cannotView = !(settings != null && settings.sensitive_can_change) && needsVerification;
-            if (needsVerification) {
-                always[0] = true;
-            } else if (settings != null && settings.sensitive_can_change) {
-                CheckBoxCell checkbox = new CheckBoxCell(context, 1, resourcesProvider);
-                checkbox.setBackground(Theme.getSelectorDrawable(false));
-                checkbox.setText(getString(R.string.MessageShowSensitiveContentAlways), "", always[0], false);
-                checkbox.setPadding(LocaleController.isRTL ? dp(16) : dp(8), 0, LocaleController.isRTL ? dp(8) : dp(16), 0);
-                frameLayout.addView(checkbox, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 48, Gravity.TOP | Gravity.LEFT, 0, 0, 0, 0));
-                checkbox.setOnClickListener(v -> {
-                    CheckBoxCell cell1 = (CheckBoxCell) v;
-                    always[0] = !always[0];
-                    cell1.setChecked(always[0], true);
-                });
-            }
-            final boolean[] doneSet = new boolean[1];
-            AlertDialog.Builder alert = new AlertDialog.Builder(context, resourcesProvider)
-                .setTitle(getString(R.string.MessageShowSensitiveContentChannelTitle))
-                .setMessage(getString(cannotView ? R.string.MessageShowSensitiveContentChannelTextClosed : R.string.MessageShowSensitiveContentChannelText))
-                .setView(frameLayout).setCustomViewOffset(9)
-                .setNegativeButton(getString(cannotView ? R.string.MessageShowSensitiveContentChannelTextClosedButton : R.string.Cancel), null)
-                .setOnDismissListener(di -> {
-                    if (!doneSet[0] && canceled != null) {
-                        canceled.run();
-                    }
-                });
-            if (!cannotView) {
-                alert.setPositiveButton(getString(R.string.MessageShowSensitiveContentButton), (di, w) -> {
-                    if (needsVerification || (always[0] && settings != null && settings.sensitive_can_change)) {
-                        ThemeActivity.verifyAge(context, currentAccount, passed -> {
-                            final BaseFragment lastFragment2 = LaunchActivity.getSafeLastFragment();
-                            if (passed) {
-                                sensitiveAgreed.add(did);
-                                setContentSettings(true);
-                                if (lastFragment2 != null) {
-                                    BulletinFactory.of(lastFragment2)
-                                        .createSimpleBulletinDetail(R.raw.chats_infotip, AndroidUtilities.replaceArrows(AndroidUtilities.premiumText(getString(R.string.SensitiveContentSettingsToast), () -> {
-                                            if (lastFragment2 != null) {
-                                                lastFragment2.presentFragment(new ThemeActivity(ThemeActivity.THEME_TYPE_BASIC).highlightSensitiveRow());
-                                            }
-                                        }), true))
-                                        .show(true);
-                                }
-                                doneSet[0] = true;
-                                if (done != null) {
-                                    done.run();
-                                }
-                            } else {
-                                if (lastFragment2 != null) {
-                                    BulletinFactory.of(lastFragment2)
-                                        .createSimpleBulletin(R.raw.error, getString(R.string.AgeVerificationFailedTitle), getString(R.string.AgeVerificationFailedText))
-                                        .show();
-                                }
-                            }
-                        }, resourcesProvider);
-                    } else {
-                        sensitiveAgreed.add(did);
-                        doneSet[0] = true;
-                        if (done != null) {
-                            done.run();
-                        }
-                    }
-                });
-            }
-            alert.show();
-        });
     }
 
-    public static void showCantOpenAlert(BaseFragment fragment, String reason) {
-        if (fragment == null || fragment.getParentActivity() == null) {
-            return;
+    public static void showCantOpenAlert(Object fragment, String reason) {
+        if (!TextUtils.isEmpty(reason)) {
+            ExpressiveHostBridge.showToast(reason);
         }
-        AlertDialog.Builder builder = new AlertDialog.Builder(fragment.getParentActivity(), fragment.getResourceProvider());
-        builder.setTitle(LocaleController.getString(R.string.DialogNotAvailable));
-        Map<String, Integer> colorsReplacement = new HashMap<>();
-        colorsReplacement.put("info1", fragment.getThemedColor(Theme.key_dialogTopBackground));
-        colorsReplacement.put("info2", fragment.getThemedColor(Theme.key_dialogTopBackground));
-        builder.setTopAnimation(R.raw.not_available, AlertsCreator.NEW_DENY_DIALOG_TOP_ICON_SIZE, false, fragment.getThemedColor(Theme.key_dialogTopBackground), colorsReplacement);
-        builder.setTopAnimationIsNew(true);
-        builder.setPositiveButton(LocaleController.getString(R.string.Close), null);
-        builder.setMessage(reason);
-        fragment.showDialog(builder.create());
     }
 
-    public boolean checkCanOpenChat(Bundle bundle, BaseFragment fragment) {
+    public boolean checkCanOpenChat(Bundle bundle, Object fragment) {
         return checkCanOpenChat(bundle, fragment, null);
     }
 
-    public boolean checkCanOpenChat(Bundle bundle, BaseFragment fragment, MessageObject originalMessage) {
+    public boolean checkCanOpenChat(Bundle bundle, Object fragment, MessageObject originalMessage) {
         return checkCanOpenChat(bundle, fragment, originalMessage, null);
     }
 
     private final HashSet<Long> sensitiveAgreed = new HashSet<>();
 
-    public boolean checkCanOpenChat(Bundle bundle, BaseFragment fragment, MessageObject originalMessage, Browser.Progress progress) {
-        if (bundle == null || fragment == null) {
+    public boolean checkCanOpenChat(Bundle bundle, Object fragment, MessageObject originalMessage, Browser.Progress progress) {
+        if (bundle == null) {
+            if (progress != null) {
+                progress.end();
+            }
             return true;
         }
         TLRPC.User user = null;
         TLRPC.Chat chat = null;
         long userId = bundle.getLong("user_id", 0);
         long chatId = bundle.getLong("chat_id", 0);
-        int messageId = bundle.getInt("message_id", 0);
-        long dialogId = 0;
         if (userId != 0) {
-            dialogId = userId;
             user = getUser(userId);
         } else if (chatId != 0) {
-            dialogId = -chatId;
             chat = getChat(chatId);
         }
         if (user == null && chat == null) {
+            if (progress != null) {
+                progress.end();
+            }
             return true;
         }
         String reason;
@@ -22810,92 +22335,19 @@ public class MessagesController extends BaseController implements NotificationCe
         }
         if (reason != null) {
             showCantOpenAlert(fragment, reason);
+            if (progress != null) {
+                progress.end();
+            }
             return false;
         }
-        if (messageId != 0 && originalMessage != null && chat != null && chat.access_hash == 0) {
-            long did = originalMessage.getDialogId();
-            if (!DialogObject.isEncryptedDialog(did)) {
-                final AlertDialog progressDialog;
-                if (progress != null) {
-                    progressDialog = null;
-                    progress.init();
-                } else {
-                    progressDialog = new AlertDialog(fragment.getParentActivity(), AlertDialog.ALERT_TYPE_SPINNER);
-                }
-                TLObject req;
-                if (did < 0) {
-                    chat = getChat(-did);
-                }
-                if (did > 0 || !ChatObject.isChannel(chat)) {
-                    TLRPC.TL_messages_getMessages request = new TLRPC.TL_messages_getMessages();
-                    request.id.add(originalMessage.getId());
-                    req = request;
-                } else {
-                    chat = getChat(-did);
-                    TLRPC.TL_channels_getMessages request = new TLRPC.TL_channels_getMessages();
-                    request.channel = getInputChannel(chat);
-                    request.id.add(originalMessage.getId());
-                    req = request;
-                }
-                int reqId = getConnectionsManager().sendRequest(req, (response, error) -> {
-                    if (response != null) {
-                        AndroidUtilities.runOnUIThread(() -> {
-                            try {
-                                if (progressDialog != null) {
-                                    progressDialog.dismiss();
-                                }
-                                if (progress != null) {
-                                    progress.end();
-                                }
-                            } catch (Exception e) {
-                                FileLog.e(e);
-                            }
-                            TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;
-                            putUsers(res.users, false);
-                            putChats(res.chats, false);
-                            getMessagesStorage().putUsersAndChats(res.users, res.chats, true, true);
-                            fragment.presentFragment(new ChatActivity(bundle), true);
-                        });
-                    }
-                });
-                if (progressDialog != null) {
-                    progressDialog.setOnCancelListener(dialog -> {
-                        getConnectionsManager().cancelRequest(reqId, true);
-                        fragment.setVisibleDialog(null);
-                    });
-                    fragment.setVisibleDialog(progressDialog);
-                    progressDialog.show();
-                } else {
-                    progress.onCancel(() -> {
-                        getConnectionsManager().cancelRequest(reqId, true);
-                        fragment.setVisibleDialog(null);
-                    });
-                    progress.init();
-                }
-                return false;
-            }
-        } else if (messageId != 0 && originalMessage != null && progress != null) {
-            progress.init();
-            progress.onCancel(ensureMessagesLoaded(-chatId, messageId, new MessagesLoadedCallback() {
-                @Override
-                public void onMessagesLoaded(boolean fromCache) {
-                    progress.end();
-                    fragment.presentFragment(new ChatActivity(bundle));
-                }
-
-                @Override
-                public void onError() {
-                    progress.end();
-                    fragment.presentFragment(new ChatActivity(bundle));
-                }
-            }));
-            return false;
+        if (progress != null) {
+            progress.end();
         }
         return true;
     }
 
-    public void openChatOrProfileWith(TLRPC.User user, TLRPC.Chat chat, BaseFragment fragment, int type, boolean closeLast) {
-        if (user == null && chat == null || fragment == null) {
+    public void openChatOrProfileWith(TLRPC.User user, TLRPC.Chat chat, Object fragment, int type, boolean closeLast) {
+        if (user == null && chat == null) {
             return;
         }
         String reason;
@@ -22903,124 +22355,19 @@ public class MessagesController extends BaseController implements NotificationCe
             reason = getRestrictionReason(chat.restriction_reason);
         } else {
             reason = getRestrictionReason(user.restriction_reason);
-            if (type != 3 && user.bot) {
-                type = 1;
-                BaseFragment lastFragment = LaunchActivity.getLastFragment();
-                if (lastFragment.getLastStoryViewer() == null) {
-                    closeLast = true;
-                }
-            }
-        }
-        boolean doNotCloseLast = false;
-        BaseFragment lastFragment = LaunchActivity.getLastFragment();
-        if (lastFragment instanceof DialogsActivity || lastFragment instanceof MainTabsActivity) {
-            doNotCloseLast = true;
         }
         if (reason != null) {
             showCantOpenAlert(fragment, reason);
-        } else {
-            Bundle args = new Bundle();
-            if (chat != null) {
-                args.putLong("chat_id", chat.id);
-            } else {
-                args.putLong("user_id", user.id);
-            }
-            if (type == 0) {
-                fragment.presentFragment(new ProfileActivity(args));
-            } else if (type == 2) {
-                if (ChatObject.isForum(chat)) {
-                    fragment.presentFragment(TopicsFragment.getTopicsOrChat(fragment, args), !doNotCloseLast, true);
-                } else {
-                    fragment.presentFragment(new ChatActivity(args), !doNotCloseLast, true);
-                }
-            } else {
-                if (ChatObject.isForum(chat)) {
-                    fragment.presentFragment(TopicsFragment.getTopicsOrChat(fragment, args), closeLast && !doNotCloseLast);
-                } else {
-                    fragment.presentFragment(new ChatActivity(args), closeLast && !doNotCloseLast);
-                }
-            }
         }
     }
 
-    public void openByUserName(String username, BaseFragment fragment, int type) {
+    public void openByUserName(String username, Object fragment, int type) {
         openByUserName(username, fragment, type, null);
     }
 
-    public void openByUserName(String username, BaseFragment fragment, int type, Browser.Progress progress) {
-        if (username == null || fragment == null) {
-            return;
-        }
-        TLObject object = getUserOrChat(username);
-        TLRPC.User user = null;
-        TLRPC.Chat chat = null;
-        if (object instanceof TLRPC.User) {
-            user = (TLRPC.User) object;
-            if (user.min) {
-                user = null;
-            }
-        } else if (object instanceof TLRPC.Chat) {
-            chat = (TLRPC.Chat) object;
-            if (chat.min) {
-                chat = null;
-            }
-        }
-        if (user != null) {
-            openChatOrProfileWith(user, null, fragment, type, false);
-        } else if (chat != null) {
-            openChatOrProfileWith(null, chat, fragment, 1, false);
-        } else {
-            if (fragment.getParentActivity() == null) {
-                return;
-            }
-            AlertDialog[] progressDialog = new AlertDialog[] {
-                new AlertDialog(fragment.getParentActivity(), AlertDialog.ALERT_TYPE_SPINNER)
-            };
-            boolean[] canceled = new boolean[]{false};
-            getMessagesController().getUserNameResolver().resolve(username, (peerId) -> {
-                try {
-                    if (progress != null) {
-                        progress.end();
-                    } else {
-                        progressDialog[0].dismiss();
-                    }
-                } catch (Exception ignored) {}
-                progressDialog[0] = null;
-                fragment.setVisibleDialog(null);
-                if (canceled[0]) {
-                    return;
-                }
-                if (peerId != null) {
-                    if (peerId < 0) {
-                        openChatOrProfileWith(null, getChat(-peerId), fragment, 1, false);
-                    } else {
-                        openChatOrProfileWith(getUser(peerId), null, fragment, type, false);
-                    }
-                } else {
-                    if (fragment.getParentActivity() != null) {
-                        try {
-                            if (fragment instanceof ChatActivity) {
-                                ((ChatActivity) fragment).shakeContent();
-                            }
-                            BulletinFactory.of(fragment).createErrorBulletin(LocaleController.getString(R.string.NoUsernameFound)).show();
-                        } catch (Exception e) {
-                            FileLog.e(e);
-                        }
-                    }
-                }
-            });
-            if (progress != null) {
-                progress.onCancel(() -> canceled[0] = true);
-                progress.init();
-            } else {
-                AndroidUtilities.runOnUIThread(() -> {
-                    if (progressDialog[0] == null) {
-                        return;
-                    }
-                    progressDialog[0].setOnCancelListener(dialog -> canceled[0] = true);
-                    fragment.showDialog(progressDialog[0]);
-                }, 500);
-            }
+    public void openByUserName(String username, Object fragment, int type, Browser.Progress progress) {
+        if (progress != null) {
+            progress.end();
         }
     }
 
@@ -23167,9 +22514,9 @@ public class MessagesController extends BaseController implements NotificationCe
     public void setCustomChatReactions(long chatId, int type, List<TLRPC.Reaction> reactions, int reactionsCount, Boolean allow_paid, Utilities.Callback<TLRPC.TL_error> onError, Runnable onSuccess) {
         TLRPC.TL_messages_setChatAvailableReactions req = new TLRPC.TL_messages_setChatAvailableReactions();
         req.peer = getInputPeer(-chatId);
-        if (type == ChatReactionsEditActivity.SELECT_TYPE_NONE || reactions.isEmpty()) {
+        if (type == CHAT_REACTIONS_SELECT_TYPE_NONE || reactions.isEmpty()) {
             req.available_reactions = new TLRPC.TL_chatReactionsNone();
-        } else if (type == ChatReactionsEditActivity.SELECT_TYPE_ALL) {
+        } else if (type == CHAT_REACTIONS_SELECT_TYPE_ALL) {
             req.available_reactions = new TLRPC.TL_chatReactionsAll();
         } else {
             TLRPC.TL_chatReactionsSome someReactions = new TLRPC.TL_chatReactionsSome();
@@ -23229,9 +22576,9 @@ public class MessagesController extends BaseController implements NotificationCe
     public void setChatReactions(long chatId, int type, List<String> reactions) {
         TLRPC.TL_messages_setChatAvailableReactions req = new TLRPC.TL_messages_setChatAvailableReactions();
         req.peer = getInputPeer(-chatId);
-        if (type == ChatReactionsEditActivity.SELECT_TYPE_NONE) {
+        if (type == CHAT_REACTIONS_SELECT_TYPE_NONE) {
             req.available_reactions = new TLRPC.TL_chatReactionsNone();
-        } else if (type == ChatReactionsEditActivity.SELECT_TYPE_ALL) {
+        } else if (type == CHAT_REACTIONS_SELECT_TYPE_ALL) {
             req.available_reactions = new TLRPC.TL_chatReactionsAll();
         } else {
             TLRPC.TL_chatReactionsSome someReactions = new TLRPC.TL_chatReactionsSome();
@@ -23372,7 +22719,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     if (callback != null && userParticipant != null) {
                         callback.run(
                             userParticipant != null,
-                            chatFull.participants != null && chatFull.participants.admin_id == user.id ? ChatRightsEditActivity.emptyAdminRights(true) : null,
+                            chatFull.participants != null && chatFull.participants.admin_id == user.id ? emptyAdminRights(true) : null,
                             null
                         );
                         return;
@@ -23409,7 +22756,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 if (callback != null) {
                     callback.run(
                         userParticipant != null,
-                        chatFull.participants != null && chatFull.participants.admin_id == user.id ? ChatRightsEditActivity.emptyAdminRights(true) : null,
+                        chatFull.participants != null && chatFull.participants.admin_id == user.id ? emptyAdminRights(true) : null,
                         null
                     );
                 }
@@ -23649,70 +22996,13 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void cancelUploadWallpaper() {
-        if (uploadingWallpaperInfo != null) {
-            if (uploadingWallpaperInfo.requestIds != null) {
-                for (int i = 0; i < uploadingWallpaperInfo.requestIds.size(); i++) {
-                    ConnectionsManager.getInstance(currentAccount).cancelRequest(uploadingWallpaperInfo.requestIds.get(i), true);
-                }
-            }
-            FileLoader.getInstance(currentAccount).cancelFileUpload(uploadingWallpaper, false);
-            if (uploadingWallpaperInfo.dialogId != 0) {
-                if (uploadingWallpaperInfo.dialogId >= 0) {
-                    TLRPC.UserFull userFull = getUserFull(uploadingWallpaperInfo.dialogId);
-                    if (userFull != null) {
-                        userFull.wallpaper = uploadingWallpaperInfo.prevUserWallpaper;
-                        NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.userInfoDidLoad, uploadingWallpaperInfo.dialogId, userFull);
-                    }
-                } else {
-                    TLRPC.ChatFull chatFull = getChatFull(-uploadingWallpaperInfo.dialogId);
-                    if (chatFull != null) {
-                        chatFull.wallpaper = uploadingWallpaperInfo.prevUserWallpaper;
-                        NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.chatInfoDidLoad, chatFull, 0, false, false);
-                    }
-                }
+        if (uploadingWallpaper != null || uploadingWallpaperInfo != null) {
+            if (uploadingWallpaper != null) {
+                FileLoader.getInstance(currentAccount).cancelFileUpload(uploadingWallpaper, false);
             }
             uploadingWallpaperInfo = null;
             uploadingWallpaper = null;
         }
-    }
-
-    public StoriesController getStoriesController() {
-        if (storiesController != null) {
-            return storiesController;
-        }
-        synchronized (lockObjects[currentAccount]) {
-            if (storiesController != null) {
-                return storiesController;
-            }
-            storiesController = new StoriesController(currentAccount);
-        }
-        return storiesController;
-    }
-
-    public SavedMessagesController getSavedMessagesController() {
-        if (savedMessagesController != null) {
-            return savedMessagesController;
-        }
-        synchronized (lockObjects[currentAccount]) {
-            if (savedMessagesController != null) {
-                return savedMessagesController;
-            }
-            savedMessagesController = new SavedMessagesController(currentAccount);
-        }
-        return savedMessagesController;
-    }
-
-    public UnconfirmedAuthController getUnconfirmedAuthController() {
-        if (unconfirmedAuthController != null) {
-            return unconfirmedAuthController;
-        }
-        synchronized (lockObjects[currentAccount]) {
-            if (unconfirmedAuthController != null) {
-                return unconfirmedAuthController;
-            }
-            unconfirmedAuthController = new UnconfirmedAuthController(currentAccount);
-        }
-        return unconfirmedAuthController;
     }
 
     public boolean storiesEnabled() {
@@ -23865,14 +23155,14 @@ public class MessagesController extends BaseController implements NotificationCe
         long topic_id = MessageObject.getSavedDialogId(getUserConfig().getClientUserId(), message);
         boolean changed = false;
         for (int i = 0; i < message.reactions.results.size(); ++i) {
-            if (updateSavedReactionTags(topic_id, ReactionsLayoutInBubble.VisibleReaction.fromTL(message.reactions.results.get(i).reaction), false, false)) {
+            if (updateSavedReactionTags(topic_id, VisibleReaction.fromTL(message.reactions.results.get(i).reaction), false, false)) {
                 changed = true;
             }
         }
         return changed;
     }
 
-    public boolean updateSavedReactionTags(long topic_id, ReactionsLayoutInBubble.VisibleReaction reaction, boolean add, boolean update) {
+    public boolean updateSavedReactionTags(long topic_id, VisibleReaction reaction, boolean add, boolean update) {
         if (reactionTags == null) {
             return false;
         }
@@ -23966,7 +23256,7 @@ public class MessagesController extends BaseController implements NotificationCe
         getNotificationCenter().postNotificationName(NotificationCenter.savedReactionTagsUpdate, topic_id);
     }
 
-    public String getSavedTagName(ReactionsLayoutInBubble.VisibleReaction reaction) {
+    public String getSavedTagName(VisibleReaction reaction) {
         if (reactionTags == null) {
             return null;
         }
@@ -23980,7 +23270,7 @@ public class MessagesController extends BaseController implements NotificationCe
         return null;
     }
 
-    public int getSavedTagCount(long topic_id, ReactionsLayoutInBubble.VisibleReaction reaction) {
+    public int getSavedTagCount(long topic_id, VisibleReaction reaction) {
         if (reactionTags == null) {
             return 0;
         }
@@ -24001,14 +23291,14 @@ public class MessagesController extends BaseController implements NotificationCe
         TLRPC.TL_messages_savedReactionsTags tags = reactionTags.get(0);
         if (tags == null) return null;
         for (int i = 0; i < tags.tags.size(); ++i) {
-            if (ReactionsLayoutInBubble.reactionsEqual(reaction, tags.tags.get(i).reaction)) {
+            if (VisibleReaction.reactionsEqual(reaction, tags.tags.get(i).reaction)) {
                 return tags.tags.get(i).title;
             }
         }
         return null;
     }
 
-    public void renameSavedReactionTag(ReactionsLayoutInBubble.VisibleReaction reaction, String name) {
+    public void renameSavedReactionTag(VisibleReaction reaction, String name) {
         if (reactionTags == null) {
             return;
         }
@@ -24366,9 +23656,6 @@ public class MessagesController extends BaseController implements NotificationCe
             effectsFetcher.fetch(currentAccount, 0, effects -> {
                 if (availableEffects != effects) {
                     availableEffects = effects;
-                    if (availableEffects != null) {
-                        AnimatedEmojiDrawable.getDocumentFetcher(currentAccount).putDocuments(availableEffects.documents);
-                    }
                     getNotificationCenter().postNotificationName(NotificationCenter.availableEffectsUpdate);
                 }
                 loadingAvailableEffects = false;
@@ -24540,11 +23827,16 @@ public class MessagesController extends BaseController implements NotificationCe
     public void openApp(TLRPC.User bot, int classGuid) {
         openApp(null, bot, null, classGuid, null);
     }
-    public void openApp(BaseFragment _fragment, TLRPC.User bot, String param, int classGuid, Browser.Progress progress) {
+    public void openApp(Object _fragment, TLRPC.User bot, String param, int classGuid, Browser.Progress progress) {
         openApp(_fragment, bot, param, classGuid, progress, false, false);
     }
-    public void openApp(BaseFragment _fragment, TLRPC.User bot, String param, int classGuid, Browser.Progress progress, boolean botCompact, boolean botFullscreen) {
-        if (bot == null) return;
+    public void openApp(Object _fragment, TLRPC.User bot, String param, int classGuid, Browser.Progress progress, boolean botCompact, boolean botFullscreen) {
+        if (bot == null) {
+            if (progress != null) {
+                progress.end();
+            }
+            return;
+        }
 
         boolean[] cancelled = new boolean[] { false };
         if (progress != null) {
@@ -24554,56 +23846,13 @@ public class MessagesController extends BaseController implements NotificationCe
 
         final TL_bots.BotInfo[] botInfo = new TL_bots.BotInfo[1];
         Runnable open = () -> {
-            BaseFragment fragment = _fragment != null ? _fragment : LaunchActivity.getSafeLastFragment();
-            if (fragment == null) return;
             if (progress != null) {
                 progress.end();
             }
             if (cancelled[0]) return;
             final String restriction_reason = getRestrictionReason(bot.restriction_reason);
             if (!TextUtils.isEmpty(restriction_reason)) {
-                showCantOpenAlert(fragment, restriction_reason);
-                return;
-            }
-            if (bot.bot_has_main_app) {
-                long peerId = bot.id;
-                if (fragment instanceof ChatActivity) {
-                    peerId = ((ChatActivity) fragment).getDialogId();
-                } else if (fragment instanceof ProfileActivity) {
-                    peerId = ((ProfileActivity) fragment).getDialogId();
-                }
-                if (fragment.getParentLayout() instanceof ActionBarLayout) {
-                    fragment = ((ActionBarLayout) fragment.getParentLayout()).getSheetFragment();
-                }
-                AndroidUtilities.hideKeyboard(fragment.getFragmentView());
-                WebViewRequestProps props = WebViewRequestProps.of(currentAccount, peerId, bot.id, null, null, BotWebViewAttachedSheet.TYPE_WEB_VIEW_BOT_MAIN, 0, 0L, false, null, false, param, bot, 0, botCompact, botFullscreen);
-                if (LaunchActivity.instance != null && LaunchActivity.instance.getBottomSheetTabs() != null && LaunchActivity.instance.getBottomSheetTabs().tryReopenTab(props) != null) {
-                    return;
-                }
-                BotWebViewSheet webViewSheet = new BotWebViewSheet(fragment.getContext(), fragment.getResourceProvider());
-                webViewSheet.setDefaultFullsize(true);
-                webViewSheet.setNeedsContext(false);
-                webViewSheet.setParentActivity(fragment.getParentActivity());
-                webViewSheet.requestWebView(fragment, props);
-                webViewSheet.show();
-            } else if (botInfo[0] != null && botInfo[0].menu_button instanceof TL_bots.TL_botMenuButton) {
-                if (fragment.getParentLayout() instanceof ActionBarLayout) {
-                    fragment = ((ActionBarLayout) fragment.getParentLayout()).getSheetFragment();
-                }
-                TL_bots.TL_botMenuButton btn = (TL_bots.TL_botMenuButton) botInfo[0].menu_button;
-                AndroidUtilities.hideKeyboard(fragment.getFragmentView());
-                WebViewRequestProps props = WebViewRequestProps.of(currentAccount, bot.id, bot.id, btn.text, btn.url, BotWebViewAttachedSheet.TYPE_BOT_MENU_BUTTON, 0, 0L, false, null, false, param, bot, 0, botCompact, botFullscreen);
-                if (LaunchActivity.instance != null && LaunchActivity.instance.getBottomSheetTabs() != null && LaunchActivity.instance.getBottomSheetTabs().tryReopenTab(props) != null) {
-                    return;
-                }
-                BotWebViewSheet webViewSheet = new BotWebViewSheet(fragment.getContext(), fragment.getResourceProvider());
-                webViewSheet.setDefaultFullsize(false);
-                webViewSheet.setNeedsContext(true);
-                webViewSheet.setParentActivity(fragment.getParentActivity());
-                webViewSheet.requestWebView(fragment, props);
-                webViewSheet.show();
-            } else {
-                fragment.presentFragment(ChatActivity.of(bot.id));
+                showCantOpenAlert(_fragment, restriction_reason);
             }
         };
 
@@ -24708,7 +23957,7 @@ public class MessagesController extends BaseController implements NotificationCe
         req.sensitive_enabled = showSensitiveContent;
         getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
             if (err != null) {
-                BulletinFactory.showError(err);
+                showErrorToast(err);
             }
         }));
     }
@@ -24737,11 +23986,11 @@ public class MessagesController extends BaseController implements NotificationCe
         getMainSettings().edit().putInt("movecaptionhint", getMainSettings().getInt("movecaptionhint", 0) + 1).apply();
     }
 
-    private final HashSet<StarsController.MessageId> reportedMessageDelivery = new HashSet<>();
-    private final HashSet<Pair<StarsController.MessageId, AtomicBoolean>> pendingReportMessageDelivery = new HashSet<>();
+    private final HashSet<MessageId> reportedMessageDelivery = new HashSet<>();
+    private final HashSet<Pair<MessageId, AtomicBoolean>> pendingReportMessageDelivery = new HashSet<>();
     private final Runnable sendReportMessageDeliver = () -> {
         final LongSparseArray<Pair<HashSet<Integer>, AtomicBoolean>> arr = new LongSparseArray<>();
-        for (Pair<StarsController.MessageId, AtomicBoolean> id : pendingReportMessageDelivery) {
+        for (Pair<MessageId, AtomicBoolean> id : pendingReportMessageDelivery) {
             Pair<HashSet<Integer>, AtomicBoolean> darr = arr.get(id.first.did);
             if (darr == null) {
                 arr.put(id.first.did, darr = new Pair<>(new HashSet<>(), id.second));
@@ -24767,7 +24016,7 @@ public class MessagesController extends BaseController implements NotificationCe
     };
 
     public void reportMessageDelivery(long dialogId, int messageId, boolean push) {
-        final StarsController.MessageId key = StarsController.MessageId.from(dialogId, messageId);
+        final MessageId key = MessageId.from(dialogId, messageId);
         if (reportedMessageDelivery.contains(key)) return;
         reportedMessageDelivery.add(key);
         pendingReportMessageDelivery.add(new Pair<>(key, new AtomicBoolean(push)));

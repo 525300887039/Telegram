@@ -31,13 +31,10 @@ import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.Emoji;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.LocaleController;
+import org.telegram.messenger.RLottieNative;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.VideoEditedInfo;
-import org.telegram.ui.Components.AnimatedEmojiSpan;
-import org.telegram.ui.Components.AnimatedFileDrawable;
-import org.telegram.ui.Components.Paint.Views.EditTextOutline;
-import org.telegram.ui.Components.Paint.Views.PaintTextOptionsView;
-import org.telegram.ui.Components.RLottieNative;
+import org.telegram.messenger.spans.AnimatedEmojiSpan;
 
 import java.io.File;
 import java.nio.ByteBuffer;
@@ -197,19 +194,6 @@ public class WebmEncoder {
                 if (entity.currentFrame >= entity.lottieNative.getFrameCount()) {
                     entity.currentFrame = 0;
                 }
-            } else if (entity.animatedFileDrawable != null) {
-                int lastFrame = (int) entity.currentFrame;
-                float scale = 1f;
-                entity.currentFrame += entity.framesPerDraw;
-                int currentFrame = (int) entity.currentFrame;
-                while (lastFrame != currentFrame) {
-                    entity.animatedFileDrawable.getNextFrame(true);
-                    currentFrame--;
-                }
-                Bitmap frameBitmap = entity.animatedFileDrawable.getBackgroundBitmap();
-                if (frameBitmap != null) {
-                    canvas.drawBitmap(frameBitmap, entity.matrix, bitmapPaint);
-                }
             } else {
                 canvas.drawBitmap(entity.bitmap, entity.matrix, bitmapPaint);
                 if (entity.entities != null && !entity.entities.isEmpty()) {
@@ -229,15 +213,10 @@ public class WebmEncoder {
         }
 
         private void initTextEntity(VideoEditedInfo.MediaEntity entity) {
-            EditTextOutline editText = new EditTextOutline(ApplicationLoader.applicationContext);
+            android.widget.EditText editText = new android.widget.EditText(ApplicationLoader.applicationContext);
             editText.getPaint().setAntiAlias(true);
-            editText.drawAnimatedEmojiDrawables = false;
             editText.setBackgroundColor(Color.TRANSPARENT);
             editText.setPadding(AndroidUtilities.dp(7), AndroidUtilities.dp(7), AndroidUtilities.dp(7), AndroidUtilities.dp(7));
-            Typeface typeface;
-            if (entity.textTypeface != null && (typeface = entity.textTypeface.getTypeface()) != null) {
-                editText.setTypeface(typeface);
-            }
             editText.setTextSize(TypedValue.COMPLEX_UNIT_PX, entity.fontSize);
             CharSequence text = new SpannableString(entity.text);
             for (VideoEditedInfo.EmojiEntity e : entity.entities) {
@@ -293,13 +272,13 @@ public class WebmEncoder {
             int gravity;
             switch (entity.textAlign) {
                 default:
-                case PaintTextOptionsView.ALIGN_LEFT:
+                case 0:
                     gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
                     break;
-                case PaintTextOptionsView.ALIGN_CENTER:
+                case 1:
                     gravity = Gravity.CENTER;
                     break;
-                case PaintTextOptionsView.ALIGN_RIGHT:
+                case 2:
                     gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
                     break;
             }
@@ -309,13 +288,13 @@ public class WebmEncoder {
                 int textAlign;
                 switch (entity.textAlign) {
                     default:
-                    case PaintTextOptionsView.ALIGN_LEFT:
+                    case 0:
                         textAlign = LocaleController.isRTL ? View.TEXT_ALIGNMENT_TEXT_END : View.TEXT_ALIGNMENT_TEXT_START;
                         break;
-                    case PaintTextOptionsView.ALIGN_CENTER:
+                    case 1:
                         textAlign = View.TEXT_ALIGNMENT_CENTER;
                         break;
-                    case PaintTextOptionsView.ALIGN_RIGHT:
+                    case 2:
                         textAlign = LocaleController.isRTL ? View.TEXT_ALIGNMENT_TEXT_START : View.TEXT_ALIGNMENT_TEXT_END;
                         break;
                 }
@@ -330,16 +309,16 @@ public class WebmEncoder {
                 setBreakStrategy(editText);
             }
             if (entity.subType == 0) {
-                editText.setFrameColor(entity.color);
+                editText.setBackgroundColor(entity.color);
                 editText.setTextColor(AndroidUtilities.computePerceivedBrightness(entity.color) >= .721f ? Color.BLACK : Color.WHITE);
             } else if (entity.subType == 1) {
-                editText.setFrameColor(AndroidUtilities.computePerceivedBrightness(entity.color) >= .25f ? 0x99000000 : 0x99ffffff);
+                editText.setBackgroundColor(AndroidUtilities.computePerceivedBrightness(entity.color) >= .25f ? 0x99000000 : 0x99ffffff);
                 editText.setTextColor(entity.color);
             } else if (entity.subType == 2) {
-                editText.setFrameColor(AndroidUtilities.computePerceivedBrightness(entity.color) >= .25f ? Color.BLACK : Color.WHITE);
+                editText.setBackgroundColor(AndroidUtilities.computePerceivedBrightness(entity.color) >= .25f ? Color.BLACK : Color.WHITE);
                 editText.setTextColor(entity.color);
             } else if (entity.subType == 3) {
-                editText.setFrameColor(0);
+                editText.setBackgroundColor(0);
                 editText.setTextColor(entity.color);
             }
 
@@ -353,7 +332,7 @@ public class WebmEncoder {
         }
 
         @RequiresApi(api = Build.VERSION_CODES.M)
-        public void setBreakStrategy(EditTextOutline editText) {
+        public void setBreakStrategy(android.widget.EditText editText) {
             editText.setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE);
         }
 
@@ -375,15 +354,6 @@ public class WebmEncoder {
                 entity.bitmap = Bitmap.createBitmap(entity.W, entity.H, Bitmap.Config.ARGB_8888);
                 entity.lottieNative = RLottieNative.createFromFile(entity.text, null, entity.W, entity.H, false, null, false, 0);
                 entity.framesPerDraw = entity.lottieNative != null ? (float) entity.lottieNative.getFps() / fps : 0;
-            } else if ((entity.subType & 4) != 0) {
-                entity.looped = false;
-                entity.animatedFileDrawable = new AnimatedFileDrawable(new File(entity.text), true, 0, 0, null, null, null, 0, UserConfig.selectedAccount, true, 512, 512, null);
-                entity.framesPerDraw = (float) entity.animatedFileDrawable.getFps() / fps;
-                entity.currentFrame = 1;
-                entity.animatedFileDrawable.getNextFrame(true);
-                if (entity.type == VideoEditedInfo.MediaEntity.TYPE_ROUND) {
-                    entity.firstSeek = true;
-                }
             } else {
                 String path = entity.text;
                 if (!TextUtils.isEmpty(entity.segmentedPath) && (entity.subType & 16) != 0) {
@@ -429,9 +399,6 @@ public class WebmEncoder {
         private void setupMatrix(VideoEditedInfo.MediaEntity entity) {
             entity.matrix = new Matrix();
             Bitmap bitmap = entity.bitmap;
-            if (bitmap == null && entity.animatedFileDrawable != null) {
-                bitmap = entity.animatedFileDrawable.getBackgroundBitmap();
-            }
             if (bitmap != null) {
                 entity.matrix.postScale(1f / bitmap.getWidth(), 1f / bitmap.getHeight());
             }

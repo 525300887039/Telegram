@@ -2,8 +2,7 @@ package org.telegram.messenger;
 
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.ActionBar.Theme;
-import org.telegram.ui.web.WebInstantView;
+import org.telegram.tgnet.TLRPC;
 
 public class ImageLocation {
 
@@ -38,8 +37,6 @@ public class ImageLocation {
     public String thumbSize;
 
     public WebFile webFile;
-
-    public WebInstantView.WebPhoto instantFile;
 
     public static ImageLocation getForPath(String path) {
         if (path == null) {
@@ -92,15 +89,6 @@ public class ImageLocation {
             imageLocation.webFile = webFile;
             imageLocation.currentSize = webFile.size;
         }
-        return imageLocation;
-    }
-
-    public static ImageLocation getForInstantFile(WebInstantView.WebPhoto instantFile) {
-        if (instantFile == null) {
-            return null;
-        }
-        ImageLocation imageLocation = new ImageLocation();
-        imageLocation.instantFile = instantFile;
         return imageLocation;
     }
 
@@ -468,12 +456,10 @@ public class ImageLocation {
             return location.volume_id + "_" + location.local_id;
         } else if (webFile != null) {
             return Utilities.MD5(webFile.url);
-        } else if (instantFile != null) {
-            return Utilities.MD5(instantFile.url);
         } else if (document != null) {
             if (!url && document instanceof DocumentObject.ThemeDocument) {
                 DocumentObject.ThemeDocument themeDocument = (DocumentObject.ThemeDocument) document;
-                return document.dc_id + "_" + document.id + "_" + Theme.getBaseThemeKey(themeDocument.themeSettings) + "_" + themeDocument.themeSettings.accent_color + "_" +
+                return document.dc_id + "_" + document.id + "_" + ThemePalette.getBaseThemeKey(themeDocument.themeSettings) + "_" + themeDocument.themeSettings.accent_color + "_" +
                         (themeDocument.themeSettings.message_colors.size() > 1 ? themeDocument.themeSettings.message_colors.get(1) : 0) + "_" + (themeDocument.themeSettings.message_colors.size() > 0 ? themeDocument.themeSettings.message_colors.get(0) : 0);
             } else if (document.id != 0 && document.dc_id != 0) {
                 return document.dc_id + "_" + document.id;

@@ -7,7 +7,6 @@ import org.telegram.SQLite.SQLiteCursor;
 import org.telegram.SQLite.SQLiteDatabase;
 import org.telegram.SQLite.SQLiteException;
 import org.telegram.SQLite.SQLitePreparedStatement;
-import org.telegram.ui.Storage.CacheModel;
 
 import java.io.File;
 import java.io.IOException;
@@ -456,13 +455,13 @@ public class FilePathDatabase {
         return dispatchQueue;
     }
 
-    public void removeFiles(List<CacheModel.FileInfo> filesToRemove) {
+    public void removeFiles(List<File> filesToRemove) {
         postRunnable(() -> {
             try {
                 ensureDatabaseCreated();
                 database.beginTransaction();
                 for (int i = 0; i < filesToRemove.size(); i++) {
-                    database.executeFast("DELETE FROM paths_by_dialog_id WHERE path = '" + shield(filesToRemove.get(i).file.getPath()) + "'").stepThis().dispose();
+                    database.executeFast("DELETE FROM paths_by_dialog_id WHERE path = '" + shield(filesToRemove.get(i).getPath()) + "'").stepThis().dispose();
                 }
             } catch (Throwable e) {
                 FileLog.e(e);

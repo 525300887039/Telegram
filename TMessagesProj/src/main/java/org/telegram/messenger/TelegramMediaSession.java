@@ -30,7 +30,6 @@ import org.telegram.SQLite.SQLiteCursor;
 import org.telegram.messenger.audioinfo.AudioInfo;
 import org.telegram.tgnet.NativeByteBuffer;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.LaunchActivity;
 
 import java.io.File;
 import java.util.ArrayList;

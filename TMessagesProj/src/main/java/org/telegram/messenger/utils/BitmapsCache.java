@@ -10,12 +10,12 @@ import com.google.common.util.concurrent.AtomicDouble;
 
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.BuildVars;
+import org.telegram.messenger.DispatchQueue;
 import org.telegram.messenger.DispatchQueuePoolBackground;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.Utilities;
-import org.telegram.ui.Components.RLottieDrawable;
 
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -167,11 +167,13 @@ public class BitmapsCache {
         taskCounter++;
     }
 
+    private static final DispatchQueue cacheGenerateQueue = new DispatchQueue("cacheGenerateQueue");
+
     public static void decrementTaskCounter() {
         taskCounter--;
         if (taskCounter <= 0) {
             taskCounter = 0;
-            RLottieDrawable.lottieCacheGenerateQueue.postRunnable(() -> {
+            cacheGenerateQueue.postRunnable(() -> {
                 if (sharedTools != null) {
                     sharedTools.release();
                     sharedTools = null;

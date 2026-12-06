@@ -10,6 +10,7 @@ package org.telegram.messenger;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.content.pm.PackageManager;
 import android.content.Context;
 import android.content.Intent;
 import android.location.Address;
@@ -32,7 +33,7 @@ import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_stories;
 import org.telegram.tgnet.tl.TL_update;
-import org.telegram.ui.Components.PermissionRequest;
+import org.telegram.tgnet.TLRPC;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -746,9 +747,13 @@ public class LocationController extends BaseController implements NotificationCe
         });
     }
 
+    private static boolean hasLocationPermission(String permission) {
+        return Build.VERSION.SDK_INT < 23 || ApplicationLoader.applicationContext.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+    }
+
     private void startService() {
         try {
-            if (PermissionRequest.hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION) || PermissionRequest.hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            if (hasLocationPermission(Manifest.permission.ACCESS_COARSE_LOCATION) || hasLocationPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
                 ApplicationLoader.applicationContext.startService(new Intent(ApplicationLoader.applicationContext, LocationSharingService.class));
             }
         } catch (Throwable e) {

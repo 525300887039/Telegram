@@ -37,8 +37,6 @@ import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.Vector;
 import org.telegram.tgnet.tl.TL_account;
-import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.Components.Bulletin;
 
 import java.text.CollationKey;
 import java.text.Collator;
@@ -2477,52 +2475,6 @@ public class ContactsController extends BaseController {
         }, ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagCanCompress);
     }
 
-    public void deleteContactsUndoable(Context context, BaseFragment fragment, final ArrayList<TLRPC.User> users) {
-        if (users == null || users.isEmpty()) {
-            return;
-        }
-
-        HashMap<TLRPC.User, TLRPC.TL_contact> deletedContacts = new HashMap<>();
-
-        for (int i = 0, N = users.size(); i < N; i++) {
-            TLRPC.User user = users.get(i);
-            TLRPC.TL_contact contact = contactsDict.get(user.id);
-
-            user.contact = false;
-            contacts.remove(contact);
-            contactsDict.remove(user.id);
-
-            deletedContacts.put(user, contact);
-        }
-        buildContactsSectionsArrays(false);
-        getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_NAME);
-        getNotificationCenter().postNotificationName(NotificationCenter.contactsDidLoad);
-
-        Bulletin.SimpleLayout layout = new Bulletin.SimpleLayout(context, fragment.getResourceProvider());
-        layout.setTimer();
-        layout.textView.setText(LocaleController.formatPluralString("ContactsDeletedUndo", deletedContacts.size()));
-        Bulletin.UndoButton undoButton = new Bulletin.UndoButton(context, true, true, fragment.getResourceProvider());
-        undoButton.setUndoAction(() -> {
-            for (HashMap.Entry<TLRPC.User, TLRPC.TL_contact> entry : deletedContacts.entrySet()) {
-                TLRPC.User user = entry.getKey();
-                TLRPC.TL_contact contact = entry.getValue();
-
-                user.contact = true;
-                contacts.add(contact);
-                contactsDict.put(user.id, contact);
-            }
-            buildContactsSectionsArrays(true);
-            getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_NAME);
-            getNotificationCenter().postNotificationName(NotificationCenter.contactsDidLoad);
-        });
-        undoButton.setDelayedAction(() -> {
-            deleteContact(users, false);
-        });
-        layout.setButton(undoButton);
-        Bulletin bulletin = Bulletin.make(fragment, layout, Bulletin.DURATION_PROLONG);
-        bulletin.show();
-    }
-
     public void deleteContact(final ArrayList<TLRPC.User> users, boolean showBulletin) {
         if (users == null || users.isEmpty()) {
             return;
@@ -2531,7 +2483,6 @@ public class ContactsController extends BaseController {
         final ArrayList<Long> uids = new ArrayList<>();
         for (int a = 0, N = users.size(); a < N; a++) {
             TLRPC.User user = users.get(a);
-            getMessagesController().getStoriesController().removeContact(user.id);
             TLRPC.InputUser inputUser = getMessagesController().getInputUser(user);
             if (inputUser == null) {
                 continue;
@@ -2584,7 +2535,7 @@ public class ContactsController extends BaseController {
                 getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_NAME);
                 getNotificationCenter().postNotificationName(NotificationCenter.contactsDidLoad);
                 if (showBulletin) {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_ERROR, LocaleController.formatString("DeletedFromYourContacts", R.string.DeletedFromYourContacts, userName));
+                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, 1, LocaleController.formatString("DeletedFromYourContacts", R.string.DeletedFromYourContacts, userName));
                 }
             });
         });

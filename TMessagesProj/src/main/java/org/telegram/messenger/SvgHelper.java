@@ -44,8 +44,6 @@ import android.util.SparseArray;
 import androidx.core.graphics.ColorUtils;
 
 import org.telegram.messenger.wallpaper.WallpaperGiftPatternPosition;
-import org.telegram.ui.ActionBar.Theme;
-import org.telegram.ui.Components.DrawingInBackgroundThreadDrawable;
 import org.xml.sax.Attributes;
 import org.xml.sax.InputSource;
 import org.xml.sax.XMLReader;
@@ -115,10 +113,10 @@ public class SvgHelper {
         protected int height;
         private static final int[] parentPosition = new int[2];
 
-        private final Bitmap[] backgroundBitmap = new Bitmap[1 + DrawingInBackgroundThreadDrawable.THREAD_COUNT];
-        private final Canvas[] backgroundCanvas = new Canvas[1 + DrawingInBackgroundThreadDrawable.THREAD_COUNT];
-        private final LinearGradient[] placeholderGradient = new LinearGradient[1 + DrawingInBackgroundThreadDrawable.THREAD_COUNT];
-        private final Matrix[] placeholderMatrix = new Matrix[1 + DrawingInBackgroundThreadDrawable.THREAD_COUNT];
+        private final Bitmap[] backgroundBitmap = new Bitmap[1 + 2];
+        private final Canvas[] backgroundCanvas = new Canvas[1 + 2];
+        private final LinearGradient[] placeholderGradient = new LinearGradient[1 + 2];
+        private final Matrix[] placeholderMatrix = new Matrix[1 + 2];
         private static float totalTranslation;
         private static float gradientWidth;
         private static long lastUpdateTime;
@@ -128,7 +126,7 @@ public class SvgHelper {
         private final int[] currentColor = new int[2];
         private int currentColorKey;
         private Integer overrideColor;
-        private Theme.ResourcesProvider currentResourcesProvider;
+        private ThemePalette.ResourcesProvider currentResourcesProvider;
         private float colorAlpha;
         private float crossfadeAlpha = 1.0f;
         SparseArray<Paint> overridePaintByPosition = new SparseArray<>();
@@ -326,8 +324,8 @@ public class SvgHelper {
             setupGradient(colorKey, null, alpha, drawInBackground);
         }
 
-        public void setupGradient(int colorKey, Theme.ResourcesProvider resourcesProvider, float alpha, boolean drawInBackground) {
-            int color = overrideColor == null ? Theme.getColor(colorKey, resourcesProvider) : overrideColor;
+        public void setupGradient(int colorKey, ThemePalette.ResourcesProvider resourcesProvider, float alpha, boolean drawInBackground) {
+            int color = overrideColor == null ? ThemePalette.getColor(colorKey, resourcesProvider) : overrideColor;
             int index = drawInBackground ? 1 : 0;
             currentResourcesProvider = resourcesProvider;
             if (currentColor[index] != color) {
@@ -393,7 +391,7 @@ public class SvgHelper {
             currentColorKey = colorKey;
         }
 
-        public void setColorKey(int colorKey, Theme.ResourcesProvider resourcesProvider) {
+        public void setColorKey(int colorKey, ThemePalette.ResourcesProvider resourcesProvider) {
             currentColorKey = colorKey;
             currentResourcesProvider = resourcesProvider;
         }

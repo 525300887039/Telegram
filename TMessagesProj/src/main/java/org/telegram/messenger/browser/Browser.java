@@ -26,12 +26,15 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.BuildVars;
 import org.telegram.messenger.CustomTabsCopyReceiver;
+import org.telegram.messenger.ExpressiveEntryIntent;
+import org.telegram.messenger.ExpressiveHostBridge;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
 import org.telegram.messenger.ShareBroadcastReceiver;
+import org.telegram.messenger.ThemePalette;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.support.customtabs.CustomTabsCallback;
 import org.telegram.messenger.support.customtabs.CustomTabsClient;
@@ -44,13 +47,6 @@ import org.telegram.messenger.support.customtabsclient.shared.ServiceConnectionC
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
-import org.telegram.ui.ActionBar.ActionBarLayout;
-import org.telegram.ui.ActionBar.AlertDialog;
-import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.ActionBar.BottomSheetTabs;
-import org.telegram.ui.ActionBar.Theme;
-import org.telegram.ui.BubbleActivity;
-import org.telegram.ui.LaunchActivity;
 
 import java.lang.ref.WeakReference;
 import java.net.IDN;
@@ -60,6 +56,10 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class Browser {
+
+    private static final Pattern PREFIX_T_ME_PATTERN = Pattern.compile("^(?:http(?:s|)://|)([A-z0-9-]+?)\\.t\\.me");
+    private static final String EXTRA_FORCE_NOT_INTERNAL_APPS = "force_not_internal_apps";
+    private static final String EXTRA_FORCE_REQUEST = "force_request";
 
     private static WeakReference<CustomTabsSession> customTabsCurrentSession;
     private static CustomTabsSession customTabsSession;
@@ -213,7 +213,7 @@ public class Browser {
         if (link.startsWith("https://t.me/")) {
             return link.substring(13);
         }
-        Matcher prefixMatcher = LaunchActivity.PREFIX_T_ME_PATTERN.matcher(link);
+        Matcher prefixMatcher = PREFIX_T_ME_PATTERN.matcher(link);
         if (prefixMatcher.find()) {
             return prefixMatcher.group(1);
         }
@@ -305,8 +305,8 @@ public class Browser {
             try {
                 String host = AndroidUtilities.getHostAuthority(uri);
                 if (UserConfig.getInstance(UserConfig.selectedAccount).getCurrentUser() != null && (isTelegraphUrl(host, true) || "telegram.org".equalsIgnoreCase(host) && (uri.toString().toLowerCase().contains("telegram.org/faq") || uri.toString().toLowerCase().contains("telegram.org/privacy") || uri.toString().toLowerCase().contains("telegram.org/blog")))) {
-                    final AlertDialog[] progressDialog = new AlertDialog[] {
-                        new AlertDialog(context, AlertDialog.ALERT_TYPE_SPINNER)
+                    final android.app.ProgressDialog[] progressDialog = new android.app.ProgressDialog[] {
+                        new android.app.ProgressDialog(context)
                     };
 
                     Uri finalUri = uri;
@@ -394,7 +394,7 @@ public class Browser {
 
                     builder.addMenuItem(LocaleController.getString(R.string.CopyLink), copy);
 
-                    builder.setToolbarColor(Theme.getColor(Theme.key_actionBarBrowser));
+                    builder.setToolbarColor(ThemePalette.getColor(ThemePalette.key_actionBarBrowser));
                     builder.setShowTitle(true);
                     builder.setActionButton(BitmapFactory.decodeResource(context.getResources(), R.drawable.msg_filled_shareout), LocaleController.getString(R.string.ShareFile), PendingIntent.getBroadcast(ApplicationLoader.applicationContext, 0, share, PendingIntent.FLAG_MUTABLE ), true);
 
@@ -411,7 +411,7 @@ public class Browser {
 
 
             final boolean inappBrowser = (
-                allowInAppBrowser && BubbleActivity.instance == null &&
+                allowInAppBrowser &&
                 (uri != null && MessagesController.getInstance(currentAccount).isWebBrowserOpenInApp(uri.toString()) || isInstantViewOpen()) &&
                 TextUtils.isEmpty(browserPackage) &&
                 (uri.getScheme() == null || "https".equals(uri.getScheme()) || "http".equals(uri.getScheme()) || "tonsite".equals(uri.getScheme()))
@@ -419,8 +419,8 @@ public class Browser {
                 isTonsite(uri.toString())
             );
             final boolean isIntentScheme = uri.getScheme() != null && uri.getScheme().equalsIgnoreCase("intent");
-            if (internalUri && LaunchActivity.instance != null) {
-                openAsInternalIntent(LaunchActivity.instance, uri.toString(), forceNotInternalForApps, forceRequest, inCaseLoading);
+            if (internalUri) {
+                openAsInternalIntent(context, uri.toString(), forceNotInternalForApps, forceRequest, inCaseLoading);
             } else {
                 if (inappBrowser) {
                     if (!openInExternalApp(context, uri.toString(), allowIntent)) {
@@ -454,55 +454,39 @@ public class Browser {
         return openAsInternalIntent(context, url, forceNotInternalForApps, false, null);
     }
     public static boolean openAsInternalIntent(Context context, String url, boolean forceNotInternalForApps, boolean forceRequest, Progress progress) {
-        if (url == null) return false;
-        LaunchActivity activity = null;
-        if (AndroidUtilities.findActivity(context) instanceof LaunchActivity) {
-            activity = (LaunchActivity) AndroidUtilities.findActivity(context);
-        } else if (LaunchActivity.instance != null) {
-            activity = LaunchActivity.instance;
-        } else {
-            return false;
+        if (url == null || context == null) return false;
+        Activity activity = AndroidUtilities.findActivity(context);
+        if (activity == null) {
+            activity = ExpressiveHostBridge.getCurrentActivity();
         }
-        if (activity == null) return false;
         final Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-        ComponentName componentName = new ComponentName(context.getPackageName(), LaunchActivity.class.getName());
+        ComponentName componentName = new ComponentName(context.getPackageName(), ExpressiveEntryIntent.EXPRESSIVE_ACTIVITY_CLASS);
         intent.setComponent(componentName);
         intent.putExtra(android.provider.Browser.EXTRA_CREATE_NEW_TAB, true);
         intent.putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, context.getPackageName());
-        intent.putExtra(LaunchActivity.EXTRA_FORCE_NOT_INTERNAL_APPS, forceNotInternalForApps);
-        intent.putExtra(LaunchActivity.EXTRA_FORCE_REQUEST, forceRequest);
-        activity.onNewIntent(intent, progress);
-        return true;
+        intent.putExtra(EXTRA_FORCE_NOT_INTERNAL_APPS, forceNotInternalForApps);
+        intent.putExtra(EXTRA_FORCE_REQUEST, forceRequest);
+        try {
+            if (activity != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                activity.startActivity(intent);
+            } else {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(intent);
+            }
+            return true;
+        } catch (Exception e) {
+            FileLog.e(e);
+            return false;
+        }
     }
 
     public static boolean isInstantViewOpen() {
-        BaseFragment fragment = LaunchActivity.getSafeLastFragment();
-        if (fragment != null && fragment.getParentLayout() instanceof ActionBarLayout) {
-            BaseFragment sheetFragment = ((ActionBarLayout) fragment.getParentLayout()).getSheetFragment();
-            if (sheetFragment != null && sheetFragment.getArticleViewer() != null)
-                return true;
-        }
-        return fragment != null && fragment.getArticleViewer() != null;
+        return false;
     }
 
     public static boolean openInTelegramBrowser(Context context, String url, Browser.Progress progress) {
-        if (LaunchActivity.instance != null) {
-            BottomSheetTabs tabs = LaunchActivity.instance.getBottomSheetTabs();
-            if (tabs != null && tabs.tryReopenTab(url) != null) {
-                return true;
-            }
-        }
-        BaseFragment fragment = LaunchActivity.getSafeLastFragment();
-        if (fragment != null && fragment.getArticleViewer() != null) {
-            fragment.getArticleViewer().open(url, progress);
-            return true;
-        }
-        if (fragment != null && fragment.getParentLayout() instanceof ActionBarLayout) {
-            fragment = ((ActionBarLayout) fragment.getParentLayout()).getSheetFragment();
-        }
-        if (fragment == null) return false;
-        fragment.createArticleViewer(false).open(url, progress);
-        return true;
+        return false;
     }
 
     public static boolean openInExternalBrowser(Context context, String url, boolean allowIntent) {
@@ -690,7 +674,7 @@ public class Browser {
             return false;
         }
 
-        Matcher prefixMatcher = LaunchActivity.PREFIX_T_ME_PATTERN.matcher(host);
+        Matcher prefixMatcher = PREFIX_T_ME_PATTERN.matcher(host);
         if (prefixMatcher.find()) {
             uri = Uri.parse("https://t.me/" + prefixMatcher.group(1) + (TextUtils.isEmpty(uri.getPath()) ? "" : "/" + uri.getPath()) + (TextUtils.isEmpty(uri.getQuery()) ? "" : "?" + uri.getQuery()));
 

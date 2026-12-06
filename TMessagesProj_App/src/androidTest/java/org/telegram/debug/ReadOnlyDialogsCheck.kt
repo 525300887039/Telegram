@@ -91,7 +91,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
             return
         }
         val activity = startActivitySync(Intent("org.telegram.messenger.DEBUG_EXPRESSIVE")
-            .setClassName(targetContext.packageName, "org.telegram.ui.LaunchActivity")
+            .setClassName(targetContext.packageName, "org.telegram.ui.expressive.ExpressiveActivity")
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         await("debug page") { nodes().any { it.text?.toString() == "真实会话" } }
         tap("真实会话")
@@ -120,7 +120,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
             await("study closed") { !has("真实会话") }
             runOnMainSync { LocaleController.isRTL = layoutCheck == "rtl" }
             android.os.ParcelFileDescriptor.AutoCloseInputStream(uiAutomation.executeShellCommand(
-                "am start -n ${targetContext.packageName}/org.telegram.ui.LaunchActivity -a org.telegram.messenger.DEBUG_EXPRESSIVE"
+                "am start -n ${targetContext.packageName}/org.telegram.ui.expressive.ExpressiveActivity -a org.telegram.messenger.DEBUG_EXPRESSIVE"
             )).use { it.readBytes() }
             await("study reopened") { has("真实会话") }
             runLayoutChecks(activity)

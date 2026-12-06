@@ -31,6 +31,7 @@ import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.SvgHelper;
 import org.telegram.messenger.TranslateController;
+import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.json.TLJsonBuilder;
 import org.telegram.tgnet.json.TLJsonParser;
@@ -46,10 +47,6 @@ import org.telegram.tgnet.tl.TL_payments;
 import org.telegram.tgnet.tl.TL_stars;
 import org.telegram.tgnet.tl.TL_stats;
 import org.telegram.tgnet.tl.TL_stories;
-import org.telegram.ui.Components.poll.PollAttachedMediaPack;
-import org.telegram.ui.Stories.MessageMediaStoryFull;
-import org.telegram.ui.Stories.MessageMediaStoryFull_old;
-import org.telegram.ui.community.CommunityUtils;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -39719,7 +39716,7 @@ public class TLRPC {
             creator = hasFlag(flags, FLAG_0);
             left = hasFlag(flags, FLAG_2);
             min = hasFlag(flags, FLAG_12);
-            collapsed_in_dialogs = CommunityUtils.COLLAPSED_SUPPORT && hasFlag(flags2, FLAG_20);
+            collapsed_in_dialogs = hasFlag(flags2, FLAG_20);
             id = stream.readInt64(exception);
             if (hasFlag(flags, FLAG_13)) {
                 access_hash = stream.readInt64(exception);
@@ -57135,10 +57132,10 @@ public class TLRPC {
                     result = new TL_messageMediaStory_layer162();
                     break;
                 case 0xc79aee1d:
-                    result = new MessageMediaStoryFull(); //custom
+                    result = new TL_messageMediaStoryFull(); //custom
                     break;
                 case 0xc79aee1f:
-                    result = new MessageMediaStoryFull_old(); //custom
+                    result = new TL_messageMediaStoryFull_old(); //custom
                     break;
                 case 0x7912b71f:
                     result = new TL_messageMediaVenue_layer71();
@@ -57669,7 +57666,10 @@ public class TLRPC {
                                         if (isPollWithAttachedMedia && paramsKey.startsWith("poll_attach_path_at_")) {
                                             try {
                                                 final int pollIndex = Integer.parseInt(paramsKey.substring("poll_attach_path_at_".length()));
-                                                PollAttachedMediaPack.setAttachPath(this, paramsValue, pollIndex);
+                                                if (this.pollMediaAttachPaths == null) {
+                                                    this.pollMediaAttachPaths = new SparseArray<>();
+                                                }
+                                                this.pollMediaAttachPaths.put(pollIndex, paramsValue);
                                             } catch (Throwable ignored) {}
                                         } else {
                                             params.put(paramsKey, paramsValue);
@@ -63703,6 +63703,47 @@ public class TLRPC {
             if (hasFlag(flags, FLAG_0)) {
                 storyItem.serializeToStream(stream);
             }
+        }
+    }
+
+    public static class TL_messageMediaStoryFull extends TL_messageMediaStory {
+        public static int constructor = 0xc79aee1d;
+
+        @Override
+        public void readParams(InputSerializedData stream, boolean exception) {
+            user_id = stream.readInt64(exception);
+            id = stream.readInt32(exception);
+            storyItem = TL_stories.StoryItem.TLdeserialize(stream, stream.readInt32(exception), exception);
+            via_mention = stream.readBool(exception);
+            peer = MessagesController.getInstance(UserConfig.selectedAccount).getPeer(user_id);
+        }
+
+        @Override
+        public void serializeToStream(OutputSerializedData stream) {
+            stream.writeInt32(constructor);
+            stream.writeInt64(user_id);
+            stream.writeInt32(id);
+            storyItem.serializeToStream(stream);
+            stream.writeBool(via_mention);
+        }
+    }
+
+    public static class TL_messageMediaStoryFull_old extends TL_messageMediaStory {
+        public static int constructor = 0xc79aee1f;
+
+        @Override
+        public void readParams(InputSerializedData stream, boolean exception) {
+            user_id = stream.readInt64(exception);
+            id = stream.readInt32(exception);
+            storyItem = TL_stories.StoryItem.TLdeserialize(stream, stream.readInt32(exception), exception);
+        }
+
+        @Override
+        public void serializeToStream(OutputSerializedData stream) {
+            stream.writeInt32(constructor);
+            stream.writeInt64(user_id);
+            stream.writeInt32(id);
+            storyItem.serializeToStream(stream);
         }
     }
 

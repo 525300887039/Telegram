@@ -25,8 +25,7 @@ import androidx.annotation.NonNull;
 
 import org.telegram.tgnet.AbstractSerializedData;
 import org.telegram.tgnet.SerializedData;
-import org.telegram.ui.ActionBar.Theme;
-import org.telegram.ui.Components.TextStyleSpan;
+import org.telegram.messenger.spans.TextStyleSpan;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
@@ -94,9 +93,9 @@ public class CodeHighlighting {
             if (currentType == 2) {
                 p.setColor(0xffffffff);
             } else if (currentType == 1) {
-                p.setColor(Theme.getColor(Theme.key_chat_messageTextOut));
+                p.setColor(ThemePalette.getColor(ThemePalette.key_chat_messageTextOut));
             } else {
-                p.setColor(Theme.getColor(Theme.key_chat_messageTextIn));
+                p.setColor(ThemePalette.getColor(ThemePalette.key_chat_messageTextIn));
             }
             if (style != null) {
                 style.applyStyle(p);
@@ -115,20 +114,20 @@ public class CodeHighlighting {
 
         public int getColorKey() {
             switch (this.group) {
-                case MATCH_KEYWORD:  return Theme.key_code_keyword;
-                case MATCH_OPERATOR: return Theme.key_code_operator;
-                case MATCH_CONSTANT: return Theme.key_code_constant;
-                case MATCH_STRING:   return Theme.key_code_string;
-                case MATCH_NUMBER:   return Theme.key_code_number;
-                case MATCH_COMMENT:  return Theme.key_code_comment;
-                case MATCH_FUNCTION: return Theme.key_code_function;
+                case MATCH_KEYWORD:  return ThemePalette.key_code_keyword;
+                case MATCH_OPERATOR: return ThemePalette.key_code_operator;
+                case MATCH_CONSTANT: return ThemePalette.key_code_constant;
+                case MATCH_STRING:   return ThemePalette.key_code_string;
+                case MATCH_NUMBER:   return ThemePalette.key_code_number;
+                case MATCH_COMMENT:  return ThemePalette.key_code_comment;
+                case MATCH_FUNCTION: return ThemePalette.key_code_function;
                 default: return -1;
             }
         }
 
         @Override
         public void updateDrawState(TextPaint tp) {
-            tp.setColor(Theme.getColor(getColorKey()));
+            tp.setColor(ThemePalette.getColor(getColorKey()));
         }
     }
 

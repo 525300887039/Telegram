@@ -39,11 +39,6 @@ import org.json.JSONObject;
 import org.telegram.messenger.voip.VideoCapturerDevice;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.Components.ForegroundDetector;
-import org.telegram.ui.Components.ItemOptions;
-import org.telegram.ui.IUpdateLayout;
-import org.telegram.ui.LauncherIconController;
 
 import java.io.File;
 import java.util.Locale;
@@ -271,7 +266,6 @@ public class ApplicationLoader extends Application {
             ContactsController.getInstance(a).checkAppAccount();
             DownloadController.getInstance(a);
         }
-        BillingController.getInstance().startConnection();
     }
 
     public ApplicationLoader() {
@@ -650,10 +644,6 @@ public class ApplicationLoader extends Application {
         return false;
     }
 
-    public IUpdateLayout takeUpdateLayout(Activity activity, ViewGroup sideMenuContainer) {
-        return null;
-    }
-
     public TLRPC.Update parseTLUpdate(int constructor) {
         return null;
     }
@@ -670,10 +660,6 @@ public class ApplicationLoader extends Application {
         return false;
     }
 
-    public void addItemOptions(ItemOptions itemOptions) {
-
-    }
-
     public boolean checkRequestPermissionResult(int requestCode, String[] permissions, int[] grantResults) {
         return false;
     }
@@ -688,10 +674,6 @@ public class ApplicationLoader extends Application {
 
     public boolean onPause() {
         return false;
-    }
-
-    public BaseFragment openSettings(int n) {
-        return null;
     }
 
     public boolean isCustomUpdate() {

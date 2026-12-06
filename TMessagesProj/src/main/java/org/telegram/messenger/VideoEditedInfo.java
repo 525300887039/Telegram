@@ -13,6 +13,7 @@ import android.graphics.Canvas;
 import android.graphics.Matrix;
 import android.graphics.PointF;
 import android.graphics.SurfaceTexture;
+import android.media.MediaFormat;
 import android.text.TextUtils;
 import android.view.View;
 
@@ -25,15 +26,6 @@ import org.telegram.tgnet.SerializedData;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_stories;
-import org.telegram.ui.Components.AnimatedFileDrawable;
-import org.telegram.ui.Components.Paint.PaintTypeface;
-import org.telegram.ui.Components.Paint.Views.LinkPreview;
-import org.telegram.ui.Components.PhotoFilterView;
-import org.telegram.ui.Components.RLottieNative;
-import org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble;
-import org.telegram.ui.Stories.recorder.CollageLayout;
-import org.telegram.ui.Stories.recorder.StoryEntry;
-import org.telegram.ui.Stories.recorder.Weather;
 
 import java.io.File;
 import java.nio.FloatBuffer;
@@ -74,9 +66,27 @@ public class VideoEditedInfo {
     public MediaController.CropState cropState;
     public boolean isPhoto;
     public boolean isStory;
-    public StoryEntry.HDRInfo hdrInfo;
+    public HDRInfo hdrInfo;
 
-    public CollageLayout collage;
+    public static class HDRInfo {
+        public int colorStandard;
+        public int colorRange;
+        public int colorTransfer;
+        public float maxlum;
+        public float minlum;
+
+        public int getHDRType() {
+            if (colorStandard == MediaFormat.COLOR_STANDARD_BT2020) {
+                if (colorTransfer == MediaFormat.COLOR_TRANSFER_HLG) {
+                    return 1;
+                } else if (colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084) {
+                    return 2;
+                }
+            }
+            return 0;
+        }
+    }
+
     public ArrayList<Part> collageParts;
 
     public boolean isSticker;
@@ -155,7 +165,6 @@ public class VideoEditedInfo {
         public ArrayList<EmojiEntity> entities = new ArrayList<>();
         public int color;
         public int fontSize;
-        public PaintTypeface textTypeface;
         public String textTypefaceKey;
         public int textAlign;
         public int viewWidth;
@@ -183,14 +192,12 @@ public class VideoEditedInfo {
 
         public View view;
         public Canvas canvas;
-        public AnimatedFileDrawable animatedFileDrawable;
         public boolean looped;
         public Canvas roundRadiusCanvas;
         public boolean firstSeek;
 
         public TL_stories.MediaArea mediaArea;
         public TLRPC.MessageMedia media;
-        public Weather.State weather;
         public float density;
 
         public long roundOffset;
@@ -199,9 +206,7 @@ public class VideoEditedInfo {
         public long roundDuration;
 
         public int W, H;
-        public ReactionsLayoutInBubble.VisibleReaction visibleReaction;
-
-        public LinkPreview.WebPagePreview linkSettings;
+        public VisibleReaction visibleReaction;
 
         public MediaEntity() {
 
@@ -231,7 +236,7 @@ public class VideoEditedInfo {
             viewWidth = data.readInt32(exception);
             viewHeight = data.readInt32(exception);
             textAlign = data.readInt32(exception);
-            textTypeface = PaintTypeface.find(textTypefaceKey = data.readString(exception));
+            textTypefaceKey = data.readString(exception);
             scale = data.readFloat(exception);
             textViewWidth = data.readFloat(exception);
             textViewHeight = data.readFloat(exception);
@@ -261,7 +266,6 @@ public class VideoEditedInfo {
             } else if (type == TYPE_LINK) {
                 density = data.readFloat(exception);
                 mediaArea = TL_stories.MediaArea.TLdeserialize(data, data.readInt32(exception), exception);
-                linkSettings = LinkPreview.WebPagePreview.TLdeserialize(data, data.readInt32(exception), exception);
             } else if (type == TYPE_REACTION) {
                 mediaArea = TL_stories.MediaArea.TLdeserialize(data, data.readInt32(exception), exception);
             } else if (type == TYPE_ROUND) {
@@ -277,10 +281,7 @@ public class VideoEditedInfo {
                     crop.readParams(data, exception);
                 }
             } else if (type == TYPE_WEATHER) {
-                int magic = data.readInt32(exception);
-                if (magic == 0x7EA7539) {
-                    weather = Weather.State.TLdeserialize(data);
-                }
+                data.readInt32(exception);
             }
         }
 
@@ -302,7 +303,7 @@ public class VideoEditedInfo {
             data.writeInt32(viewWidth);
             data.writeInt32(viewHeight);
             data.writeInt32(textAlign);
-            data.writeString(textTypeface == null ? (textTypefaceKey == null ? "" : textTypefaceKey) : textTypeface.getKey());
+            data.writeString(textTypefaceKey == null ? "" : textTypefaceKey);
             data.writeFloat(scale);
             data.writeFloat(textViewWidth);
             data.writeFloat(textViewHeight);
@@ -337,7 +338,6 @@ public class VideoEditedInfo {
             } else if (type == TYPE_LINK) {
                 data.writeFloat(density);
                 mediaArea.serializeToStream(data);
-                linkSettings.serializeToStream(data);
             } else if (type == TYPE_REACTION) {
                 mediaArea.serializeToStream(data);
             } else if (type == TYPE_ROUND) {
@@ -353,12 +353,7 @@ public class VideoEditedInfo {
                     data.writeInt32(TLRPC.TL_null.constructor);
                 }
             } else if (type == TYPE_WEATHER) {
-                if (weather == null) {
-                    data.writeInt32(0xdeadbeef);
-                } else {
-                    data.writeInt32(0x7EA7539);
-                    weather.serializeToStream(data);
-                }
+                data.writeInt32(0xdeadbeef);
             }
         }
 
@@ -379,7 +374,6 @@ public class VideoEditedInfo {
             }
             entity.color = color;
             entity.fontSize = fontSize;
-            entity.textTypeface = textTypeface;
             entity.textTypefaceKey = textTypefaceKey;
             entity.textAlign = textAlign;
             entity.viewWidth = viewWidth;
@@ -398,7 +392,6 @@ public class VideoEditedInfo {
             entity.bitmap = bitmap;
             entity.view = view;
             entity.canvas = canvas;
-            entity.animatedFileDrawable = animatedFileDrawable;
             entity.roundRadiusCanvas = roundRadiusCanvas;
             entity.mediaArea = mediaArea;
             entity.media = media;
@@ -410,8 +403,6 @@ public class VideoEditedInfo {
             entity.roundDuration = roundDuration;
             entity.roundLeft = roundLeft;
             entity.roundRight = roundRight;
-            entity.linkSettings = linkSettings;
-            entity.weather = weather;
             return entity;
         }
     }
@@ -470,7 +461,7 @@ public class VideoEditedInfo {
                 serializedData.writeFloat(filterState.blurAngle);
 
                 for (int a = 0; a < 4; a++) {
-                    PhotoFilterView.CurvesValue curvesValue;
+                    MediaController.CurvesValue curvesValue;
                     if (a == 0) {
                         curvesValue = filterState.curvesToolValue.luminanceCurve;
                     } else if (a == 1) {
@@ -531,15 +522,7 @@ public class VideoEditedInfo {
             }
             serializedData.writeFloat(volume);
             serializedData.writeBool(isSticker);
-            if (collage != null && collageParts != null && collage.parts.size() > 1 && !collageParts.isEmpty()) {
-                serializedData.writeInt32(0xdeadbeef);
-                serializedData.writeString(collage.toString());
-                for (int i = 0; i < collageParts.size(); ++i) {
-                    collageParts.get(i).serializeToStream(serializedData);
-                }
-            } else {
-                serializedData.writeInt32(TLRPC.TL_null.constructor);
-            }
+            serializedData.writeInt32(TLRPC.TL_null.constructor);
             filters = Utilities.bytesToHex(serializedData.toByteArray());
             serializedData.cleanup();
         } else {
@@ -606,7 +589,7 @@ public class VideoEditedInfo {
                             filterState.blurAngle = serializedData.readFloat(false);
 
                             for (int a = 0; a < 4; a++) {
-                                PhotoFilterView.CurvesValue curvesValue;
+                                MediaController.CurvesValue curvesValue;
                                 if (a == 0) {
                                     curvesValue = filterState.curvesToolValue.luminanceCurve;
                                 } else if (a == 1) {
@@ -679,14 +662,7 @@ public class VideoEditedInfo {
                         if (version >= 11) {
                             int magic = serializedData.readInt32(false);
                             if (magic == 0xdeadbeef) {
-                                collage = new CollageLayout(serializedData.readString(false));
-                                collageParts = new ArrayList<>();
-                                for (int i = 0; i < collage.parts.size(); ++i) {
-                                    Part part = new Part();
-                                    part.part = collage.parts.get(i);
-                                    part.readParams(serializedData, false);
-                                    collageParts.add(part);
-                                }
+                                serializedData.readString(false);
                             }
                         }
                         serializedData.cleanup();
@@ -737,56 +713,7 @@ public class VideoEditedInfo {
         public int width, height;
         public long duration;
 
-        public CollageLayout.Part part;
-
         public Part() {}
-        public Part(StoryEntry entry) {
-            isVideo = entry.isVideo;
-            muted = entry.muted;
-            path = entry.file.getAbsolutePath();
-            volume = entry.videoVolume;
-            loop = entry.videoLoop;
-            offset = entry.videoOffset;
-            left = entry.videoLeft;
-            right = entry.videoRight;
-            width = entry.width;
-            height = entry.height;
-            duration = entry.duration;
-        }
-
-        public static ArrayList<Part> toParts(StoryEntry collageEntry) {
-            if (collageEntry == null || collageEntry.collageContent == null)
-                return null;
-            final ArrayList<Part> parts = new ArrayList<>();
-            for (int i = 0; i < collageEntry.collageContent.size(); ++i) {
-                final StoryEntry entry = collageEntry.collageContent.get(i);
-                Part part = new Part(entry);
-                part.part = collageEntry.collage.parts.get(i);
-                parts.add(part);
-            }
-            return parts;
-        }
-
-        public static ArrayList<StoryEntry> toStoryEntries(ArrayList<Part> parts) {
-            if (parts == null) return null;
-            final ArrayList<StoryEntry> entries = new ArrayList<>();
-            for (Part part : parts) {
-                final StoryEntry entry = new StoryEntry();
-                entry.isVideo = part.isVideo;
-                entry.muted = part.muted;
-                entry.file = new File(part.path);
-                entry.videoVolume = part.volume;
-                entry.videoLoop = part.loop;
-                entry.videoOffset = part.offset;
-                entry.videoLeft = part.left;
-                entry.videoRight = part.right;
-                entry.width = part.width;
-                entry.height = part.height;
-                entry.duration = part.duration;
-                entries.add(entry);
-            }
-            return entries;
-        }
 
         @Override
         public void readParams(InputSerializedData stream, boolean exception) {
@@ -824,7 +751,6 @@ public class VideoEditedInfo {
         public FloatBuffer uvBuffer;
 
         // software rendering
-        public AnimatedFileDrawable animatedFileDrawable;
         public float currentFrame;
         public float framesPerDraw;
         public float msPerFrame;

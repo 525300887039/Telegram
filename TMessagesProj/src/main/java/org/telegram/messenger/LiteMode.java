@@ -11,8 +11,6 @@ import androidx.annotation.RequiresApi;
 import androidx.core.math.MathUtils;
 
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.ActionBar.Theme;
-import org.telegram.ui.Components.AnimatedEmojiDrawable;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -330,14 +328,8 @@ public class LiteMode {
 
     private static void onFlagsUpdate(int oldValue, int newValue) {
         int changedFlags = ~oldValue & newValue;
-        if ((changedFlags & FLAGS_ANIMATED_EMOJI) > 0) {
-            AnimatedEmojiDrawable.updateAll();
-        }
         if ((changedFlags & FLAG_CHAT_BACKGROUND) > 0) {
             SvgHelper.SvgDrawable.updateLiteValues();
-        }
-        if ((changedFlags & FLAG_CHAT_BACKGROUND) > 0) {
-            Theme.reloadWallpaper(true);
         }
     }
 

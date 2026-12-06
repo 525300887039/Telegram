@@ -31,8 +31,6 @@ import org.telegram.messenger.time.FastDateFormat;
 import org.telegram.messenger.video.MediaCodecVideoConvertor;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.Components.AnimatedFileDrawable;
-import org.telegram.ui.LaunchActivity;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -219,7 +217,7 @@ public class FileLog {
 
                 @Override
                 public boolean shouldSkipClass(Class<?> clazz) {
-                    return clazz.isInstance(DispatchQueue.class) || clazz.isInstance(AnimatedFileDrawable.class) || clazz.isInstance(ColorStateList.class) || clazz.isInstance(Context.class);
+                    return clazz.isInstance(DispatchQueue.class) || clazz.isInstance(ColorStateList.class) || clazz.isInstance(Context.class);
                 }
             };
             gson = new GsonBuilder()
@@ -280,7 +278,7 @@ public class FileLog {
                         Object value = field.get(src);
                         if (value != null) {
                             Class clazz = value.getClass();
-                            if (clazz.isInstance(DispatchQueue.class) || clazz.isInstance(AnimatedFileDrawable.class) || clazz.isInstance(ColorStateList.class) || clazz.isInstance(Context.class)) {
+                            if (clazz.isInstance(DispatchQueue.class) || clazz.isInstance(ColorStateList.class) || clazz.isInstance(Context.class)) {
                                 continue;
                             }
                         }
@@ -573,7 +571,7 @@ public class FileLog {
                 } catch (Exception e) {
                     e.printStackTrace();
                     if (AndroidUtilities.isENOSPC(e)) {
-                        LaunchActivity.checkFreeDiscSpaceStatic(1);
+                        AndroidUtilities.checkFreeDiscSpaceStatic(1);
                     }
                 }
             });

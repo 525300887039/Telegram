@@ -16,8 +16,13 @@ import android.os.SystemClock;
 
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.BuildVars;
+import org.telegram.messenger.DownloadController;
+import org.telegram.messenger.FileLog;
 import org.telegram.messenger.MessagesController;
-import org.telegram.ui.Components.voip.VoIPHelper;
+import org.telegram.messenger.UserConfig;
+import org.telegram.tgnet.ConnectionsManager;
+import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_phone;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -195,8 +200,16 @@ public class VoIPController {
 		return new File(ApplicationLoader.applicationContext.getExternalFilesDir(null), String.format(Locale.US, "logs/%02d_%02d_%04d_%02d_%02d_%02d_%s.txt", c.get(Calendar.DATE), c.get(Calendar.MONTH) + 1, c.get(Calendar.YEAR), c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE), c.get(Calendar.SECOND), name)).getAbsolutePath();
 	}
 
+	public static String getLogFilePathStatic(String name) {
+		final Calendar c = Calendar.getInstance();
+		final File externalFilesDir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
+		return new File(externalFilesDir, String.format(Locale.US, "logs/%02d_%02d_%04d_%02d_%02d_%02d_%s.txt",
+				c.get(Calendar.DATE), c.get(Calendar.MONTH) + 1, c.get(Calendar.YEAR), c.get(Calendar.HOUR_OF_DAY),
+				c.get(Calendar.MINUTE), c.get(Calendar.SECOND), name)).getAbsolutePath();
+	}
+
 	private String getLogFilePath(long callID) {
-		File dir = VoIPHelper.getLogsDir();
+		File dir = getLogsDir();
 		if (!BuildVars.DEBUG_VERSION) {
 			File[] _logs = dir.listFiles();
 			ArrayList<File> logs = new ArrayList<>(Arrays.asList(_logs));
@@ -296,5 +309,76 @@ public class VoIPController {
 					", bytesSentMobile=" + bytesSentMobile +
 					'}';
 		}
+	}
+
+	public static long lastCallTime = 0;
+
+	public static File getLogsDir() {
+		File logsDir = new File(ApplicationLoader.applicationContext.getCacheDir(), "voip_logs");
+		if (!logsDir.exists()) {
+			logsDir.mkdirs();
+		}
+		return logsDir;
+	}
+
+	public static String getLogFilePath(String callId, boolean stats) {
+		final File logsDir = getLogsDir();
+		if (!BuildVars.DEBUG_VERSION) {
+			final File[] _logs = logsDir.listFiles();
+			if (_logs != null) {
+				final ArrayList<File> logs = new ArrayList<>(Arrays.asList(_logs));
+				while (logs.size() > 20) {
+					File oldest = logs.get(0);
+					for (File file : logs) {
+						if (file.getName().endsWith(".log") && file.lastModified() < oldest.lastModified()) {
+							oldest = file;
+						}
+					}
+					oldest.delete();
+					logs.remove(oldest);
+				}
+			}
+		}
+		if (stats) {
+			return new File(logsDir, callId + "_stats.log").getAbsolutePath();
+		} else {
+			return new File(logsDir, callId + ".log").getAbsolutePath();
+		}
+	}
+
+	public static void sendCallRating(final long callID, final long accessHash, final int account, int rating) {
+		final int currentAccount = UserConfig.selectedAccount;
+		final TL_phone.setCallRating req = new TL_phone.setCallRating();
+		req.rating = rating;
+		req.comment = "";
+		req.peer = new TLRPC.TL_inputPhoneCall();
+		req.peer.access_hash = accessHash;
+		req.peer.id = callID;
+		req.user_initiative = false;
+		ConnectionsManager.getInstance(account).sendRequest(req, (response, error) -> {
+			if (response instanceof TLRPC.TL_updates) {
+				TLRPC.TL_updates updates = (TLRPC.TL_updates) response;
+				MessagesController.getInstance(currentAccount).processUpdates(updates, false);
+			}
+		});
+	}
+
+	public static int getDataSavingDefault() {
+		boolean low = DownloadController.getInstance(0).lowPreset.lessCallData,
+				medium = DownloadController.getInstance(0).mediumPreset.lessCallData,
+				high = DownloadController.getInstance(0).highPreset.lessCallData;
+		if (!low && !medium && !high) {
+			return Instance.DATA_SAVING_NEVER;
+		} else if (low && !medium && !high) {
+			return Instance.DATA_SAVING_ROAMING;
+		} else if (low && medium && !high) {
+			return Instance.DATA_SAVING_MOBILE;
+		} else if (low && medium && high) {
+			return Instance.DATA_SAVING_ALWAYS;
+		}
+		if (BuildVars.LOGS_ENABLED) {
+			FileLog.w("Invalid call data saving preset configuration: " + low + "/" + medium + "/" + high);
+		}
+		return Instance.DATA_SAVING_NEVER;
 	}
 }

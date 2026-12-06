@@ -101,6 +101,7 @@ import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.ContactsController;
 import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.ExpressiveEntryIntent;
+import org.telegram.messenger.ExpressiveHostBridge;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.ImageLoader;
@@ -114,6 +115,7 @@ import org.telegram.messenger.NotificationsController;
 import org.telegram.messenger.R;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.StatsController;
+import org.telegram.messenger.ThemePalette;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.UserObject;
 import org.telegram.messenger.Utilities;
@@ -127,21 +129,6 @@ import org.telegram.tgnet.Vector;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_phone;
 import org.telegram.tgnet.tl.TL_update;
-import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.ActionBar.BottomSheet;
-import org.telegram.ui.ActionBar.Theme;
-import org.telegram.ui.Components.AvatarDrawable;
-import org.telegram.ui.Components.BulletinFactory;
-import org.telegram.ui.Components.JoinCallAlert;
-import org.telegram.ui.Components.PermissionRequest;
-import org.telegram.ui.Components.Premium.LimitReachedBottomSheet;
-import org.telegram.ui.Components.voip.VoIPHelper;
-import org.telegram.ui.DarkBlueThemeResourcesProvider;
-import org.telegram.ui.GroupCallActivity;
-import org.telegram.ui.LaunchActivity;
-import org.telegram.ui.VoIPFeedbackActivity;
-import org.telegram.ui.VoIPFragment;
-import org.telegram.ui.VoIPPermissionActivity;
 import org.webrtc.VideoFrame;
 import org.webrtc.VideoSink;
 import org.webrtc.voiceengine.WebRtcAudioTrack;
@@ -494,7 +481,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 					FileLog.e("Bluetooth SCO state updated: " + state);
 				}
 				if (state == AudioManager.SCO_AUDIO_STATE_DISCONNECTED && isBtHeadsetConnected) {
-					if (!btAdapter.isEnabled() || !PermissionRequest.hasPermission(Manifest.permission.BLUETOOTH_CONNECT) || btAdapter.getProfileConnectionState(BluetoothProfile.HEADSET) != BluetoothProfile.STATE_CONNECTED) {
+					if (!btAdapter.isEnabled() || !hasRuntimePermission(Manifest.permission.BLUETOOTH_CONNECT) || btAdapter.getProfileConnectionState(BluetoothProfile.HEADSET) != BluetoothProfile.STATE_CONNECTED) {
 						updateBluetoothHeadsetState(false);
 						return;
 					}
@@ -881,13 +868,8 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			if (!mic) {
 				micMute = true;
 			} else {
-				if (!PermissionRequest.hasPermission(Manifest.permission.RECORD_AUDIO)) {
+				if (!hasRuntimePermission(Manifest.permission.RECORD_AUDIO)) {
 					micMute = true;
-					PermissionRequest.requestPermission(Manifest.permission.RECORD_AUDIO, granted -> {
-						if (sharedInstance == null) return;
-						if (!granted) return;
-						setMicMute(false, false, true);
-					});
 				}
 			}
 			startConferenceGroupCall(false, 0, null, false);
@@ -950,11 +932,11 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			}
 
 			if (openFragment) {
-				Activity activity = AndroidUtilities.findActivity(this);
-				if (activity == null) activity = LaunchActivity.instance;
+				Activity activity = ExpressiveHostBridge.getCurrentActivity();
+				if (activity == null) activity = AndroidUtilities.findActivity(this);
 				if (activity == null) activity = AndroidUtilities.findActivity(ApplicationLoader.applicationContext);
 				if (activity != null) {
-					VoIPFragment.show(activity, currentAccount);
+					activity.startActivity(ExpressiveEntryIntent.createMainIntent(activity).setAction("voip"));
 				}
 			}
 		}
@@ -1303,9 +1285,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			} else {
 				requestVideoCall(true);
 				setVideoState(true, Instance.VIDEO_STATE_ACTIVE);
-				if (VoIPFragment.getInstance() != null) {
-					VoIPFragment.getInstance().onScreenCastStart();
-				}
 			}
 		} else {
 			if (captureDevice[index] != 0 || tgVoip[index] == null) {
@@ -1810,22 +1789,9 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	private void startRatingActivity() {
-		try {
-			PendingIntent.getActivity(VoIPService.this, 0, new Intent(VoIPService.this, VoIPFeedbackActivity.class)
-					.putExtra("call_id", privateCall.id)
-					.putExtra("call_access_hash", privateCall.access_hash)
-					.putExtra("call_video", privateCall.video)
-					.putExtra("account", currentAccount)
-					.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_MUTABLE).send();
-		} catch (Exception x) {
-			if (BuildVars.LOGS_ENABLED) {
-				FileLog.e("Error starting incall activity", x);
-			}
-		}
 	}
 
 	public void sendCallRating(int rating) {
-		VoIPHelper.sendCallRating(privateCall.id, privateCall.access_hash, currentAccount, rating);
 	}
 
 	public byte[] getEncryptionKey() {
@@ -2068,7 +2034,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 										chatFull.flags &= ~67108864;
 									}
 									chatFull.groupcall_default_join_as = null;
-									JoinCallAlert.resetCache();
 								}
 							}
 							hangUp(2);
@@ -2178,10 +2143,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 							}
 						}
 					}
-					if (VoIPFragment.getInstance() != null) {
-						VoIPFragment.getInstance().finish();
-					}
-					GroupCallActivity.create(LaunchActivity.instance, AccountInstance.getInstance(currentAccount), null, null, false, null);
 				} else if (response instanceof TL_phone.groupCall) {
 					try {
 						groupCallBottomSheetLatch.await(800, TimeUnit.MILLISECONDS);
@@ -2204,10 +2165,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 							}
 						}
 					}
-					if (VoIPFragment.getInstance() != null) {
-						VoIPFragment.getInstance().finish();
-					}
-					GroupCallActivity.create(LaunchActivity.instance, AccountInstance.getInstance(currentAccount), null, null, false, null);
 				} else {
 					NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.needShowAlert, 6, error.text);
 					hangUp(0);
@@ -2294,10 +2251,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 					groupCall.addInvitedUser(userId);
 				}
 			}
-			if (VoIPFragment.getInstance() != null) {
-				VoIPFragment.getInstance().finish();
-			}
-			GroupCallActivity.create(LaunchActivity.instance, AccountInstance.getInstance(UserConfig.selectedAccount), null, null, false, null);
 		} else {
 			if (getSharedInstance() == null || groupCall == null && conference == null) {
 				return;
@@ -2471,11 +2424,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 															req3.id.add(MessagesController.getInstance(currentAccount).getInputUser(userId1));
 														}
 														final Runnable showLimitSheet = () -> {
-															BaseFragment fragment = LaunchActivity.getSafeLastFragment();
-															if (fragment == null) return;
-															final LimitReachedBottomSheet restricterdUsersBottomSheet = new LimitReachedBottomSheet(fragment, fragment.getContext(), LimitReachedBottomSheet.TYPE_CALL_RESTRICTED, currentAccount, new DarkBlueThemeResourcesProvider());
-															restricterdUsersBottomSheet.setRestrictedUsers(null, users2, premiumBlockedUsers, premiumInviteBlockedUsers, link);
-															restricterdUsersBottomSheet.show();
 														};
 														if (UserConfig.getInstance(currentAccount).isPremium()) {
 															showLimitSheet.run();
@@ -2565,11 +2513,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 													req3.id.add(MessagesController.getInstance(currentAccount).getInputUser(userId1));
 												}
 												final Runnable showLimitSheet = () -> {
-													BaseFragment fragment = LaunchActivity.getSafeLastFragment();
-													if (fragment == null) return;
-													final LimitReachedBottomSheet restricterdUsersBottomSheet = new LimitReachedBottomSheet(fragment, fragment.getContext(), LimitReachedBottomSheet.TYPE_CALL_RESTRICTED, currentAccount, new DarkBlueThemeResourcesProvider());
-													restricterdUsersBottomSheet.setRestrictedUsers(null, users2, premiumBlockedUsers, premiumInviteBlockedUsers, link);
-													restricterdUsersBottomSheet.show();
 												};
 												if (UserConfig.getInstance(currentAccount).isPremium()) {
 													showLimitSheet.run();
@@ -2603,13 +2546,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 							} else if (error.text.startsWith("CONF_WRITE_CHAIN_INVALID")) {
 								stopSelf();
 							} else if ("GROUPCALL_INVALID".equals(error.text)) {
-								BaseFragment lastFragment = LaunchActivity.getSafeLastFragment();
-								if (lastFragment != null) {
-									BulletinFactory.of(lastFragment)
-										.createSimpleBulletin(R.raw.linkbroken, getString(R.string.ConferenceClosed))
-										.show()
-										.hideAfterBottomSheet = false;
-								}
+								ExpressiveHostBridge.showToast(getString(R.string.ConferenceClosed));
 								hangUp(0);
 							} else {
 								NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.needShowAlert, 6, error.text);
@@ -2723,7 +2660,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 									chatFull.flags &= ~67108864;
 								}
 								chatFull.groupcall_default_join_as = null;
-								JoinCallAlert.resetCache();
 							}
 						}
 						hangUp(2);
@@ -2917,7 +2853,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				logId = "0";
 			}
 			final boolean[] first = new boolean[] { isFirst };
-			final String logFilePath = BuildVars.DEBUG_VERSION ? VoIPHelper.getLogFilePath("voip_" + type + "_" + logId) : VoIPHelper.getLogFilePath(logId, false);
+			final String logFilePath = BuildVars.DEBUG_VERSION ? getVoipLogFilePath("voip_" + type + "_" + logId) : getVoipLogFilePath(logId, false);
 			tgVoip[type] = NativeInstance.makeGroup(logFilePath, captureDevice[type], type == CAPTURE_DEVICE_SCREEN, type == CAPTURE_DEVICE_CAMERA && SharedConfig.noiseSupression, (ssrc, json) -> {
 				if (type == CAPTURE_DEVICE_CAMERA) {
 					if (conference != null) {
@@ -3412,12 +3348,12 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			final MessagesController messagesController = MessagesController.getInstance(currentAccount);
 			final double initializationTimeout = messagesController.callConnectTimeout / 1000.0;
 			final double receiveTimeout = messagesController.callPacketTimeout / 1000.0;
-			final int voipDataSaving = convertDataSavingMode(preferences.getInt("VoipDataSaving", VoIPHelper.getDataSavingDefault()));
+			final int voipDataSaving = convertDataSavingMode(preferences.getInt("VoipDataSaving", 0));
 			final Instance.ServerConfig serverConfig = Instance.getGlobalServerConfig();
 			final boolean enableAec = !(sysAecAvailable && serverConfig.useSystemAec);
 			final boolean enableNs = !(sysNsAvailable && serverConfig.useSystemNs);
-			final String logFilePath = BuildVars.DEBUG_VERSION ? VoIPHelper.getLogFilePath("voip" + privateCall.id) : VoIPHelper.getLogFilePath("" + privateCall.id, false);
-			final String statsLogFilePath = VoIPHelper.getLogFilePath("" + privateCall.id, true);
+			final String logFilePath = BuildVars.DEBUG_VERSION ? getVoipLogFilePath("voip" + privateCall.id) : getVoipLogFilePath("" + privateCall.id, false);
+			final String statsLogFilePath = getVoipLogFilePath("" + privateCall.id, true);
 			final Instance.Config config = new Instance.Config(initializationTimeout, receiveTimeout, voipDataSaving, privateCall.p2p_allowed, enableAec, enableNs, true, false, serverConfig.enableStunMarking, logFilePath, statsLogFilePath, privateCall.protocol.max_layer, privateCall.custom_parameters == null ? "" : privateCall.custom_parameters.data);
 			lastLogFilePath = logFilePath;
 
@@ -3774,44 +3710,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	public void toggleSpeakerphoneOrShowRouteSheet(Context context, boolean fromOverlayWindow, Integer selectedPos) {
-		if (isBluetoothHeadsetConnected() && hasEarpiece()) {
-			BottomSheet.Builder builder = new BottomSheet.Builder(context)
-					.setTitle(LocaleController.getString(R.string.VoipOutputDevices), true)
-					.selectedPos(selectedPos)
-					.setCellType(selectedPos != null ? BottomSheet.Builder.CELL_TYPE_CALL : 0)
-					.setItems(new CharSequence[]{
-									LocaleController.getString(R.string.VoipAudioRoutingSpeaker),
-									isHeadsetPlugged ? LocaleController.getString(R.string.VoipAudioRoutingHeadset) : LocaleController.getString(R.string.VoipAudioRoutingEarpiece),
-									currentBluetoothDeviceName != null ? currentBluetoothDeviceName : LocaleController.getString(R.string.VoipAudioRoutingBluetooth)},
-							new int[]{R.drawable.msg_call_speaker,
-									isHeadsetPlugged ? R.drawable.calls_menu_headset : R.drawable.msg_call_earpiece,
-									R.drawable.msg_call_bluetooth}, (dialog, which) -> {
-								if (getSharedInstance() == null) {
-									return;
-								}
-								setAudioOutput(which);
-							});
-
-			BottomSheet bottomSheet = builder.create();
-			bottomSheet.setOnShowListener(dialog -> {
-				for (int i = 0; i < bottomSheet.getItemViews().size(); i++) {
-					bottomSheet.setItemColor(i, Theme.getColor(Theme.key_dialogTextBlack), Theme.getColor(Theme.key_dialogTextBlack));
-				}
-				if (selectedPos != null) {
-					int selectedColor = Theme.getColor(Theme.key_dialogTextLink);
-					bottomSheet.setItemColor(selectedPos, selectedColor, selectedColor);
-				}
-			});
-			if (fromOverlayWindow) {
-				if (Build.VERSION.SDK_INT >= 26) {
-					bottomSheet.getWindow().setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY);
-				} else {
-					bottomSheet.getWindow().setType(WindowManager.LayoutParams.TYPE_SYSTEM_ALERT);
-				}
-			}
-			builder.show();
-			return;
-		}
 		if (USE_CONNECTION_SERVICE && systemCallConnection != null && systemCallConnection.getCallAudioState() != null) {
 			if (hasEarpiece()) {
 				systemCallConnection.setAudioRoute(systemCallConnection.getCallAudioState().getRoute() == CallAudioState.ROUTE_SPEAKER ? CallAudioState.ROUTE_WIRED_OR_EARPIECE : CallAudioState.ROUTE_SPEAKER);
@@ -4271,8 +4169,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			}
 		}
 
-		VoIPHelper.lastCallTime = SystemClock.elapsedRealtime();
-
 		setSinks(null, null);
 		if (onDestroyRunnable != null) {
 			onDestroyRunnable.run();
@@ -4606,7 +4502,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		}
 		if (TextUtils.isEmpty(finalState.debugLog)) {
 			try {
-				finalState.debugLog = getStringFromFile(VoIPHelper.getLogFilePath("" + privateCall.id, true));
+				finalState.debugLog = getStringFromFile(getVoipLogFilePath("" + privateCall.id, true));
 			} catch (Exception e) {
 				e.printStackTrace();
 			}
@@ -4743,7 +4639,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 					}
 				} else {
 					MediaRouter.RouteInfo ri = mr.getSelectedRoute(MediaRouter.ROUTE_TYPE_LIVE_AUDIO);
-					if (PermissionRequest.hasPermission(Manifest.permission.BLUETOOTH_CONNECT) && ri.getDeviceType() == MediaRouter.RouteInfo.DEVICE_TYPE_BLUETOOTH) {
+					if (hasRuntimePermission(Manifest.permission.BLUETOOTH_CONNECT) && ri.getDeviceType() == MediaRouter.RouteInfo.DEVICE_TYPE_BLUETOOTH) {
 						int headsetState = btAdapter.getProfileConnectionState(BluetoothProfile.HEADSET);
 						updateBluetoothHeadsetState(headsetState == BluetoothProfile.STATE_CONNECTED);
 						for (StateListener l : stateListeners) {
@@ -5152,16 +5048,13 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			FileLog.e(e);
 		}
 		if (bitmap == null) {
-			Theme.createDialogsResources(context);
-			AvatarDrawable placeholder;
-			if (userOrChat instanceof TLRPC.User) {
-				placeholder = new AvatarDrawable((TLRPC.User) userOrChat);
-			} else {
-				placeholder = new AvatarDrawable((TLRPC.Chat) userOrChat);
-			}
+			ThemePalette.createDialogsResources(context);
 			bitmap = Bitmap.createBitmap(AndroidUtilities.dp(42), AndroidUtilities.dp(42), Bitmap.Config.ARGB_8888);
-			placeholder.setBounds(0, 0, bitmap.getWidth(), bitmap.getHeight());
-			placeholder.draw(new Canvas(bitmap));
+			Canvas phCanvas = new Canvas(bitmap);
+			Paint phPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+			long peerId = userOrChat instanceof TLRPC.User ? ((TLRPC.User) userOrChat).id : (userOrChat instanceof TLRPC.Chat ? ((TLRPC.Chat) userOrChat).id : 0L);
+			phPaint.setColor(ThemePalette.getColor(ThemePalette.keys_avatar_background[ThemePalette.getAvatarColorIndex(peerId)]));
+			phCanvas.drawRect(0, 0, bitmap.getWidth(), bitmap.getHeight(), phPaint);
 		}
 
 		Canvas canvas = new Canvas(bitmap);
@@ -5449,11 +5342,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				});
 				if (groupCall == null && !wasEstablished) {
 					wasEstablished = true;
-					if (!isProximityNear && !privateCall.video) {
-						try {
-							LaunchActivity.getLastFragment().getFragmentView().performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
-						} catch (Exception ignore) {}
-					}
 					AndroidUtilities.runOnUIThread(new Runnable() {
 						@Override
 						public void run() {
@@ -5586,6 +5474,22 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		}
 	}
 
+	private boolean hasRuntimePermission(String permission) {
+		return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+	}
+
+	private static String getVoipLogFilePath(String name) {
+		File logsDir = new File(ApplicationLoader.getFilesDirFixed(), "logs");
+		logsDir.mkdirs();
+		return new File(logsDir, name + ".txt").getAbsolutePath();
+	}
+
+	private static String getVoipLogFilePath(String name, boolean stats) {
+		File logsDir = new File(ApplicationLoader.getFilesDirFixed(), "logs");
+		logsDir.mkdirs();
+		return new File(logsDir, (stats ? "voip_stats_" : "voip_") + name + ".txt").getAbsolutePath();
+	}
+
 	public boolean isOutgoing() {
 		return isOutgoing;
 	}
@@ -5606,8 +5510,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		showNotification();
 		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || privateCall.video && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)) {
 			try {
-				//intent.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT);
-				PendingIntent.getActivity(VoIPService.this, 0, new Intent(VoIPService.this, VoIPPermissionActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_ONE_SHOT).send();
+				PendingIntent.getActivity(VoIPService.this, 0, ExpressiveEntryIntent.createMainIntent(VoIPService.this).setAction("voip").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_ONE_SHOT).send();
 			} catch (Exception x) {
 				if (BuildVars.LOGS_ENABLED) {
 					FileLog.e("Error starting permission activity", x);

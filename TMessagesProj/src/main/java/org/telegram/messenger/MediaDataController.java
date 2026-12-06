@@ -46,8 +46,6 @@ import androidx.core.content.pm.ShortcutInfoCompat;
 import androidx.core.content.pm.ShortcutManagerCompat;
 import androidx.core.graphics.drawable.IconCompat;
 
-import com.android.billingclient.api.ProductDetails;
-
 import org.telegram.SQLite.SQLiteCursor;
 import org.telegram.SQLite.SQLiteDatabase;
 import org.telegram.SQLite.SQLiteException;
@@ -68,29 +66,13 @@ import org.telegram.tgnet.tl.TL_bots;
 import org.telegram.tgnet.tl.TL_ephemeral;
 import org.telegram.tgnet.tl.TL_iv;
 import org.telegram.tgnet.tl.TL_update;
-import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.ActionBar.EmojiThemes;
-import org.telegram.ui.ActionBar.Theme;
-import org.telegram.ui.ChatActivity;
-import org.telegram.ui.Components.AnimatedEmojiDrawable;
-import org.telegram.ui.Components.AnimatedEmojiSpan;
-import org.telegram.ui.Components.AvatarDrawable;
-import org.telegram.ui.Components.BackupImageView;
-import org.telegram.ui.Components.Bulletin;
-import org.telegram.ui.Components.ChatThemeBottomSheet;
-import org.telegram.ui.Components.FormattedDateSpan;
-import org.telegram.ui.Components.QuoteSpan;
-import org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble;
-import org.telegram.ui.Components.StickerSetBulletinLayout;
-import org.telegram.ui.Components.StickersAlert;
-import org.telegram.ui.Components.StickersArchiveAlert;
-import org.telegram.ui.Components.TextStyleSpan;
-import org.telegram.ui.Components.URLSpanReplacement;
-import org.telegram.ui.Components.URLSpanUserMention;
-import org.telegram.ui.LaunchActivity;
-import org.telegram.ui.PremiumPreviewFragment;
+import org.telegram.messenger.spans.AnimatedEmojiSpan;
+import org.telegram.messenger.spans.FormattedDateSpan;
+import org.telegram.messenger.spans.QuoteSpan;
+import org.telegram.messenger.spans.TextStyleSpan;
+import org.telegram.messenger.spans.URLSpanReplacement;
+import org.telegram.messenger.spans.URLSpanUserMention;
 import org.telegram.messenger.utils.tlutils.AmountUtils;
-import org.telegram.ui.Stories.StoriesStorage;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -207,7 +189,6 @@ public class MediaDataController extends BaseController {
         loadRepliesOfDraftReplies(replyMessageOwners);
 
         loadStickersByEmojiOrName(AndroidUtilities.STICKERS_PLACEHOLDER_PACK_NAME, false, true);
-        loadEmojiThemes();
         loadRecentAndTopReactions(false);
         loadAvatarConstructor(false);
         loadAvatarConstructor(true);
@@ -333,7 +314,6 @@ public class MediaDataController extends BaseController {
 
     private TLRPC.Document greetingsSticker;
     public final RingtoneDataStore ringtoneDataStore;
-    public final ArrayList<ChatThemeBottomSheet.ChatThemeItem> defaultEmojiThemes = new ArrayList<>();
 
     public final ArrayList<TLRPC.Document> premiumPreviewStickers = new ArrayList<>();
     boolean previewStickersLoading;
@@ -451,70 +431,6 @@ public class MediaDataController extends BaseController {
 
     public TLRPC.TL_help_premiumPromo getPremiumPromo() {
         return premiumPromo;
-    }
-
-    public Integer getPremiumHintAnnualDiscount(boolean checkTransaction) {
-        if (checkTransaction && (!BillingController.getInstance().isReady() || BillingController.getInstance().getLastPremiumTransaction() == null) || premiumPromo == null) {
-            return null;
-        }
-
-        boolean found = false;
-        int discount = 0;
-        double currentPrice = 0;
-        for (TLRPC.TL_premiumSubscriptionOption option : premiumPromo.period_options) {
-            if (checkTransaction ? option.current && Objects.equals(option.transaction.replaceAll(PremiumPreviewFragment.TRANSACTION_PATTERN, "$1"), BillingController.getInstance().getLastPremiumTransaction()) : option.months == 1) {
-                found = true;
-
-                if (!BuildVars.useInvoiceBilling() && BillingController.PREMIUM_PRODUCT_DETAILS != null) {
-                    ProductDetails.SubscriptionOfferDetails offerDetails = null;
-                    for (ProductDetails.SubscriptionOfferDetails details : BillingController.PREMIUM_PRODUCT_DETAILS.getSubscriptionOfferDetails()) {
-                        String period = details.getPricingPhases().getPricingPhaseList().get(0).getBillingPeriod();
-                        if (option.months == 12 ? period.equals("P1Y") : period.equals(String.format(Locale.ROOT, "P%dM", option.months))) {
-                            offerDetails = details;
-                            break;
-                        }
-                    }
-
-                    if (offerDetails == null) {
-                        currentPrice = (double) option.amount / option.months;
-                    } else {
-                        currentPrice = (double) offerDetails.getPricingPhases().getPricingPhaseList().get(0).getPriceAmountMicros() / option.months;
-                    }
-                } else {
-                    currentPrice = (double) option.amount / option.months;
-                }
-            }
-        }
-        for (TLRPC.TL_premiumSubscriptionOption option : premiumPromo.period_options) {
-            if (found && option.months == 12) {
-                double amount;
-                if (!BuildVars.useInvoiceBilling() && BillingController.PREMIUM_PRODUCT_DETAILS != null) {
-                    ProductDetails.SubscriptionOfferDetails offerDetails = null;
-                    for (ProductDetails.SubscriptionOfferDetails details : BillingController.PREMIUM_PRODUCT_DETAILS.getSubscriptionOfferDetails()) {
-                        String period = details.getPricingPhases().getPricingPhaseList().get(0).getBillingPeriod();
-                        if (option.months == 12 ? period.equals("P1Y") : period.equals(String.format(Locale.ROOT, "P%dM", option.months))) {
-                            offerDetails = details;
-                            break;
-                        }
-                    }
-
-                    if (offerDetails == null) {
-                        amount = (double) option.amount / option.months;
-                    } else {
-                        amount = (double) offerDetails.getPricingPhases().getPricingPhaseList().get(0).getPriceAmountMicros() / option.months;
-                    }
-                } else {
-                    amount = (double) option.amount / option.months;
-                }
-
-                discount = (int) ((1.0 - amount / currentPrice) * 100);
-            }
-        }
-        if (!found || discount <= 0) {
-            return null;
-        }
-
-        return discount;
     }
 
     public TLRPC.TL_attachMenuBots getAttachMenuBots() {
@@ -914,7 +830,7 @@ public class MediaDataController extends BaseController {
             return new ArrayList<>(recentStickers[type]);
         }
         ArrayList<TLRPC.Document> result = new ArrayList<>(arrayList.subList(0, Math.min(arrayList.size(), 20)));
-        if (firstEmpty && !result.isEmpty() && !StickersAlert.DISABLE_STICKER_EDITOR) {
+        if (firstEmpty && !result.isEmpty()) {
             result.add(0, new TLRPC.TL_documentEmpty());
         }
         return result;
@@ -976,12 +892,6 @@ public class MediaDataController extends BaseController {
         }
         int maxCount;
         if (type == TYPE_FAVE) {
-            if (remove) {
-                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_STICKER, document, StickerSetBulletinLayout.TYPE_REMOVED_FROM_FAVORITES);
-            } else {
-                boolean replace = recentStickers[type].size() > getMessagesController().maxFaveStickersCount;
-                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_STICKER, document, replace ? StickerSetBulletinLayout.TYPE_REPLACED_TO_FAVORITES : StickerSetBulletinLayout.TYPE_ADDED_TO_FAVORITES);
-            }
             TLRPC.TL_messages_faveSticker req = new TLRPC.TL_messages_faveSticker();
             req.id = new TLRPC.TL_inputDocument();
             req.id.id = document.id;
@@ -1001,7 +911,6 @@ public class MediaDataController extends BaseController {
             maxCount = getMessagesController().maxFaveStickersCount;
         } else {
             if (type == TYPE_IMAGE && remove) {
-                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_STICKER, document, StickerSetBulletinLayout.TYPE_REMOVED_FROM_RECENT);
                 TLRPC.TL_messages_saveRecentSticker req = new TLRPC.TL_messages_saveRecentSticker();
                 req.id = new TLRPC.TL_inputDocument();
                 req.id.id = document.id;
@@ -1121,11 +1030,6 @@ public class MediaDataController extends BaseController {
                     FileLog.e(e);
                 }
             });
-            if (showReplaceBulletin) {
-                AndroidUtilities.runOnUIThread(() -> {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_STICKER, document, StickerSetBulletinLayout.TYPE_REPLACED_TO_FAVORITES_GIFS);
-                });
-            }
         }
         ArrayList<TLRPC.Document> arrayList = new ArrayList<>();
         arrayList.add(document);
@@ -1267,45 +1171,6 @@ public class MediaDataController extends BaseController {
         item.document.file_reference = document.file_reference;
         item.emoji = emoji;
         return item;
-    }
-
-    public void setPlaceholderImage(BackupImageView imageView, String setName, String emoji, String filter) {
-        final TLRPC.InputStickerSet inputStickerSet = new TLRPC.TL_inputStickerSetShortName();
-        inputStickerSet.short_name = setName;
-        MediaDataController.getInstance(currentAccount).getStickerSet(inputStickerSet, 0, false, set -> {
-            if (set == null) return;
-            TLRPC.Document document = null;
-            final ArrayList<Emoji.EmojiSpanRange> emojis = Emoji.parseEmojis(emoji);
-            for (int i = 0; i < emojis.size(); ++i) {
-                emojis.get(i).code = Emoji.fixEmoji(emojis.get(i).code.toString());
-            }
-            for (int i = 0; i < set.documents.size(); ++i) {
-                final TLRPC.Document d = set.documents.get(i);
-                boolean containsEveryEmoji = true;
-                for (final Emoji.EmojiSpanRange thisEmoji : emojis) {
-                    boolean containsThisEmoji = false;
-                    for (int j = 0; j < set.packs.size(); ++j) {
-                        if (set.packs.get(j).documents.contains(d.id) && TextUtils.equals(Emoji.fixEmoji(set.packs.get(j).emoticon), thisEmoji.code)) {
-                            containsThisEmoji = true;
-                            break;
-                        }
-                    }
-                    if (!containsThisEmoji) {
-                        containsEveryEmoji = false;
-                        break;
-                    }
-                }
-                if (containsEveryEmoji) {
-                    document = d;
-                    break;
-                }
-            }
-            if (document != null) {
-                Drawable thumbDrawable = DocumentObject.getSvgThumb(document, Theme.key_windowBackgroundWhiteGrayIcon, 0.2f, 1f, null);
-                imageView.setImage(ImageLocation.getForDocument(document), filter, thumbDrawable, 0, document);
-                imageView.invalidate();
-            }
-        });
     }
 
     public static String inputSetKey(TLRPC.InputStickerSet i) {
@@ -3348,19 +3213,19 @@ public class MediaDataController extends BaseController {
     /**
      * @param toggle 0 - remove, 1 - archive, 2 - add
      */
-    public void toggleStickerSet(Context context, TLObject stickerSetObject, int toggle, BaseFragment baseFragment, boolean showSettings, boolean showTooltip) {
+    public void toggleStickerSet(Context context, TLObject stickerSetObject, int toggle, Object baseFragment, boolean showSettings, boolean showTooltip) {
         toggleStickerSet(context, stickerSetObject, toggle, baseFragment, showSettings, showTooltip, null, true);
     }
 
-    public void toggleStickerSet(Context context, TLObject stickerSetObject, int toggle, BaseFragment baseFragment, boolean showSettings, boolean showTooltip, Runnable onUndo, boolean forget) {
+    public void toggleStickerSet(Context context, TLObject stickerSetObject, int toggle, Object baseFragment, boolean showSettings, boolean showTooltip, Runnable onUndo, boolean forget) {
         toggleStickerSet(context, stickerSetObject, toggle, baseFragment, null, showSettings, showTooltip, onUndo, forget);
     }
 
-    public void toggleStickerSet(Context context, TLObject stickerSetObject, int toggle, BaseFragment baseFragment, FrameLayout bulletinContainer, boolean showSettings, boolean showTooltip, Runnable onUndo, boolean forget) {
+    public void toggleStickerSet(Context context, TLObject stickerSetObject, int toggle, Object baseFragment, FrameLayout bulletinContainer, boolean showSettings, boolean showTooltip, Runnable onUndo, boolean forget) {
         toggleStickerSet(context, stickerSetObject, null, toggle, baseFragment, bulletinContainer, showSettings, showTooltip, onUndo, forget);
     }
 
-    public void toggleStickerSet(Context context, TLObject stickerSetObject, TLRPC.Document sticker, int toggle, BaseFragment baseFragment, FrameLayout bulletinContainer, boolean showSettings, boolean showTooltip, Runnable onUndo, boolean forget) {
+    public void toggleStickerSet(Context context, TLObject stickerSetObject, TLRPC.Document sticker, int toggle, Object baseFragment, FrameLayout bulletinContainer, boolean showSettings, boolean showTooltip, Runnable onUndo, boolean forget) {
         TLRPC.StickerSet stickerSet;
         TLRPC.TL_messages_stickerSet messages_stickerSet;
 
@@ -3416,56 +3281,14 @@ public class MediaDataController extends BaseController {
             if (!cancelRemovingStickerSet(stickerSet.id)) {
                 toggleStickerSetInternal(context, toggle, baseFragment, bulletinContainer, showSettings, stickerSetObject, stickerSet, sticker, type, showTooltip);
             }
-        } else if (!showTooltip || baseFragment == null) {
-            toggleStickerSetInternal(context, toggle, baseFragment, bulletinContainer, showSettings, stickerSetObject, stickerSet, sticker, type, false);
         } else {
-            StickerSetBulletinLayout bulletinLayout = new StickerSetBulletinLayout(context, stickerSetObject, toggle, sticker, baseFragment == null ? null : baseFragment.getResourceProvider());
-            int finalCurrentIndex = currentIndex;
-            boolean[] undoDone = new boolean[1];
-            markSetUninstalling(stickerSet.id, true);
-            Bulletin.UndoButton undoButton = new Bulletin.UndoButton(context, false).setUndoAction(() -> {
-                if (undoDone[0]) {
-                    return;
-                }
-                undoDone[0] = true;
-                markSetUninstalling(stickerSet.id, false);
-                stickerSet.archived = false;
-
-                stickerSets[type].add(finalCurrentIndex, messages_stickerSet);
-                stickerSetsById.put(stickerSet.id, messages_stickerSet);
-                installedStickerSetsById.put(stickerSet.id, messages_stickerSet);
-                if (stickerSet.short_name != null) {
-                    stickerSetsByName.put(stickerSet.short_name.toLowerCase(), messages_stickerSet);
-                }
-                removingStickerSetsUndos.remove(stickerSet.id);
-
-                loadHash[type] = calcStickersHash(stickerSets[type]);
-                putStickersToCache(type, stickerSets[type], loadDate[type], loadHash[type]);
-                if (onUndo != null) {
-                    onUndo.run();
-                }
-
-                getNotificationCenter().postNotificationName(NotificationCenter.stickersDidLoad, type, true);
-            }).setDelayedAction(() -> {
-                if (undoDone[0]) {
-                    return;
-                }
-                undoDone[0] = true;
-                toggleStickerSetInternal(context, toggle, baseFragment, bulletinContainer, showSettings, stickerSetObject, stickerSet, sticker, type, false);
-            });
-            bulletinLayout.setButton(undoButton);
-            removingStickerSetsUndos.put(stickerSet.id, undoButton::undo);
-            if (bulletinContainer != null) {
-                Bulletin.make(bulletinContainer, bulletinLayout, Bulletin.DURATION_LONG).show();
-            } else {
-                Bulletin.make(baseFragment, bulletinLayout, Bulletin.DURATION_LONG).show();
-            }
+            toggleStickerSetInternal(context, toggle, baseFragment, bulletinContainer, showSettings, stickerSetObject, stickerSet, sticker, type, false);
         }
 
         getNotificationCenter().postNotificationName(NotificationCenter.stickersDidLoad, type, true);
     }
 
-    public void removeMultipleStickerSets(Context context, BaseFragment fragment, ArrayList<TLRPC.TL_messages_stickerSet> sets) {
+    public void removeMultipleStickerSets(Context context, Object fragment, ArrayList<TLRPC.TL_messages_stickerSet> sets) {
         if (sets == null || sets.isEmpty()) {
             return;
         }
@@ -3487,12 +3310,10 @@ public class MediaDataController extends BaseController {
             sets.get(i).set.archived = false;
         }
 
-        final int[] currentIndexes = new int[sets.size()];
         for (int a = 0; a < stickerSets[type].size(); a++) {
             TLRPC.TL_messages_stickerSet set = stickerSets[type].get(a);
             for (int b = 0; b < sets.size(); ++b) {
                 if (set.set.id == sets.get(b).set.id) {
-                    currentIndexes[b] = a;
                     stickerSets[type].remove(a);
                     stickerSetsById.remove(set.set.id);
                     installedStickerSetsById.remove(set.set.id);
@@ -3506,46 +3327,11 @@ public class MediaDataController extends BaseController {
         getNotificationCenter().postNotificationName(NotificationCenter.stickersDidLoad, type, true);
 
         for (int i = 0; i < sets.size(); ++i) {
-            markSetUninstalling(sets.get(i).set.id, true);
+            toggleStickerSetInternal(context, 0, fragment, null, true, sets.get(i), sets.get(i).set, null, type, false);
         }
-        StickerSetBulletinLayout bulletinLayout = new StickerSetBulletinLayout(context, messages_stickerSet, sets.size(), StickerSetBulletinLayout.TYPE_REMOVED, null, fragment.getResourceProvider());
-        boolean[] undoDone = new boolean[1];
-        Bulletin.UndoButton undoButton = new Bulletin.UndoButton(context, false).setUndoAction(() -> {
-            if (undoDone[0]) {
-                return;
-            }
-            undoDone[0] = true;
-
-            for (int i = 0; i < sets.size(); ++i) {
-                markSetUninstalling(sets.get(i).set.id, false);
-                sets.get(i).set.archived = false;
-
-                stickerSets[type].add(currentIndexes[i], sets.get(i));
-                stickerSetsById.put(sets.get(i).set.id, sets.get(i));
-                installedStickerSetsById.put(sets.get(i).set.id, sets.get(i));
-                stickerSetsByName.put(sets.get(i).set.short_name, sets.get(i));
-                removingStickerSetsUndos.remove(sets.get(i).set.id);
-            }
-
-            putStickersToCache(type, stickerSets[type], loadDate[type], loadHash[type] = calcStickersHash(stickerSets[type]));
-            getNotificationCenter().postNotificationName(NotificationCenter.stickersDidLoad, type, true);
-        }).setDelayedAction(() -> {
-            if (undoDone[0]) {
-                return;
-            }
-            undoDone[0] = true;
-            for (int i = 0; i < sets.size(); ++i) {
-                toggleStickerSetInternal(context, 0, fragment, null, true, sets.get(i), sets.get(i).set, null, type, false);
-            }
-        });
-        bulletinLayout.setButton(undoButton);
-        for (int i = 0; i < sets.size(); ++i) {
-            removingStickerSetsUndos.put(sets.get(i).set.id, undoButton::undo);
-        }
-        Bulletin.make(fragment, bulletinLayout, Bulletin.DURATION_LONG).show();
     }
 
-    private void toggleStickerSetInternal(Context context, int toggle, BaseFragment baseFragment, FrameLayout bulletinContainer, boolean showSettings, TLObject stickerSetObject, TLRPC.StickerSet stickerSet, TLRPC.Document sticker, int type, boolean showTooltip) {
+    private void toggleStickerSetInternal(Context context, int toggle, Object baseFragment, FrameLayout bulletinContainer, boolean showSettings, TLObject stickerSetObject, TLRPC.StickerSet stickerSet, TLRPC.Document sticker, int type, boolean showTooltip) {
         TLRPC.TL_inputStickerSetID stickerSetID = new TLRPC.TL_inputStickerSetID();
         stickerSetID.access_hash = stickerSet.access_hash;
         stickerSetID.id = stickerSet.id;
@@ -3563,13 +3349,6 @@ public class MediaDataController extends BaseController {
                 loadStickers(type, false, false, true, p -> {
                     markSetInstalling(stickerSet.id, false);
                 });
-                if (error == null && showTooltip) {
-                    if (bulletinContainer != null) {
-                        Bulletin.make(bulletinContainer, new StickerSetBulletinLayout(context, stickerSetObject, StickerSetBulletinLayout.TYPE_ADDED, sticker, baseFragment.getResourceProvider()), Bulletin.DURATION_SHORT).show();
-                    } else if (baseFragment != null) {
-                        Bulletin.make(baseFragment, new StickerSetBulletinLayout(context, stickerSetObject, StickerSetBulletinLayout.TYPE_ADDED, sticker, baseFragment.getResourceProvider()), Bulletin.DURATION_SHORT).show();
-                    }
-                }
             }));
         } else {
             markSetUninstalling(stickerSet.id, true);
@@ -3587,7 +3366,7 @@ public class MediaDataController extends BaseController {
     /**
      * @param toggle 0 - uninstall, 1 - archive, 2 - unarchive
      */
-    public void toggleStickerSets(ArrayList<TLRPC.StickerSet> stickerSetList, int type, int toggle, BaseFragment baseFragment, boolean showSettings) {
+    public void toggleStickerSets(ArrayList<TLRPC.StickerSet> stickerSetList, int type, int toggle, Object baseFragment, boolean showSettings) {
         int stickerSetListSize = stickerSetList.size();
         ArrayList<TLRPC.InputStickerSet> inputStickerSets = new ArrayList<>(stickerSetListSize);
 
@@ -3645,16 +3424,12 @@ public class MediaDataController extends BaseController {
         }));
     }
 
-    public void processStickerSetInstallResultArchive(BaseFragment baseFragment, boolean showSettings, int type, TLRPC.TL_messages_stickerSetInstallResultArchive response) {
+    public void processStickerSetInstallResultArchive(Object baseFragment, boolean showSettings, int type, TLRPC.TL_messages_stickerSetInstallResultArchive response) {
         for (int i = 0, size = response.sets.size(); i < size; i++) {
             installedStickerSetsById.remove(response.sets.get(i).set.id);
         }
         loadArchivedStickersCount(type, false);
         getNotificationCenter().postNotificationName(NotificationCenter.needAddArchivedStickers, response.sets);
-        if (baseFragment != null && baseFragment.getParentActivity() != null) {
-            StickersArchiveAlert alert = new StickersArchiveAlert(baseFragment.getParentActivity(), showSettings ? baseFragment : null, response.sets);
-            baseFragment.showDialog(alert.create());
-        }
     }
     //---------------- STICKERS END ----------------
 
@@ -3663,7 +3438,7 @@ public class MediaDataController extends BaseController {
     private long lastMergeDialogId;
     private long lastReplyMessageId;
     private long lastDialogId;
-    private ReactionsLayoutInBubble.VisibleReaction lastReaction;
+    private VisibleReaction lastReaction;
     private int lastReqId;
     private int lastGuid;
     private TLRPC.User lastSearchUser;
@@ -3794,7 +3569,7 @@ public class MediaDataController extends BaseController {
         return searchServerResultMessagesMap[mergeDialog ? 1 : 0].indexOfKey(messageId) >= 0;
     }
 
-    public void searchMessagesInChat(String query, long dialogId, long mergeDialogId, int guid, int direction, long replyMessageId, TLRPC.User user, TLRPC.Chat chat, ReactionsLayoutInBubble.VisibleReaction reaction) {
+    public void searchMessagesInChat(String query, long dialogId, long mergeDialogId, int guid, int direction, long replyMessageId, TLRPC.User user, TLRPC.Chat chat, VisibleReaction reaction) {
         searchMessagesInChat(query, dialogId, mergeDialogId, guid, direction, replyMessageId, false, user, chat, true, reaction);
     }
 
@@ -3844,7 +3619,7 @@ public class MediaDataController extends BaseController {
         return reqId != 0;
     }
 
-    public void searchMessagesInChat(String query, long dialogId, long mergeDialogId, int guid, int direction, long replyMessageId, boolean internal, TLRPC.User user, TLRPC.Chat chat, boolean jumpToMessage, ReactionsLayoutInBubble.VisibleReaction reaction) {
+    public void searchMessagesInChat(String query, long dialogId, long mergeDialogId, int guid, int direction, long replyMessageId, boolean internal, TLRPC.User user, TLRPC.Chat chat, boolean jumpToMessage, VisibleReaction reaction) {
         int max_id = 0;
         long queryWithDialog = dialogId;
         boolean firstQuery = !internal;
@@ -4015,7 +3790,6 @@ public class MediaDataController extends BaseController {
                     loadingSearchLocal = false;
                     getMessagesController().putUsers(users, true);
                     getMessagesController().putChats(chats, true);
-                    AnimatedEmojiDrawable.getDocumentFetcher(currentAccount).processDocuments(emojis);
                     searchLocalResultMessages = messages;
                     updateSearchResults();
                     getNotificationCenter().postNotificationName(NotificationCenter.chatSearchResultsAvailable, guid, 0, getMask(), dialogId, lastReturnedNum, getSearchCount(), true);
@@ -4121,7 +3895,7 @@ public class MediaDataController extends BaseController {
         }, ConnectionsManager.RequestFlagFailOnServerErrors);
     }
 
-    public void portSavedSearchResults(int guid, ReactionsLayoutInBubble.VisibleReaction reaction, String query, ArrayList<MessageObject> local, ArrayList<MessageObject> loaded, int num, int count, boolean reached) {
+    public void portSavedSearchResults(int guid, VisibleReaction reaction, String query, ArrayList<MessageObject> local, ArrayList<MessageObject> loaded, int num, int count, boolean reached) {
         lastReaction = reaction;
         lastSearchQuery = query;
         messagesSearchEndReached[0] = reached;
@@ -4155,7 +3929,7 @@ public class MediaDataController extends BaseController {
     public final static int MEDIA_TYPES_COUNT = 9;
 
 
-    public void loadMedia(long dialogId, int count, int max_id, int min_id, int type, long topicId, int fromCache, int classGuid, int requestIndex, ReactionsLayoutInBubble.VisibleReaction tag, String query) {
+    public void loadMedia(long dialogId, int count, int max_id, int min_id, int type, long topicId, int fromCache, int classGuid, int requestIndex, VisibleReaction tag, String query) {
         boolean isChannel = DialogObject.isChatDialog(dialogId) && ChatObject.isChannel(-dialogId, currentAccount);
 
         if (BuildVars.LOGS_ENABLED) {
@@ -4616,7 +4390,7 @@ public class MediaDataController extends BaseController {
         });
     }
 
-    private void loadMediaDatabase(long uid, int count, int max_id, int min_id, int type, long topicId, ReactionsLayoutInBubble.VisibleReaction tag, int classGuid, boolean isChannel, int fromCache, int requestIndex) {
+    private void loadMediaDatabase(long uid, int count, int max_id, int min_id, int type, long topicId, VisibleReaction tag, int classGuid, boolean isChannel, int fromCache, int requestIndex) {
         Runnable runnable = new Runnable() {
             @Override
             public void run() {
@@ -5748,40 +5522,27 @@ public class MediaDataController extends BaseController {
             }
 
             Bitmap bitmap = null;
-            if (overrideAvatar || photo != null) {
+            if (!overrideAvatar && photo != null) {
                 try {
-                    if (!overrideAvatar) {
-                        File path = getFileLoader().getPathToAttach(photo, true);
-                        bitmap = BitmapFactory.decodeFile(path.toString());
-                    }
-                    if (overrideAvatar || bitmap != null) {
+                    File path = getFileLoader().getPathToAttach(photo, true);
+                    bitmap = BitmapFactory.decodeFile(path.toString());
+                    if (bitmap != null) {
                         int size = AndroidUtilities.dp(58);
                         Bitmap result = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
                         result.eraseColor(Color.TRANSPARENT);
                         Canvas canvas = new Canvas(result);
-                        if (overrideAvatar) {
-                            AvatarDrawable avatarDrawable = new AvatarDrawable(user);
-                            if (UserObject.isReplyUser(user)) {
-                                avatarDrawable.setAvatarType(AvatarDrawable.AVATAR_TYPE_REPLIES);
-                            } else {
-                                avatarDrawable.setAvatarType(AvatarDrawable.AVATAR_TYPE_SAVED);
-                            }
-                            avatarDrawable.setBounds(0, 0, size, size);
-                            avatarDrawable.draw(canvas);
-                        } else {
-                            BitmapShader shader = new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-                            if (roundPaint == null) {
-                                roundPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-                                bitmapRect = new RectF();
-                            }
-                            float scale = size / (float) bitmap.getWidth();
-                            canvas.save();
-                            canvas.scale(scale, scale);
-                            roundPaint.setShader(shader);
-                            bitmapRect.set(0, 0, bitmap.getWidth(), bitmap.getHeight());
-                            canvas.drawRoundRect(bitmapRect, bitmap.getWidth(), bitmap.getHeight(), roundPaint);
-                            canvas.restore();
+                        BitmapShader shader = new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+                        if (roundPaint == null) {
+                            roundPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                            bitmapRect = new RectF();
                         }
+                        float scale = size / (float) bitmap.getWidth();
+                        canvas.save();
+                        canvas.scale(scale, scale);
+                        roundPaint.setShader(shader);
+                        bitmapRect.set(0, 0, bitmap.getWidth(), bitmap.getHeight());
+                        canvas.drawRoundRect(bitmapRect, bitmap.getWidth(), bitmap.getHeight(), roundPaint);
+                        canvas.restore();
                         Drawable drawable = ApplicationLoader.applicationContext.getResources().getDrawable(R.drawable.book_logo);
                         int w = AndroidUtilities.dp(15);
                         int left = size - w - AndroidUtilities.dp(2);
@@ -6245,7 +6006,7 @@ public class MediaDataController extends BaseController {
     }
 
     public void loadReplyMessagesForMessages(ArrayList<MessageObject> messages, long dialogId, int mode, long threadMessageId, Runnable callback, int classGuid, Timer logLogger) {
-        final boolean scheduled = mode == ChatActivity.MODE_SCHEDULED;
+        final boolean scheduled = mode == ChatMode.MODE_SCHEDULED;
         if (DialogObject.isEncryptedDialog(dialogId)) {
             Timer.Task t1 = Timer.start(logLogger, "loadReplyMessagesForMessages: (encrypted) finding messages to load");
             ArrayList<Long> replyMessages = new ArrayList<>();
@@ -6391,8 +6152,7 @@ public class MediaDataController extends BaseController {
                         Timer.log(logLogger, "+story did=" + storyDialogId + " at "+(messageObject.type == MessageObject.TYPE_STORY ? "forwarded" : "mentioned")+" #" + messageObject.getId());
                         array.add(messageObject);
                     } else {
-                        long storyDialogId = DialogObject.getPeerDialogId(messageObject.messageOwner.media.peer);
-                        messageObject.messageOwner.media.storyItem = StoriesStorage.checkExpiredStateLocal(currentAccount, storyDialogId, messageObject.messageOwner.media.storyItem);
+                        // Stories expired check removed during UI decoupling.
                     }
                 } else if (messageObject.getRealId() > 0 && messageObject.isReplyToStory()) {
                     if (messageObject.messageOwner.replyStory == null) {
@@ -6408,8 +6168,7 @@ public class MediaDataController extends BaseController {
                         Timer.log(logLogger, "+story did=" + storyDialogId + " at replied #" + messageObject.getId());
                         array.add(messageObject);
                     } else {
-                        long storyDialogId = DialogObject.getPeerDialogId(messageObject.messageOwner.reply_to.peer);
-                        messageObject.messageOwner.replyStory = StoriesStorage.checkExpiredStateLocal(currentAccount, storyDialogId, messageObject.messageOwner.replyStory);
+                        // Stories expired check removed during UI decoupling.
                     }
                 } else if (messageObject.getRealId() > 0 && messageObject.isReply()) {
                     int messageId = messageObject.messageOwner.reply_to.reply_to_msg_id;
@@ -6486,35 +6245,25 @@ public class MediaDataController extends BaseController {
                                 Timer.log(logLogger, "+story did=" + storyDialogId + " at webpage of #" + messageObject.getId());
                                 array.add(messageObject);
                             } else {
-                                long storyDialogId = DialogObject.getPeerDialogId(attrStory.peer);
-                                attrStory.storyItem = StoriesStorage.checkExpiredStateLocal(currentAccount, storyDialogId, attrStory.storyItem);
+                                // Stories expired check removed during UI decoupling.
                             }
                         }
                     }
                 }
             }
             Timer.done(t3);
-            if (replyMessageOwners.isEmpty() && messagesWithUnknownStories == null) {
+            if (replyMessageOwners.isEmpty()) {
                 if (callback != null) {
                     callback.run();
                 }
                 return;
             }
 
-            LongSparseArray<ArrayList<MessageObject>> finalMessagesWithUnknownStories = messagesWithUnknownStories;
-
             Timer.Task t4 = Timer.start(logLogger, "loadReplyMessagesForMessages: storageQueue.postRunnable");
-            AtomicInteger requestsCount = new AtomicInteger(2);
+            AtomicInteger requestsCount = new AtomicInteger(1);
             getMessagesStorage().getStorageQueue().postRunnable(() -> {
                 Timer.done(t4);
                 try {
-                    getMessagesController().getStoriesController().fillMessagesWithStories(finalMessagesWithUnknownStories, () -> {
-                        if (requestsCount.decrementAndGet() == 0) {
-                            if (callback != null) {
-                                AndroidUtilities.runOnUIThread(callback);
-                            }
-                        }
-                    }, classGuid, logLogger);
                     if (replyMessageOwners.isEmpty()) {
                         Timer.log(logLogger, "loadReplyMessagesForMessages: empty replyMessageOwners");
                         if (requestsCount.decrementAndGet() == 0) {
@@ -7705,11 +7454,11 @@ public class MediaDataController extends BaseController {
         saveDraft(dialogId, threadId, message, entities, replyToMessage, null, null, effectId, noWebpage, false);
     }
 
-    public void saveDraft(long dialogId, long threadId, CharSequence message, ArrayList<TLRPC.MessageEntity> entities, TLRPC.Message replyToMessage, ChatActivity.ReplyQuote quote, TLRPC.SuggestedPost suggestedPost, long effectId, boolean noWebpage, boolean clean) {
+    public void saveDraft(long dialogId, long threadId, CharSequence message, ArrayList<TLRPC.MessageEntity> entities, TLRPC.Message replyToMessage, ReplyQuote quote, TLRPC.SuggestedPost suggestedPost, long effectId, boolean noWebpage, boolean clean) {
         saveDraft(dialogId, threadId, message, entities, replyToMessage, quote, suggestedPost, effectId, noWebpage, clean, null);
     }
 
-    public void saveDraft(long dialogId, long threadId, CharSequence message, ArrayList<TLRPC.MessageEntity> entities, TLRPC.Message replyToMessage, ChatActivity.ReplyQuote quote, TLRPC.SuggestedPost suggestedPost, long effectId, boolean noWebpage, boolean clean, TL_iv.RichMessage richMessage) {
+    public void saveDraft(long dialogId, long threadId, CharSequence message, ArrayList<TLRPC.MessageEntity> entities, TLRPC.Message replyToMessage, ReplyQuote quote, TLRPC.SuggestedPost suggestedPost, long effectId, boolean noWebpage, boolean clean, TL_iv.RichMessage richMessage) {
         TLRPC.DraftMessage draftMessage;
         if (getMessagesController().isForum(dialogId) && threadId == 0) {
             replyToMessage = null;
@@ -8544,14 +8293,12 @@ public class MediaDataController extends BaseController {
             return true;
         }
         if (document.size > MessagesController.getInstance(currentAccount).ringtoneSizeMax) {
-            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_ERROR_SUBTITLE, LocaleController.formatString("TooLargeError", R.string.TooLargeError), LocaleController.formatString("ErrorRingtoneSizeTooBig", R.string.ErrorRingtoneSizeTooBig, (MessagesController.getInstance(UserConfig.selectedAccount).ringtoneSizeMax / 1024)));
             return false;
         }
         for (int a = 0; a < document.attributes.size(); a++) {
             TLRPC.DocumentAttribute attribute = document.attributes.get(a);
             if (attribute instanceof TLRPC.TL_documentAttributeAudio) {
                 if (attribute.duration > MessagesController.getInstance(currentAccount).ringtoneDurationMax) {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_ERROR_SUBTITLE, LocaleController.formatString("TooLongError", R.string.TooLongError), LocaleController.formatString("ErrorRingtoneDurationTooLong", R.string.ErrorRingtoneDurationTooLong, MessagesController.getInstance(UserConfig.selectedAccount).ringtoneDurationMax));
                     return false;
                 }
             }
@@ -9156,7 +8903,7 @@ public class MediaDataController extends BaseController {
                         if (Emoji.recentEmoji.get(j).startsWith("animated_")) {
                             try {
                                 long documentId = Long.parseLong(Emoji.recentEmoji.get(j).substring(9));
-                                TLRPC.Document document = AnimatedEmojiDrawable.findDocument(currentAccount, documentId);
+                                TLRPC.Document document = null;
                                 String emoticon = MessageObject.findAnimatedEmojiEmoticon(document, null);
                                 if (document != null &&
                                     emoticon != null && emoticon.contains(emoji) &&
@@ -9310,83 +9057,6 @@ public class MediaDataController extends BaseController {
             }, 900);
         } else {
             fillRunnable.run();
-        }
-    }
-
-    public void loadEmojiThemes() {
-        SharedPreferences preferences = ApplicationLoader.applicationContext.getSharedPreferences("emojithemes_config_" + currentAccount, Context.MODE_PRIVATE);
-        int count = preferences.getInt("count", 0);
-        ArrayList<ChatThemeBottomSheet.ChatThemeItem> previewItems = new ArrayList<>();
-        previewItems.add(new ChatThemeBottomSheet.ChatThemeItem(EmojiThemes.createHomePreviewTheme(currentAccount)));
-        for (int i = 0; i < count; ++i) {
-            String value = preferences.getString("theme_" + i, "");
-            SerializedData serializedData = new SerializedData(Utilities.hexToBytes(value));
-            try {
-                TLRPC.TL_theme theme = TLRPC.Theme.TLdeserialize(serializedData, serializedData.readInt32(true), true);
-                EmojiThemes fullTheme = EmojiThemes.createPreviewFullTheme(currentAccount, theme);
-                if (fullTheme.items.size() >= 4) {
-                    previewItems.add(new ChatThemeBottomSheet.ChatThemeItem(fullTheme));
-                }
-
-                ChatThemeController.chatThemeQueue.postRunnable(new Runnable() {
-                    @Override
-                    public void run() {
-                        for (int i = 0; i < previewItems.size(); i++) {
-                            if (previewItems.get(i) != null && previewItems.get(i).chatTheme != null) {
-                                previewItems.get(i).chatTheme.loadPreviewColors(0);
-                            }
-                        }
-                        AndroidUtilities.runOnUIThread(() -> {
-                            defaultEmojiThemes.clear();
-                            defaultEmojiThemes.addAll(previewItems);
-                        });
-                    }
-                });
-            } catch (Throwable e) {
-                FileLog.e(e);
-            }
-        }
-    }
-
-    public void generateEmojiPreviewThemes(final ArrayList<TLRPC.TL_theme> emojiPreviewThemes, int currentAccount) {
-        SharedPreferences preferences = ApplicationLoader.applicationContext.getSharedPreferences("emojithemes_config_" + currentAccount, Context.MODE_PRIVATE);
-        SharedPreferences.Editor editor = preferences.edit();
-        editor.putInt("count", emojiPreviewThemes.size());
-        for (int i = 0; i < emojiPreviewThemes.size(); ++i) {
-            TLRPC.TL_theme tlChatTheme = emojiPreviewThemes.get(i);
-            SerializedData data = new SerializedData(tlChatTheme.getObjectSize());
-            tlChatTheme.serializeToStream(data);
-            editor.putString("theme_" + i, Utilities.bytesToHex(data.toByteArray()));
-        }
-        editor.apply();
-
-        if (!emojiPreviewThemes.isEmpty()) {
-            final ArrayList<ChatThemeBottomSheet.ChatThemeItem> previewItems = new ArrayList<>();
-            previewItems.add(new ChatThemeBottomSheet.ChatThemeItem(EmojiThemes.createHomePreviewTheme(currentAccount)));
-            for (int i = 0; i < emojiPreviewThemes.size(); i++) {
-                TLRPC.TL_theme theme = emojiPreviewThemes.get(i);
-                EmojiThemes chatTheme = EmojiThemes.createPreviewFullTheme(currentAccount, theme);
-                ChatThemeBottomSheet.ChatThemeItem item = new ChatThemeBottomSheet.ChatThemeItem(chatTheme);
-                if (chatTheme.items.size() >= 4) {
-                    previewItems.add(item);
-                }
-            }
-            ChatThemeController.chatThemeQueue.postRunnable(new Runnable() {
-                @Override
-                public void run() {
-                    for (int i = 0; i < previewItems.size(); i++) {
-                        previewItems.get(i).chatTheme.loadPreviewColors(currentAccount);
-                    }
-                    AndroidUtilities.runOnUIThread(() -> {
-                        defaultEmojiThemes.clear();
-                        defaultEmojiThemes.addAll(previewItems);
-                        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.emojiPreviewThemesChanged);
-                    });
-                }
-            });
-        } else {
-            defaultEmojiThemes.clear();
-            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.emojiPreviewThemesChanged);
         }
     }
 

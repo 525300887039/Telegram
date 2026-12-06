@@ -158,40 +158,10 @@ import org.telegram.messenger.utils.DebugRecordingCanvas;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.ActionBar.AlertDialog;
-import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.ActionBar.BottomSheet;
-import org.telegram.ui.ActionBar.INavigationLayout;
-import org.telegram.ui.ActionBar.Theme;
-import org.telegram.ui.ChatActivity;
-import org.telegram.ui.ChatBackgroundDrawable;
-import org.telegram.ui.Components.AlertsCreator;
-import org.telegram.ui.Components.BackgroundGradientDrawable;
-import org.telegram.ui.Components.Bulletin;
-import org.telegram.ui.Components.ButtonSpan;
-import org.telegram.ui.Components.ColoredImageSpan;
-import org.telegram.ui.Components.CubicBezierInterpolator;
-import org.telegram.ui.Components.ForegroundColorSpanThemable;
-import org.telegram.ui.Components.ForegroundDetector;
-import org.telegram.ui.Components.HideViewAfterAnimation;
-import org.telegram.ui.Components.LayoutHelper;
-import org.telegram.ui.Components.MotionBackgroundDrawable;
-import org.telegram.ui.Components.PipRoundVideoView;
-import org.telegram.ui.Components.RecyclerListView;
-import org.telegram.ui.Components.ShareAlert;
-import org.telegram.ui.Components.TableView;
-import org.telegram.ui.Components.TextHelper;
-import org.telegram.ui.Components.TypefaceSpan;
-import org.telegram.ui.Components.URLSpanReplacement;
-import org.telegram.ui.Components.UndoView;
-import org.telegram.ui.Components.spoilers.SpoilersTextView;
-import org.telegram.ui.DebugRecordingCanvasReplayFragment;
-import org.telegram.ui.LaunchActivity;
-import org.telegram.ui.Stories.PeerStoriesView;
-import org.telegram.ui.Stories.StoryMediaAreasView;
-import org.telegram.ui.Stories.recorder.ButtonWithCounterView;
-import org.telegram.ui.ThemePreviewActivity;
-import org.telegram.ui.WallpapersListActivity;
+import org.telegram.messenger.spans.ColoredImageSpan;
+import org.telegram.messenger.spans.ForegroundColorSpanThemable;
+import org.telegram.messenger.spans.TypefaceSpan;
+import org.telegram.messenger.spans.URLSpanReplacement;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -503,7 +473,7 @@ public class AndroidUtilities {
         return str;
     }
 
-    public static CharSequence highlightText(CharSequence str, ArrayList<String> query, Theme.ResourcesProvider resourcesProvider) {
+    public static CharSequence highlightText(CharSequence str, ArrayList<String> query, ThemePalette.ResourcesProvider resourcesProvider) {
         if (query == null) {
             return null;
         }
@@ -522,7 +492,7 @@ public class AndroidUtilities {
         return str;
     }
 
-    public static CharSequence highlightText(CharSequence str, String query, Theme.ResourcesProvider resourcesProvider) {
+    public static CharSequence highlightText(CharSequence str, String query, ThemePalette.ResourcesProvider resourcesProvider) {
         if (TextUtils.isEmpty(query) || TextUtils.isEmpty(str)) {
             return null;
         }
@@ -531,7 +501,7 @@ public class AndroidUtilities {
         int i = s.indexOf(query);
         while (i >= 0) {
             try {
-                spannableStringBuilder.setSpan(new ForegroundColorSpanThemable(Theme.key_windowBackgroundWhiteBlueText4, resourcesProvider), i, Math.min(i + query.length(), str.length()), 0);
+                spannableStringBuilder.setSpan(new ForegroundColorSpanThemable(ThemePalette.key_windowBackgroundWhiteBlueText4, resourcesProvider), i, Math.min(i + query.length(), str.length()), 0);
             } catch (Exception e) {
                 FileLog.e(e);
             }
@@ -546,7 +516,7 @@ public class AndroidUtilities {
 
     public static Activity getActivity(Context context) {
         Activity activity = findActivity(context);
-        if (activity == null || activity.isFinishing()) activity = LaunchActivity.instance;
+        if (activity == null || activity.isFinishing()) activity = ExpressiveHostBridge.getCurrentActivity();
         if (activity == null || activity.isFinishing()) activity = findActivity(ApplicationLoader.applicationContext);
         return activity;
     }
@@ -573,7 +543,7 @@ public class AndroidUtilities {
         return replaceSingleTag(str, colorKey, type, runnable, null);
     }
 
-    public static SpannableStringBuilder replaceSingleTag(String str, int colorKey, int type, Runnable runnable, Theme.ResourcesProvider resourcesProvider) {
+    public static SpannableStringBuilder replaceSingleTag(String str, int colorKey, int type, Runnable runnable, ThemePalette.ResourcesProvider resourcesProvider) {
         int startIndex = str.indexOf("**");
         int endIndex = str.indexOf("**", startIndex + 1);
         str = str.replace("**", "");
@@ -596,7 +566,7 @@ public class AndroidUtilities {
                         super.updateDrawState(ds);
                         ds.setUnderlineText(type == REPLACING_TAG_TYPE_UNDERLINE);
                         if (colorKey >= 0) {
-                            ds.setColor(Theme.getColor(colorKey, resourcesProvider));
+                            ds.setColor(ThemePalette.getColor(colorKey, resourcesProvider));
                         }
                         if (type == REPLACING_TAG_TYPE_LINKBOLD) {
                             ds.setTypeface(AndroidUtilities.bold());
@@ -616,7 +586,7 @@ public class AndroidUtilities {
                     public void updateDrawState(TextPaint textPaint) {
                         textPaint.setTypeface(AndroidUtilities.bold());
                         int wasAlpha = textPaint.getAlpha();
-                        textPaint.setColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText, resourcesProvider));
+                        textPaint.setColor(ThemePalette.getColor(ThemePalette.key_windowBackgroundWhiteBlueText, resourcesProvider));
                         textPaint.setAlpha(wasAlpha);
                     }
                 }, index, index + len, 0);
@@ -625,7 +595,7 @@ public class AndroidUtilities {
         return spannableStringBuilder;
     }
 
-    public static SpannableStringBuilder makeClickable(CharSequence str, int type, Runnable runnable, Theme.ResourcesProvider resourcesProvider) {
+    public static SpannableStringBuilder makeClickable(CharSequence str, int type, Runnable runnable, ThemePalette.ResourcesProvider resourcesProvider) {
         SpannableStringBuilder spannableStringBuilder = new SpannableStringBuilder(str);
         if (type == REPLACING_TAG_TYPE_LINK || type == REPLACING_TAG_TYPE_LINK_NBSP || type == REPLACING_TAG_TYPE_LINKBOLD || type == REPLACING_TAG_TYPE_UNDERLINE) {
             spannableStringBuilder.setSpan(new ClickableSpan() {
@@ -650,7 +620,7 @@ public class AndroidUtilities {
                 public void updateDrawState(TextPaint textPaint) {
                     textPaint.setTypeface(AndroidUtilities.bold());
                     int wasAlpha = textPaint.getAlpha();
-                    textPaint.setColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText, resourcesProvider));
+                    textPaint.setColor(ThemePalette.getColor(ThemePalette.key_windowBackgroundWhiteBlueText, resourcesProvider));
                     textPaint.setAlpha(wasAlpha);
                 }
             }, 0, spannableStringBuilder.length(), 0);
@@ -912,14 +882,8 @@ public class AndroidUtilities {
         }
         for (int i = 0; i < container.getChildCount(); i++) {
             View child = container.getChildAt(i);
-            if (child.getVisibility() != View.VISIBLE || child instanceof PeerStoriesView && child != onlyThisView) {
+            if (child.getVisibility() != View.VISIBLE) {
                 continue;
-            }
-            if (child instanceof StoryMediaAreasView.AreaView) {
-                StoryMediaAreasView areasView = (StoryMediaAreasView) container;
-                if (!(areasView.hasSelected() && (x < dp(60) || x > container.getWidth() - dp(60))) && !areasView.hasAreaAboveAt(x, y)) {
-                    continue;
-                }
             }
             child.getHitRect(AndroidUtilities.rectTmp2);
             if (AndroidUtilities.rectTmp2.contains((int) x, (int) y) && child.isClickable()) {
@@ -1509,10 +1473,6 @@ public class AndroidUtilities {
     }
 
     public static int[] calcDrawableColor(Drawable drawable) {
-        if (drawable instanceof ChatBackgroundDrawable) {
-            ChatBackgroundDrawable chatBackgroundDrawable = (ChatBackgroundDrawable) drawable;
-            return calcDrawableColor(chatBackgroundDrawable.getDrawable(true));
-        }
         int bitmapColor = 0xff000000;
         int[] result = new int[4];
         try {
@@ -1521,19 +1481,6 @@ public class AndroidUtilities {
                 bitmapColor = calcBitmapColor(bitmap);
             } else if (drawable instanceof ColorDrawable) {
                 bitmapColor = ((ColorDrawable) drawable).getColor();
-            } else if (drawable instanceof BackgroundGradientDrawable) {
-                int[] colors = ((BackgroundGradientDrawable) drawable).getColorsList();
-                if (colors != null) {
-                    if (colors.length > 1) {
-                        bitmapColor = getAverageColor(colors[0], colors[1]);
-                    } else if (colors.length > 0) {
-                        bitmapColor = colors[0];
-                    }
-                }
-            } else if (drawable instanceof MotionBackgroundDrawable) {
-                result[0] = result[2] = Color.argb(0x2D, 0, 0, 0);
-                result[1] = result[3] = Color.argb(0x3D, 0, 0, 0);
-                return result;
             }
         } catch (Exception e) {
             FileLog.e(e);
@@ -1796,31 +1743,6 @@ public class AndroidUtilities {
             writer.close();
         } catch (Throwable e) {
             FileLog.e(e, false);
-        }
-    }
-
-    public static boolean isMapsInstalled(BaseFragment fragment) {
-        String pkg = ApplicationLoader.getMapsProvider().getMapsAppPackageName();
-        try {
-            ApplicationLoader.applicationContext.getPackageManager().getApplicationInfo(pkg, 0);
-            return true;
-        } catch (PackageManager.NameNotFoundException e) {
-            if (fragment.getParentActivity() == null) {
-                return false;
-            }
-            AlertDialog.Builder builder = new AlertDialog.Builder(fragment.getParentActivity());
-            builder.setMessage(getString(ApplicationLoader.getMapsProvider().getInstallMapsString()));
-            builder.setPositiveButton(getString(R.string.OK), (dialogInterface, i) -> {
-                try {
-                    Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + pkg));
-                    fragment.getParentActivity().startActivityForResult(intent, 500);
-                } catch (Exception e1) {
-                    FileLog.e(e1);
-                }
-            });
-            builder.setNegativeButton(getString(R.string.Cancel), null);
-            fragment.showDialog(builder.create());
-            return false;
         }
     }
 
@@ -2750,9 +2672,6 @@ public class AndroidUtilities {
             float oldDensity = density;
             density = context.getResources().getDisplayMetrics().density;
             float newDensity = density;
-            if (firstConfigurationWas && Math.abs(oldDensity - newDensity) > 0.001) {
-                Theme.reloadAllResources(context);
-            }
             firstConfigurationWas = true;
             Configuration configuration = newConfiguration;
             if (configuration == null) {
@@ -3404,10 +3323,10 @@ public class AndroidUtilities {
     }
 
     private static Pattern linksPattern;
-    public static SpannableStringBuilder replaceLinks(String str, Theme.ResourcesProvider resourcesProvider) {
+    public static SpannableStringBuilder replaceLinks(String str, ThemePalette.ResourcesProvider resourcesProvider) {
         return replaceLinks(str, resourcesProvider, null);
     }
-    public static SpannableStringBuilder replaceLinks(String str, Theme.ResourcesProvider resourcesProvider, Runnable onLinkClick) {
+    public static SpannableStringBuilder replaceLinks(String str, ThemePalette.ResourcesProvider resourcesProvider, Runnable onLinkClick) {
         if (linksPattern == null) {
             linksPattern = Pattern.compile("\\[(.+?)\\]\\((.+?)\\)");
         }
@@ -3431,7 +3350,7 @@ public class AndroidUtilities {
                 }
                 @Override
                 public void updateDrawState(@NonNull TextPaint ds) {
-                    ds.setColor(Theme.getColor(Theme.key_chat_messageLinkIn, resourcesProvider));
+                    ds.setColor(ThemePalette.getColor(ThemePalette.key_chat_messageLinkIn, resourcesProvider));
                     ds.setUnderlineText(false);
                 }
             }, start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -3838,7 +3757,7 @@ public class AndroidUtilities {
 
             int start = builder.length();
             builder.append(query);
-            builder.setSpan(new ForegroundColorSpanThemable(Theme.key_windowBackgroundWhiteBlueText4), start, start + query.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            builder.setSpan(new ForegroundColorSpanThemable(ThemePalette.key_windowBackgroundWhiteBlueText4), start, start + query.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
 
             lastIndex = end;
         }
@@ -4178,8 +4097,8 @@ public class AndroidUtilities {
         return key_hash;
     }
 
-    public static void openDocument(MessageObject message, Activity activity, BaseFragment parentFragment) {
-        if (message == null) {
+    public static void openDocument(MessageObject message, Activity activity, Object parentFragment) {
+        if (message == null || activity == null) {
             return;
         }
         TLRPC.Document document = message.getDocument();
@@ -4191,84 +4110,53 @@ public class AndroidUtilities {
         if (message.messageOwner.attachPath != null && message.messageOwner.attachPath.length() != 0) {
             f = new File(message.messageOwner.attachPath);
         }
-        if (f == null || f != null && !f.exists()) {
+        if (f == null || !f.exists()) {
             f = FileLoader.getInstance(UserConfig.selectedAccount).getPathToMessage(message.messageOwner);
         }
         if (f != null && f.exists()) {
-            if (parentFragment != null && f.getName().toLowerCase().endsWith("attheme")) {
-                Theme.ThemeInfo themeInfo = Theme.applyThemeFile(f, message.getDocumentName(), null, true);
-                if (themeInfo != null) {
-                    parentFragment.presentFragment(new ThemePreviewActivity(themeInfo));
-                } else {
-                    AlertDialog.Builder builder = new AlertDialog.Builder(activity);
-                    Map<String, Integer> colorsReplacement = new HashMap<>();
-                    colorsReplacement.put("info1", parentFragment.getThemedColor(Theme.key_dialogTopBackground));
-                    colorsReplacement.put("info2", parentFragment.getThemedColor(Theme.key_dialogTopBackground));
-                    builder.setTopAnimation(R.raw.not_available, AlertsCreator.NEW_DENY_DIALOG_TOP_ICON_SIZE, false, parentFragment.getThemedColor(Theme.key_dialogTopBackground), colorsReplacement);
-                    builder.setTopAnimationIsNew(true);
-                    builder.setMessage(getString(R.string.IncorrectTheme));
-                    builder.setPositiveButton(getString(R.string.OK), null);
-                    parentFragment.showDialog(builder.create());
+            String realMimeType = null;
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW);
+                intent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                MimeTypeMap myMime = MimeTypeMap.getSingleton();
+                int idx = fileName.lastIndexOf('.');
+                if (idx != -1) {
+                    String ext = fileName.substring(idx + 1);
+                    realMimeType = myMime.getMimeTypeFromExtension(ext.toLowerCase());
+                    if (realMimeType == null) {
+                        realMimeType = document.mime_type;
+                        if (realMimeType == null || realMimeType.length() == 0) {
+                            realMimeType = null;
+                        }
+                    }
                 }
-            } else {
-                String realMimeType = null;
-                try {
-                    Intent intent = new Intent(Intent.ACTION_VIEW);
-                    intent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    MimeTypeMap myMime = MimeTypeMap.getSingleton();
-                    int idx = fileName.lastIndexOf('.');
-                    if (idx != -1) {
-                        String ext = fileName.substring(idx + 1);
-                        realMimeType = myMime.getMimeTypeFromExtension(ext.toLowerCase());
-                        if (realMimeType == null) {
-                            realMimeType = document.mime_type;
-                            if (realMimeType == null || realMimeType.length() == 0) {
-                                realMimeType = null;
-                            }
+                if (Build.VERSION.SDK_INT >= 24) {
+                    intent.setDataAndType(FileProvider.getUriForFile(activity, ApplicationLoader.getApplicationId() + ".provider", f), realMimeType != null ? realMimeType : "text/plain");
+                } else {
+                    intent.setDataAndType(Uri.fromFile(f), realMimeType != null ? realMimeType : "text/plain");
+                }
+                if (realMimeType != null) {
+                    try {
+                        activity.startActivityForResult(intent, 500);
+                    } catch (Exception e) {
+                        if (Build.VERSION.SDK_INT >= 24) {
+                            intent.setDataAndType(FileProvider.getUriForFile(activity, ApplicationLoader.getApplicationId() + ".provider", f), "text/plain");
+                        } else {
+                            intent.setDataAndType(Uri.fromFile(f), "text/plain");
                         }
-                    }
-                    if (Build.VERSION.SDK_INT >= 24) {
-                        intent.setDataAndType(FileProvider.getUriForFile(activity, ApplicationLoader.getApplicationId() + ".provider", f), realMimeType != null ? realMimeType : "text/plain");
-                    } else {
-                        intent.setDataAndType(Uri.fromFile(f), realMimeType != null ? realMimeType : "text/plain");
-                    }
-                    if (realMimeType != null) {
-                        try {
-                            activity.startActivityForResult(intent, 500);
-                        } catch (Exception e) {
-                            if (Build.VERSION.SDK_INT >= 24) {
-                                intent.setDataAndType(FileProvider.getUriForFile(activity, ApplicationLoader.getApplicationId() + ".provider", f), "text/plain");
-                            } else {
-                                intent.setDataAndType(Uri.fromFile(f), "text/plain");
-                            }
-                            activity.startActivityForResult(intent, 500);
-                        }
-                    } else {
                         activity.startActivityForResult(intent, 500);
                     }
-                } catch (Exception e) {
-                    if (activity == null) {
-                        return;
-                    }
-                    AlertDialog.Builder builder = new AlertDialog.Builder(activity);
-                    Map<String, Integer> colorsReplacement = new HashMap<>();
-                    colorsReplacement.put("info1", parentFragment.getThemedColor(Theme.key_dialogTopBackground));
-                    colorsReplacement.put("info2", parentFragment.getThemedColor(Theme.key_dialogTopBackground));
-                    builder.setTopAnimation(R.raw.not_available, AlertsCreator.NEW_DENY_DIALOG_TOP_ICON_SIZE, false, parentFragment.getThemedColor(Theme.key_dialogTopBackground), colorsReplacement);
-                    builder.setTopAnimationIsNew(true);
-                    builder.setPositiveButton(getString(R.string.OK), null);
-                    builder.setMessage(LocaleController.formatString("NoHandleAppInstalled", R.string.NoHandleAppInstalled, message.getDocument().mime_type));
-                    if (parentFragment != null) {
-                        parentFragment.showDialog(builder.create());
-                    } else {
-                        builder.show();
-                    }
+                } else {
+                    activity.startActivityForResult(intent, 500);
                 }
+            } catch (Exception e) {
+                FileLog.e(e);
+                ExpressiveHostBridge.showToast(LocaleController.formatString("NoHandleAppInstalled", R.string.NoHandleAppInstalled, document.mime_type));
             }
         }
     }
 
-    public static boolean openForView(File f, String fileName, String mimeType, final Activity activity, Theme.ResourcesProvider resourcesProvider, boolean restrict) {
+    public static boolean openForView(File f, String fileName, String mimeType, final Activity activity, ThemePalette.ResourcesProvider resourcesProvider, boolean restrict) {
         if (f != null && f.exists()) {
             String realMimeType = null;
             Intent intent = new Intent(Intent.ACTION_VIEW);
@@ -4291,7 +4179,6 @@ public class AndroidUtilities {
             if (realMimeType != null && realMimeType.equals("application/vnd.android.package-archive")) {
                 if (restrict) return true;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ApplicationLoader.applicationContext.getPackageManager().canRequestPackageInstalls()) {
-                    AlertsCreator.createApkRestrictedDialog(activity, resourcesProvider).show();
                     return true;
                 }
             }
@@ -4319,7 +4206,7 @@ public class AndroidUtilities {
         return false;
     }
 
-    public static boolean openForView(MessageObject message, Activity activity, Theme.ResourcesProvider resourcesProvider, boolean restrict) {
+    public static boolean openForView(MessageObject message, Activity activity, ThemePalette.ResourcesProvider resourcesProvider, boolean restrict) {
         File f = null;
         if (message.messageOwner.attachPath != null && message.messageOwner.attachPath.length() != 0) {
             f = new File(message.messageOwner.attachPath);
@@ -4647,7 +4534,6 @@ public class AndroidUtilities {
                     if (secret == null) {
                         secret = "";
                     }
-                    if (invoked) showProxyAlert(activity, address, port, user, password, secret);
                     return true;
                 }
             }
@@ -4682,151 +4568,6 @@ public class AndroidUtilities {
             return false;
         }
         return true;
-    }
-
-    public static void showProxyAlert(Activity activity, final String address, final String port, final String user, final String password, final String secret) {
-        final BottomSheet.Builder builder = new BottomSheet.Builder(activity);
-        builder.setApplyTopPadding(false);
-        builder.setApplyBottomPadding(false);
-        final Runnable dismiss = builder.getDismissRunnable();
-
-        final LinearLayout linearLayout = new LinearLayout(activity);
-        linearLayout.setOrientation(LinearLayout.VERTICAL);
-        builder.setCustomView(linearLayout);
-
-        final TextView headerView = TextHelper.makeTextView(activity, 20, Theme.key_dialogTextBlack, true);
-        headerView.setText(getString(R.string.UseProxyTitle));
-        linearLayout.addView(headerView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | Gravity.FILL_HORIZONTAL, 22, 18, 22, 0));
-
-        final TableView tableView = new TableView(activity, null);
-        linearLayout.addView(tableView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | Gravity.FILL_HORIZONTAL, 14, 18, 14, 0));
-
-        if (!TextUtils.isEmpty(address)) {
-            tableView.addRow(getString(R.string.UseProxyAddress), address);
-        }
-        if (!TextUtils.isEmpty(port)) {
-            tableView.addRow(getString(R.string.UseProxyPort), port);
-        }
-        if (!TextUtils.isEmpty(secret)) {
-            tableView.addRow(getString(R.string.UseProxySecret), secret);
-        }
-        if (!TextUtils.isEmpty(user)) {
-            tableView.addRow(getString(R.string.UseProxyUsername), user);
-        }
-        if (!TextUtils.isEmpty(password)) {
-            tableView.addRow(getString(R.string.UseProxyPassword), password);
-        }
-        final ButtonSpan.TextViewButtons[] statusTextView = new ButtonSpan.TextViewButtons[1];
-        tableView.addRow(getString(R.string.ProxyStatus), "", statusTextView);
-        ((View) statusTextView[0].getParent()).setPadding(0, 0, 0, 0);
-        statusTextView[0].setDisablePaddingsOffsetY(true);
-        statusTextView[0].setPadding(dp(12.66f), dp(9.33f), dp(12.66f), dp(9.33f));
-        final boolean[] checking = new boolean[1];
-        statusTextView[0].setText(replaceSingleLink(getString(R.string.ProxyBottomSheetCheckStatus), Theme.getColor(Theme.key_chat_messageLinkIn), () -> {
-            if (checking[0]) return;
-
-            final Runnable check = () -> {
-                if (checking[0]) return;
-
-                checking[0] = true;
-                statusTextView[0].setText(getString(R.string.ProxyBottomSheetChecking) + "...");
-                statusTextView[0].clear();
-                try {
-                    ConnectionsManager.getInstance(UserConfig.selectedAccount).checkProxy(address, Integer.parseInt(port), user, password, secret, time -> AndroidUtilities.runOnUIThread(() -> {
-                        if (time == -1) {
-                            statusTextView[0].setText(getString(R.string.Unavailable));
-                            statusTextView[0].setTextColor(Theme.getColor(Theme.key_text_RedRegular));
-                        } else {
-                            statusTextView[0].setText(LocaleController.formatString(R.string.Ping2, time));
-                            statusTextView[0].setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGreenText));
-                        }
-                    }));
-                } catch (NumberFormatException ignored) {
-                    statusTextView[0].setText(getString(R.string.Unavailable));
-                    statusTextView[0].setTextColor(Theme.getColor(Theme.key_text_RedRegular));
-                }
-            };
-
-            final SharedPreferences pref = MessagesController.getGlobalMainSettings();
-            if (pref.getBoolean("proxycheckstatusip", false)) {
-                check.run();
-            } else {
-                new AlertDialog.Builder(activity)
-                    .setTitle(getString(R.string.ProxyBottomSheetCheckWarning))
-                    .setMessage(getString(R.string.ProxyBottomSheetCheckWarningText))
-                    .setPositiveButton(getString(R.string.Proceed), (di, w) -> {
-                        pref.edit().putBoolean("proxycheckstatusip", true).apply();
-                        check.run();
-                    })
-                    .setNegativeButton(getString(R.string.Cancel), null)
-                    .show();
-            }
-        }));
-        if (!TextUtils.isEmpty(secret)) {
-            final TableView.TableRowFullContent tableRow = tableView.addFullRow(getString(R.string.UseProxyTelegramInfo2));
-            tableRow.setFilled(true);
-            final SpoilersTextView textView = (SpoilersTextView) tableRow.getChildAt(0);
-            textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11);
-            textView.setGravity(Gravity.CENTER);
-        }
-
-        final ButtonWithCounterView buttonView = new ButtonWithCounterView(activity, null).setRound();
-        buttonView.setText(getString(R.string.ConnectingConnectProxy));
-        buttonView.setOnClickListener(v -> {
-            SharedPreferences.Editor editor = MessagesController.getGlobalMainSettings().edit();
-            editor.putBoolean("proxy_enabled", true);
-            editor.putString("proxy_ip", address);
-            int p = Utilities.parseInt(port);
-            editor.putInt("proxy_port", p);
-
-            SharedConfig.ProxyInfo info;
-            if (TextUtils.isEmpty(secret)) {
-                editor.remove("proxy_secret");
-                if (TextUtils.isEmpty(password)) {
-                    editor.remove("proxy_pass");
-                } else {
-                    editor.putString("proxy_pass", password);
-                }
-                if (TextUtils.isEmpty(user)) {
-                    editor.remove("proxy_user");
-                } else {
-                    editor.putString("proxy_user", user);
-                }
-                info = new SharedConfig.ProxyInfo(address, p, user, password, "");
-            } else {
-                editor.remove("proxy_pass");
-                editor.remove("proxy_user");
-                editor.putString("proxy_secret", secret);
-                info = new SharedConfig.ProxyInfo(address, p, "", "", secret);
-            }
-            editor.commit();
-
-            SharedConfig.currentProxy = SharedConfig.addProxy(info);
-
-            ConnectionsManager.setProxySettings(true, address, p, user, password, secret);
-            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-            if (activity instanceof LaunchActivity) {
-                INavigationLayout layout = ((LaunchActivity) activity).getActionBarLayout();
-                BaseFragment fragment = layout.getLastFragment();
-                boolean bulletinSent = false;
-                if (fragment instanceof ChatActivity) {
-                    UndoView undoView = ((ChatActivity) fragment).getUndoView();
-                    if (undoView != null) {
-                        undoView.showWithAction(0, UndoView.ACTION_PROXY_ADDED, null);
-                        bulletinSent = true;
-                    }
-                }
-                if (!bulletinSent) {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_SUCCESS, getString(R.string.ProxyAddedSuccess));
-                }
-            } else {
-                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_SUCCESS, getString(R.string.ProxyAddedSuccess));
-            }
-            dismiss.run();
-        });
-        linearLayout.addView(buttonView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, Gravity.TOP | Gravity.FILL_HORIZONTAL, 14, 18, 14, 14));
-
-        builder.show();
     }
 
     @SuppressLint("PrivateApi")
@@ -5038,9 +4779,6 @@ public class AndroidUtilities {
             if (modes.length() > 0) {
                 link += "?mode=" + modes.toString();
             }
-        } else if (object instanceof WallpapersListActivity.ColorWallpaper) {
-            WallpapersListActivity.ColorWallpaper wallPaper = (WallpapersListActivity.ColorWallpaper) object;
-            link = wallPaper.getUrl();
         } else {
             link = null;
         }
@@ -5284,13 +5022,6 @@ public class AndroidUtilities {
 
     public static float computeDampingRatio(float tension /* stiffness */, float friction /* damping */, float mass) {
         return friction / (2f * (float) Math.sqrt(mass * tension));
-    }
-
-    public static void openSharing(BaseFragment fragment, String url) {
-        if (fragment == null || fragment.getParentActivity() == null) {
-            return;
-        }
-        fragment.showDialog(new ShareAlert(fragment.getParentActivity(), null, url, false, url, false));
     }
 
     public static boolean allowScreenCapture() {
@@ -5574,37 +5305,6 @@ public class AndroidUtilities {
         return false;
     }
 
-    public static void scrollToFragmentRow(INavigationLayout parentLayout, String rowName) {
-        if (parentLayout == null || rowName == null) {
-            return;
-        }
-        BaseFragment openingFragment = parentLayout.getFragmentStack().get(parentLayout.getFragmentStack().size() - 1);
-        try {
-            Field listViewField = openingFragment.getClass().getDeclaredField("listView");
-            listViewField.setAccessible(true);
-            RecyclerListView listView = (RecyclerListView) listViewField.get(openingFragment);
-            RecyclerListView.IntReturnCallback callback = () -> {
-                int position = -1;
-                try {
-                    Field rowField = openingFragment.getClass().getDeclaredField(rowName);
-                    rowField.setAccessible(true);
-                    LinearLayoutManager layoutManager = (LinearLayoutManager) listView.getLayoutManager();
-                    position = rowField.getInt(openingFragment);
-                    layoutManager.scrollToPositionWithOffset(position, dp(60));
-                    rowField.setAccessible(false);
-                    return position;
-                } catch (Throwable ignore) {
-
-                }
-                return position;
-            };
-            listView.highlightRow(callback);
-            listViewField.setAccessible(false);
-        } catch (Throwable ignore) {
-
-        }
-    }
-
     public static boolean checkInlinePermissions(Context context) {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context);
     }
@@ -5660,48 +5360,6 @@ public class AndroidUtilities {
     public static void updateViewLayout(WindowManager windowManager, View view, ViewGroup.LayoutParams params) {
         if (windowManager != null && view != null && view.getParent() != null) {
             windowManager.updateViewLayout(view, params);
-        }
-    }
-
-    public static void updateVisibleRows(RecyclerListView listView) {
-        if (listView == null) {
-            return;
-        }
-        RecyclerView.Adapter adapter = listView.getAdapter();
-        if (adapter == null) {
-            return;
-        }
-        for (int i = 0; i < listView.getChildCount(); i++) {
-            View child = listView.getChildAt(i);
-            int p = listView.getChildAdapterPosition(child);
-            if (p >= 0) {
-                RecyclerView.ViewHolder holder = listView.getChildViewHolder(child);
-                if (holder == null || holder.shouldIgnore()) {
-                    continue;
-                }
-                adapter.onBindViewHolder(holder, p);
-            }
-        }
-    }
-
-    public static void updateVisibleRow(RecyclerListView listView, int position) {
-        if (listView == null) {
-            return;
-        }
-        RecyclerView.Adapter adapter = listView.getAdapter();
-        if (adapter == null) {
-            return;
-        }
-        for (int i = 0; i < listView.getChildCount(); i++) {
-            View child = listView.getChildAt(i);
-            int p = listView.getChildAdapterPosition(child);
-            if (p >= 0) {
-                RecyclerView.ViewHolder holder = listView.getChildViewHolder(child);
-                if (holder == null || holder.shouldIgnore() || holder.getAdapterPosition() != position) {
-                    continue;
-                }
-                adapter.onBindViewHolder(holder, p);
-            }
         }
     }
 
@@ -5767,9 +5425,18 @@ public class AndroidUtilities {
             view.setTag(1);
         } else if (!show && view.getTag() != null) {
             view.animate().setListener(null).cancel();
-            view.animate().alpha(0).scaleY(scaleFactor).scaleX(scaleFactor).setListener(new HideViewAfterAnimation(view, goneOnHide)).setDuration(150).setUpdateListener(onUpdate).start();
+            view.animate().alpha(0).scaleY(scaleFactor).scaleX(scaleFactor).setListener(createHideAnimatorListener(view, goneOnHide)).setDuration(150).setUpdateListener(onUpdate).start();
             view.setTag(null);
         }
+    }
+
+    private static AnimatorListenerAdapter createHideAnimatorListener(View view, boolean goneOnHide) {
+        return new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                view.setVisibility(goneOnHide ? View.GONE : View.INVISIBLE);
+            }
+        };
     }
 
     public static void updateViewShow(View view, boolean show) {
@@ -5823,7 +5490,7 @@ public class AndroidUtilities {
             animate.start();
         } else {
             ViewPropertyAnimator animate = view.animate();
-            animate = animate.alpha(0).scaleY(scale ? 0.5f : 1).scaleX(scale ? 0.5f : 1).setListener(new HideViewAfterAnimation(view)).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).setDuration(340).withEndAction(onDone);
+            animate = animate.alpha(0).scaleY(scale ? 0.5f : 1).scaleX(scale ? 0.5f : 1).setListener(createHideAnimatorListener(view, true)).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).setDuration(340).withEndAction(onDone);
             if (translate != 0) {
                 animate.translationY(dp(-16) * translate);
             }
@@ -6015,7 +5682,7 @@ public class AndroidUtilities {
         Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bitmap);
         canvas.scale(1.0f / downscale, 1.0f / downscale);
-        canvas.drawColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+        canvas.drawColor(ThemePalette.getColor(ThemePalette.key_windowBackgroundWhite));
         view.draw(canvas);
         Utilities.stackBlurBitmap(bitmap, Math.max(maxRadius, Math.max(w, h) / 180));
         return bitmap;
@@ -6043,30 +5710,6 @@ public class AndroidUtilities {
             FileLog.e("allGlobalViews()", e);
         }
         return null;
-    }
-
-    public static boolean hasDialogOnTop(BaseFragment fragment) {
-        if (fragment == null) return false;
-        if (fragment.visibleDialog != null && !(fragment.visibleDialog instanceof AlertDialog) && !(
-            fragment.visibleDialog instanceof BottomSheet && ((BottomSheet) fragment.visibleDialog).attachedFragment != null
-        )) return true;
-        if (fragment.getParentLayout() == null) return false;
-        List<View> globalViews = allGlobalViews();
-        if (globalViews == null || globalViews.isEmpty()) return false;
-        View lastGlobalView = null;
-        for (int i = globalViews.size() - 1; i >= 0; --i) {
-            lastGlobalView = globalViews.get(i);
-            if (fragment.visibleDialog instanceof AlertDialog) {
-                if (lastGlobalView == getRootView((((AlertDialog) fragment.visibleDialog).getContainerView()))) {
-                    continue;
-                }
-            }
-            if (!(
-                lastGlobalView instanceof AlertDialog.AlertDialogView ||
-                lastGlobalView instanceof PipRoundVideoView.PipFrameLayout
-            )) break;
-        }
-        return lastGlobalView != getRootView(fragment.getParentLayout().getView());
     }
 
     public static View getRootView(View v) {
@@ -6115,10 +5758,10 @@ public class AndroidUtilities {
                 canvas.translate(-location[0] / downscale, -location[1] / downscale);
             }
             canvas.scale(1.0f / downscale, 1.0f / downscale);
-            canvas.drawColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+            canvas.drawColor(ThemePalette.getColor(ThemePalette.key_windowBackgroundWhite));
             for (int i = 0; i < finalViews.size(); ++i) {
                 View view = finalViews.get(i);
-                if (view instanceof PipRoundVideoView.PipFrameLayout || (exclude != null && exclude.contains(view))) {
+                if (exclude != null && exclude.contains(view)) {
                     continue;
                 }
 
@@ -6478,7 +6121,7 @@ public class AndroidUtilities {
         if (context == null) {
             return;
         }
-        context.setTheme(Theme.isCurrentThemeDark() && open ? R.style.Theme_TMessages_Dark : R.style.Theme_TMessages);
+        context.setTheme(ThemePalette.isCurrentThemeDark() && open ? R.style.Theme_TMessages_Dark : R.style.Theme_TMessages);
     }
 
     private static Boolean isHonor;
@@ -6801,7 +6444,7 @@ public class AndroidUtilities {
     }
 
     public static void drawNavigationBarProtection(Canvas canvas, View view, int color, int navigationBarHeight, float alpha) {
-        navbarProtactionPaint.setColor(Theme.multAlpha(color, alpha * AndroidUtilities.getNavigationBarThirdButtonsFactor(0, 0.75f, navigationBarHeight)));
+        navbarProtactionPaint.setColor(ThemePalette.multAlpha(color, alpha * AndroidUtilities.getNavigationBarThirdButtonsFactor(0, 0.75f, navigationBarHeight)));
         // bug? : view.getY() is unnecessary
         canvas.drawRect(
                 0, view.getY() + view.getMeasuredHeight() - navigationBarHeight,
@@ -6923,7 +6566,7 @@ public class AndroidUtilities {
             final float r = Math.max(0, radius - stroke);
             strokeTop.setStyle(Paint.Style.STROKE);
             strokeTop.setStrokeWidth(stroke);
-            strokeTop.setColor(Theme.multAlpha(0x21FFFFFF, alpha));
+            strokeTop.setColor(ThemePalette.multAlpha(0x21FFFFFF, alpha));
             canvas.save();
             if (canvas.clipRect(rect.left - strokeHalf, rect.top, rect.right + strokeHalf, MathUtils.clamp(rect.top + r, rect.top, rect.bottom))) {
                 canvas.drawRoundRect(
@@ -6944,7 +6587,7 @@ public class AndroidUtilities {
             final float r = Math.max(0, radius - stroke);
             strokeBottom.setStyle(Paint.Style.STROKE);
             strokeBottom.setStrokeWidth(stroke);
-            strokeBottom.setColor(Theme.multAlpha(0x16FFFFFF, alpha));
+            strokeBottom.setColor(ThemePalette.multAlpha(0x16FFFFFF, alpha));
             canvas.save();
             if (canvas.clipRect(rect.left - strokeHalf, MathUtils.clamp(rect.bottom - r, rect.top, rect.bottom), rect.right + strokeHalf, rect.bottom)) {
                 canvas.drawRoundRect(
@@ -7065,8 +6708,6 @@ public class AndroidUtilities {
         final DebugRecordingCanvas c = new DebugRecordingCanvas(b);
         v.draw(c);
         c.logCommands();
-
-        LaunchActivity.instance.presentFragment(new DebugRecordingCanvasReplayFragment(c));
     }
 
     public static <A, B> B find(List<A> array, Class<B> clazz) {
@@ -7113,5 +6754,23 @@ public class AndroidUtilities {
                 return doc;
         }
         return null;
+    }
+
+    private static long lastFreeDiscSpaceCheckTime;
+
+    public static void checkFreeDiscSpaceStatic(final int force) {
+        long now = System.currentTimeMillis();
+        if (force != 1 && Math.abs(now - lastFreeDiscSpaceCheckTime) < 10_000L) {
+            return;
+        }
+        lastFreeDiscSpaceCheckTime = now;
+        try {
+            android.os.StatFs stat = new android.os.StatFs(Environment.getDataDirectory().getPath());
+            long available = (long) stat.getAvailableBlocksLong() * stat.getBlockSizeLong();
+            if (available < 5L * 1024L * 1024L) {
+                ExpressiveHostBridge.showToast(LocaleController.getString(R.string.ErrorOccurred));
+            }
+        } catch (Throwable ignore) {
+        }
     }
 }

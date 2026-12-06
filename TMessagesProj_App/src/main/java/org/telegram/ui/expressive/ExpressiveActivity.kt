@@ -85,6 +85,7 @@ class ExpressiveActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ExpressiveHostBridge.setCurrentActivity(this)
         ApplicationLoader.postInitApplication()
         AndroidUtilities.checkDisplaySize(this, resources.configuration)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -170,6 +171,7 @@ class ExpressiveActivity : FragmentActivity() {
                             }
                         },
                         onDarkThemeChanged = { dark ->
+                            ExpressiveHostBridge.setDarkTheme(dark)
                             WindowCompat.getInsetsController(window, window.decorView)?.let { ctrl ->
                                 ctrl.isAppearanceLightStatusBars = !dark
                                 ctrl.isAppearanceLightNavigationBars = !dark
@@ -228,6 +230,7 @@ class ExpressiveActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        ExpressiveHostBridge.setCurrentActivity(this)
         cancelLockTimer()
         mediaActive = true
         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.startAllHeavyOperations, 4096)
@@ -280,6 +283,7 @@ class ExpressiveActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        ExpressiveHostBridge.clearCurrentActivity(this)
         cancelLockTimer()
         attachmentContinuation?.cancel(); attachmentContinuation = null
         audioPermissionContinuation?.cancel(); audioPermissionContinuation = null

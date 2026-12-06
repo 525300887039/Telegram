@@ -26,8 +26,6 @@ import org.telegram.tgnet.NativeByteBuffer;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_stories;
-import org.telegram.ui.Components.Bulletin;
-import org.telegram.ui.LaunchActivity;
 
 import java.io.File;
 import java.lang.ref.WeakReference;
@@ -760,14 +758,7 @@ public class DownloadController extends BaseController implements NotificationCe
         } else {
             maxSize = preset.sizes[typeToIndex(type)];
         }
-        long size;
-        if (message.highestQuality != null) {
-            size = message.highestQuality.document.size;
-        } else if (message.thumbQuality != null) {
-            size = message.thumbQuality.document.size;
-        } else {
-            size = MessageObject.getMessageSize(msg);
-        }
+        long size = MessageObject.getMessageSize(msg);
         if (isVideo && preset.preloadVideo && size > maxSize && maxSize > 2 * 1024 * 1024) {
             return (mask & type) != 0 ? 2 : 0;
         } else {
@@ -1599,9 +1590,9 @@ public class DownloadController extends BaseController implements NotificationCe
             if (removed) {
                 getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
                 if (reason == 0) {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_ERROR, LocaleController.formatString("MessageNotFound", R.string.MessageNotFound));
+                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, 1, LocaleController.formatString("MessageNotFound", R.string.MessageNotFound));
                 } else if (reason == -1) {
-                    LaunchActivity.checkFreeDiscSpaceStatic(2);
+                    AndroidUtilities.checkFreeDiscSpaceStatic(2);
                 }
             }
         });

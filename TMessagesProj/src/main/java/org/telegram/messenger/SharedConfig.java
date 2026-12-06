@@ -31,10 +31,6 @@ import org.json.JSONObject;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.SerializedData;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.ActionBar.AlertDialog;
-import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.Components.SwipeGestureSettingsView;
-import org.telegram.ui.LaunchActivity;
 
 import java.io.File;
 import java.io.RandomAccessFile;
@@ -76,8 +72,8 @@ public class SharedConfig {
                 if (readOnlyStorageDirAlertShowed) {
                     return;
                 }
-                BaseFragment fragment = LaunchActivity.getLastFragment();
-                if (fragment != null && fragment.getParentActivity() != null) {
+                Activity activity = ExpressiveHostBridge.getCurrentActivity();
+                if (activity != null) {
                     SharedConfig.storageCacheDir = null;
                     SharedConfig.saveConfig();
                     ImageLoader.getInstance().checkMediaPaths(() -> {
@@ -85,9 +81,9 @@ public class SharedConfig {
                     });
 
                     readOnlyStorageDirAlertShowed = true;
-                    AlertDialog.Builder dialog = new AlertDialog.Builder(fragment.getParentActivity());
+                    android.app.AlertDialog.Builder dialog = new android.app.AlertDialog.Builder(activity);
                     dialog.setTitle(LocaleController.getString(R.string.SdCardError));
-                    dialog.setSubtitle(LocaleController.getString(R.string.SdCardErrorDescription));
+                    dialog.setMessage(LocaleController.getString(R.string.SdCardErrorDescription));
                     dialog.setPositiveButton(LocaleController.getString(R.string.DoNotUseSDCard), (dialog1, which) -> {
 
                     });
@@ -1670,17 +1666,20 @@ public class SharedConfig {
         });
     }
 
+    private static final int SWIPE_GESTURE_ARCHIVE = 2;
+    private static final int SWIPE_GESTURE_FOLDERS = 5;
+
     public static int getChatSwipeAction(int currentAccount) {
         if (chatSwipeAction >= 0) {
-            if (chatSwipeAction == SwipeGestureSettingsView.SWIPE_GESTURE_FOLDERS && MessagesController.getInstance(currentAccount).dialogFilters.isEmpty()) {
-                return SwipeGestureSettingsView.SWIPE_GESTURE_ARCHIVE;
+            if (chatSwipeAction == SWIPE_GESTURE_FOLDERS && MessagesController.getInstance(currentAccount).dialogFilters.isEmpty()) {
+                return SWIPE_GESTURE_ARCHIVE;
             }
             return chatSwipeAction;
         } else if (!MessagesController.getInstance(currentAccount).dialogFilters.isEmpty()) {
-            return SwipeGestureSettingsView.SWIPE_GESTURE_FOLDERS;
+            return SWIPE_GESTURE_FOLDERS;
 
         }
-        return SwipeGestureSettingsView.SWIPE_GESTURE_ARCHIVE;
+        return SWIPE_GESTURE_ARCHIVE;
     }
 
     public static void updateChatListSwipeSetting(int newAction) {

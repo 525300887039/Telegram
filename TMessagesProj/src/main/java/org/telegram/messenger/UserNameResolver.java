@@ -8,9 +8,6 @@ import com.google.android.exoplayer2.util.Consumer;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.Components.BulletinFactory;
-import org.telegram.ui.LaunchActivity;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -90,10 +87,7 @@ public class UserNameResolver {
                 }
 
                 if (error != null && error.text != null && error.text.contains("FLOOD_WAIT")) {
-                    BaseFragment fragment = LaunchActivity.getLastFragment();
-                    if (fragment != null) {
-                        BulletinFactory.of(fragment).createErrorBulletin(LocaleController.getString(R.string.FloodWait)).show();
-                    }
+                    ExpressiveHostBridge.showToast(LocaleController.getString(R.string.FloodWait));
                 }
                 return;
             }

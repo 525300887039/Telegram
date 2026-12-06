@@ -1,7 +1,5 @@
 package org.telegram.messenger;
 
-import org.telegram.messenger.video.VideoAds;
-
 public final class AdFreeController {
 
     private AdFreeController() {
@@ -24,7 +22,6 @@ public final class AdFreeController {
                     MessagesController.getInstance(account).clearSponsoredMessages();
                 }
             }
-            VideoAds.dropCache();
         }
 
         for (int account = 0; account < UserConfig.MAX_ACCOUNT_COUNT; account++) {

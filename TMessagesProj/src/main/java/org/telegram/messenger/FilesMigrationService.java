@@ -22,12 +22,6 @@ import android.widget.TextView;
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 
-import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.ActionBar.BottomSheet;
-import org.telegram.ui.ActionBar.Theme;
-import org.telegram.ui.Components.LayoutHelper;
-import org.telegram.ui.Components.StickerImageView;
-
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -39,7 +33,6 @@ public class FilesMigrationService extends Service {
 
     public static boolean hasOldFolder;
     public static boolean isRunning;
-    public static FilesMigrationBottomSheet filesMigrationBottomSheet;
     private int totalFilesCount;
     private int movedFilesCount;
     private static boolean wasShown = false;
@@ -182,143 +175,6 @@ public class FilesMigrationService extends Service {
                 NotificationManager mNotificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                 mNotificationManager.notify(301, notification);
             });
-        }
-    }
-
-    public static void checkBottomSheet(BaseFragment fragment) {
-        SharedPreferences sharedPreferences = ApplicationLoader.applicationContext.getSharedPreferences("systemConfig", Context.MODE_PRIVATE);
-        if (!Environment.isExternalStorageLegacy() || sharedPreferences.getBoolean("migration_to_scoped_storage_finished", false) || sharedPreferences.getInt("migration_to_scoped_storage_count", 0) >= 5 || wasShown || filesMigrationBottomSheet != null || isRunning) {
-            return;
-        }
-        if (Build.VERSION.SDK_INT >= 30) {
-            File path = Environment.getExternalStorageDirectory();
-            if (!TextUtils.isEmpty(SharedConfig.storageCacheDir)) {
-                ArrayList<File> dirs = AndroidUtilities.getRootDirs();
-                if (dirs != null) {
-                    for (int a = 0, N = dirs.size(); a < N; a++) {
-                        File dir = dirs.get(a);
-                        if (dir.getAbsolutePath().startsWith(SharedConfig.storageCacheDir)) {
-                            path = dir;
-                            break;
-                        }
-                    }
-                }
-            }
-            File oldDirectory = new File(path, "Telegram");
-            hasOldFolder = oldDirectory.exists();
-        }
-        if (hasOldFolder) {
-            filesMigrationBottomSheet = new FilesMigrationBottomSheet(fragment);
-            filesMigrationBottomSheet.show();
-            wasShown = true;
-            sharedPreferences.edit().putInt("migration_to_scoped_storage_count", sharedPreferences.getInt("migration_to_scoped_storage_count", 0) + 1).apply();
-        } else {
-            sharedPreferences.edit().putBoolean("migration_to_scoped_storage_finished", true).apply();
-        }
-    }
-
-    public static class FilesMigrationBottomSheet extends BottomSheet {
-
-        BaseFragment fragment;
-
-        @Override
-        protected boolean canDismissWithSwipe() {
-            return false;
-        }
-
-        @Override
-        protected boolean canDismissWithTouchOutside() {
-            return false;
-        }
-
-        public FilesMigrationBottomSheet(BaseFragment fragment) {
-            super(fragment.getParentActivity(), false);
-            this.fragment = fragment;
-            setCanceledOnTouchOutside(false);
-            Context context = fragment.getParentActivity();
-            LinearLayout linearLayout = new LinearLayout(context);
-            linearLayout.setOrientation(LinearLayout.VERTICAL);
-
-            StickerImageView imageView = new StickerImageView(context, currentAccount);
-            imageView.setStickerNum(7);
-            imageView.getImageReceiver().setAutoRepeat(1);
-            linearLayout.addView(imageView, LayoutHelper.createLinear(144, 144, Gravity.CENTER_HORIZONTAL, 0, 16, 0, 0));
-
-            TextView title = new TextView(context);
-            title.setGravity(Gravity.START);
-            title.setTextColor(Theme.getColor(Theme.key_dialogTextBlack));
-            title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
-            title.setTypeface(AndroidUtilities.bold());
-            title.setText(LocaleController.getString(R.string.MigrateOldFolderTitle));
-            linearLayout.addView(title, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 21, 30, 21, 0));
-
-            TextView description = new TextView(context);
-            description.setGravity(Gravity.START);
-            description.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
-            description.setTextColor(Theme.getColor(Theme.key_dialogTextBlack));
-            description.setText(AndroidUtilities.replaceTags(LocaleController.getString(R.string.MigrateOldFolderDescription)));
-            linearLayout.addView(description, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 21, 15, 21, 16));
-
-
-            TextView buttonTextView = new TextView(context);
-            buttonTextView.setPadding(AndroidUtilities.dp(34), 0, AndroidUtilities.dp(34), 0);
-            buttonTextView.setGravity(Gravity.CENTER);
-            buttonTextView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
-            buttonTextView.setTypeface(AndroidUtilities.bold());
-            buttonTextView.setText(LocaleController.getString(R.string.MigrateOldFolderButton));
-
-            buttonTextView.setTextColor(Theme.getColor(Theme.key_featuredStickers_buttonText));
-            buttonTextView.setBackground(Theme.AdaptiveRipple.filledRectByKey(Theme.key_featuredStickers_addButton, 6));
-
-            linearLayout.addView(buttonTextView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 48, 0, 16, 15, 16, 16));
-
-            buttonTextView.setOnClickListener(view -> {
-                migrateOldFolder();
-            });
-
-            ScrollView scrollView = new ScrollView(context);
-            scrollView.addView(linearLayout);
-            setCustomView(scrollView);
-        }
-
-        public void migrateOldFolder() {
-            Activity activity = fragment.getParentActivity();
-            boolean canWrite = activity.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
-            boolean canRead = (
-                Build.VERSION.SDK_INT >= 33 && (
-                    activity.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED &&
-                    activity.checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED &&
-                    activity.checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
-                ) ||
-                Build.VERSION.SDK_INT < 33 && activity.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
-            );
-
-            if (!canRead || !canWrite) {
-                ArrayList<String> permissions = new ArrayList<>();
-                if (!canRead) {
-                    if (Build.VERSION.SDK_INT >= 33) {
-                        permissions.add(Manifest.permission.READ_MEDIA_IMAGES);
-                        permissions.add(Manifest.permission.READ_MEDIA_VIDEO);
-                        permissions.add(Manifest.permission.READ_MEDIA_AUDIO);
-                    } else {
-                        permissions.add(Manifest.permission.READ_EXTERNAL_STORAGE);
-                    }
-                }
-                if (!canWrite) {
-                    permissions.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
-                }
-                String[] string = new String[permissions.size()];
-                activity.requestPermissions(permissions.toArray(string), 4);
-                return;
-            }
-            start();
-            dismiss();
-        }
-
-        @Override
-        public void dismiss() {
-            super.dismiss();
-            filesMigrationBottomSheet = null;
         }
     }
 }

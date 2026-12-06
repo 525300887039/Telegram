@@ -22,8 +22,6 @@ import org.telegram.messenger.VideoEditedInfo;
 import org.telegram.messenger.video.audio_input.AudioInput;
 import org.telegram.messenger.video.audio_input.BlankAudioInput;
 import org.telegram.messenger.video.audio_input.GeneralAudioInput;
-import org.telegram.ui.Stories.recorder.CollageLayout;
-import org.telegram.ui.Stories.recorder.StoryEntry;
 
 import java.io.File;
 import java.io.IOException;
@@ -96,7 +94,7 @@ public class MediaCodecVideoConvertor {
         boolean muted = convertVideoParams.muted;
         float volume = convertVideoParams.volume;
         boolean isStory = convertVideoParams.isStory;
-        StoryEntry.HDRInfo hdrInfo = convertVideoParams.hdrInfo;
+        VideoEditedInfo.HDRInfo hdrInfo = convertVideoParams.hdrInfo;
 
         FileLog.d("convertVideoInternal original=" + originalWidth + "x" + originalHeight + "  result=" + resultWidth + "x" + resultHeight + " " + avatarStartTime);
         long time = System.currentTimeMillis();
@@ -505,7 +503,7 @@ public class MediaCodecVideoConvertor {
                             encoder.start();
 
                             if (hdrInfo == null && hasHDR) {
-                                hdrInfo = new StoryEntry.HDRInfo();
+                                hdrInfo = new VideoEditedInfo.HDRInfo();
                                 hdrInfo.colorTransfer = colorTransfer;
                                 hdrInfo.colorStandard = colorStandard;
                                 hdrInfo.colorRange = colorRange;
@@ -1277,7 +1275,7 @@ public class MediaCodecVideoConvertor {
             final int dstWidth,
             final int dstHeight,
             boolean external,
-            StoryEntry.HDRInfo hdrInfo,
+            VideoEditedInfo.HDRInfo hdrInfo,
             int maxSamplesPerAxis,
             boolean isRotated
     ) {
@@ -1570,13 +1568,12 @@ public class MediaCodecVideoConvertor {
         boolean muted;
         float volume;
         boolean isStory;
-        StoryEntry.HDRInfo hdrInfo;
+        VideoEditedInfo.HDRInfo hdrInfo;
         public ArrayList<MixedSoundInfo> soundInfos = new ArrayList<MixedSoundInfo>();
         int account;
         boolean isDark;
         long wallpaperPeerId;
         boolean isSticker;
-        CollageLayout collage;
         ArrayList<VideoEditedInfo.Part> collageParts;
 
         private ConvertVideoParams() {
@@ -1631,7 +1628,6 @@ public class MediaCodecVideoConvertor {
             params.messageVideoMaskPath = info.messageVideoMaskPath;
             params.backgroundPath = info.backgroundPath;
             params.isSticker = info.isSticker;
-            params.collage = info.collage;
             params.collageParts = info.collageParts;
             return params;
         }

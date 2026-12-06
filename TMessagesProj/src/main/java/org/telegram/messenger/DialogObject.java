@@ -16,8 +16,6 @@ import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_bots;
-import org.telegram.ui.Components.AvatarDrawable;
-import org.telegram.ui.Components.BackupImageView;
 
 import java.util.ArrayList;
 
@@ -133,49 +131,19 @@ public class DialogObject {
     }
 
     public static String getDialogTitle(TLObject dialog) {
-        return setDialogPhotoTitle(null, null, dialog);
-    }
-
-    public static String setDialogPhotoTitle(ImageReceiver imageReceiver, AvatarDrawable avatarDrawable, TLObject dialog) {
-        String title = "";
         if (dialog instanceof TLRPC.User) {
             TLRPC.User user = (TLRPC.User) dialog;
             if (UserObject.isReplyUser(user)) {
-                title = LocaleController.getString(R.string.RepliesTitle);
-                if (avatarDrawable != null) {
-                    avatarDrawable.setAvatarType(AvatarDrawable.AVATAR_TYPE_REPLIES);
-                }
-                if (imageReceiver != null) {
-                    imageReceiver.setForUserOrChat(null, avatarDrawable);
-                }
+                return LocaleController.getString(R.string.RepliesTitle);
             } else if (UserObject.isUserSelf(user)) {
-                title = LocaleController.getString(R.string.SavedMessages);
-                if (avatarDrawable != null) {
-                    avatarDrawable.setAvatarType(AvatarDrawable.AVATAR_TYPE_SAVED);
-                }
-                if (imageReceiver != null) {
-                    imageReceiver.setForUserOrChat(null, avatarDrawable);
-                }
+                return LocaleController.getString(R.string.SavedMessages);
             } else {
-                title = UserObject.getUserName(user);
-                if (avatarDrawable != null) {
-                    avatarDrawable.setInfo(user);
-                }
-                if (imageReceiver != null) {
-                    imageReceiver.setForUserOrChat(dialog, avatarDrawable);
-                }
+                return UserObject.getUserName(user);
             }
         } else if (dialog instanceof TLRPC.Chat) {
-            TLRPC.Chat chat = (TLRPC.Chat) dialog;
-            title = chat.title;
-            if (avatarDrawable != null) {
-                avatarDrawable.setInfo(chat);
-            }
-            if (imageReceiver != null) {
-                imageReceiver.setForUserOrChat(dialog, avatarDrawable);
-            }
+            return ((TLRPC.Chat) dialog).title;
         }
-        return title;
+        return "";
     }
 
     @NonNull
@@ -263,13 +231,6 @@ public class DialogObject {
             return ((TLRPC.Chat) obj).photo != null;
         }
         return false;
-    }
-
-    public static String setDialogPhotoTitle(BackupImageView imageView, TLObject dialog) {
-        if (imageView != null) {
-            return setDialogPhotoTitle(imageView.getImageReceiver(), imageView.getAvatarDrawable(), dialog);
-        }
-        return setDialogPhotoTitle(null, null, dialog);
     }
 
     public static String getPublicUsername(TLObject dialog) {

@@ -19,55 +19,24 @@ import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
-import android.graphics.Typeface;
-import android.graphics.drawable.Drawable;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
 import android.opengl.GLES30;
 import android.opengl.GLUtils;
 import android.opengl.Matrix;
-import android.os.Build;
-import android.text.Layout;
-import android.text.SpannableString;
-import android.text.Spanned;
 import android.text.TextUtils;
 import android.util.Pair;
-import android.util.TypedValue;
-import android.view.Gravity;
 import android.view.Surface;
-import android.view.View;
-import android.view.inputmethod.EditorInfo;
-
-import androidx.annotation.NonNull;
-import androidx.annotation.RequiresApi;
 
 import org.telegram.messenger.AndroidUtilities;
-import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.Bitmaps;
 import org.telegram.messenger.BuildVars;
-import org.telegram.messenger.Emoji;
 import org.telegram.messenger.FileLog;
-import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MediaController;
-import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.RLottieNative;
 import org.telegram.messenger.Utilities;
 import org.telegram.messenger.VideoEditedInfo;
-import org.telegram.ui.Components.AnimatedEmojiDrawable;
-import org.telegram.ui.Components.AnimatedEmojiSpan;
-import org.telegram.ui.Components.AnimatedFileDrawable;
-import org.telegram.ui.Components.BlurringShader;
-import org.telegram.ui.Components.CubicBezierInterpolator;
-import org.telegram.ui.Components.EditTextEffects;
-import org.telegram.ui.Components.FilterShaders;
-import org.telegram.ui.Components.Paint.Views.EditTextOutline;
-import org.telegram.ui.Components.Paint.Views.LinkPreview;
-import org.telegram.ui.Components.Paint.Views.LocationMarker;
-import org.telegram.ui.Components.Paint.Views.PaintTextOptionsView;
-import org.telegram.ui.Components.RLottieNative;
-import org.telegram.ui.Stories.recorder.PreviewView;
-import org.telegram.ui.Stories.recorder.StoryEntry;
 
-import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
@@ -87,8 +56,6 @@ public class TextureRenderer {
     private FloatBuffer maskTextureBuffer;
     private FloatBuffer bitmapVerticesBuffer;
 
-    private FloatBuffer blurVerticesBuffer;
-
     private boolean useMatrixForImagePath;
 
     float[] bitmapData = {
@@ -98,23 +65,50 @@ public class TextureRenderer {
             1.0f, -1.0f,
     };
 
-    private FilterShaders filterShaders;
     private String paintPath;
     private String messagePath;
     private String messageVideoMaskPath;
     private String backgroundPath;
-    private String blurPath;
     private String imagePath;
     private int imageWidth, imageHeight;
     private ArrayList<VideoEditedInfo.MediaEntity> mediaEntities;
-    private ArrayList<AnimatedEmojiDrawable> emojiDrawables;
     private int originalWidth;
     private int originalHeight;
     private int transformedWidth;
     private int transformedHeight;
-    private Drawable backgroundDrawable;
 
-    private BlurringShader blur;
+    private static final String SIMPLE_VERTEX_SHADER_CODE =
+            "attribute vec4 position;" +
+            "attribute vec2 inputTexCoord;" +
+            "varying vec2 vTextureCoord;" +
+            "void main() {" +
+                "gl_Position = position;" +
+                "vTextureCoord = inputTexCoord;" +
+            "}";
+
+    private static final String SIMPLE_FRAGMENT_SHADER_CODE =
+            "varying highp vec2 vTextureCoord;" +
+            "uniform sampler2D sTexture;" +
+            "void main() {" +
+                "gl_FragColor = texture2D(sTexture, vTextureCoord);" +
+            "}";
+
+    private static int loadShader(int type, String shaderCode) {
+        int shader = GLES20.glCreateShader(type);
+        GLES20.glShaderSource(shader, shaderCode);
+        GLES20.glCompileShader(shader);
+        int[] compileStatus = new int[1];
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compileStatus, 0);
+        if (compileStatus[0] == 0) {
+            if (BuildVars.LOGS_ENABLED) {
+                FileLog.e(GLES20.glGetShaderInfoLog(shader));
+                FileLog.e("shader code:\n " + shaderCode);
+            }
+            GLES20.glDeleteShader(shader);
+            shader = 0;
+        }
+        return shader;
+    }
 
     private static final String VERTEX_SHADER =
             "uniform mat4 uMVPMatrix;\n" +
@@ -248,12 +242,6 @@ public class TextureRenderer {
     private int simpleInputTexCoordHandleOES;
     private int simpleSourceImageHandleOES;
 
-    private int blurShaderProgram;
-    private int blurPositionHandle;
-    private int blurInputTexCoordHandle;
-    private int blurBlurImageHandle;
-    private int blurMaskImageHandle;
-
     private int[] paintTexture;
     private int[] stickerTexture;
     private Bitmap stickerBitmap;
@@ -264,12 +252,6 @@ public class TextureRenderer {
     private int paintPathIndex = -1;
     private int messagePathIndex = -1;
     private int backgroundPathIndex = -1;
-
-    private Bitmap roundBitmap;
-    private Canvas roundCanvas;
-    private final android.graphics.Rect roundSrc = new android.graphics.Rect();
-    private final RectF roundDst = new RectF();
-    private Path roundClipPath;
 
     private boolean blendEnabled;
     private boolean isPhoto;
@@ -286,7 +268,6 @@ public class TextureRenderer {
     Paint textColorPaint;
 
     private final MediaController.CropState cropState;
-    private int[] blurTexture;
 
     private int gradientTopColor, gradientBottomColor;
 
@@ -304,7 +285,7 @@ public class TextureRenderer {
         boolean photo,
         Integer gradientTopColor,
         Integer gradientBottomColor,
-        StoryEntry.HDRInfo hdrInfo,
+        VideoEditedInfo.HDRInfo hdrInfo,
         MediaCodecVideoConvertor.ConvertVideoParams params
     ) {
         isPhoto = photo;
@@ -336,10 +317,6 @@ public class TextureRenderer {
         Matrix.setIdentityM(mSTMatrix, 0);
         Matrix.setIdentityM(mSTMatrixIdentity, 0);
 
-        if (savedFilterState != null) {
-            filterShaders = new FilterShaders(true, hdrInfo);
-            filterShaders.setDelegate(FilterShaders.getFilterShadersDelegate(savedFilterState));
-        }
         transformedWidth = w;
         transformedHeight = h;
         this.originalWidth = originalWidth;
@@ -349,7 +326,6 @@ public class TextureRenderer {
         messagePath = params.messagePath;
         messageVideoMaskPath = params.messageVideoMaskPath;
         backgroundPath = params.backgroundPath;
-        blurPath = blurtex;
         mediaEntities = entities;
         videoFps = fps == 0 ? 30 : fps;
         this.cropState = cropState;
@@ -359,9 +335,7 @@ public class TextureRenderer {
 
         Matrix.setIdentityM(mMVPMatrix, 0);
         int textureRotation = 0;
-        if (params != null && params.wallpaperPeerId != Long.MIN_VALUE) {
-            backgroundDrawable = PreviewView.getBackgroundDrawable(null, params.account, params.wallpaperPeerId, params.isDark);
-        } else if (gradientBottomColor != null && gradientTopColor != null) {
+        if (gradientBottomColor != null && gradientTopColor != null) {
             final float[] verticesData = {
                 -1.0f, -1.0f,
                 1.0f, -1.0f,
@@ -381,9 +355,6 @@ public class TextureRenderer {
             this.gradientTopColor = gradientTopColor;
             this.gradientBottomColor = gradientBottomColor;
             NUM_GRADIENT_SHADER = count++;
-        }
-        if (filterShaders != null) {
-            NUM_FILTER_SHADER = count++;
         }
         mProgram = new int[count];
         muMVPMatrixHandle = new int[count];
@@ -436,7 +407,7 @@ public class TextureRenderer {
                     uv[a * 2 + 0] = x2;
                     uv[a * 2 + 1] = y2;
                 }
-                if (filterShaders == null && !isPhoto && messageVideoMaskPath == null) {
+                if (!isPhoto && messageVideoMaskPath == null) {
                     uv[1] = 1f - uv[1];
                     uv[3] = 1f - uv[3];
                     uv[5] = 1f - uv[5];
@@ -479,66 +450,34 @@ public class TextureRenderer {
             verticesBuffer.put(verticesData).position(0);
         }
         float[] textureData;
-        if (filterShaders != null) {
-            if (textureRotation == 90) {
-                textureData = new float[]{
-                        1.f, 1.f,
-                        1.f, 0.f,
-                        0.f, 1.f,
-                        0.f, 0.f
-                };
-            } else if (textureRotation == 180) {
-                textureData = new float[]{
-                        1.f, 0.f,
-                        0.f, 0.f,
-                        1.f, 1.f,
-                        0.f, 1.f
-                };
-            } else if (textureRotation == 270) {
-                textureData = new float[]{
-                        0.f, 0.f,
-                        0.f, 1.f,
-                        1.f, 0.f,
-                        1.f, 1.f
-                };
-            } else {
-                textureData = new float[]{
-                        0.f, 1.f,
-                        1.f, 1.f,
-                        0.f, 0.f,
-                        1.f, 0.f
-                };
-            }
+        if (textureRotation == 90) {
+            textureData = new float[]{
+                    1.f, 0.f,
+                    1.f, 1.f,
+                    0.f, 0.f,
+                    0.f, 1.f
+            };
+        } else if (textureRotation == 180) {
+            textureData = new float[]{
+                    1.f, 1.f,
+                    0.f, 1.f,
+                    1.f, 0.f,
+                    0.f, 0.f
+            };
+        } else if (textureRotation == 270) {
+            textureData = new float[]{
+                    0.f, 1.f,
+                    0.f, 0.f,
+                    1.f, 1.f,
+                    1.f, 0.f
+            };
         } else {
-            if (textureRotation == 90) {
-                textureData = new float[]{
-                        1.f, 0.f,
-                        1.f, 1.f,
-                        0.f, 0.f,
-                        0.f, 1.f
-                };
-            } else if (textureRotation == 180) {
-                textureData = new float[]{
-                        1.f, 1.f,
-                        0.f, 1.f,
-                        1.f, 0.f,
-                        0.f, 0.f
-                };
-            } else if (textureRotation == 270) {
-                textureData = new float[]{
-                        0.f, 1.f,
-                        0.f, 0.f,
-                        1.f, 1.f,
-                        1.f, 0.f
-                };
-            } else {
-                textureData = new float[]{
-                        0.f, 0.f,
-                        1.f, 0.f,
-                        0.f, 1.f,
-                        1.f, 1.f
-                };
-            }
+            textureData = new float[]{
+                    0.f, 0.f,
+                    1.f, 0.f,
+                    0.f, 1.f,
+                    1.f, 1.f
+            };
         }
         if (cropState != null && cropState.mirrored) {
             for (int a = 0; a < 4; a++) {
@@ -623,31 +562,10 @@ public class TextureRenderer {
             int target;
             int index;
             float[] stMatrix;
-            if (filterShaders != null) {
-                filterShaders.onVideoFrameUpdate(mSTMatrix);
-
-                GLES20.glViewport(0, 0, originalWidth, originalHeight);
-                filterShaders.drawSkinSmoothPass();
-                filterShaders.drawEnhancePass();
-                filterShaders.drawSharpenPass();
-                filterShaders.drawCustomParamsPass();
-                blurred = filterShaders.drawBlurPass();
-
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-                if (transformedWidth != originalWidth || transformedHeight != originalHeight) {
-                    GLES20.glViewport(0, 0, transformedWidth, transformedHeight);
-                }
-
-                texture = filterShaders.getRenderTexture(blurred ? 0 : 1);
-                index = NUM_FILTER_SHADER;
-                target = GLES20.GL_TEXTURE_2D;
-                stMatrix = mSTMatrixIdentity;
-            } else {
-                texture = mTextureID;
-                index = NUM_EXTERNAL_SHADER;
-                target = GLES11Ext.GL_TEXTURE_EXTERNAL_OES;
-                stMatrix = mSTMatrix;
-            }
+            texture = mTextureID;
+            index = NUM_EXTERNAL_SHADER;
+            target = GLES11Ext.GL_TEXTURE_EXTERNAL_OES;
+            stMatrix = mSTMatrix;
 
             drawBackground();
 
@@ -677,47 +595,6 @@ public class TextureRenderer {
             GLES20.glUniformMatrix4fv(muSTMatrixHandle[index], 1, false, stMatrix, 0);
             GLES20.glUniformMatrix4fv(muMVPMatrixHandle[index], 1, false, mMVPMatrix, 0);
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-        }
-        if (blur != null) {
-            if (!blendEnabled) {
-                GLES20.glEnable(GLES20.GL_BLEND);
-                GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
-                blendEnabled = true;
-            }
-            int tex = -1, w = 1, h = 1;
-            if (imagePath != null && paintTexture != null) {
-                tex = paintTexture[0];
-                w = imageWidth;
-                h = imageHeight;
-            } else if (filterShaders != null) {
-                tex = filterShaders.getRenderTexture(blurred ? 0 : 1);
-                w = filterShaders.getRenderBufferWidth();
-                h = filterShaders.getRenderBufferHeight();
-            }
-            if (tex != -1) {
-                blur.draw(null, tex, w, h);
-
-                GLES20.glViewport(0, 0, transformedWidth, transformedHeight);
-
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-
-                GLES20.glUseProgram(blurShaderProgram);
-
-                GLES20.glEnableVertexAttribArray(blurInputTexCoordHandle);
-                GLES20.glVertexAttribPointer(blurInputTexCoordHandle, 2, GLES20.GL_FLOAT, false, 8, gradientTextureBuffer);
-                GLES20.glEnableVertexAttribArray(blurPositionHandle);
-                GLES20.glVertexAttribPointer(blurPositionHandle, 2, GLES20.GL_FLOAT, false, 8, blurVerticesBuffer);
-
-                GLES20.glUniform1i(blurBlurImageHandle, 0);
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, blur.getTexture());
-
-                GLES20.glUniform1i(blurMaskImageHandle, 1);
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, blurTexture[0]);
-
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-            }
         }
         if (isCollage()) {
             for (int i = 0; i < collageParts.size(); ++i) {
@@ -765,107 +642,6 @@ public class TextureRenderer {
                 entity.currentFrame = 0;
             }
             drawTexture(false, stickerTexture[0], entity.x, entity.y, entity.width, entity.height, entity.rotation, (entity.subType & 2) != 0);
-        } else if (entity.animatedFileDrawable != null) {
-            int lastFrame = (int) entity.currentFrame;
-            float scale = 1f;
-            if (entity.type == VideoEditedInfo.MediaEntity.TYPE_ROUND) {
-                long vstart, vend;
-                if (isPhoto) {
-                    vstart = 0;
-                    vend = entity.roundDuration;
-                } else {
-                    vstart = entity.roundOffset;
-                    vend = entity.roundOffset + (long) (entity.roundRight - entity.roundLeft);
-                }
-                final long ms = time / 1_000_000L;
-                if (ms < vstart) {
-                    scale = CubicBezierInterpolator.EASE_OUT_QUINT.getInterpolation(Utilities.clamp(1f - (vstart - ms) / 400f, 1, 0));
-                } else if (ms > vend) {
-                    scale = CubicBezierInterpolator.EASE_OUT_QUINT.getInterpolation(Utilities.clamp(1f - (ms - vend) / 400f, 1, 0));
-                }
-
-                if (scale > 0) {
-                    long roundMs;
-                    if (isPhoto) {
-                        roundMs = Utilities.clamp(ms, entity.roundDuration, 0);
-                    } else {
-                        roundMs = Utilities.clamp(ms - entity.roundOffset + entity.roundLeft, entity.roundDuration, 0);
-                    }
-                    while (!entity.looped && entity.animatedFileDrawable.getProgressMs() < Math.min(roundMs, entity.animatedFileDrawable.getDurationMs())) {
-                        int wasProgressMs = entity.animatedFileDrawable.getProgressMs();
-                        entity.animatedFileDrawable.getNextFrame(false);
-                        if (entity.animatedFileDrawable.getProgressMs() <= wasProgressMs && !(entity.animatedFileDrawable.getProgressMs() == 0 && wasProgressMs == 0)) {
-                            entity.looped = true;
-                            break;
-                        }
-                    }
-                }
-            } else {
-                entity.currentFrame += entity.framesPerDraw;
-                int currentFrame = (int) entity.currentFrame;
-                while (lastFrame != currentFrame) {
-                    entity.animatedFileDrawable.getNextFrame(true);
-                    currentFrame--;
-                }
-            }
-            Bitmap frameBitmap = entity.animatedFileDrawable.getBackgroundBitmap();
-            if (frameBitmap != null) {
-                Bitmap endBitmap;
-                if (entity.type == VideoEditedInfo.MediaEntity.TYPE_ROUND) {
-                    if (roundBitmap == null) {
-                        final int side = Math.min(frameBitmap.getWidth(), frameBitmap.getHeight());
-                        roundBitmap = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888);
-                        roundCanvas = new Canvas(roundBitmap);
-                    }
-                    if (roundBitmap != null) {
-                        roundBitmap.eraseColor(Color.TRANSPARENT);
-                        roundCanvas.save();
-                        if (roundClipPath == null) {
-                            roundClipPath = new Path();
-                        }
-                        roundClipPath.rewind();
-                        roundClipPath.addCircle(roundBitmap.getWidth() / 2f, roundBitmap.getHeight() / 2f, roundBitmap.getWidth() / 2f * scale, Path.Direction.CW);
-                        roundCanvas.clipPath(roundClipPath);
-                        if (frameBitmap.getWidth() >= frameBitmap.getHeight()) {
-                            roundSrc.set(
-                                (frameBitmap.getWidth() - frameBitmap.getHeight()) / 2,
-                                0,
-                                frameBitmap.getWidth() - (frameBitmap.getWidth() - frameBitmap.getHeight()) / 2,
-                                frameBitmap.getHeight()
-                            );
-                        } else {
-                            roundSrc.set(
-                                0,
-                                (frameBitmap.getHeight() - frameBitmap.getWidth()) / 2,
-                                frameBitmap.getWidth(),
-                                frameBitmap.getHeight() - (frameBitmap.getHeight() - frameBitmap.getWidth()) / 2
-                            );
-                        }
-                        roundDst.set(0, 0, roundBitmap.getWidth(), roundBitmap.getHeight());
-                        roundCanvas.drawBitmap(frameBitmap, roundSrc, roundDst, null);
-                        roundCanvas.restore();
-                    }
-                    endBitmap = roundBitmap;
-                } else {
-                    if (stickerCanvas == null && stickerBitmap != null) {
-                        stickerCanvas = new Canvas(stickerBitmap);
-                        if (stickerBitmap.getHeight() != frameBitmap.getHeight() || stickerBitmap.getWidth() != frameBitmap.getWidth()) {
-                            stickerCanvas.scale(stickerBitmap.getWidth() / (float) frameBitmap.getWidth(), stickerBitmap.getHeight() / (float) frameBitmap.getHeight());
-                        }
-                    }
-                    if (stickerBitmap != null) {
-                        stickerBitmap.eraseColor(Color.TRANSPARENT);
-                        stickerCanvas.drawBitmap(frameBitmap, 0, 0, null);
-                        applyRoundRadius(entity, stickerBitmap, (entity.subType & 8) != 0 ? textColor : 0);
-                    }
-                    endBitmap = stickerBitmap;
-                }
-                if (endBitmap != null) {
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stickerTexture[0]);
-                    GLUtils.texImage2D(GL10.GL_TEXTURE_2D, 0, endBitmap, 0);
-                    drawTexture(false, stickerTexture[0], entity.x, entity.y, entity.width, entity.height, entity.rotation, (entity.subType & 2) != 0);
-                }
-            }
         } else {
             if (entity.bitmap != null) {
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stickerTexture[0]);
@@ -995,11 +771,6 @@ public class TextureRenderer {
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.M)
-    public void setBreakStrategy(EditTextOutline editText) {
-        editText.setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE);
-    }
-
     @SuppressLint("WrongConstant")
     public void surfaceCreated() {
         for (int a = 0; a < mProgram.length; a++) {
@@ -1055,85 +826,9 @@ public class TextureRenderer {
             }
         }
 
-        if (blurPath != null && cropState != null && cropState.useMatrix != null) {
-            blur = new BlurringShader();
-            if (!blur.setup(transformedWidth / (float) transformedHeight, true, 0)) {
-                blur = null;
-            } else {
-                blur.updateGradient(gradientTopColor, gradientBottomColor);
-                android.graphics.Matrix matrix = new android.graphics.Matrix();
-                matrix.postScale(originalWidth, originalHeight);
-                matrix.postConcat(cropState.useMatrix);
-                matrix.postScale(1f / transformedWidth, 1f / transformedHeight);
-                android.graphics.Matrix imatrix = new android.graphics.Matrix();
-                matrix.invert(imatrix);
-                blur.updateTransform(imatrix);
-            }
-
-            Bitmap bitmap = BitmapFactory.decodeFile(blurPath);
-            if (bitmap != null) {
-
-                blurTexture = new int[1];
-                GLES20.glGenTextures(1, blurTexture, 0);
-                GLES20.glBindTexture(GL10.GL_TEXTURE_2D, blurTexture[0]);
-                GLES20.glTexParameteri(GL10.GL_TEXTURE_2D, GL10.GL_TEXTURE_MIN_FILTER, GL10.GL_LINEAR);
-                GLES20.glTexParameteri(GL10.GL_TEXTURE_2D, GL10.GL_TEXTURE_MAG_FILTER, GL10.GL_LINEAR);
-                GLES20.glTexParameteri(GL10.GL_TEXTURE_2D, GL10.GL_TEXTURE_WRAP_S, GL10.GL_CLAMP_TO_EDGE);
-                GLES20.glTexParameteri(GL10.GL_TEXTURE_2D, GL10.GL_TEXTURE_WRAP_T, GL10.GL_CLAMP_TO_EDGE);
-                GLUtils.texImage2D(GL10.GL_TEXTURE_2D, 0, bitmap, 0);
-
-                bitmap.recycle();
-            } else {
-                blur = null;
-            }
-
-            if (blur != null) {
-                final String fragShader =
-                    "varying highp vec2 vTextureCoord;" +
-                    "uniform sampler2D blurImage;" +
-                    "uniform sampler2D maskImage;" +
-                    "void main() {" +
-                    "gl_FragColor = texture2D(blurImage, vTextureCoord) * texture2D(maskImage, vTextureCoord).a;" +
-                    "}";
-                int vertexShader = FilterShaders.loadShader(GLES20.GL_VERTEX_SHADER, FilterShaders.simpleVertexShaderCode);
-                int fragmentShader = FilterShaders.loadShader(GLES20.GL_FRAGMENT_SHADER, fragShader);
-
-                if (vertexShader != 0 && fragmentShader != 0) {
-                    blurShaderProgram = GLES20.glCreateProgram();
-                    GLES20.glAttachShader(blurShaderProgram, vertexShader);
-                    GLES20.glAttachShader(blurShaderProgram, fragmentShader);
-                    GLES20.glBindAttribLocation(blurShaderProgram, 0, "position");
-                    GLES20.glBindAttribLocation(blurShaderProgram, 1, "inputTexCoord");
-
-                    GLES20.glLinkProgram(blurShaderProgram);
-                    int[] linkStatus = new int[1];
-                    GLES20.glGetProgramiv(blurShaderProgram, GLES20.GL_LINK_STATUS, linkStatus, 0);
-                    if (linkStatus[0] == 0) {
-                        GLES20.glDeleteProgram(blurShaderProgram);
-                        blurShaderProgram = 0;
-                    } else {
-                        blurPositionHandle = GLES20.glGetAttribLocation(blurShaderProgram, "position");
-                        blurInputTexCoordHandle = GLES20.glGetAttribLocation(blurShaderProgram, "inputTexCoord");
-                        blurBlurImageHandle = GLES20.glGetUniformLocation(blurShaderProgram, "blurImage");
-                        blurMaskImageHandle = GLES20.glGetUniformLocation(blurShaderProgram, "maskImage");
-
-                        float[] verticesData = {
-                                -1.0f, 1.0f,
-                                1.0f, 1.0f,
-                                -1.0f, -1.0f,
-                                1.0f, -1.0f,
-                        };
-                        blurVerticesBuffer = ByteBuffer.allocateDirect(verticesData.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
-                        blurVerticesBuffer.put(verticesData).position(0);
-                    }
-                } else {
-                    blur = null;
-                }
-            }
-        }
-        if (filterShaders != null || imagePath != null || paintPath != null || messagePath != null || mediaEntities != null || isCollage()) {
-            int vertexShader = FilterShaders.loadShader(GLES20.GL_VERTEX_SHADER, FilterShaders.simpleVertexShaderCode);
-            int fragmentShader = FilterShaders.loadShader(GLES20.GL_FRAGMENT_SHADER, FilterShaders.simpleFragmentShaderCode);
+        if (imagePath != null || paintPath != null || messagePath != null || mediaEntities != null || isCollage()) {
+            int vertexShader = loadShader(GLES20.GL_VERTEX_SHADER, SIMPLE_VERTEX_SHADER_CODE);
+            int fragmentShader = loadShader(GLES20.GL_FRAGMENT_SHADER, SIMPLE_FRAGMENT_SHADER_CODE);
             if (vertexShader != 0 && fragmentShader != 0) {
                 simpleShaderProgram = GLES20.glCreateProgram();
                 GLES20.glAttachShader(simpleShaderProgram, vertexShader);
@@ -1155,8 +850,8 @@ public class TextureRenderer {
             }
         }
         if (isCollage()) {
-            int vertexShader = FilterShaders.loadShader(GLES20.GL_VERTEX_SHADER, FilterShaders.simpleVertexShaderCode);
-            int fragmentShader = FilterShaders.loadShader(GLES20.GL_FRAGMENT_SHADER, "#extension GL_OES_EGL_image_external : require\n" + FilterShaders.simpleFragmentShaderCode.replaceAll("sampler2D", "samplerExternalOES"));
+            int vertexShader = loadShader(GLES20.GL_VERTEX_SHADER, SIMPLE_VERTEX_SHADER_CODE);
+            int fragmentShader = loadShader(GLES20.GL_FRAGMENT_SHADER, "#extension GL_OES_EGL_image_external : require\n" + SIMPLE_FRAGMENT_SHADER_CODE.replaceAll("sampler2D", "samplerExternalOES"));
             if (vertexShader != 0 && fragmentShader != 0) {
                 simpleShaderProgramOES = GLES20.glCreateProgram();
                 GLES20.glAttachShader(simpleShaderProgramOES, vertexShader);
@@ -1178,10 +873,6 @@ public class TextureRenderer {
             }
         }
 
-        if (filterShaders != null) {
-            filterShaders.create();
-            filterShaders.setRenderData(null, 0, mTextureID, originalWidth, originalHeight);
-        }
         if (imagePath != null || paintPath != null || messagePath != null) {
             int texturePathesCount = 0;
             if (imagePath != null) {
@@ -1264,7 +955,7 @@ public class TextureRenderer {
                 FileLog.e(e);
             }
         }
-        if (mediaEntities != null || backgroundDrawable != null) {
+        if (mediaEntities != null) {
             try {
                 stickerBitmap = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888);
                 stickerTexture = new int[1];
@@ -1282,219 +973,12 @@ public class TextureRenderer {
                         entity.type == VideoEditedInfo.MediaEntity.TYPE_ROUND
                     ) {
                         initStickerEntity(entity);
-                    } else if (entity.type == VideoEditedInfo.MediaEntity.TYPE_TEXT) {
-                        initTextEntity(entity);
-                    } else if (entity.type == VideoEditedInfo.MediaEntity.TYPE_LOCATION) {
-                        initLocationEntity(entity);
-                    } else if (entity.type == VideoEditedInfo.MediaEntity.TYPE_LINK) {
-                        initLinkEntity(entity);
                     }
                 }
             } catch (Throwable e) {
                 FileLog.e(e);
             }
         }
-    }
-
-    private void initTextEntity(VideoEditedInfo.MediaEntity entity) {
-        EditTextOutline editText = new EditTextOutline(ApplicationLoader.applicationContext);
-        editText.getPaint().setAntiAlias(true);
-        editText.drawAnimatedEmojiDrawables = false;
-        editText.setBackgroundColor(Color.TRANSPARENT);
-        editText.setPadding(AndroidUtilities.dp(7), AndroidUtilities.dp(7), AndroidUtilities.dp(7), AndroidUtilities.dp(7));
-        Typeface typeface;
-        if (entity.textTypeface != null && (typeface = entity.textTypeface.getTypeface()) != null) {
-            editText.setTypeface(typeface);
-        }
-        editText.setTextSize(TypedValue.COMPLEX_UNIT_PX, entity.fontSize);
-        SpannableString text = new SpannableString(entity.text);
-        for (VideoEditedInfo.EmojiEntity e : entity.entities) {
-            if (e.documentAbsolutePath == null) {
-                continue;
-            }
-            e.entity = new VideoEditedInfo.MediaEntity();
-            e.entity.text = e.documentAbsolutePath;
-            e.entity.subType = e.subType;
-            AnimatedEmojiSpan span = new AnimatedEmojiSpan(0L, 1f, editText.getPaint().getFontMetricsInt()) {
-                @Override
-                public void draw(@NonNull Canvas canvas, CharSequence charSequence, int start, int end, float x, int top, int y, int bottom, @NonNull Paint paint) {
-                    super.draw(canvas, charSequence, start, end, x, top, y, bottom, paint);
-
-                    float tcx = entity.x + (editText.getPaddingLeft() + x + measuredSize / 2f) / entity.viewWidth * entity.width;
-                    float tcy = entity.y + (editText.getPaddingTop() + top + (bottom - top) / 2f) / entity.viewHeight * entity.height;
-
-                    if (entity.rotation != 0) {
-                        float mx = entity.x + entity.width / 2f;
-                        float my = entity.y + entity.height / 2f;
-                        float ratio = transformedWidth / (float) transformedHeight;
-                        float x1 = tcx - mx;
-                        float y1 = (tcy - my) / ratio;
-                        tcx = (float) (x1 * Math.cos(-entity.rotation) - y1 * Math.sin(-entity.rotation)) + mx;
-                        tcy = (float) (x1 * Math.sin(-entity.rotation) + y1 * Math.cos(-entity.rotation)) * ratio + my;
-                    }
-
-                    e.entity.width =  (float) measuredSize / entity.viewWidth * entity.width;
-                    e.entity.height = (float) measuredSize / entity.viewHeight * entity.height;
-                    e.entity.x = tcx - e.entity.width / 2f;
-                    e.entity.y = tcy - e.entity.height / 2f;
-                    e.entity.rotation = entity.rotation;
-
-                    if (e.entity.bitmap == null)
-                        initStickerEntity(e.entity);
-                }
-            };
-            text.setSpan(span, e.offset, e.offset + e.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
-        editText.setText(Emoji.replaceEmoji(text, editText.getPaint().getFontMetricsInt(), false));
-        editText.setTextColor(entity.color);
-        CharSequence text2 = editText.getText();
-        if (text2 instanceof Spanned) {
-            Emoji.EmojiSpan[] spans = ((Spanned) text2).getSpans(0, text2.length(), Emoji.EmojiSpan.class);
-            for (int i = 0; i < spans.length; ++i) {
-                spans[i].scale = .85f;
-            }
-        }
-
-
-        int gravity;
-        switch (entity.textAlign) {
-            default:
-            case PaintTextOptionsView.ALIGN_LEFT:
-                gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
-                break;
-            case PaintTextOptionsView.ALIGN_CENTER:
-                gravity = Gravity.CENTER;
-                break;
-            case PaintTextOptionsView.ALIGN_RIGHT:
-                gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
-                break;
-        }
-
-        editText.setGravity(gravity);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
-            int textAlign;
-            switch (entity.textAlign) {
-                default:
-                case PaintTextOptionsView.ALIGN_LEFT:
-                    textAlign = LocaleController.isRTL ? View.TEXT_ALIGNMENT_TEXT_END : View.TEXT_ALIGNMENT_TEXT_START;
-                    break;
-                case PaintTextOptionsView.ALIGN_CENTER:
-                    textAlign = View.TEXT_ALIGNMENT_CENTER;
-                    break;
-                case PaintTextOptionsView.ALIGN_RIGHT:
-                    textAlign = LocaleController.isRTL ? View.TEXT_ALIGNMENT_TEXT_START : View.TEXT_ALIGNMENT_TEXT_END;
-                    break;
-            }
-            editText.setTextAlignment(textAlign);
-        }
-
-        editText.setHorizontallyScrolling(false);
-        editText.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        editText.setFocusableInTouchMode(true);
-        editText.setInputType(editText.getInputType() | EditorInfo.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        if (Build.VERSION.SDK_INT >= 23) {
-            setBreakStrategy(editText);
-        }
-        if (entity.subType == 0) {
-            editText.setFrameColor(entity.color);
-            editText.setTextColor(AndroidUtilities.computePerceivedBrightness(entity.color) >= .721f ? Color.BLACK : Color.WHITE);
-        } else if (entity.subType == 1) {
-            editText.setFrameColor(AndroidUtilities.computePerceivedBrightness(entity.color) >= .25f ? 0x99000000 : 0x99ffffff);
-            editText.setTextColor(entity.color);
-        } else if (entity.subType == 2) {
-            editText.setFrameColor(AndroidUtilities.computePerceivedBrightness(entity.color) >= .25f ? Color.BLACK : Color.WHITE);
-            editText.setTextColor(entity.color);
-        } else if (entity.subType == 3) {
-            editText.setFrameColor(0);
-            editText.setTextColor(entity.color);
-        }
-
-        editText.measure(View.MeasureSpec.makeMeasureSpec(entity.viewWidth, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(entity.viewHeight, View.MeasureSpec.EXACTLY));
-        editText.layout(0, 0, entity.viewWidth, entity.viewHeight);
-        entity.bitmap = Bitmap.createBitmap(entity.viewWidth, entity.viewHeight, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(entity.bitmap);
-        editText.draw(canvas);
-    }
-
-    private void initLocationEntity(VideoEditedInfo.MediaEntity entity) {
-        final int variant = entity.type == VideoEditedInfo.MediaEntity.TYPE_LOCATION ? LocationMarker.VARIANT_LOCATION : LocationMarker.VARIANT_WEATHER;
-        LocationMarker marker = new LocationMarker(ApplicationLoader.applicationContext, variant, entity.density, 0);
-        marker.setIsVideo(true);
-        marker.setText(entity.text);
-        marker.setType(entity.subType, entity.color);
-        if (entity.weather != null && entity.entities.isEmpty()) {
-            marker.setCodeEmoji(UserConfig.selectedAccount, entity.weather.getEmoji());
-        }
-        marker.setMaxWidth(entity.viewWidth);
-        if (entity.entities.size() == 1) {
-            marker.forceEmoji();
-        }
-        marker.measure(View.MeasureSpec.makeMeasureSpec(entity.viewWidth, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(entity.viewHeight, View.MeasureSpec.EXACTLY));
-        marker.layout(0, 0, entity.viewWidth, entity.viewHeight);
-        float scale = entity.width * transformedWidth / entity.viewWidth;
-        int w = (int) (entity.viewWidth * scale), h = (int) (entity.viewHeight * scale), pad = 8;
-        entity.bitmap = Bitmap.createBitmap(w + pad + pad, h + pad + pad, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(entity.bitmap);
-        canvas.translate(pad, pad);
-        canvas.scale(scale, scale);
-        marker.draw(canvas);
-        entity.additionalWidth = (2 * pad) * scale / transformedWidth;
-        entity.additionalHeight = (2 * pad) * scale / transformedHeight;
-        if (entity.entities.size() == 1) {
-            VideoEditedInfo.EmojiEntity e = entity.entities.get(0);
-            e.entity = new VideoEditedInfo.MediaEntity();
-            e.entity.text = e.documentAbsolutePath;
-            e.entity.subType = e.subType;
-
-            RectF bounds = new RectF();
-            marker.getEmojiBounds(bounds);
-
-            float tcx = entity.x + (bounds.centerX()) / entity.viewWidth * entity.width;
-            float tcy = entity.y + (bounds.centerY()) / entity.viewHeight * entity.height;
-
-            if (entity.rotation != 0) {
-                float mx = entity.x + entity.width / 2f;
-                float my = entity.y + entity.height / 2f;
-                float ratio = transformedWidth / (float) transformedHeight;
-                float x1 = tcx - mx;
-                float y1 = (tcy - my) / ratio;
-                tcx = (float) (x1 * Math.cos(-entity.rotation) - y1 * Math.sin(-entity.rotation)) + mx;
-                tcy = (float) (x1 * Math.sin(-entity.rotation) + y1 * Math.cos(-entity.rotation)) * ratio + my;
-            }
-
-            e.entity.width =  (float) bounds.width() / entity.viewWidth * entity.width;
-            e.entity.height = (float) bounds.height() / entity.viewHeight * entity.height;
-            e.entity.width *= LocationMarker.SCALE;
-            e.entity.height *= LocationMarker.SCALE;
-            e.entity.x = tcx - e.entity.width / 2f;
-            e.entity.y = tcy - e.entity.height / 2f;
-            e.entity.rotation = entity.rotation;
-
-            initStickerEntity(e.entity);
-        }
-    }
-
-    private void initLinkEntity(VideoEditedInfo.MediaEntity entity) {
-        LinkPreview marker = new LinkPreview(ApplicationLoader.applicationContext, entity.density);
-        marker.setVideoTexture();
-        marker.set(UserConfig.selectedAccount, entity.linkSettings);
-        if (marker.withPreview()) {
-            marker.setPreviewType(entity.subType);
-        } else {
-            marker.setType(entity.subType, entity.color);
-        }
-        marker.setMaxWidth(entity.viewWidth + marker.padx + marker.padx);
-        marker.measure(View.MeasureSpec.makeMeasureSpec(entity.viewWidth, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(entity.viewHeight, View.MeasureSpec.EXACTLY));
-        marker.layout(0, 0, entity.viewWidth, entity.viewHeight);
-        float scale = entity.width * transformedWidth / entity.viewWidth;
-        int w = (int) (entity.viewWidth * scale), h = (int) (entity.viewHeight * scale), pad = 8;
-        entity.bitmap = Bitmap.createBitmap(w + pad + pad, h + pad + pad, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(entity.bitmap);
-        canvas.translate(pad, pad);
-        canvas.scale(scale, scale);
-        marker.draw(canvas);
-        entity.additionalWidth = (2 * pad) * scale / transformedWidth;
-        entity.additionalHeight = (2 * pad) * scale / transformedHeight;
     }
 
     private void initStickerEntity(VideoEditedInfo.MediaEntity entity) {
@@ -1515,15 +999,6 @@ public class TextureRenderer {
             entity.bitmap = Bitmap.createBitmap(entity.W, entity.H, Bitmap.Config.ARGB_8888);
             entity.lottieNative = RLottieNative.createFromFile(entity.text, null, entity.W, entity.H, false, null, false, 0);
             entity.framesPerDraw = entity.lottieNative != null ? entity.lottieNative.getFps() / videoFps : 0;
-        } else if ((entity.subType & 4) != 0) {
-            entity.looped = false;
-            entity.animatedFileDrawable = new AnimatedFileDrawable(new File(entity.text), true, 0, 0, null, null, null, 0, UserConfig.selectedAccount, true, 512, 512, null);
-            entity.framesPerDraw = entity.animatedFileDrawable.getFps() / videoFps;
-            entity.currentFrame = 1;
-            entity.animatedFileDrawable.getNextFrame(true);
-            if (entity.type == VideoEditedInfo.MediaEntity.TYPE_ROUND) {
-                entity.firstSeek = true;
-            }
         } else {
             String path = entity.text;
             if (!TextUtils.isEmpty(entity.segmentedPath) && (entity.subType & 16) != 0) {
@@ -1623,29 +1098,7 @@ public class TextureRenderer {
                 } else {
                     part.surfaceTexture.release();
                     part.surfaceTexture = null;
-                    GLES20.glDeleteTextures(1, collageTextures, i);
-                    GLES20.glGenTextures(1, collageTextures, i);
-
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, collageTextures[i]);
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-
-                    part.animatedFileDrawable = new AnimatedFileDrawable(new File(part.path), true, 0, 0, null, null, null, 0, UserConfig.selectedAccount, true, 512, 512, null);
-                    if (part.animatedFileDrawable.decoderFailed()) {
-                        throw new RuntimeException("Failed to decode with ffmpeg software codecs");
-                    }
-                    part.framesPerDraw = part.animatedFileDrawable.getFps() / videoFps;
-                    part.msPerFrame = 1000.0f / part.animatedFileDrawable.getFps();
-                    part.currentFrame = 1;
-                    Bitmap bitmap = part.animatedFileDrawable.getNextFrame(false);
-                    if (bitmap != null) {
-                        GLUtils.texImage2D(GL10.GL_TEXTURE_2D, 0, bitmap, 0);
-                    }
-                    width.set(part.animatedFileDrawable.getIntrinsicWidth());
-                    height.set(part.animatedFileDrawable.getIntrinsicHeight());
-                    rotate.set(part.animatedFileDrawable.getOrientation());
+                    throw new RuntimeException("Software video decoder unavailable");
                 }
             }
         } else {
@@ -1673,13 +1126,13 @@ public class TextureRenderer {
         }
 
         final float[] pos = new float[] {
-            part.part.l(2.0f) - 1.0f, -(part.part.t(2.0f) - 1.0f),
-            part.part.r(2.0f) - 1.0f, -(part.part.t(2.0f) - 1.0f),
-            part.part.l(2.0f) - 1.0f, -(part.part.b(2.0f) - 1.0f),
-            part.part.r(2.0f) - 1.0f, -(part.part.b(2.0f) - 1.0f)
+            -1.0f,  1.0f,
+             1.0f,  1.0f,
+            -1.0f, -1.0f,
+             1.0f, -1.0f
         };
-        final float partWidth = part.part.w(transformedWidth);
-        final float partHeight = part.part.h(transformedHeight);
+        final float partWidth = transformedWidth;
+        final float partHeight = transformedHeight;
         final int W = width.get(), H = height.get();
         int r = rotate.get();
         final float scale = 1.0f / Math.max(partWidth / W, partHeight / H);
@@ -1740,10 +1193,6 @@ public class TextureRenderer {
 
     private void destroyCollagePart(int i, VideoEditedInfo.Part part) {
         if (part == null) return;
-        if (part.animatedFileDrawable != null) {
-            part.animatedFileDrawable.recycle();
-            part.animatedFileDrawable = null;
-        }
         if (part.player != null) {
             part.player.release();
             part.player = null;
@@ -1766,26 +1215,6 @@ public class TextureRenderer {
         if (part.player != null) {
             part.player.ensure(position);
             part.surfaceTexture.updateTexImage();
-        } else if (part.animatedFileDrawable != null) {
-            boolean first = part.animatedFileDrawable.getProgressMs() <= 0;
-            if (position < part.animatedFileDrawable.getProgressMs() || first && position > 1000) {
-                part.animatedFileDrawable.seekToSync(position);
-            }
-            while (part.animatedFileDrawable.getProgressMs() + part.msPerFrame * 2 < position) {
-                long before = part.animatedFileDrawable.getProgressMs();
-                part.animatedFileDrawable.skipNextFrame(false);
-                long after = part.animatedFileDrawable.getProgressMs();
-                if (after == before) {
-                    break;
-                }
-            }
-            if (first || position > part.animatedFileDrawable.getProgressMs() - part.msPerFrame / 2) {
-                Bitmap bitmap = part.animatedFileDrawable.getNextFrame(false);
-                if (bitmap != null) {
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, collageTextures[i]);
-                    GLUtils.texImage2D(GL10.GL_TEXTURE_2D, 0, bitmap, 0);
-                }
-            }
         }
     }
 
@@ -1819,11 +1248,11 @@ public class TextureRenderer {
 
     private int createProgram(String vertexSource, String fragmentSource, boolean is300) {
         if (is300) {
-            int vertexShader = FilterShaders.loadShader(GLES30.GL_VERTEX_SHADER, vertexSource);
+            int vertexShader = loadShader(GLES30.GL_VERTEX_SHADER, vertexSource);
             if (vertexShader == 0) {
                 return 0;
             }
-            int pixelShader = FilterShaders.loadShader(GLES30.GL_FRAGMENT_SHADER, fragmentSource);
+            int pixelShader = loadShader(GLES30.GL_FRAGMENT_SHADER, fragmentSource);
             if (pixelShader == 0) {
                 return 0;
             }
@@ -1842,11 +1271,11 @@ public class TextureRenderer {
             }
             return program;
         } else {
-            int vertexShader = FilterShaders.loadShader(GLES20.GL_VERTEX_SHADER, vertexSource);
+            int vertexShader = loadShader(GLES20.GL_VERTEX_SHADER, vertexSource);
             if (vertexShader == 0) {
                 return 0;
             }
-            int pixelShader = FilterShaders.loadShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource);
+            int pixelShader = loadShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource);
             if (pixelShader == 0) {
                 return 0;
             }
@@ -1873,12 +1302,6 @@ public class TextureRenderer {
                 VideoEditedInfo.MediaEntity entity = mediaEntities.get(a);
                 if (entity.lottieNative != null) {
                     entity.lottieNative.recycle();
-                }
-                if (entity.animatedFileDrawable != null) {
-                    entity.animatedFileDrawable.recycle();
-                }
-                if (entity.view instanceof EditTextEffects) {
-                    ((EditTextEffects) entity.view).recycleEmojis();
                 }
                 if (entity.bitmap != null) {
                     entity.bitmap.recycle();

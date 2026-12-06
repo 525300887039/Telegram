@@ -1,8 +1,8 @@
 package org.telegram.messenger.voip;
 
 import org.telegram.messenger.MediaDataController;
+import org.telegram.messenger.VisibleReaction;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble;
 
 import java.util.ArrayList;
 
@@ -17,7 +17,7 @@ public class GroupCallMessage {
     public final TLRPC.TL_textWithEntities message;
 
     public final long reactionAnimatedEmojiId;
-    public final @Nullable ReactionsLayoutInBubble.VisibleReaction visibleReaction;
+    public final @Nullable VisibleReaction visibleReaction;
 
     public GroupCallMessage(int currentAccount, long fromId, long randomId, TLRPC.TL_textWithEntities message) {
         this.currentAccount = currentAccount;
@@ -34,13 +34,13 @@ public class GroupCallMessage {
             }
         }
 
-        ReactionsLayoutInBubble.VisibleReaction visibleReaction = null;
+        VisibleReaction visibleReaction = null;
         if (emojiId != 0) {
-            visibleReaction = ReactionsLayoutInBubble.VisibleReaction.fromCustomEmoji(emojiId);
+            visibleReaction = VisibleReaction.fromCustomEmoji(emojiId);
         } else if (message.entities == null || message.entities.isEmpty()) {
             TLRPC.TL_availableReaction reaction = MediaDataController.getInstance(currentAccount).getReactionsMap().get(message.text);
             if (reaction != null) {
-                visibleReaction = ReactionsLayoutInBubble.VisibleReaction.fromEmojicon(reaction);
+                visibleReaction = VisibleReaction.fromEmojicon(reaction);
             }
         }
 

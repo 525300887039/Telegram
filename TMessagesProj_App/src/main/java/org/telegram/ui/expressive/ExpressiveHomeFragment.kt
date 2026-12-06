@@ -243,6 +243,12 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
             val config = org.telegram.messenger.UserConfig.getInstance(slot)
             config.currentUser?.let { DialogAccount(slot, it.id, config.loginTime) }
         }
+        val savedMessagesSelected = (destination as? ExpressiveDestination.Chat)?.selection?.kind == PeerKind.Self
+        val openSavedMessages: (() -> Unit)? = if (activeAccount != null && realDialogs) ({
+            org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+            inChat = false
+            nav.openChat(ChatSelection(activeAccount, activeAccount.userId, "收藏消息", PeerKind.Self, null))
+        }) else null
 
         ExpressiveTheme(dark = dark, dynamicColor = dynamicColor) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -360,6 +366,11 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
                             }
                         },
                         actions = {
+                            if (isCompact && !inSubScreen && nav.homeTab == HomeTab.Chats && openSavedMessages != null) {
+                                IconButton(onClick = openSavedMessages) {
+                                    Icon(ExpressiveIcons.Bookmark, contentDescription = "收藏消息", modifier = Modifier.size(22.dp))
+                                }
+                            }
                             if (debugDemoAllowed) {
                                 TextButton(onClick = {
                                     val nextDark = !dark
@@ -824,6 +835,8 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
                                 nav.homeTab = HomeTab.Contacts
                             }
                         }) else null,
+                        onOpenSavedMessages = openSavedMessages,
+                        savedMessagesSelected = savedMessagesSelected,
                         railHeader = if (isExpanded) ({
                             TextButton(
                                 onClick = {

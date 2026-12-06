@@ -50,6 +50,8 @@ internal fun ExpressiveAdaptiveShell(
     tabsEnabled: Boolean,
     hasDetail: Boolean,
     onNewChat: (() -> Unit)? = null,
+    onOpenSavedMessages: (() -> Unit)? = null,
+    savedMessagesSelected: Boolean = false,
     railHeader: (@Composable () -> Unit)? = null,
     listPane: @Composable () -> Unit,
     detailPane: @Composable () -> Unit
@@ -62,7 +64,7 @@ internal fun ExpressiveAdaptiveShell(
         }
         ExpressiveWindowClass.Medium -> {
             Row(Modifier.fillMaxSize()) {
-                ExpressiveNavRail(homeTab, onSelectTab, tabsEnabled, railHeader)
+                ExpressiveNavRail(homeTab, onSelectTab, tabsEnabled, onOpenSavedMessages, savedMessagesSelected, railHeader)
                 VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                     Box(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
@@ -75,7 +77,7 @@ internal fun ExpressiveAdaptiveShell(
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val listWidth = ((maxWidth - 74.dp) * 0.45f).coerceIn(140.dp, 340.dp)
                 Row(Modifier.fillMaxSize()) {
-                    ExpressiveNavRail(homeTab, onSelectTab, tabsEnabled, railHeader)
+                    ExpressiveNavRail(homeTab, onSelectTab, tabsEnabled, onOpenSavedMessages, savedMessagesSelected, railHeader)
                     VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     Box(Modifier.width(listWidth).fillMaxHeight()) {
                         listPane()
@@ -85,7 +87,7 @@ internal fun ExpressiveAdaptiveShell(
                         if (hasDetail) {
                             detailPane()
                         } else {
-                            ExpandedEmptyDetailCard(onNewChat)
+                            ExpandedEmptyDetailCard(onNewChat, onOpenSavedMessages)
                         }
                     }
                 }
@@ -99,6 +101,8 @@ private fun ExpressiveNavRail(
     selectedTab: HomeTab,
     onSelectTab: (HomeTab) -> Unit,
     tabsEnabled: Boolean,
+    onOpenSavedMessages: (() -> Unit)? = null,
+    savedMessagesSelected: Boolean = false,
     railHeader: (@Composable () -> Unit)? = null
 ) {
     NavigationRail(
@@ -113,7 +117,7 @@ private fun ExpressiveNavRail(
             HomeTab.Contacts to ExpressiveIcons.Contacts,
             HomeTab.Settings to ExpressiveIcons.Settings
         ).forEach { (tab, icon) ->
-            val selected = selectedTab == tab
+            val selected = selectedTab == tab && !savedMessagesSelected
             NavigationRailItem(
                 selected = selected,
                 onClick = { onSelectTab(tab) },
@@ -122,11 +126,28 @@ private fun ExpressiveNavRail(
                 label = { Text(tab.label, maxLines = 1) }
             )
         }
+        if (onOpenSavedMessages != null) {
+            Spacer(Modifier.height(6.dp))
+            HorizontalDivider(
+                modifier = Modifier.width(36.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            )
+            Spacer(Modifier.height(6.dp))
+            NavigationRailItem(
+                selected = savedMessagesSelected,
+                onClick = onOpenSavedMessages,
+                icon = { Icon(ExpressiveIcons.Bookmark, contentDescription = "收藏消息", modifier = Modifier.size(22.dp)) },
+                label = { Text("收藏", maxLines = 1) }
+            )
+        }
     }
 }
 
 @Composable
-internal fun ExpandedEmptyDetailCard(onNewChat: (() -> Unit)? = null) {
+internal fun ExpandedEmptyDetailCard(
+    onNewChat: (() -> Unit)? = null,
+    onOpenSavedMessages: (() -> Unit)? = null
+) {
     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
         Surface(
             shape = RoundedCornerShape(28.dp),
@@ -149,15 +170,30 @@ internal fun ExpandedEmptyDetailCard(onNewChat: (() -> Unit)? = null) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (onNewChat != null) {
-                    FilledTonalButton(
-                        onClick = onNewChat,
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Icon(ExpressiveIcons.EditSquare, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("新建聊天")
+                if (onNewChat != null || onOpenSavedMessages != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (onOpenSavedMessages != null) {
+                            FilledTonalButton(
+                                onClick = onOpenSavedMessages,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Icon(ExpressiveIcons.Bookmark, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("收藏消息")
+                            }
+                        }
+                        if (onNewChat != null) {
+                            FilledTonalButton(
+                                onClick = onNewChat,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Icon(ExpressiveIcons.EditSquare, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("新建聊天")
+                            }
+                        }
                     }
                 }
             }

@@ -52,7 +52,7 @@ internal data class CachedMessage(val id: Int, val text: String, val date: Int, 
     val commentsChannelId: Long = 0L)
 @Immutable
 internal data class CachedMedia(val kind: String, val title: String, val detail: String = "", val file: File? = null, val image: File? = null,
-    val imageStamp: Long = image?.lastModified() ?: 0)
+    val imageStamp: Long = image?.lastModified() ?: 0, val waveform: ByteArray? = null)
 
 internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip> =
     message.reactions?.results.orEmpty().mapNotNull { rc ->
@@ -151,7 +151,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             val document = media.document ?: return CachedMedia("文件", "文件信息不可用")
             val voice = MessageObject.isVoiceDocument(document)
             val video = MessageObject.isVideoDocument(document)
-            val audio = document.attributes.firstOrNull { it is TLRPC.TL_documentAttributeAudio }
+            val audio = document.attributes.firstOrNull { it is TLRPC.TL_documentAttributeAudio } as? TLRPC.TL_documentAttributeAudio
             val duration = document.attributes.firstOrNull { it is TLRPC.TL_documentAttributeAudio || it is TLRPC.TL_documentAttributeVideo }?.duration?.toInt() ?: 0
             val kind = if (voice) "语音" else if (video) "视频" else if (audio != null) "音频" else "文件"
             val file = localAttachment(account, document, if (voice) FileLoader.MEDIA_DIR_AUDIO else if (video) FileLoader.MEDIA_DIR_VIDEO else FileLoader.MEDIA_DIR_DOCUMENT)
@@ -159,7 +159,14 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             val title = FileLoader.getDocumentFileName(document).ifBlank { kind }
             val detail = listOfNotNull(if (duration > 0) String.format(Locale.ROOT, "%d:%02d", duration / 60, duration % 60) else null,
                 AndroidUtilities.formatFileSize(document.size), document.mime_type).joinToString(" · ")
-            CachedMedia(kind, title, detail, file, if (document.mime_type?.startsWith("image/") == true) file else photo(document.thumbs))
+            CachedMedia(
+                kind = kind,
+                title = title,
+                detail = detail,
+                file = file,
+                image = if (document.mime_type?.startsWith("image/") == true) file else photo(document.thumbs),
+                waveform = audio?.waveform
+            )
         }
         is TLRPC.TL_messageMediaContact -> CachedMedia("联系人", listOfNotNull(media.first_name, media.last_name).joinToString(" "), media.phone_number.orEmpty())
         is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaGeoLive, is TLRPC.TL_messageMediaVenue ->
@@ -355,7 +362,9 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
                     TextButton(onClick = onOpen, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) { Text("打开本机媒体") }
                 }
             }
-            if (audioEnabled && (media.kind == "语音" || media.kind == "音频")) media.file?.let { LocalPlayback(it) }
+            if (audioEnabled && (media.kind == "语音" || media.kind == "音频")) {
+                media.file?.let { LocalPlayback(it, waveform = media.waveform, isVoice = media.kind == "语音") }
+            }
         }
     }
 }

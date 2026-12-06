@@ -1,18 +1,20 @@
 package org.telegram.debug
 
-import org.telegram.ui.expressive.*
-
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Bundle
-import org.telegram.ui.ActionBar.BaseFragment
-import org.telegram.ui.IntroActivity
-import org.telegram.ui.LoginActivity
-import org.telegram.ui.LaunchActivity
-import org.telegram.ui.MainTabsActivity
+import org.telegram.messenger.ExpressiveEntryIntent
+import org.telegram.messenger.R
+import org.telegram.ui.expressive.ExpressiveActivity
+import org.telegram.ui.expressive.ExpressiveIncomingAction
+import org.telegram.ui.expressive.ExpressiveLauncher
+import org.telegram.ui.expressive.parseExpressiveIntent
+import org.telegram.ui.expressive.parseExpressiveProxyUri
+import org.telegram.ui.expressive.parseExpressiveUri
 import java.io.File
 
-/** No UserConfig identities are installed; only the routing inputs are synthetic. */
+/** Standalone Manifest & ExpressiveIntentRouter verification on signed-out device. */
 internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
     fun report(text: String) = sendStatus(0, Bundle().apply { putString("stream", "Navigation: $text\n") })
     fun capture(name: String) {
@@ -20,110 +22,88 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
         android.os.SystemClock.sleep(300)
         uiAutomation.takeScreenshot()?.let { bitmap ->
             val image = bitmap.copy(Bitmap.Config.ARGB_8888, true)
-            if (name == "signed-out") {
-                // Preserve an existing login attempt on-device; redact account details in exported evidence.
-                val canvas = android.graphics.Canvas(image)
-                val paint = android.graphics.Paint().apply { color = android.graphics.Color.WHITE }
-                canvas.drawRect(0f, image.height * .16f, image.width.toFloat(), image.height * .95f, paint)
-                paint.color = android.graphics.Color.BLACK; paint.textSize = 14f
-                canvas.drawText("Login screen (account details redacted)", 8f, image.height * .45f, paint)
+            File(targetContext.filesDir, "navigation-$name.png").outputStream().use {
+                image.compress(Bitmap.CompressFormat.PNG, 100, it)
             }
-            File(targetContext.filesDir, "navigation-$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
         }
     }
-    android.os.ParcelFileDescriptor.AutoCloseInputStream(uiAutomation.executeShellCommand(
-        "am start -n ${targetContext.packageName}/org.telegram.ui.LaunchActivity -a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
-    )).use { it.readBytes() }
-    fun top(): BaseFragment? {
-        var fragment: BaseFragment? = null
-        runOnMainSync {
-            fragment = runCatching {
-                LaunchActivity.getLastFragment() ?: LaunchActivity.instance?.let { inst ->
-                    val field = LaunchActivity::class.java.getDeclaredField("layersActionBarLayout").apply { isAccessible = true }
-                    (field.get(inst) as? org.telegram.ui.ActionBar.INavigationLayout)?.lastFragment
-                }
-            }.getOrNull()
-        }
-        return fragment
-    }
-    await("signed-out launcher opens ExpressiveAuth directly") {
-        top() is ExpressiveHomeFragment && has("Telegram Expressive")
+
+    check(ExpressiveEntryIntent.getMainActivityClass() == ExpressiveActivity::class.java)
+    check(ExpressiveEntryIntent.createMainIntent(targetContext).component?.className == ExpressiveActivity::class.java.name)
+
+    android.os.ParcelFileDescriptor.AutoCloseInputStream(
+        uiAutomation.executeShellCommand(
+            "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER ${targetContext.packageName}"
+        )
+    ).use { it.readBytes() }
+
+    await("signed-out MAIN/LAUNCHER opens ExpressiveActivity directly with ExpressiveAuth") {
+        has("Telegram Expressive")
     }
     settle()
     runOnMainSync {
-        val drawable = targetContext.resources.getDrawable(org.telegram.messenger.R.drawable.compose_panel_shadow)
+        val drawable = targetContext.resources.getDrawable(R.drawable.compose_panel_shadow)
         check(drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0)
     }
-    check(!has("原版功能") && !has("林晓"))
-    capture("signed-out-expressive-auth")
-    report("standalone MAIN/LAUNCHER signed-out startup mounts ExpressiveHomeFragment with ExpressiveAuth directly, zero legacy buttons")
-    fun warmLaunch(action: String) {
-        android.os.ParcelFileDescriptor.AutoCloseInputStream(uiAutomation.executeShellCommand(
-            "am start -n ${targetContext.packageName}/org.telegram.ui.LaunchActivity -a $action -c android.intent.category.LAUNCHER"
-        )).use { it.readBytes() }
-        settle()
-    }
-    fun policyAllowed(): Boolean {
-        val current = top()
-        var allowed = false
-        runOnMainSync {
-            allowed = LaunchActivity.isExpressiveHomeAllowed(current) ||
-                (org.telegram.messenger.AndroidUtilities.isTablet() && LaunchActivity.getLastFragment() == null && runCatching {
-                    val f = LaunchActivity::class.java.getDeclaredField("expressiveHomeAllowed").apply { isAccessible = true }
-                    f.getBoolean(LaunchActivity.instance)
-                }.getOrDefault(false))
+    check(!has("原版功能") && !has("林晓") && !has("演示") && !has("本地测试数据"))
+    capture("signed-out-expressive-activity")
+    report("standalone MAIN/LAUNCHER signed-out startup lands directly on ExpressiveActivity -> ExpressiveAuth")
+
+    val openChatUser = parseExpressiveIntent(
+        Intent("com.tmessages.openchat1001").apply {
+            putExtra("userId", 777000L)
+            putExtra("currentAccount", 0)
         }
-        return allowed
+    )
+    check(openChatUser is ExpressiveIncomingAction.OpenChatById && openChatUser.dialogId == 777000L && openChatUser.accountSlot == 0)
+
+    val openChatGroup = parseExpressiveIntent(
+        Intent("com.tmessages.openchat1002").apply {
+            putExtra("chatId", 123456L)
+            putExtra("currentAccount", 0)
+        }
+    )
+    check(openChatGroup is ExpressiveIncomingAction.OpenChatById && openChatGroup.dialogId == -123456L)
+
+    val historyIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/telegram")).apply {
+        addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
     }
-    warmLaunch(Intent.ACTION_VIEW)
-    await("VIEW navigation policy") { !policyAllowed() }
-    warmLaunch(Intent.ACTION_MAIN)
-    await("MAIN navigation policy") { policyAllowed() }
-    report("external VIEW intent blocks automatic home; ordinary launcher re-enables it (no real deeplink target)")
+    check(parseExpressiveIntent(historyIntent) == null)
+
+    val tmeUser = parseExpressiveUri(Uri.parse("https://t.me/telegram/42"))
+    check(tmeUser is ExpressiveIncomingAction.OpenUsername && tmeUser.username == "telegram" && tmeUser.anchorMessageId == 42)
+
+    val privatePost = parseExpressiveUri(Uri.parse("https://t.me/c/987654/77"))
+    check(privatePost is ExpressiveIncomingAction.OpenPrivateChannelPost && privatePost.channelId == 987654L && privatePost.anchorMessageId == 77)
+
+    val invitePlus = parseExpressiveUri(Uri.parse("https://t.me/+AbCdEf123"))
+    check(invitePlus is ExpressiveIncomingAction.JoinInviteHash && invitePlus.hash == "AbCdEf123")
+
+    val tgResolve = parseExpressiveUri(Uri.parse("tg://resolve?domain=durov&post=9"))
+    check(tgResolve is ExpressiveIncomingAction.OpenUsername && tgResolve.username == "durov" && tgResolve.anchorMessageId == 9)
+
+    val tgOpenMsg = parseExpressiveUri(Uri.parse("tg://openmessage?user_id=777000&message_id=5"))
+    check(tgOpenMsg is ExpressiveIncomingAction.OpenChatById && tgOpenMsg.dialogId == 777000L && tgOpenMsg.anchorMessageId == 5)
+
+    val tgProxy = parseExpressiveUri(Uri.parse("tg://proxy?server=1.2.3.4&port=443&secret=dd001122"))
+    check(tgProxy is ExpressiveIncomingAction.OpenSettings && tgProxy.proxyUri != null)
+    val parsedProxy = parseExpressiveProxyUri((tgProxy as ExpressiveIncomingAction.OpenSettings).proxyUri!!)
+    check(parsedProxy != null && parsedProxy.address == "1.2.3.4" && parsedProxy.port == 443 && parsedProxy.secret == "dd001122")
+
+    check(parseExpressiveUri(Uri.parse("tg://settings")) is ExpressiveIncomingAction.OpenSettings)
+
+    val sendShare = parseExpressiveIntent(
+        Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, "hello phase c")
+        }
+    )
+    check(sendShare is ExpressiveIncomingAction.OpenShare && sendShare.pending.text == "hello phase c")
+
     for (activated in listOf(false, true)) for (locked in listOf(false, true))
         for (top in listOf(false, true)) for (visited in listOf(false, true)) {
             check(ExpressiveLauncher.shouldOpen(activated, locked, top, visited) == (activated && !locked && top && !visited))
         }
-    var root = checkNotNull(top())
-    val navLayout = checkNotNull(LaunchActivity.instance?.actionBarLayout ?: root.parentLayout)
-    val tabletSignedOut = org.telegram.messenger.AndroidUtilities.isTablet() && root.parentLayout !== navLayout
-    if (tabletSignedOut) {
-        // On a signed-out tablet, IntroActivity lives in layersActionBarLayout; simulate the logged-in tablet layout
-        // where the root home fragment lives in actionBarLayout with layersActionBarLayout empty.
-        runOnMainSync {
-            val layersField = LaunchActivity::class.java.getDeclaredField("layersActionBarLayout").apply { isAccessible = true }
-            (layersField.get(LaunchActivity.instance) as? org.telegram.ui.ActionBar.INavigationLayout)?.let { layers ->
-                layers.removeAllFragments()
-                layers.view.visibility = android.view.View.GONE
-            }
-            val shadowField = LaunchActivity::class.java.getDeclaredField("shadowTablet").apply { isAccessible = true }
-            (shadowField.get(LaunchActivity.instance) as? android.view.View)?.visibility = android.view.View.GONE
-            val bgField = LaunchActivity::class.java.getDeclaredField("backgroundTablet").apply { isAccessible = true }
-            (bgField.get(LaunchActivity.instance) as? android.view.View)?.visibility = android.view.View.GONE
-            navLayout.view.visibility = android.view.View.VISIBLE
-            val syntheticRoot = object : BaseFragment() {
-                override fun createView(context: android.content.Context) = android.view.View(context).also { fragmentView = it }
-            }
-            navLayout.presentFragment(org.telegram.ui.ActionBar.INavigationLayout.NavigationParams(syntheticRoot)
-                .setNoAnimation(true).setCheckPresentFromDelegate(false))
-            root = syntheticRoot
-        }
-        settle()
-    }
-    var count = 0
-    runOnMainSync {
-        count = navLayout.fragmentStack.size
-        check(!ExpressiveLauncher.presentHome(root, false, false, false))
-        check(!ExpressiveLauncher.presentHome(root, true, true, false))
-        check(!ExpressiveLauncher.presentHome(root, true, false, true))
-        check(navLayout.fragmentStack.size == count)
-        check(ExpressiveLauncher.presentHome(root, true, false, false))
-        check(!ExpressiveLauncher.presentHome(root, true, false, false))
-    }
-    await("expressive root active without legacy buttons") {
-        LaunchActivity.getLastFragment() is ExpressiveHomeFragment && !has("原版功能")
-    }
-    check(!has("林晓") && !has("演示") && !has("本地测试数据"))
-    capture("home")
-    report("standalone Expressive root active with zero legacy home buttons; upper destination blocks automatic routing")
+
+    report("all ExpressiveEntryIntent, ExpressiveIntentRouter URI/notification/share/history-flag, and guard checks passed")
 }

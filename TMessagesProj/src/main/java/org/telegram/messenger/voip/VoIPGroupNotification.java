@@ -24,6 +24,7 @@ import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.BuildVars;
 import org.telegram.messenger.ContactsController;
 import org.telegram.messenger.DialogObject;
+import org.telegram.messenger.ExpressiveEntryIntent;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessageObject;
@@ -172,7 +173,7 @@ public class VoIPGroupNotification {
         if (Build.VERSION.SDK_INT < 26) return;
         final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
 
-        final Intent intent = new Intent(context, LaunchActivity.class)
+        final Intent intent = ExpressiveEntryIntent.createMainIntent(context)
             .setAction("voip")
             .putExtra("group_call_invite_msg_id", msg_id)
             .putExtra("currentAccount", account);
@@ -266,7 +267,7 @@ public class VoIPGroupNotification {
             PendingIntent.getActivity(
                 context,
                 0,
-                new Intent(context, LaunchActivity.class)
+                ExpressiveEntryIntent.createMainIntent(context)
                     .setAction("voip_answer")
                     .putExtra("group_call_invite_msg_id", msg_id)
                     .putExtra("currentAccount", account),

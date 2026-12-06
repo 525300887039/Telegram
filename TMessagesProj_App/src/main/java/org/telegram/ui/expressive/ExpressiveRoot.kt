@@ -27,13 +27,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.BuildConfig
+import org.telegram.messenger.MessagesController
+import org.telegram.messenger.SharedConfig
 import org.telegram.messenger.UserConfig
-
-internal data class ExpressiveExternalChatRoute(
-    val selection: ChatSelection,
-    val anchorMessageId: Int,
-    val token: Long
-)
 
 internal class ExpressiveHostCallbacks(
     val onFinishHost: () -> Unit = {},
@@ -50,6 +46,7 @@ internal fun ExpressiveRootScreen(
     nav: ExpressiveNavState,
     chatDrafts: ChatDraftStore,
     launcherHome: Boolean,
+    accountRevision: Int = 0,
     passcodeLocked: Boolean,
     onUnlocked: () -> Unit,
     onPasscodeLockedChanged: (Boolean) -> Unit,
@@ -57,10 +54,8 @@ internal fun ExpressiveRootScreen(
     onAddAccountSlotChanged: (Int?) -> Unit,
     inChat: Boolean,
     onInChatChanged: (Boolean) -> Unit,
-    pendingExternalRoute: ExpressiveExternalChatRoute?,
-    onConsumeExternalRoute: () -> Unit,
-    pendingExternalShare: ExpressivePendingShare?,
-    onConsumeExternalShare: () -> Unit,
+    pendingIncomingAction: ExpressiveIncomingAction?,
+    onConsumeIncomingAction: () -> Unit,
     onRegisterChatBackHandler: ((() -> Boolean)?) -> Unit,
     onImeVisibleChanged: (Boolean) -> Unit,
     callbacks: ExpressiveHostCallbacks
@@ -130,33 +125,150 @@ internal fun ExpressiveRootScreen(
         prefs.edit().putString("draft", value).apply()
     }
 
-    val activeAccount = remember(settingsRevision, destination, nav.homeTab) {
+    val activeAccount = remember(accountRevision, settingsRevision, destination, nav.homeTab) {
         val slot = UserConfig.selectedAccount
         val config = UserConfig.getInstance(slot)
         config.currentUser?.let { DialogAccount(slot, it.id, config.loginTime) }
     }
 
-    LaunchedEffect(pendingExternalRoute) {
-        val route = pendingExternalRoute ?: return@LaunchedEffect
-        hideKeyboardNow()
-        onInChatChanged(false)
-        realDialogs = true
-        nav.homeTab = HomeTab.Chats
-        nav.popToChatOrOpen(route.selection, initialAnchorId = route.anchorMessageId)
-        onConsumeExternalRoute()
-    }
+    var pendingInvitePreview by remember { mutableStateOf<ExpressiveInvitePreview?>(null) }
+    var joiningInvite by remember { mutableStateOf(false) }
+    var pendingProxyPreview by remember { mutableStateOf<SharedConfig.ProxyInfo?>(null) }
+    var lastHandledActionToken by remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(pendingExternalShare) {
-        val share = pendingExternalShare ?: return@LaunchedEffect
-        hideKeyboardNow()
-        onInChatChanged(false)
-        realDialogs = true
-        nav.homeTab = HomeTab.Chats
-        if (nav.current is ExpressiveDestination.ShareSheet) {
-            nav.pop()
+    LaunchedEffect(pendingIncomingAction, passcodeLocked, activeAccount) {
+        if (passcodeLocked) return@LaunchedEffect
+        val action = pendingIncomingAction ?: return@LaunchedEffect
+        if (action.token == lastHandledActionToken) return@LaunchedEffect
+
+        if (action is ExpressiveIncomingAction.OpenSettings && action.proxyUri != null) {
+            lastHandledActionToken = action.token
+            onConsumeIncomingAction()
+            val parsed = parseExpressiveProxyUri(action.proxyUri)
+            if (parsed != null) {
+                pendingProxyPreview = parsed
+                if (activeAccount != null) {
+                    hideKeyboardNow()
+                    onInChatChanged(false)
+                    nav.resetToHome(HomeTab.Settings)
+                    nav.push(ExpressiveDestination.SettingsSub(SettingsSubSection.Proxy))
+                }
+            } else {
+                Toast.makeText(context, "代理链接格式无效", Toast.LENGTH_SHORT).show()
+            }
+            return@LaunchedEffect
         }
-        nav.push(ExpressiveDestination.ShareSheet(share))
-        onConsumeExternalShare()
+
+        if (action is ExpressiveIncomingAction.UnsupportedNotice) {
+            lastHandledActionToken = action.token
+            onConsumeIncomingAction()
+            Toast.makeText(context, action.message, Toast.LENGTH_SHORT).show()
+            return@LaunchedEffect
+        }
+
+        val acc = activeAccount
+        if (acc == null) {
+            lastHandledActionToken = action.token
+            onConsumeIncomingAction()
+            Toast.makeText(context, "请先登录账号后再打开该内容", Toast.LENGTH_SHORT).show()
+            return@LaunchedEffect
+        }
+
+        if (action is ExpressiveIncomingAction.OpenChatById && action.accountSlot != acc.slot) {
+            if (UserConfig.isValidAccount(action.accountSlot) && UserConfig.getInstance(action.accountSlot).isClientActivated) {
+                callbacks.onSwitchAccount(action.accountSlot)
+                return@LaunchedEffect
+            } else {
+                lastHandledActionToken = action.token
+                onConsumeIncomingAction()
+                Toast.makeText(context, "目标账号未登录，无法打开对话", Toast.LENGTH_SHORT).show()
+                return@LaunchedEffect
+            }
+        }
+
+        lastHandledActionToken = action.token
+        onConsumeIncomingAction()
+
+        when (action) {
+            is ExpressiveIncomingAction.OpenShare -> {
+                hideKeyboardNow()
+                onInChatChanged(false)
+                realDialogs = true
+                nav.homeTab = HomeTab.Chats
+                if (nav.current is ExpressiveDestination.ShareSheet) {
+                    nav.pop()
+                }
+                nav.push(ExpressiveDestination.ShareSheet(action.pending))
+            }
+            is ExpressiveIncomingAction.OpenSettings -> {
+                hideKeyboardNow()
+                onInChatChanged(false)
+                nav.resetToHome(HomeTab.Settings)
+                if (action.subSection != null) {
+                    nav.push(ExpressiveDestination.SettingsSub(action.subSection))
+                }
+            }
+            is ExpressiveIncomingAction.OpenContacts -> {
+                hideKeyboardNow()
+                onInChatChanged(false)
+                nav.resetToHome(HomeTab.Contacts)
+            }
+            is ExpressiveIncomingAction.OpenChatById -> scope.launch {
+                val sel = resolveDialogSelectionById(acc, action.dialogId, action.anchorMessageId)
+                if (sel != null) {
+                    hideKeyboardNow()
+                    onInChatChanged(false)
+                    realDialogs = true
+                    nav.homeTab = HomeTab.Chats
+                    nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
+                } else {
+                    Toast.makeText(context, "未在本地缓存找到该会话", Toast.LENGTH_SHORT).show()
+                }
+            }
+            is ExpressiveIncomingAction.OpenUsername -> scope.launch {
+                runCatching { resolveUsernameSelection(acc, action.username) }
+                    .onSuccess { sel ->
+                        hideKeyboardNow()
+                        onInChatChanged(false)
+                        realDialogs = true
+                        nav.homeTab = HomeTab.Chats
+                        nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
+                    }
+                    .onFailure { err ->
+                        Toast.makeText(context, formatExpressiveRpcError(err, "无法打开该用户名"), Toast.LENGTH_SHORT).show()
+                    }
+            }
+            is ExpressiveIncomingAction.OpenPrivateChannelPost -> scope.launch {
+                val sel = resolveDialogSelectionById(acc, -action.channelId, action.anchorMessageId)
+                if (sel != null) {
+                    hideKeyboardNow()
+                    onInChatChanged(false)
+                    realDialogs = true
+                    nav.homeTab = HomeTab.Chats
+                    nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
+                } else {
+                    Toast.makeText(context, "尚未加入该私有频道或群组", Toast.LENGTH_SHORT).show()
+                }
+            }
+            is ExpressiveIncomingAction.JoinInviteHash -> scope.launch {
+                runCatching { checkExpressiveInvite(acc, action.hash) }
+                    .onSuccess { (alreadySel, preview) ->
+                        if (alreadySel != null) {
+                            hideKeyboardNow()
+                            onInChatChanged(false)
+                            realDialogs = true
+                            nav.homeTab = HomeTab.Chats
+                            nav.popToChatOrOpen(alreadySel)
+                        } else if (preview != null) {
+                            pendingInvitePreview = preview
+                        }
+                    }
+                    .onFailure { err ->
+                        Toast.makeText(context, formatExpressiveRpcError(err, "邀请链接无效或已过期"), Toast.LENGTH_SHORT).show()
+                    }
+            }
+            is ExpressiveIncomingAction.UnsupportedNotice -> Unit
+        }
     }
 
     fun openUsernameTarget(rawUsername: String) {
@@ -184,6 +296,107 @@ internal fun ExpressiveRootScreen(
         if (passcodeLocked) {
             ExpressivePasscodeGate(onUnlocked = onUnlocked)
             return@ExpressiveTheme
+        }
+
+        pendingProxyPreview?.let { proxyInfo ->
+            val kindLabel = if (proxyInfo.secret.isNullOrEmpty()) "SOCKS5" else "MTProto"
+            AlertDialog(
+                onDismissRequest = { pendingProxyPreview = null },
+                title = { Text("添加并启用代理？") },
+                text = {
+                    Text("类型：$kindLabel\n服务器：${proxyInfo.address}:${proxyInfo.port}")
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val added = SharedConfig.addProxy(proxyInfo)
+                            val callsEnabled = MessagesController.getGlobalMainSettings()
+                                .getBoolean("proxy_enabled_calls", false)
+                            applyActiveProxyPrefs(added, enabled = true, callsEnabled = callsEnabled)
+                            pendingProxyPreview = null
+                            settingsRevision++
+                            Toast.makeText(context, "代理已添加并启用", Toast.LENGTH_SHORT).show()
+                        }
+                    ) { Text("添加并连接") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingProxyPreview = null }) { Text("取消") }
+                }
+            )
+        }
+
+        pendingInvitePreview?.let { invite ->
+            val kindText = when {
+                invite.isChannel && invite.isBroadcast -> "频道"
+                else -> "群组"
+            }
+            AlertDialog(
+                onDismissRequest = { if (!joiningInvite) pendingInvitePreview = null },
+                title = { Text(invite.title) },
+                text = {
+                    val info = buildString {
+                        append("$kindText · ${invite.participantsCount} 位成员")
+                        if (invite.about.isNotBlank()) {
+                            append("\n\n").append(invite.about)
+                        }
+                        if (invite.requestNeeded) {
+                            append("\n\n加入此${kindText}需要管理员审批。")
+                        }
+                    }
+                    Text(info)
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !joiningInvite,
+                        onClick = {
+                            val acc = activeAccount ?: run {
+                                pendingInvitePreview = null
+                                return@TextButton
+                            }
+                            joiningInvite = true
+                            scope.launch {
+                                runCatching { importExpressiveInvite(acc, invite.hash) }
+                                    .onSuccess { sel ->
+                                        pendingInvitePreview = null
+                                        if (sel != null) {
+                                            hideKeyboardNow()
+                                            onInChatChanged(false)
+                                            realDialogs = true
+                                            nav.homeTab = HomeTab.Chats
+                                            nav.popToChatOrOpen(sel)
+                                        } else {
+                                            Toast.makeText(context, "已提交加入申请", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                    .onFailure { err ->
+                                        val msg = err.message.orEmpty()
+                                        if (msg.contains("INVITE_REQUEST_SENT")) {
+                                            pendingInvitePreview = null
+                                            Toast.makeText(context, "已提交加入申请，等待管理员审批", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, formatExpressiveRpcError(err, "加入失败"), Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                joiningInvite = false
+                            }
+                        }
+                    ) {
+                        Text(
+                            when {
+                                joiningInvite -> "处理中…"
+                                invite.requestNeeded -> "申请加入"
+                                else -> "加入"
+                            }
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = !joiningInvite,
+                        onClick = { pendingInvitePreview = null }
+                    ) { Text("取消") }
+                }
+            )
         }
         val currentAuthSlot = addAccountSlot ?: if (activeAccount == null && !debugDemoAllowed) findAvailableAuthSlot() else null
         if (currentAuthSlot != null) {

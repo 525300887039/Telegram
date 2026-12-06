@@ -5048,7 +5048,7 @@ public class MediaDataController extends BaseController {
                     }
                 }
 
-                Intent intent = new Intent(ApplicationLoader.applicationContext, LaunchActivity.class);
+                Intent intent = ExpressiveEntryIntent.createMainIntent(ApplicationLoader.applicationContext);
                 intent.setAction("new_dialog");
                 ArrayList<ShortcutInfoCompat> arrayList = new ArrayList<>();
                 ShortcutInfoCompat shortcut = new ShortcutInfoCompat.Builder(ApplicationLoader.applicationContext, "compose")

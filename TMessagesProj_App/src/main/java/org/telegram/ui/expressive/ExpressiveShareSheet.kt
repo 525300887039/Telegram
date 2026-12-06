@@ -35,6 +35,7 @@ internal data class ExpressivePendingShare(
     val text: String,
     val uris: List<Uri>,
     val mimeType: String?,
+    val preselectedDialogId: Long = 0L,
     val token: Long = System.nanoTime()
 )
 
@@ -114,8 +115,15 @@ internal fun extractPendingShare(intent: Intent?): ExpressivePendingShare? {
     }
 
     val distinctUris = collected.distinct()
+    val rawDialogId = intent.getLongExtra("dialogId", 0L)
+    val directHash = intent.getStringExtra("hash")
+    val preselectedDialogId = if (
+        rawDialogId != 0L &&
+        !SharedConfig.directShareHash.isNullOrEmpty() &&
+        SharedConfig.directShareHash == directHash
+    ) rawDialogId else 0L
     if (rawText.isBlank() && distinctUris.isEmpty()) return null
-    return ExpressivePendingShare(rawText, distinctUris, type)
+    return ExpressivePendingShare(rawText, distinctUris, type, preselectedDialogId)
 }
 
 private suspend fun stageShareUris(
@@ -327,6 +335,12 @@ internal fun ExpressiveShareSheetScreen(
     var staging by remember(pending.token) { mutableStateOf(pending.uris.isNotEmpty()) }
     var sending by remember(pending.token) { mutableStateOf(false) }
     var error by remember(pending.token) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(pending.token, targets) {
+        if (pending.preselectedDialogId != 0L && selected.isEmpty()) {
+            targets.firstOrNull { it.dialogId == pending.preselectedDialogId }?.let { selected.add(it) }
+        }
+    }
 
     LaunchedEffect(pending.token) {
         if (pending.uris.isEmpty()) {

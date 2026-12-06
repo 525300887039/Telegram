@@ -431,7 +431,9 @@ public class Browser {
                                 uri = Uri.parse(fallbackUrl);
                             }
                         }
-                        openInTelegramBrowser(context, uri.toString(), inCaseLoading);
+                        if (!openInTelegramBrowser(context, uri.toString(), inCaseLoading)) {
+                            openInExternalBrowser(context, uri.toString(), allowIntent, browserPackage);
+                        }
                     }
                 } else {
                     openInExternalBrowser(context, uri.toString(), allowIntent, browserPackage);

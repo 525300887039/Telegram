@@ -98,7 +98,7 @@ public class TelegramMediaSession {
         session.setFlags(MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS | MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS);
         session.setCallback(new SessionCallback());
 
-        Intent activityIntent = new Intent(appContext, LaunchActivity.class);
+        Intent activityIntent = ExpressiveEntryIntent.createMainIntent(appContext);
         PendingIntent pi = PendingIntent.getActivity(
                 appContext, 99, activityIntent,
                 PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);

@@ -26,7 +26,7 @@ import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
 import java.io.File
 
-private fun applyActiveProxyPrefs(info: SharedConfig.ProxyInfo?, enabled: Boolean, callsEnabled: Boolean) {
+internal fun applyActiveProxyPrefs(info: SharedConfig.ProxyInfo?, enabled: Boolean, callsEnabled: Boolean) {
     val prefs = MessagesController.getGlobalMainSettings()
     val editor = prefs.edit()
     if (info != null) {

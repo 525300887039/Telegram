@@ -7,7 +7,6 @@ import androidx.annotation.NonNull;
 import com.google.android.gms.wearable.MessageEvent;
 import com.google.android.gms.wearable.WearableListenerService;
 
-import org.telegram.ui.LaunchActivity;
 import org.telegram.ui.WearAuthSheet;
 
 public class WearAuthListenerService extends WearableListenerService {
@@ -22,12 +21,12 @@ public class WearAuthListenerService extends WearableListenerService {
         final byte[] data = event.getData();
         if (PATH_OFFER.equals(path)) {
             try {
-                Intent intent = new Intent(this, LaunchActivity.class);
+                Intent intent = ExpressiveEntryIntent.createMainIntent(this);
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                     | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
                 startActivity(intent);
             } catch (Exception e) {
-                FileLog.e("wear-auth: failed to pop LaunchActivity", e);
+                FileLog.e("wear-auth: failed to pop ExpressiveActivity", e);
             }
         }
         AndroidUtilities.runOnUIThread(() -> {

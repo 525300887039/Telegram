@@ -500,16 +500,9 @@ public class NotificationsController extends BaseController implements Notificat
                 }
                 popupArray.add(0, messageObject);
             }
-            if (!popupArray.isEmpty() && !AndroidUtilities.needShowPasscode() && !SharedConfig.isWaitingForPasscodeEnter) {
+            if (false && !popupArray.isEmpty() && !AndroidUtilities.needShowPasscode() && !SharedConfig.isWaitingForPasscodeEnter) {
                 AndroidUtilities.runOnUIThread(() -> {
                     popupReplyMessages = popupArray;
-                    Intent popupIntent = new Intent(ApplicationLoader.applicationContext, PopupNotificationActivity.class);
-                    popupIntent.putExtra("force", true);
-                    popupIntent.putExtra("currentAccount", currentAccount);
-                    popupIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION | Intent.FLAG_ACTIVITY_NO_USER_ACTION | Intent.FLAG_FROM_BACKGROUND);
-                    ApplicationLoader.applicationContext.startActivity(popupIntent);
-                    Intent it = new Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS);
-                    ApplicationLoader.applicationContext.sendBroadcast(it);
                 });
             }
         });
@@ -1264,21 +1257,9 @@ public class NotificationsController extends BaseController implements Notificat
                 notifyCheck = isLast;
             }
 
-            if (!popupArrayAdd.isEmpty() && !AndroidUtilities.needShowPasscode() && !SharedConfig.isWaitingForPasscodeEnter) {
-                int popupFinal = popup;
+            if (false && !popupArrayAdd.isEmpty() && !AndroidUtilities.needShowPasscode() && !SharedConfig.isWaitingForPasscodeEnter) {
                 AndroidUtilities.runOnUIThread(() -> {
                     popupMessages.addAll(0, popupArrayAdd);
-                    if (ApplicationLoader.mainInterfacePaused || !ApplicationLoader.isScreenOn) {
-                        if (popupFinal == 3 || popupFinal == 1 && ApplicationLoader.isScreenOn || popupFinal == 2 && !ApplicationLoader.isScreenOn) {
-                            Intent popupIntent = new Intent(ApplicationLoader.applicationContext, PopupNotificationActivity.class);
-                            popupIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION | Intent.FLAG_ACTIVITY_NO_USER_ACTION | Intent.FLAG_FROM_BACKGROUND);
-                            try {
-                                ApplicationLoader.applicationContext.startActivity(popupIntent);
-                            } catch (Throwable ignore) {
-
-                            }
-                        }
-                    }
                 });
             }
             if (isFcm || hasScheduled) {
@@ -3588,7 +3569,7 @@ public class NotificationsController extends BaseController implements Notificat
     }
 
     private boolean unsupportedNotificationShortcut() {
-        return Build.VERSION.SDK_INT < 29 || !SharedConfig.chatBubbles;
+        return true;
     }
 
     @SuppressLint("RestrictedApi")
@@ -3626,7 +3607,7 @@ public class NotificationsController extends BaseController implements Notificat
             ShortcutInfoCompat shortcut = shortcutBuilder.build();
             ShortcutManagerCompat.pushDynamicShortcut(ApplicationLoader.applicationContext, shortcut);
             builder.setShortcutInfo(shortcut);
-            Intent intent = new Intent(ApplicationLoader.applicationContext, BubbleActivity.class);
+            Intent intent = ExpressiveEntryIntent.createMainIntent(ApplicationLoader.applicationContext);
             intent.setAction("com.tmessages.openchat" + Math.random() + Integer.MAX_VALUE);
             if (DialogObject.isUserDialog(did)) {
                 intent.putExtra("userId", did);
@@ -4527,7 +4508,7 @@ public class NotificationsController extends BaseController implements Notificat
                 soundPath = null;
             }
 
-            Intent intent = new Intent(ApplicationLoader.applicationContext, LaunchActivity.class);
+            Intent intent = ExpressiveEntryIntent.createMainIntent(ApplicationLoader.applicationContext);
             intent.setAction("com.tmessages.openchat" + Math.random() + Integer.MAX_VALUE);
             intent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
             if (lastMessageObject != null && lastMessageObject.isOauthPush) {
@@ -5499,7 +5480,7 @@ public class NotificationsController extends BaseController implements Notificat
                 }
             }
 
-            Intent intent = new Intent(ApplicationLoader.applicationContext, LaunchActivity.class);
+            Intent intent = ExpressiveEntryIntent.createMainIntent(ApplicationLoader.applicationContext);
             intent.setAction("com.tmessages.openchat" + Math.random() + Integer.MAX_VALUE);
             intent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
             intent.addCategory(Intent.CATEGORY_LAUNCHER);

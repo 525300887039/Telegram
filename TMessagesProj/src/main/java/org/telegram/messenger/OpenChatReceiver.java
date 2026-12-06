@@ -12,8 +12,6 @@ import android.app.Activity;
 import android.content.Intent;
 import android.os.Bundle;
 
-import org.telegram.ui.LaunchActivity;
-
 public class OpenChatReceiver extends Activity {
 
     @Override
@@ -39,7 +37,7 @@ public class OpenChatReceiver extends Activity {
             FileLog.e(e);
             return;
         }
-        Intent intent2 = new Intent(this, LaunchActivity.class);
+        Intent intent2 = ExpressiveEntryIntent.createMainIntent(this);
         intent2.setAction(intent.getAction());
         intent2.putExtras(intent);
         startActivity(intent2);

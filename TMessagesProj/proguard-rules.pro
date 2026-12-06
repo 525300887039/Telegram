@@ -111,19 +111,10 @@
 -keep class ru.noties.jlatexmath.** { *; }
 -dontwarn org.scilab.forge.jlatexmath.**
 
-# Expressive UI reflective bridge from TMessagesProj MainTabsActivity / LaunchActivity
--keep class org.telegram.ui.expressive.ExpressiveLauncher {
-    public static void onHomeResumed(org.telegram.ui.MainTabsActivity, boolean);
-    public static boolean openChatFromIntent(org.telegram.ui.ActionBar.INavigationLayout, int, long, int, long);
-    public static boolean openShareFromIntent(org.telegram.ui.ActionBar.INavigationLayout, int, android.content.Intent);
-}
--keep class org.telegram.ui.expressive.ExpressiveHomeFragment {
-    public <init>();
-    public <init>(boolean);
-}
--keep class org.telegram.ui.LaunchActivity {
-    public static boolean isExpressiveHomeAllowed(org.telegram.ui.ActionBar.BaseFragment);
-}
+# Expressive standalone host & cross-module MTProto/Browser surface used by :TMessagesProj_App
+-keep class org.telegram.ui.expressive.ExpressiveActivity { *; }
+-keep class org.telegram.tgnet.** { *; }
+-keep class org.telegram.messenger.browser.** { *; }
 
 # Use -keep to explicitly keep any other classes shrinking would remove
 -dontoptimize

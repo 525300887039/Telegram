@@ -4,10 +4,12 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -48,12 +50,13 @@ class ExpressiveActivity : FragmentActivity() {
 
     private var passcodeLocked by mutableStateOf(false)
     private var addAccountSlot by mutableStateOf<Int?>(null)
+    private var accountRevision by mutableIntStateOf(0)
     private var inChat by mutableStateOf(false)
     private var mediaActive by mutableStateOf(false)
     private var imeVisible = false
     private var chatBackHandler: (() -> Boolean)? = null
-    private var pendingExternalRoute by mutableStateOf<ExpressiveExternalChatRoute?>(null)
-    private var pendingExternalShare by mutableStateOf<ExpressivePendingShare?>(null)
+    private var pendingIncomingAction by mutableStateOf<ExpressiveIncomingAction?>(null)
+    private var lockRunnable: Runnable? = null
 
     private var attachmentContinuation: CancellableContinuation<List<Uri>>? = null
     private var audioPermissionContinuation: CancellableContinuation<Boolean>? = null
@@ -83,6 +86,7 @@ class ExpressiveActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ApplicationLoader.postInitApplication()
+        AndroidUtilities.checkDisplaySize(this, resources.configuration)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= 21) {
             @Suppress("DEPRECATION")
@@ -91,7 +95,9 @@ class ExpressiveActivity : FragmentActivity() {
             window.navigationBarColor = if (Build.VERSION.SDK_INT < 26) Color.BLACK else Color.TRANSPARENT
         }
         refreshLockState()
-        consumeShareIntent(intent)
+        if (savedInstanceState == null) {
+            consumeIncomingIntent(intent)
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -134,6 +140,20 @@ class ExpressiveActivity : FragmentActivity() {
                     if (locked) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                     else if (!SharedConfig.disableFlagSecureEnabled) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
+                DisposableEffect(activeChatSelection, passcodeLocked, mediaActive) {
+                    val active = if (mediaActive && !passcodeLocked) activeChatSelection else null
+                    if (active != null && UserConfig.isValidAccount(active.account.slot)) {
+                        val nc = NotificationsController.getInstance(active.account.slot)
+                        nc.setOpenedDialogId(active.dialogId, 0)
+                        nc.removeNotificationsForDialog(active.dialogId)
+                    }
+                    onDispose {
+                        val slot = active?.account?.slot ?: UserConfig.selectedAccount
+                        if (UserConfig.isValidAccount(slot)) {
+                            NotificationsController.getInstance(slot).setOpenedDialogId(0, 0)
+                        }
+                    }
+                }
                 val callbacks = remember {
                     ExpressiveHostCallbacks(
                         onFinishHost = { finish() },
@@ -141,7 +161,14 @@ class ExpressiveActivity : FragmentActivity() {
                         onStartCall = { _, _ ->
                             Toast.makeText(this@ExpressiveActivity, "独立模式语音/视频通话将在后续阶段接入", Toast.LENGTH_SHORT).show()
                         },
-                        onOpenUrl = { url -> Browser.openUrl(this@ExpressiveActivity, url) },
+                        onOpenUrl = { url ->
+                            val internalAction = runCatching { parseExpressiveUri(Uri.parse(url)) }.getOrNull()
+                            if (internalAction != null) {
+                                pendingIncomingAction = internalAction
+                            } else {
+                                Browser.openUrl(this@ExpressiveActivity, url)
+                            }
+                        },
                         onDarkThemeChanged = { dark ->
                             WindowCompat.getInsetsController(window, window.decorView)?.let { ctrl ->
                                 ctrl.isAppearanceLightStatusBars = !dark
@@ -162,6 +189,7 @@ class ExpressiveActivity : FragmentActivity() {
                         nav = nav,
                         chatDrafts = chatDrafts,
                         launcherHome = true,
+                        accountRevision = accountRevision,
                         passcodeLocked = passcodeLocked,
                         onUnlocked = { passcodeLocked = false },
                         onPasscodeLockedChanged = { passcodeLocked = it },
@@ -169,10 +197,8 @@ class ExpressiveActivity : FragmentActivity() {
                         onAddAccountSlotChanged = { addAccountSlot = it },
                         inChat = inChat,
                         onInChatChanged = { inChat = it },
-                        pendingExternalRoute = pendingExternalRoute,
-                        onConsumeExternalRoute = { pendingExternalRoute = null },
-                        pendingExternalShare = pendingExternalShare,
-                        onConsumeExternalShare = { pendingExternalShare = null },
+                        pendingIncomingAction = pendingIncomingAction,
+                        onConsumeIncomingAction = { pendingIncomingAction = null },
                         onRegisterChatBackHandler = { handler -> chatBackHandler = handler },
                         onImeVisibleChanged = { imeVisible = it },
                         callbacks = callbacks
@@ -186,19 +212,66 @@ class ExpressiveActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        consumeShareIntent(intent)
+        consumeIncomingIntent(intent)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        AndroidUtilities.checkDisplaySize(this, newConfig)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        Browser.bindCustomTabsService(this)
+        ApplicationLoader.mainInterfaceStopped = false
     }
 
     override fun onResume() {
         super.onResume()
+        cancelLockTimer()
         mediaActive = true
+        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.startAllHeavyOperations, 4096)
+        ApplicationLoader.mainInterfacePaused = false
+        Utilities.stageQueue.postRunnable {
+            ApplicationLoader.mainInterfacePausedStageQueue = false
+            ApplicationLoader.mainInterfacePausedStageQueueTime = System.currentTimeMillis()
+        }
         refreshLockState()
+        if (SharedConfig.lastPauseTime != 0) {
+            SharedConfig.lastPauseTime = 0
+            SharedConfig.saveConfig()
+        }
+        val current = UserConfig.selectedAccount
+        if (UserConfig.isValidAccount(current)) {
+            ConnectionsManager.getInstance(current).setAppPaused(false, false)
+        }
     }
 
     override fun onPause() {
         mediaActive = false
         chatDrafts.flush()
+        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.stopAllHeavyOperations, 4096)
+        ApplicationLoader.mainInterfacePaused = true
+        val current = UserConfig.selectedAccount
+        Utilities.stageQueue.postRunnable {
+            ApplicationLoader.mainInterfacePausedStageQueue = true
+            ApplicationLoader.mainInterfacePausedStageQueueTime = 0
+            if (UserConfig.isValidAccount(current)) {
+                MessagesController.getInstance(current).ignoreSetOnline = false
+            }
+        }
+        schedulePasscodeLockTimer()
+        if (UserConfig.isValidAccount(current)) {
+            ConnectionsManager.getInstance(current).setAppPaused(true, false)
+            NotificationsController.getInstance(current).setOpenedDialogId(0, 0)
+        }
         super.onPause()
+    }
+
+    override fun onStop() {
+        Browser.unbindCustomTabsService(this)
+        ApplicationLoader.mainInterfaceStopped = true
+        super.onStop()
     }
 
     override fun onLowMemory() {
@@ -207,6 +280,7 @@ class ExpressiveActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        cancelLockTimer()
         attachmentContinuation?.cancel(); attachmentContinuation = null
         audioPermissionContinuation?.cancel(); audioPermissionContinuation = null
         chatBackHandler = null
@@ -219,9 +293,42 @@ class ExpressiveActivity : FragmentActivity() {
         passcodeLocked = isExpressivePasscodeLocked()
     }
 
-    private fun consumeShareIntent(intent: Intent?) {
-        extractPendingShare(intent)?.let { pending ->
-            pendingExternalShare = pending
+    private fun cancelLockTimer() {
+        lockRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+        lockRunnable = null
+    }
+
+    private fun schedulePasscodeLockTimer() {
+        cancelLockTimer()
+        if (SharedConfig.passcodeHash.isEmpty()) {
+            SharedConfig.lastPauseTime = 0
+            SharedConfig.saveConfig()
+            return
+        }
+        SharedConfig.lastPauseTime = (SystemClock.elapsedRealtime() / 1000).toInt()
+        SharedConfig.saveConfig()
+        val delayMs = when {
+            SharedConfig.appLocked -> 1000L
+            SharedConfig.autoLockIn > 0 -> SharedConfig.autoLockIn.toLong() * 1000L + 1000L
+            else -> return
+        }
+        val runnable = object : Runnable {
+            override fun run() {
+                if (lockRunnable === this) {
+                    if (AndroidUtilities.needShowPasscode(true)) {
+                        refreshLockState()
+                    }
+                    lockRunnable = null
+                }
+            }
+        }
+        lockRunnable = runnable
+        AndroidUtilities.runOnUIThread(runnable, delayMs)
+    }
+
+    private fun consumeIncomingIntent(intent: Intent?) {
+        parseExpressiveIntent(intent)?.let { action ->
+            pendingIncomingAction = action
         }
     }
 
@@ -231,6 +338,7 @@ class ExpressiveActivity : FragmentActivity() {
         ConnectionsManager.getInstance(current).setAppPaused(true, false)
         UserConfig.selectedAccount = slot
         UserConfig.getInstance(0).saveConfig(false)
+        accountRevision++
         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.activeAccountChanged, slot)
         if (!ApplicationLoader.mainInterfacePaused) {
             ConnectionsManager.getInstance(slot).setAppPaused(false, false)

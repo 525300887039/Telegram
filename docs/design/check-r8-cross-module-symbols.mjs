@@ -116,6 +116,17 @@ function extractExpressiveRefs(classFiles) {
   return { classRefs, memberRefs };
 }
 
+function stripBalancedAngles(str) {
+  let out = '';
+  let depth = 0;
+  for (const ch of str) {
+    if (ch === '<') depth++;
+    else if (ch === '>') depth = Math.max(0, depth - 1);
+    else if (depth === 0) out += ch;
+  }
+  return out;
+}
+
 function inspectJarClassMembers(jarPath, classNames) {
   const membersByClass = new Map(); // className -> { members: Set<name:desc>, parents: string[] }
   const unique = [...new Set(classNames)];
@@ -127,7 +138,8 @@ function inspectJarClassMembers(jarPath, classNames) {
     let pendingName = null;
     let isCtor = false;
     for (const line of out.split(/\r?\n/)) {
-      const header = line.match(
+      const headerLine = !line.startsWith(' ') && line.trimEnd().endsWith('{') ? stripBalancedAngles(line) : null;
+      const header = headerLine?.match(
         /\b(?:class|interface|enum)\s+([a-zA-Z0-9_$.]+)(?:\s+extends\s+([^{]+?))?(?:\s+implements\s+([^{]+?))?\s*\{/
       );
       if (header) {
@@ -183,36 +195,35 @@ function inspectJarClassMembers(jarPath, classNames) {
 function verifyReflectiveBridge() {
   const pg = fs.readFileSync(PROGUARD_FILE, 'utf8');
   const requiredKeepTokens = [
-    'org.telegram.ui.expressive.ExpressiveLauncher',
-    'onHomeResumed(org.telegram.ui.MainTabsActivity, boolean)',
-    'openChatFromIntent(org.telegram.ui.ActionBar.INavigationLayout, int, long, int, long)',
-    'openShareFromIntent(org.telegram.ui.ActionBar.INavigationLayout, int, android.content.Intent)',
-    'org.telegram.ui.expressive.ExpressiveHomeFragment',
-    'isExpressiveHomeAllowed(org.telegram.ui.ActionBar.BaseFragment)',
+    '-keep class org.telegram.ui.expressive.ExpressiveActivity',
+    '-keep class org.telegram.tgnet.**',
+    '-keep class org.telegram.messenger.browser.**',
   ];
   const missingKeep = requiredKeepTokens.filter((tok) => !pg.includes(tok));
   if (missingKeep.length > 0) {
     throw new Error(`Missing ProGuard -keep rules in TMessagesProj/proguard-rules.pro:\n  - ${missingKeep.join('\n  - ')}`);
   }
 
-  // Verify the compiled ExpressiveLauncher & ExpressiveHomeFragment actually expose these exact JVM descriptors.
-  const launcherClass = path.join(EXPRESSIVE_CLASSES_DIR, 'ExpressiveLauncher.class');
-  const homeClass = path.join(EXPRESSIVE_CLASSES_DIR, 'ExpressiveHomeFragment.class');
-  const launcherOut = execTool('javap', ['-p', '-s', launcherClass]);
-  const homeOut = execTool('javap', ['-p', '-s', homeClass]);
-  const expectedBridgeSigs = [
-    [launcherOut, '(Lorg/telegram/ui/MainTabsActivity;Z)V', 'ExpressiveLauncher.onHomeResumed'],
-    [launcherOut, '(Lorg/telegram/ui/ActionBar/INavigationLayout;IJIJ)Z', 'ExpressiveLauncher.openChatFromIntent'],
-    [launcherOut, '(Lorg/telegram/ui/ActionBar/INavigationLayout;ILandroid/content/Intent;)Z', 'ExpressiveLauncher.openShareFromIntent'],
-    [homeOut, '()V', 'ExpressiveHomeFragment.<init>()'],
-    [homeOut, '(Z)V', 'ExpressiveHomeFragment.<init>(boolean)'],
+  const activityClass = path.join(EXPRESSIVE_CLASSES_DIR, 'ExpressiveActivity.class');
+  if (!fs.existsSync(activityClass)) {
+    throw new Error(`Compiled standalone host class not found: ${activityClass}`);
+  }
+
+  const entryMembers = inspectJarClassMembers(SHRUNK_JAR, ['org/telegram/messenger/ExpressiveEntryIntent']);
+  const entryInfo = entryMembers.get('org/telegram/messenger/ExpressiveEntryIntent');
+  const expectedEntrySigs = [
+    'createMainIntent:(Landroid/content/Context;)Landroid/content/Intent;',
+    'getMainActivityClass:()Ljava/lang/Class;',
   ];
-  for (const [dump, desc, label] of expectedBridgeSigs) {
-    if (!dump.includes(`descriptor: ${desc}`)) {
-      throw new Error(`Compiled reflective bridge signature mismatch for ${label}: expected descriptor ${desc}`);
+  if (!entryInfo) {
+    throw new Error('ExpressiveEntryIntent missing from shrunk TMessagesProj jar');
+  }
+  for (const sig of expectedEntrySigs) {
+    if (!entryInfo.members.has(sig)) {
+      throw new Error(`ExpressiveEntryIntent stripped expected member in shrunk jar: ${sig}`);
     }
   }
-  return expectedBridgeSigs.length;
+  return expectedEntrySigs.length + 1;
 }
 
 function main() {

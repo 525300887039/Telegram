@@ -107,7 +107,7 @@ public class ContactsWidgetProvider extends AppWidgetProvider {
         rv.setRemoteAdapter(appWidgetId, R.id.list_view, intent2);
         rv.setEmptyView(R.id.list_view, R.id.empty_view);
 
-        Intent intent = new Intent(ApplicationLoader.applicationContext, LaunchActivity.class);
+        Intent intent = ExpressiveEntryIntent.createMainIntent(ApplicationLoader.applicationContext);
         intent.setAction("com.tmessages.openchat" + Math.random() + Integer.MAX_VALUE);
         intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
         intent.addCategory(Intent.CATEGORY_LAUNCHER);

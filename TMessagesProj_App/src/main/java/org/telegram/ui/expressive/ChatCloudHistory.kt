@@ -12,7 +12,6 @@ import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
-import org.telegram.ui.ChatActivity
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -125,7 +124,7 @@ internal suspend fun fetchNativeCloudHistory(key: ChatKey, offsetId: Int = 0, li
     controller.putChats(ArrayList(response.chats.filter { it !is TLRPC.TL_community }), false)
     val storage = MessagesStorage.getInstance(key.account.slot)
     val maxId = if (offsetId > 0) offsetId else Integer.MAX_VALUE
-    storage.putMessages(response, key.dialogId, MessagesController.LOAD_BACKWARD, maxId, false, ChatActivity.MODE_DEFAULT, key.topicId)
+    storage.putMessages(response, key.dialogId, MessagesController.LOAD_BACKWARD, maxId, false, CHAT_MODE_DEFAULT, key.topicId)
     // Wait on storageQueue barrier so SQLite writes finish before CachedHistory refreshes.
     suspendCancellableCoroutine<Unit> { continuation ->
         storage.storageQueue.postRunnable {

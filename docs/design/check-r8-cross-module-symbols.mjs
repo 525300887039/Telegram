@@ -186,6 +186,7 @@ function verifyReflectiveBridge() {
     'org.telegram.ui.expressive.ExpressiveLauncher',
     'onHomeResumed(org.telegram.ui.MainTabsActivity, boolean)',
     'openChatFromIntent(org.telegram.ui.ActionBar.INavigationLayout, int, long, int, long)',
+    'openShareFromIntent(org.telegram.ui.ActionBar.INavigationLayout, int, android.content.Intent)',
     'org.telegram.ui.expressive.ExpressiveHomeFragment',
     'isExpressiveHomeAllowed(org.telegram.ui.ActionBar.BaseFragment)',
   ];
@@ -202,6 +203,7 @@ function verifyReflectiveBridge() {
   const expectedBridgeSigs = [
     [launcherOut, '(Lorg/telegram/ui/MainTabsActivity;Z)V', 'ExpressiveLauncher.onHomeResumed'],
     [launcherOut, '(Lorg/telegram/ui/ActionBar/INavigationLayout;IJIJ)Z', 'ExpressiveLauncher.openChatFromIntent'],
+    [launcherOut, '(Lorg/telegram/ui/ActionBar/INavigationLayout;ILandroid/content/Intent;)Z', 'ExpressiveLauncher.openShareFromIntent'],
     [homeOut, '()V', 'ExpressiveHomeFragment.<init>()'],
     [homeOut, '(Z)V', 'ExpressiveHomeFragment.<init>(boolean)'],
   ];
@@ -210,6 +212,7 @@ function verifyReflectiveBridge() {
       throw new Error(`Compiled reflective bridge signature mismatch for ${label}: expected descriptor ${desc}`);
     }
   }
+  return expectedBridgeSigs.length;
 }
 
 function main() {
@@ -225,7 +228,7 @@ function main() {
     }
   }
 
-  verifyReflectiveBridge();
+  const bridgeSigCount = verifyReflectiveBridge();
 
   const classFiles = listClassFiles(EXPRESSIVE_CLASSES_DIR);
   if (classFiles.length === 0) {
@@ -321,7 +324,7 @@ function main() {
   }
 
   console.log(
-    `OK: Audited ${classFiles.length} Expressive .class files -> ${libClassRefs.length} TMessagesProj classes, ${checkedMemberCount} member refs, 4 reflective bridge signatures: 0 stripped symbols.`
+    `OK: Audited ${classFiles.length} Expressive .class files -> ${libClassRefs.length} TMessagesProj classes, ${checkedMemberCount} member refs, ${bridgeSigCount} reflective bridge signatures: 0 stripped symbols.`
   );
 }
 

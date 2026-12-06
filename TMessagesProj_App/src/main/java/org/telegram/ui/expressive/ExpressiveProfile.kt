@@ -1,6 +1,5 @@
 package org.telegram.ui.expressive
 
-import android.app.Activity
 import android.content.Context
 import android.os.Looper
 import androidx.compose.foundation.Image
@@ -25,8 +24,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
-import org.telegram.ui.ActionBar.BaseFragment
-import org.telegram.ui.Components.voip.VoIPHelper
 import java.io.File
 
 internal data class ProfileSnapshot(
@@ -154,8 +151,7 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
 internal fun nativeProfileActions(
     selection: ChatSelection,
     context: Context,
-    activityProvider: () -> Activity?,
-    fragment: BaseFragment,
+    onStartCall: (video: Boolean) -> Unit,
     onSearch: () -> Unit,
     onManageGroup: () -> Unit,
     onReactionRank: () -> Unit,
@@ -187,16 +183,8 @@ internal fun nativeProfileActions(
         },
         copyText = { text -> copyTextToClipboard(context, text) },
         startCall = { video ->
-            val act = activityProvider() ?: return@ProfileActions
             if (!permissionIdentityValid(key) || UserConfig.selectedAccount != slot) return@ProfileActions
-            if (selection.dialogId > 0) {
-                val user = controller.getUser(selection.dialogId) ?: return@ProfileActions
-                val full = controller.getUserFull(selection.dialogId)
-                VoIPHelper.startCall(user, video, full?.video_calls_available == true, act, full, AccountInstance.getInstance(slot))
-            } else {
-                val chat = controller.getChat(-selection.dialogId) ?: return@ProfileActions
-                VoIPHelper.startCall(chat, null, null, true, act, fragment, AccountInstance.getInstance(slot))
-            }
+            onStartCall(video)
         },
         openSearch = onSearch,
         openGroupManagement = onManageGroup,

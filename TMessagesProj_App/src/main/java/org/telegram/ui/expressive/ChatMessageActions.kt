@@ -29,7 +29,6 @@ import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
-import org.telegram.ui.ChatActivity
 import java.io.File
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -257,7 +256,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             val chat = currentChat()
             check(MessageObject(key.account.slot, source, false, false).canDeleteMessage(false, chat)) { "当前没有删除该消息的权限。" }
             val revoke = if (chat != null && ChatObject.isChannel(chat)) true else forAll
-            controller.deleteMessages(arrayListOf(source.id), null, null, key.dialogId, key.topicId.toInt(), revoke, ChatActivity.MODE_DEFAULT)
+            controller.deleteMessages(arrayListOf(source.id), null, null, key.dialogId, key.topicId.toInt(), revoke, CHAT_MODE_DEFAULT)
         },
         forwardTargets = {
             if (!key.account.isCurrent()) emptyList() else {
@@ -386,7 +385,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             }
             check(ids.isNotEmpty()) { "没有可删除的消息。" }
             val revoke = if (chat != null && ChatObject.isChannel(chat)) true else forAll
-            controller.deleteMessages(ids, null, null, key.dialogId, key.topicId.toInt(), revoke, ChatActivity.MODE_DEFAULT)
+            controller.deleteMessages(ids, null, null, key.dialogId, key.topicId.toInt(), revoke, CHAT_MODE_DEFAULT)
         }
     )
 }

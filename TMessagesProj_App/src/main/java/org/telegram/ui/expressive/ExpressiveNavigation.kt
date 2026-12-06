@@ -2,6 +2,8 @@ package org.telegram.ui.expressive
 
 import androidx.compose.runtime.*
 
+internal const val CHAT_MODE_DEFAULT = 0
+
 internal enum class HomeTab(val label: String) {
     Chats("消息"),
     Contacts("联系人"),
@@ -12,6 +14,19 @@ internal enum class ManageSection(val label: String) {
     Members("成员"),
     Requests("加入申请"),
     Topics("话题")
+}
+
+internal enum class SettingsSubSection(val key: String, val title: String) {
+    Notifications("notifications", "通知与声音"),
+    Privacy("privacy", "隐私与安全"),
+    DataStorage("data", "数据与存储"),
+    Sessions("sessions", "设备与登录会话"),
+    Proxy("proxy", "代理设置"),
+    Language("language", "语言");
+
+    companion object {
+        fun fromKey(key: String): SettingsSubSection? = entries.firstOrNull { it.key == key }
+    }
 }
 
 internal sealed interface ExpressiveDestination {
@@ -32,6 +47,15 @@ internal sealed interface ExpressiveDestination {
         val discussionDialogId: Long,
         val postPreview: String = ""
     ) : ExpressiveDestination
+    data class CreateGroup(val account: DialogAccount) : ExpressiveDestination
+    data class CreateChannel(val account: DialogAccount) : ExpressiveDestination
+    data class AddContact(val account: DialogAccount) : ExpressiveDestination
+    data class SettingsSub(val section: SettingsSubSection) : ExpressiveDestination
+    data class ReactionRank(
+        val selection: ChatSelection,
+        val seedMessages: List<CachedMessage> = emptyList()
+    ) : ExpressiveDestination
+    data class ShareSheet(val pending: ExpressivePendingShare) : ExpressiveDestination
 }
 
 /** Strongly-typed navigation back stack for Expressive screens and future dual-pane layouts. */

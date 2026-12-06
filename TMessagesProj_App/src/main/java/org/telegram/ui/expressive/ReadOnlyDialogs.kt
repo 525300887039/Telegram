@@ -35,7 +35,9 @@ import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
 import java.io.File
 
-/** Reads the already-loaded controller snapshot; optional navigation opens only our cache reader. */
+private val bootstrappedDialogAccounts = HashSet<String>()
+
+/** Reads and bootstraps the account dialogs snapshot; optional navigation opens our cache reader. */
 @Composable internal fun ReadOnlyDialogs(
     visible: Boolean,
     drafts: ChatDraftStore? = null,
@@ -56,12 +58,28 @@ import java.io.File
         }
     }
     DisposableEffect(Unit) {
-        val observer = NotificationCenter.NotificationCenterDelegate { id, _, _ -> pulse.trySend(id) }
-        val events = intArrayOf(NotificationCenter.dialogsNeedReload, NotificationCenter.updateInterfaces,
-            NotificationCenter.mainUserInfoChanged, NotificationCenter.appDidLogout, NotificationCenter.dialogFiltersUpdated,
-            NotificationCenter.fileLoaded)
+        val observer = NotificationCenter.NotificationCenterDelegate { id, _, _ ->
+            if (id == NotificationCenter.appDidLogout || id == NotificationCenter.onDatabaseReset) {
+                bootstrappedDialogAccounts.clear()
+            }
+            pulse.trySend(id)
+        }
+        val events = intArrayOf(
+            NotificationCenter.dialogsNeedReload,
+            NotificationCenter.updateInterfaces,
+            NotificationCenter.mainUserInfoChanged,
+            NotificationCenter.appDidLogout,
+            NotificationCenter.dialogFiltersUpdated,
+            NotificationCenter.fileLoaded,
+            NotificationCenter.onDatabaseReset
+        )
         for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) for (e in events) NotificationCenter.getInstance(a).addObserver(observer, e)
-        onDispose { for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) for (e in events) NotificationCenter.getInstance(a).removeObserver(observer, e) }
+        val global = NotificationCenter.getGlobalInstance()
+        global.addObserver(observer, NotificationCenter.activeAccountChanged)
+        onDispose {
+            for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) for (e in events) NotificationCenter.getInstance(a).removeObserver(observer, e)
+            global.removeObserver(observer, NotificationCenter.activeAccountChanged)
+        }
     }
     val accounts = remember(generation) {
         (0 until UserConfig.MAX_ACCOUNT_COUNT).mapNotNull { slot ->
@@ -77,6 +95,27 @@ import java.io.File
         var selectedFolderId by rememberSaveable { mutableIntStateOf(0) }
         val controller = MessagesController.getInstance(selected.slot)
         val accountInstance = AccountInstance.getInstance(selected.slot)
+        LaunchedEffect(selected.key) {
+            if (selected.isCurrent() && bootstrappedDialogAccounts.add(selected.key)) {
+                controller.loadGlobalNotificationsSettings()
+                if (controller.getDialogs(0).isEmpty() && !controller.isLoadingDialogs(0)) {
+                    controller.loadDialogs(0, 0, 100, true)
+                }
+                if (controller.getDialogs(1).isEmpty() && !controller.isLoadingDialogs(1)) {
+                    controller.loadDialogs(1, 0, 100, true)
+                }
+                controller.loadPinnedDialogs(0, 0, null)
+                controller.loadHintDialogs()
+                accountInstance.userConfig.currentUser?.let { controller.loadUserInfo(it, false, 0) }
+                val cc = accountInstance.contactsController
+                cc.checkInviteText()
+                if (!cc.contactsLoaded) {
+                    cc.loadContacts(true, 0)
+                }
+                accountInstance.mediaDataController.checkAllMedia(false)
+                AndroidUtilities.runOnUIThread({ accountInstance.downloadController.loadDownloadingFiles() }, 200)
+            }
+        }
         val mainDialogs = remember(selected, generation) {
             controller.getDialogs(0).filter { DialogObject.isUserDialog(it.id) || DialogObject.isChatDialog(it.id) }
         }
@@ -139,6 +178,7 @@ import java.io.File
         }
         val dialogActions = remember(selected) { nativeDialogListActions(selected) }
         val globalSearch = remember(selected) { nativeGlobalSearchProvider(selected) }
+        val isLoadingDialogs = controller.isLoadingDialogs(if (activeFolderId == ARCHIVE_FOLDER_ID) 1 else 0)
         ReadOnlyDialogRows(
             rows = rows,
             position = listPosition ?: rememberLazyListState(),
@@ -151,7 +191,13 @@ import java.io.File
             onOpenGlobalMessage = onOpenWithAnchor?.let { openAnchor -> { row, msgId -> openAnchor(selected, row, msgId) } },
             onMultiSelectChanged = onMultiSelectChanged,
             activeDialogId = activeDialogId,
-            onRefresh = { generation++ }
+            onRefresh = {
+                if (!controller.isLoadingDialogs(0) && mainDialogs.isEmpty()) {
+                    controller.loadDialogs(0, 0, 100, false)
+                }
+                generation++
+            },
+            isLoading = isLoadingDialogs
         )
     }
 }
@@ -255,7 +301,8 @@ internal data class DialogRow(
     onOpenGlobalMessage: ((DialogRow, Int) -> Unit)? = null,
     onMultiSelectChanged: ((Boolean) -> Unit)? = null,
     activeDialogId: Long? = null,
-    onRefresh: () -> Unit = {}
+    onRefresh: () -> Unit = {},
+    isLoading: Boolean = false
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var unread by rememberSaveable { mutableStateOf(false) }
@@ -653,7 +700,11 @@ internal data class DialogRow(
                     modifier = Modifier.size(36.dp)
                 )
                 Text(
-                    if (rows.isEmpty()) "主列表尚无已加载会话，请返回原页面加载" else "没有匹配会话",
+                    when {
+                        rows.isEmpty() && isLoading -> "正在加载会话列表…"
+                        rows.isEmpty() -> "暂无会话，点击右下角开始聊天"
+                        else -> "没有匹配会话"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

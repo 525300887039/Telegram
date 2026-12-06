@@ -60,6 +60,14 @@ internal fun ExpressiveContactsTab(
         return
     }
     var generation by remember(account) { mutableIntStateOf(0) }
+    LaunchedEffect(account.key) {
+        if (account.isCurrent()) {
+            val cc = ContactsController.getInstance(account.slot)
+            if (!cc.contactsLoaded && cc.contacts.isNullOrEmpty()) {
+                cc.loadContacts(true, 0)
+            }
+        }
+    }
     DisposableEffect(account) {
         val center = NotificationCenter.getInstance(account.slot)
         val events = intArrayOf(NotificationCenter.contactsDidLoad, NotificationCenter.updateInterfaces)

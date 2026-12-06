@@ -1253,6 +1253,29 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
     }
 
+    private boolean tryOpenExpressiveShare(int accountSlot, Intent intent) {
+        if (!SharedConfig.expressiveUiEnabled || intent == null) {
+            return false;
+        }
+        try {
+            INavigationLayout layout = getActionBarLayout();
+            if (layout == null) {
+                return false;
+            }
+            Class<?> launcher = Class.forName("org.telegram.ui.expressive.ExpressiveLauncher");
+            java.lang.reflect.Method method = launcher.getMethod(
+                "openShareFromIntent",
+                INavigationLayout.class,
+                int.class,
+                Intent.class
+            );
+            Object result = method.invoke(null, layout, accountSlot, intent);
+            return Boolean.TRUE.equals(result);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private boolean switchingAccount;
     public void switchToAccount(int account, boolean removeAll) {
         switchToAccount(account, removeAll, obj -> new MainTabsActivity());
@@ -3219,8 +3242,20 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                     NotificationCenter.getInstance(intentAccount[0]).postNotificationName(NotificationCenter.closeChats);
                 }
                 if (dialogId == 0) {
-                    openDialogsToSend(false);
-                    pushOpened = true;
+                    if (contactsToSend == null && exportingChatUri == null && tryOpenExpressiveShare(intentAccount[0], intent)) {
+                        sendingText = null;
+                        photoPathsArray = null;
+                        videoPath = null;
+                        voicePath = null;
+                        documentsPathsArray = null;
+                        documentsOriginalPathsArray = null;
+                        documentsUrisArray = null;
+                        documentsMimeType = null;
+                        pushOpened = true;
+                    } else {
+                        openDialogsToSend(false);
+                        pushOpened = true;
+                    }
                 } else {
                     ArrayList<MessagesStorage.TopicKey> dids = new ArrayList<>();
                     dids.add(MessagesStorage.TopicKey.of(dialogId, 0));

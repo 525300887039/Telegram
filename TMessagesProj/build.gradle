@@ -133,6 +133,11 @@ android {
 
         multiDexEnabled true
 
+        def telegramApiId = getProps("TELEGRAM_API_ID")?.toString()?.trim()
+        def telegramApiHash = getProps("TELEGRAM_API_HASH")?.toString()?.trim()
+        buildConfigField "int", "TELEGRAM_API_ID", (telegramApiId && telegramApiId.isInteger()) ? telegramApiId : "4"
+        buildConfigField "String", "TELEGRAM_API_HASH", "\"" + (telegramApiHash ? telegramApiHash : "014b35b6184100b085b0d0572f9b5103") + "\""
+
         externalNativeBuild {
             cmake {
                 version '3.22.1'

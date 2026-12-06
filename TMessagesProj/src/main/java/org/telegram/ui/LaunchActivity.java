@@ -1351,6 +1351,20 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         if (!AndroidUtilities.isTablet() || rightActionBarLayout == null || AndroidUtilities.getWasTablet() != null && AndroidUtilities.getWasTablet() != AndroidUtilities.isTabletForce()) {
             return;
         }
+        if (actionBarLayout != null && isExpressiveHomeFragment(actionBarLayout.getLastFragment())) {
+            tabletFullSize = true;
+            rightActionBarLayout.getView().setVisibility(View.GONE);
+            if (layersActionBarLayout != null && layersActionBarLayout.getFragmentStack().isEmpty()) {
+                layersActionBarLayout.getView().setVisibility(View.GONE);
+            }
+            if (backgroundTablet != null) {
+                backgroundTablet.setVisibility(View.GONE);
+            }
+            if (actionBarLayout.getView() != null && actionBarLayout.getView().getParent() != null) {
+                actionBarLayout.getView().getParent().requestLayout();
+            }
+            return;
+        }
 
         if (!AndroidUtilities.isInMultiwindow && (!AndroidUtilities.isSmallTablet() || getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE)) {
             tabletFullSize = false;
@@ -1358,6 +1372,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             if (fragmentStack.size() >= 2) {
                 for (int a = 1; a < fragmentStack.size(); a++) {
                     BaseFragment chatFragment = fragmentStack.get(a);
+                    if (isExpressiveHomeFragment(chatFragment)) {
+                        continue;
+                    }
                     if (chatFragment instanceof ChatActivity) {
                         ((ChatActivity) chatFragment).setIgnoreAttachOnPause(true);
                     }

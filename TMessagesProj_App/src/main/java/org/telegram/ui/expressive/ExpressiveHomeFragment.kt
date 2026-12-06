@@ -253,94 +253,95 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
                     LocalExpressiveWindowClass provides windowClass,
                     LocalReducedMotion provides reducedMotion
                 ) {
+            val detailTitleContent: @Composable () -> Unit = {
+                when (destination) {
+                    is ExpressiveDestination.Chat -> {
+                        val sel = destination.selection
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.clickable(onClickLabel = "查看资料") {
+                                org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+                                nav.push(ExpressiveDestination.Profile(sel))
+                            }
+                        ) {
+                            ExpressiveAvatar(sel.name, sel.dialogId, sel.kind, sel.avatarFile, size = 34.dp)
+                            Column {
+                                Text(sel.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val liveHeader = rememberChatHeaderSubtitle(sel)
+                                Text(
+                                    liveHeader.text,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (liveHeader.highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    is ExpressiveDestination.Profile -> {
+                        Column {
+                            Text("资料", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    is ExpressiveDestination.GroupManagement -> {
+                        Column {
+                            Text("群组与话题管理", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    is ExpressiveDestination.ChannelComments -> {
+                        Column {
+                            Text("频道评论", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    ExpressiveDestination.Home -> {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (inChat && debugDemoAllowed) {
+                                ExpressiveAvatar("林晓", 1L, PeerKind.User, size = 34.dp)
+                            }
+                            Column {
+                                Text(
+                                    if (inChat && debugDemoAllowed) "林晓" else nav.homeTab.label,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val subtitle = when {
+                                    inChat && debugDemoAllowed -> "在线 · 本地演示"
+                                    nav.homeTab != HomeTab.Chats -> ""
+                                    realDialogs -> if (launcherHome) "" else "Expressive · 本机会话列表"
+                                    debugDemoAllowed -> "Expressive · 交互演示"
+                                    else -> ""
+                                }
+                                if (subtitle.isNotEmpty()) {
+                                    Text(
+                                        subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Scaffold(
                 // Older Android versions only support light system-bar icons.
                 modifier = if (Build.VERSION.SDK_INT < 26) Modifier.background(Color.Black).windowInsetsPadding(
                     if (Build.VERSION.SDK_INT < 23) WindowInsets.systemBars else WindowInsets.navigationBars
                 ) else Modifier,
                 topBar = {
-                    TopAppBar(
+                    if (!isExpanded) TopAppBar(
                         colors = TopAppBarDefaults.topAppBarColors(
                             containerColor = MaterialTheme.colorScheme.surface,
                             titleContentColor = MaterialTheme.colorScheme.onSurface
                         ),
-                        title = {
-                            when (destination) {
-                                is ExpressiveDestination.Chat -> {
-                                    val sel = destination.selection
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier.clickable(onClickLabel = "查看资料") {
-                                            org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
-                                            nav.push(ExpressiveDestination.Profile(sel))
-                                        }
-                                    ) {
-                                        ExpressiveAvatar(sel.name, sel.dialogId, sel.kind, sel.avatarFile, size = 34.dp)
-                                        Column {
-                                            Text(sel.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            val liveHeader = rememberChatHeaderSubtitle(sel)
-                                            Text(
-                                                liveHeader.text,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (liveHeader.highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
-                                is ExpressiveDestination.Profile -> {
-                                    Column {
-                                        Text("资料", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                                is ExpressiveDestination.GroupManagement -> {
-                                    Column {
-                                        Text("群组与话题管理", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                                is ExpressiveDestination.ChannelComments -> {
-                                    Column {
-                                        Text("频道评论", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                                ExpressiveDestination.Home -> {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        if (inChat && debugDemoAllowed) {
-                                            ExpressiveAvatar("林晓", 1L, PeerKind.User, size = 34.dp)
-                                        }
-                                        Column {
-                                            Text(
-                                                if (inChat && debugDemoAllowed) "林晓" else nav.homeTab.label,
-                                                style = MaterialTheme.typography.titleLarge,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            val subtitle = when {
-                                                inChat && debugDemoAllowed -> "在线 · 本地演示"
-                                                nav.homeTab != HomeTab.Chats -> ""
-                                                realDialogs -> if (launcherHome) "" else "Expressive · 本机会话列表"
-                                                debugDemoAllowed -> "Expressive · 交互演示"
-                                                else -> ""
-                                            }
-                                            if (subtitle.isNotEmpty()) {
-                                                Text(
-                                                    subtitle,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        },
+                        title = { detailTitleContent() },
                         navigationIcon = {
                             TextButton(onClick = {
                                 if (inChat) {
@@ -406,6 +407,32 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
             ) { padding ->
                 val listContent: @Composable () -> Unit = {
                     Column(Modifier.fillMaxSize()) {
+                        if (isExpanded) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 56.dp)
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    nav.homeTab.label,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (debugDemoAllowed) {
+                                    TextButton(onClick = {
+                                        val nextDark = !dark
+                                        themeMode = if (nextDark) ExpressiveThemeMode.Dark else ExpressiveThemeMode.Light
+                                        prefs.edit().putBoolean("dark", nextDark).putString("theme_mode", themeMode.name).apply()
+                                    }) {
+                                        Text(if (dark) "浅色" else "深色")
+                                    }
+                                }
+                            }
+                        }
                         if (!inSubScreen && debugDemoAllowed && nav.homeTab == HomeTab.Chats) {
                             Row(Modifier.padding(horizontal = 16.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FilterChip(!realDialogs, { realDialogs = false }, label = { Text("演示") }, shape = RoundedCornerShape(16.dp))
@@ -574,6 +601,34 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
                 }
                 val detailContent: @Composable () -> Unit = {
                     Column(Modifier.fillMaxSize()) {
+                        if (isExpanded && inSubScreen) {
+                            Surface(color = MaterialTheme.colorScheme.surface) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 56.dp)
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    TextButton(onClick = {
+                                        if (inChat) {
+                                            org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+                                            inChat = false
+                                        } else if (nav.canPop) {
+                                            org.telegram.messenger.AndroidUtilities.hideKeyboard(compose)
+                                            nav.pop()
+                                        }
+                                    }) {
+                                        Text(if (nav.backStack.size > 2) "返回" else "关闭")
+                                    }
+                                    Box(Modifier.weight(1f)) {
+                                        detailTitleContent()
+                                    }
+                                }
+                            }
+                            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        }
                         when (destination) {
                             is ExpressiveDestination.Chat -> {
                                 val reading = destination.selection
@@ -751,10 +806,39 @@ class ExpressiveHomeFragment @JvmOverloads constructor(internal val launcherHome
                     ExpressiveAdaptiveShell(
                         windowClass = windowClass,
                         homeTab = nav.homeTab,
-                        onSelectTab = { tab -> nav.homeTab = tab },
+                        onSelectTab = { tab ->
+                            if (windowClass != ExpressiveWindowClass.Expanded) {
+                                nav.resetToHome(tab)
+                                inChat = false
+                            } else {
+                                nav.homeTab = tab
+                            }
+                        },
                         tabsEnabled = launcherHome || realDialogs,
                         hasDetail = inSubScreen,
-                        onNewChat = if (launcherHome) ({ nav.homeTab = HomeTab.Contacts }) else null,
+                        onNewChat = if (launcherHome) ({
+                            if (windowClass != ExpressiveWindowClass.Expanded) {
+                                nav.resetToHome(HomeTab.Contacts)
+                                inChat = false
+                            } else {
+                                nav.homeTab = HomeTab.Contacts
+                            }
+                        }) else null,
+                        railHeader = if (isExpanded) ({
+                            TextButton(
+                                onClick = {
+                                    if (launcherHome) ExpressiveLauncher.openNative(this@ExpressiveHomeFragment)
+                                    else finishFragment()
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    if (launcherHome) "原版" else "关闭",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1
+                                )
+                            }
+                        }) else null,
                         listPane = listContent,
                         detailPane = detailContent
                     )

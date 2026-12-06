@@ -50,6 +50,7 @@ internal fun ExpressiveAdaptiveShell(
     tabsEnabled: Boolean,
     hasDetail: Boolean,
     onNewChat: (() -> Unit)? = null,
+    railHeader: (@Composable () -> Unit)? = null,
     listPane: @Composable () -> Unit,
     detailPane: @Composable () -> Unit
 ) {
@@ -61,7 +62,7 @@ internal fun ExpressiveAdaptiveShell(
         }
         ExpressiveWindowClass.Medium -> {
             Row(Modifier.fillMaxSize()) {
-                ExpressiveNavRail(homeTab, onSelectTab, tabsEnabled)
+                ExpressiveNavRail(homeTab, onSelectTab, tabsEnabled, railHeader)
                 VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                     Box(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
@@ -74,7 +75,7 @@ internal fun ExpressiveAdaptiveShell(
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val listWidth = ((maxWidth - 74.dp) * 0.45f).coerceIn(140.dp, 340.dp)
                 Row(Modifier.fillMaxSize()) {
-                    ExpressiveNavRail(homeTab, onSelectTab, tabsEnabled)
+                    ExpressiveNavRail(homeTab, onSelectTab, tabsEnabled, railHeader)
                     VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     Box(Modifier.width(listWidth).fillMaxHeight()) {
                         listPane()
@@ -97,13 +98,16 @@ internal fun ExpressiveAdaptiveShell(
 private fun ExpressiveNavRail(
     selectedTab: HomeTab,
     onSelectTab: (HomeTab) -> Unit,
-    tabsEnabled: Boolean
+    tabsEnabled: Boolean,
+    railHeader: (@Composable () -> Unit)? = null
 ) {
     NavigationRail(
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        windowInsets = WindowInsets(0),
+        header = railHeader?.let { header -> { header() } },
         modifier = Modifier.width(72.dp).fillMaxHeight()
     ) {
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(if (railHeader != null) 4.dp else 12.dp))
         listOf(
             HomeTab.Chats to ExpressiveIcons.Chat,
             HomeTab.Contacts to ExpressiveIcons.Contacts,

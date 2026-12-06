@@ -1135,6 +1135,36 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             }
         }
     } else {
+    val isReadOnlyChannel = remember(target.account.slot, target.dialogId, business) {
+        if (business == null || target.dialogId >= 0) false
+        else {
+            val chat = org.telegram.messenger.MessagesController.getInstance(target.account.slot).getChat(-target.dialogId)
+            chat != null && org.telegram.messenger.ChatObject.isChannelAndNotMegaGroup(chat) && !org.telegram.messenger.ChatObject.canPost(chat)
+        }
+    }
+    val collapseReadOnlyComposer = isReadOnlyChannel &&
+        draft.text.isEmpty() && draft.replyId == 0 && !draft.hasAttachments && draft.submission.isEmpty()
+    if (collapseReadOnlyComposer) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            tonalElevation = 1.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "只读频道 · 仅管理员可发布消息",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    } else {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -1236,6 +1266,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                 )
             }
         }
+    }
     }
     }
 }

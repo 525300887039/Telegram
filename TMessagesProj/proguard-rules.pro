@@ -119,6 +119,9 @@
     public <init>();
     public <init>(boolean);
 }
+-keep class org.telegram.ui.LaunchActivity {
+    public static boolean isExpressiveHomeAllowed(org.telegram.ui.ActionBar.BaseFragment);
+}
 
 # Use -keep to explicitly keep any other classes shrinking would remove
 -dontoptimize

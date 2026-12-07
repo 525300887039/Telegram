@@ -17,6 +17,25 @@ internal data class CacheQuery(
     val limit: Int? = 100, val anchorId: Int = 0
 )
 
+internal fun formatSpecialReplyPreview(
+    header: TLRPC.MessageReplyHeader?,
+    replyId: Int,
+    cachedPreview: String?
+): String {
+    val quote = header?.quote_text?.takeIf { it.isNotBlank() }?.let {
+        maskSpoilerText(it, header.quote_entities)
+    }
+    val prefix = when {
+        header?.reply_to_scheduled == true -> "定时消息："
+        header?.reply_to_ephemeral == true -> "限时消息："
+        else -> ""
+    }
+    if (quote != null) return (prefix + quote).take(180)
+    if (header?.reply_to_scheduled == true) return "定时消息 #$replyId"
+    if (cachedPreview != null) return (prefix + cachedPreview.ifBlank { "媒体消息" }).take(180)
+    return if (header?.reply_to_ephemeral == true) "限时消息 #$replyId" else "原消息不在本机缓存 #$replyId"
+}
+
 /** All SQL is confined to the selected account's storage queue and dialog/topic. */
 internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: CacheQuery = CacheQuery()): List<CachedMessage> {
     require(DialogObject.isUserDialog(key.dialogId) || DialogObject.isChatDialog(key.dialogId))
@@ -82,19 +101,35 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
         val replyId = header?.reply_to_msg_id ?: 0
         if (replyId == 0) row else {
             val peer = DialogObject.getPeerDialogId(header?.reply_to_peer_id)
-            val preview = if (header?.reply_to_scheduled == true || header?.reply_to_ephemeral == true) "特殊消息引用，请在原会话查看 #$replyId"
-            else if (peer != 0L && peer != key.dialogId) "跨会话引用 #$replyId" else replies.getOrPut(replyId) {
-                val replyArgs = arrayListOf<Any>(key.dialogId).apply { if (key.topicId != 0L) add(key.topicId); add(replyId) }
-                val replyCursor = database.queryFinalized("SELECT data, ttl FROM $table WHERE $scope AND mid = ?", *replyArgs.toTypedArray())
-                try {
-                    if (!replyCursor.next()) "原消息不在本机缓存 #$replyId" else {
-                        val buffer = replyCursor.byteBufferValue(0)
-                        if (buffer == null) "原消息无法读取 #$replyId" else try {
-                            val source = TLRPC.Message.TLdeserialize(buffer, buffer.readInt32(false), false)
-                            if (source == null) "原消息无法读取 #$replyId" else cachedMessage(source, replyId, source.date, source.out, replyCursor.intValue(1), ignoredRestrictions).text.ifBlank { "媒体消息" }.take(180)
-                        } finally { buffer.reuse() }
-                    }
-                } finally { replyCursor.dispose() }
+            val preview = if (peer != 0L && peer != key.dialogId) {
+                "跨会话引用 #$replyId"
+            } else if (header?.reply_to_scheduled == true || !header?.quote_text.isNullOrBlank()) {
+                formatSpecialReplyPreview(header, replyId, null)
+            } else {
+                val cachedText = replies.getOrPut(replyId) {
+                    val replyArgs = arrayListOf<Any>(key.dialogId).apply { if (key.topicId != 0L) add(key.topicId); add(replyId) }
+                    val replyCursor = database.queryFinalized("SELECT data, ttl FROM $table WHERE $scope AND mid = ?", *replyArgs.toTypedArray())
+                    try {
+                        if (!replyCursor.next()) "" else {
+                            val buffer = replyCursor.byteBufferValue(0)
+                            if (buffer == null) "原消息无法读取 #$replyId" else try {
+                                val source = TLRPC.Message.TLdeserialize(buffer, buffer.readInt32(false), false)
+                                if (source == null) {
+                                    "原消息无法读取 #$replyId"
+                                } else {
+                                    val cached = cachedMessage(source, replyId, source.date, source.out, replyCursor.intValue(1), ignoredRestrictions)
+                                    val raw = if (cached.hasTextSpoiler && cached.source != null && !cached.source.message.isNullOrBlank()) {
+                                        maskSpoilerText(cached.source.message, cached.source.entities)
+                                    } else {
+                                        cached.text
+                                    }
+                                    raw.ifBlank { "媒体消息" }.take(180)
+                                }
+                            } finally { buffer.reuse() }
+                        }
+                    } finally { replyCursor.dispose() }
+                }.takeIf { it.isNotEmpty() }
+                formatSpecialReplyPreview(header, replyId, cachedText)
             }
             row.copy(replyPreview = preview)
         }

@@ -149,10 +149,10 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
         check(readCachedMessages(db, key.copy(topicId = 10)).single().replyPreview.contains("不在本机缓存"))
         check(readCachedMessages(db, key).first { it.id == 230 }.replyPreview.contains("跨会话"))
         put(message(5), ttl = 30)
-        check(readCachedMessages(db, key).first().replyPreview.startsWith("限时消息"))
+        check(readCachedMessages(db, key).first().replyPreview == "History 5")
         put(message(5))
         val hiddenPhoto = message(88, "hidden caption").apply { media = TLRPC.TL_messageMediaPhoto().apply { spoiler = true } }
-        check(cachedMessage(hiddenPhoto, 88, 1, false, 0).source == null)
+        check(cachedMessage(hiddenPhoto, 88, 1, false, 0).let { it.source === hiddenPhoto && it.hasMediaSpoiler && it.text == "hidden caption" })
         val annotated = cachedRichText("粗体 https://example.com 👋", listOf(
             TLRPC.TL_messageEntityBold().apply { offset = 0; length = 2 },
             TLRPC.TL_messageEntityUrl().apply { offset = 3; length = 19 },

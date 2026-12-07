@@ -11,8 +11,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
+import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.SerializedData
 import org.telegram.tgnet.TLRPC
 import java.util.UUID
@@ -33,8 +35,26 @@ internal fun nativeDraftSnapshot(draft: TLRPC.DraftMessage?): NativeDraft {
                 reply.quote_text.isNullOrEmpty() && reply.quote_entities.isNullOrEmpty() && reply.monoforum_peer_id == null))
 }
 
-internal fun mergeNativeDraft(local: LocalChatDraft, native: NativeDraft): LocalChatDraft {
-    check(native.simple) { "原生草稿含格式、引用或特殊内容，请在原会话编辑。" }
+internal fun slowmodeRemainingSeconds(
+    slowmodeEnabled: Boolean,
+    isAdmin: Boolean,
+    nextSendDate: Int,
+    currentTimeSeconds: Int
+): Int {
+    if (!slowmodeEnabled || isAdmin || nextSendDate <= 0) return 0
+    return (nextSendDate - currentTimeSeconds).coerceAtLeast(0)
+}
+
+internal fun formatSlowmodeNotice(remainingSeconds: Int, actionLabel: String = "发送"): String? =
+    if (remainingSeconds <= 0) null
+    else "慢速模式冷却中，请 ${formatTtlDuration(remainingSeconds)} 后再$actionLabel。"
+
+internal fun mergeNativeDraft(
+    local: LocalChatDraft,
+    native: NativeDraft,
+    allowPlainTextFallback: Boolean = false
+): LocalChatDraft {
+    check(native.simple || allowPlainTextFallback) { "原生草稿含格式、引用或特殊内容，请点击「按纯文本导入」合并。" }
     check(local.replyId == 0 || native.replyId == 0 || local.replyId == native.replyId) { "两份草稿回复不同消息，已保留双方内容。" }
     val text = if (local.text.isBlank() || local.text == native.text) native.text else if (native.text.isBlank()) local.text else local.text + "\n\n" + native.text
     check(text.length <= 4096) { "合并后超过 4096 字符，已保留双方内容。" }
@@ -49,7 +69,11 @@ internal class ChatBusiness(
     val retry: suspend (CachedMessage) -> Unit,
     val destination: () -> String = { "当前测试会话" },
     val mediaPermission: (String) -> String? = { permission() },
-    val syncNativeDraft: ((String, Int) -> Unit)? = null
+    val syncNativeDraft: ((String, Int) -> Unit)? = null,
+    val clearNativeDraft: (() -> Unit)? = null,
+    val isBlockedPeer: (() -> Boolean)? = null,
+    val unblockPeer: ((() -> Unit) -> Unit)? = null,
+    val slowmodeRemaining: (() -> Int)? = null
 )
 
 internal fun nativeSendRestriction(key: ChatKey, kind: String? = null, metadata: PermissionMetadata? = null): String? {
@@ -58,7 +82,7 @@ internal fun nativeSendRestriction(key: ChatKey, kind: String? = null, metadata:
     if (UserConfig.selectedAccount != key.account.slot) return "请先在 Telegram 主界面切换到此账号，再发送。"
     val controller = MessagesController.getInstance(key.account.slot)
     if (!DialogObject.isUserDialog(key.dialogId) && !DialogObject.isChatDialog(key.dialogId)) return "此会话暂不支持发送。"
-    if (controller.blockePeers.indexOfKey(key.dialogId) >= 0) return "此会话已被屏蔽，请在原会话处理。"
+    if (controller.blockePeers.indexOfKey(key.dialogId) >= 0) return "此会话已被屏蔽，请先解除屏蔽后再发送。"
     if (key.dialogId > 0) {
         val user = controller.getUser(key.dialogId) ?: return "用户资料尚未加载。"
         if (UserObject.isDeleted(user) || user is TLRPC.TL_userEmpty) return "用户已不可用。"
@@ -66,12 +90,12 @@ internal fun nativeSendRestriction(key: ChatKey, kind: String? = null, metadata:
         if (key.dialogId != key.account.userId && full == null) return "发送权限资料尚未加载。"
         userFullRestriction(full, controller.getUserFull(key.dialogId), UserConfig.getInstance(key.account.slot).isPremium)?.let { return it }
         if ((full?.contact_require_premium == true || user.contact_require_premium) && !UserConfig.getInstance(key.account.slot).isPremium)
-            return "此用户限制了消息接收，请在原会话处理。"
-        if (user.bot && key.topicId != 0L) return "此机器人话题请在原会话发送。"
+            return "对方仅接收联系人或 Telegram Premium 用户的消息。"
+        if (user.bot && key.topicId != 0L) return "当前独立版暂不支持机器人话题内发送。"
     } else {
         val chat = controller.getChat(-key.dialogId) ?: return "群组资料尚未加载。"
         val full = controller.getChatFull(chat.id) ?: return "发送权限资料尚未加载。"
-        if (full.blocked) return "此会话已被屏蔽，请在原会话处理。"
+        if (full.blocked) return "此会话已被屏蔽，请先解除屏蔽后再发送。"
         if (ChatObject.isNotInChat(chat) || !ChatObject.canSendMessages(chat) || !(when (kind) {
                 "图片" -> ChatObject.canSendPhoto(chat)
                 "视频" -> ChatObject.canSendVideo(chat)
@@ -80,18 +104,27 @@ internal fun nativeSendRestriction(key: ChatKey, kind: String? = null, metadata:
                 else -> ChatObject.canSendPlain(chat)
             }) ||
             ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.canPost(chat)) return "当前没有发送${kind ?: "文字"}的权限。"
-        if (ChatObject.isMonoForum(chat)) return "频道私信请在原会话发送。"
-        if (chat.slowmode_enabled && !ChatObject.hasAdminRights(chat)) return "此群启用了慢速模式，请在原会话发送。"
+        if (ChatObject.isMonoForum(chat)) return "当前独立版暂不支持频道私信发送。"
+        val remaining = slowmodeRemainingSeconds(
+            slowmodeEnabled = chat.slowmode_enabled,
+            isAdmin = ChatObject.hasAdminRights(chat),
+            nextSendDate = full.slowmode_next_send_date,
+            currentTimeSeconds = ConnectionsManager.getInstance(key.account.slot).currentTime
+        )
+        formatSlowmodeNotice(remaining, "发送")?.let { return it }
         if (ChatObject.isForum(chat) && key.topicId == 0L) return "请先选择具体话题。"
         if (key.topicId != 0L) {
             val topic = controller.topicsController.findTopic(chat.id, key.topicId) ?: return "话题资料尚未加载。"
-            if (topic.closed || topic.hidden) return "话题已关闭或隐藏，请在原会话处理。"
+            if (topic.closed || topic.hidden) return "该话题已关闭或隐藏，暂无法发送消息。"
         }
         // The helper uses this same loaded send-as profile; show its identity in the confirmation below.
         if (full.default_send_as != null && controller.getInputPeer(full.default_send_as) == null) return "发送身份尚未加载。"
     }
-    if (controller.getSendPaidMessagesStars(key.dialogId) > 0 || DialogObject.getMessagesStarsPrice(controller.isUserContactBlocked(key.dialogId, true)) > 0)
-        return "此会话需要付费确认，请在原会话发送。"
+    val stars = maxOf(
+        controller.getSendPaidMessagesStars(key.dialogId),
+        DialogObject.getMessagesStarsPrice(controller.isUserContactBlocked(key.dialogId, true))
+    )
+    if (stars > 0) return "此会话发送消息需支付 $stars Stars，当前独立版暂不支持付费消息确认。"
     val peer = controller.getInputPeer(key.dialogId)
     if (peer == null || peer is TLRPC.TL_inputPeerEmpty) return "会话地址尚未加载。"
     return null
@@ -100,9 +133,10 @@ internal fun nativeSendRestriction(key: ChatKey, kind: String? = null, metadata:
 /** Neither a stale controller snapshot nor a local fallback may relax the other's restrictions. */
 internal fun userFullRestriction(fetched: TLRPC.UserFull?, current: TLRPC.UserFull?, premium: Boolean): String? {
     val snapshots = listOfNotNull(fetched, current)
-    if (snapshots.any { it.blocked }) return "此用户已被屏蔽，请在原会话处理。"
-    if (!premium && snapshots.any { it.contact_require_premium }) return "此用户限制了消息接收，请在原会话处理。"
-    if (snapshots.any { it.send_paid_messages_stars > 0 }) return "此会话需要付费确认，请在原会话发送。"
+    if (snapshots.any { it.blocked }) return "此用户已被屏蔽，请先解除屏蔽后再发送。"
+    if (!premium && snapshots.any { it.contact_require_premium }) return "对方仅接收联系人或 Telegram Premium 用户的消息。"
+    val paidStars = snapshots.maxOfOrNull { it.send_paid_messages_stars } ?: 0L
+    if (paidStars > 0) return "此会话发送消息需支付 $paidStars Stars，当前独立版暂不支持付费发送。"
     return null
 }
 
@@ -130,10 +164,10 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                     val reply = if (draft.replyId == 0) null else {
                         loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
                             .firstOrNull { it.id == draft.replyId && it.replyable && it.id > 0 }?.source
-                            ?: error("回复源已不可用，草稿保留。请取消回复或返回原会话。")
+                            ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
                     }
                     val top = if (key.topicId != 0L) controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage else null
-                    if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请先打开原话题。" }
+                    if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
                     check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
                     val prepared = prepareGroupedMediaInfo(ApplicationLoader.applicationContext, key, draft, token)
                     attachments.forEach { checkCurrent(it.kind) }
@@ -176,12 +210,12 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                     val reply = if (draft.replyId == 0) null else {
                         loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
                             .firstOrNull { it.id == draft.replyId && it.replyable && it.id > 0 }?.source
-                            ?: error("回复源已不可用，草稿保留。请取消回复或返回原会话。")
+                            ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
                     }
                     checkCurrent(firstKind)
                     check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
                     val top = if (key.topicId != 0L) controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage else null
-                    if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请先打开原话题。" }
+                    if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
                     check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
                     val prepared = if (attachments.isEmpty()) textSendParams(key, draft, reply, top, token)
                     else attachmentSendParams(ApplicationLoader.applicationContext, key, draft, reply, top, token)
@@ -204,8 +238,8 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                 fresh.source.params?.containsKey("expressive_submission") == true) { "此消息状态已变化，请刷新。" }
             check(!SendMessagesHelper.getInstance(key.account.slot).isSendingMessage(message.id)) { "原消息已在发送中。" }
             val source = fresh.source
-            check(source.message == message.source?.message && source.random_id != 0L) { "重试信息不足，请在原会话重试。" }
-            check(SendMessagesHelper.getInstance(key.account.slot).retrySendMessage(MessageObject(key.account.slot, source, false, false), false, 0)) { "无法重试，请在原会话处理。" }
+            check(source.message == message.source?.message && source.random_id != 0L) { "原消息缺少发送标识，无法直接重试；请复制内容后重新发送。" }
+            check(SendMessagesHelper.getInstance(key.account.slot).retrySendMessage(MessageObject(key.account.slot, source, false, false), false, 0)) { "原消息重试失败，请检查网络或重新发送。" }
         },
         mediaPermission = { restriction(it) },
         destination = {
@@ -234,6 +268,41 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                         data.saveDraft(key.dialogId, key.topicId.toInt(), text, null, replyMsg, false, 0L)
                     }
                 }
+            }
+        },
+        clearNativeDraft = {
+            if (Looper.myLooper() == Looper.getMainLooper() &&
+                permissionIdentityValid(key) &&
+                UserConfig.selectedAccount == key.account.slot
+            ) {
+                data.saveDraft(key.dialogId, key.topicId.toInt(), "", null, null, false, 0L)
+            }
+        },
+        isBlockedPeer = {
+            permissionIdentityValid(key) && (
+                controller.blockePeers.indexOfKey(key.dialogId) >= 0 ||
+                    (key.dialogId > 0 && (metadata?.userFull?.blocked == true || controller.getUserFull(key.dialogId)?.blocked == true)) ||
+                    (key.dialogId < 0 && controller.getChatFull(-key.dialogId)?.blocked == true)
+                )
+        },
+        unblockPeer = { onDone ->
+            if (Looper.myLooper() == Looper.getMainLooper() &&
+                permissionIdentityValid(key) &&
+                UserConfig.selectedAccount == key.account.slot
+            ) {
+                controller.unblockPeer(key.dialogId) { onDone() }
+            }
+        },
+        slowmodeRemaining = {
+            if (key.dialogId >= 0) 0 else {
+                val chat = controller.getChat(-key.dialogId)
+                val full = chat?.let { controller.getChatFull(it.id) }
+                if (chat == null || full == null) 0 else slowmodeRemainingSeconds(
+                    slowmodeEnabled = chat.slowmode_enabled,
+                    isAdmin = ChatObject.hasAdminRights(chat),
+                    nextSendDate = full.slowmode_next_send_date,
+                    currentTimeSeconds = ConnectionsManager.getInstance(key.account.slot).currentTime
+                )
             }
         }
     )
@@ -268,7 +337,7 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
     check(restriction == null) { restriction.orEmpty() }
     check(business.readDraft() == expected) { "原生草稿已变化，请重新核对。" }
     check(expected.empty || expected.simple && expected.text == draft.text && expected.replyId == draft.replyId) {
-        "原生草稿与本机内容不同，已保留双方；请先在原会话处理冲突。"
+        "原生草稿与本机内容不同，已保留双方；请点击「原生草稿」合并或清空云端草稿。"
     }
     val pending = draft.copy(submission = UUID.randomUUID().toString())
     store.write(key, pending)
@@ -289,8 +358,18 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
     var busy by remember { mutableStateOf(false) }
     var copies by remember { mutableStateOf<List<String>?>(null) }
     val active = LocalChatMediaActive.current
+    val slowmodeLeftInitial = business.slowmodeRemaining?.invoke() ?: 0
+    var slowmodeTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(key, slowmodeLeftInitial) {
+        if (slowmodeLeftInitial > 0) {
+            delay(1000)
+            slowmodeTick++
+        }
+    }
     val attachments = draft.allAttachments
-    val restriction = if (attachments.isEmpty()) business.permission() else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
+    val restriction = remember(attachments, draft.submission, slowmodeTick) {
+        if (attachments.isEmpty()) business.permission() else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
+    }
     LaunchedEffect(confirm != null || busy) { onSendReviewChange(confirm != null || busy) }
     DisposableEffect(Unit) { onDispose { onSendReviewChange(false) } }
     AttachmentActions(key, draft, onDraft)
@@ -356,7 +435,19 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
         }
     }
     restriction?.let {
-        Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(it, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (business.isBlockedPeer?.invoke() == true && business.unblockPeer != null) {
+                TextButton(
+                    onClick = { business.unblockPeer.invoke { error = null; onRefresh() } },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) { Text("解除屏蔽") }
+            }
+        }
     }
     error?.let {
         Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -368,17 +459,41 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
         }
     }, confirmButton = { TextButton(onClick = { copies = null }) { Text("关闭") } }) }
     if (panel) AlertDialog(onDismissRequest = { panel = false }, title = { Text("原生草稿") }, text = {
-        Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+        Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(snapshot?.text?.ifEmpty { "暂无文字" }.orEmpty())
             if (snapshot?.replyId != 0) Text("回复消息 #${snapshot?.replyId}")
+            if (snapshot?.simple == false) {
+                Text(
+                    "该云端草稿含富文本、引用或特效，可按纯文本导入或清空云端草稿。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
             Text("复制或合并只修改本机草稿，原生草稿继续保留。")
+            if (snapshot?.empty == false && business.clearNativeDraft != null) {
+                TextButton(
+                    onClick = {
+                        runCatching { business.clearNativeDraft.invoke() }
+                            .onSuccess { snapshot = NativeDraft(); panel = false; error = null }
+                            .onFailure { error = it.message }
+                    },
+                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)
+                ) { Text("清空云端草稿", color = MaterialTheme.colorScheme.error) }
+            }
         }
     }, confirmButton = { TextButton(enabled = draft.submission.isEmpty(), onClick = {
         runCatching {
             check(business.readDraft() == snapshot) { "原生草稿已变化，请重新打开。" }
-            mergeNativeDraft(draft, checkNotNull(snapshot))
+            val snap = checkNotNull(snapshot)
+            mergeNativeDraft(draft, snap, allowPlainTextFallback = !snap.simple)
         }.onSuccess { onDraft(it); panel = false; error = null }.onFailure { error = it.message; panel = false }
-    }) { Text(if (draft.text.isBlank()) "复制到本机" else "合并到本机") } }, dismissButton = { TextButton(onClick = { panel = false }) { Text("保留双方") } })
+    }) {
+        Text(
+            if (snapshot?.simple == false) "按纯文本导入"
+            else if (draft.text.isBlank()) "复制到本机"
+            else "合并到本机"
+        )
+    } }, dismissButton = { TextButton(onClick = { panel = false }) { Text("保留双方") } })
     confirm?.let { native -> AlertDialog(onDismissRequest = { if (!busy) confirm = null }, title = { Text("发送到当前会话") }, text = {
         Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
             Text(business.destination())

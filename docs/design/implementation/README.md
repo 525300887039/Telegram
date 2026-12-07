@@ -12,6 +12,9 @@
 | **2** | [02-screen-coverage-expansion.md](02-screen-coverage-expansion.md)<br>扩展新版页面覆盖面 | 强类型 `ExpressiveDestination` 导航栈、会话/群/频道资料页与共享媒体、群组/话题/频道管理（对齐 HTML v0.4）、Expressive 联系人页、Expressive 设置页与本分支增强开关专卡 | `milestone/expressive-screen-coverage` | 阶段 1（建议） |
 | **3** | [03-production-readiness-release.md](03-production-readiness-release.md)<br>工程化推进到正式可用与 Release 化 | 推送 4 个本地里程碑与强化 CI、真机 6 大场景 UAT 验收、源码与 API 21 阴影 PNG 迁入 `src/main`、`SharedConfig.expressiveUiEnabled` 开关、启动崩溃熔断、R8 Keep 规则与体积/冷启动门禁 | `milestone/expressive-release-ready` | 3.1 可随时先做；3.2–3.3 建议在阶段 1 或 1+2 后执行 |
 | **4** | [04-adaptive-performance-compatibility.md](04-adaptive-performance-compatibility.md)<br>大屏适配、性能与兼容性补齐 | 实时窗口宽度三档布局（含 `>= 840dp` 双栏及 `LaunchActivity` 平板容器协作）、Bitmap `LruCache` / 通知节流 / Compose 稳定性优化与 Release 帧率基线、API 21 全量回归复测、TalkBack 与硬件键盘审计 | `milestone/expressive-adaptive-perf` | 阶段 2 导航栈（双栏依赖）；性能与 API 21 可与阶段 3 并行 |
+| **5** | [05-standalone-legacy-ui-removal.md](05-standalone-legacy-ui-removal.md)<br>彻底清理旧版 Java UI 与冗余资源 | 分 Phase A–F 物理清除 `org.telegram.ui` 1,474 个旧 Java 类与 4,736 个孤立资源，ExpressiveActivity 成为唯一宿主入口 | `release/v2.0.0-standalone` | 阶段 4 |
+| **6** | [06-standalone-hardening-slim-and-polish.md](06-standalone-hardening-slim-and-polish.md)<br>工程加固、深度瘦身与体验收口 | 修复 GitHub CI、`arm64` 专属分包（35.58 MB）、裁剪无用 SDK 与语种、补全 VoIP 通话页、GIF 面板、大文件拆分与 JVM 单测 | `release/v2.1.0-standalone` | 阶段 5 |
+| **7** | [07-expressive-legacy-fallback-and-message-parity.md](07-expressive-legacy-fallback-and-message-parity.md)<br>彻底清除“请在原会话”与 11 类消息/交互平替 | 区分自动删除与阅后即焚、剧透点击揭开、全量媒体/投票卡片/服务消息/特殊引用、慢速模式倒计时、草稿纯文本导入与清空、话题转发、快捷解除屏蔽与 4 GiB 上限 | `fix(expressive): parity` | 阶段 6 + `aa7ae535b` |
 
 ---
 

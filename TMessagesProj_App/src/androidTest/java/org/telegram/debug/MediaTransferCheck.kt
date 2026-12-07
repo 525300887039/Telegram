@@ -105,10 +105,15 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
             check(runCatching { guarded.start() }.isFailure)
             check(runCatching { guarded.cancel() }.isFailure)
         }
-        check(downloadAttachment(cachedMessage(source, 10, 1, false, 1)) == null)
+        check(downloadAttachment(cachedMessage(source, 10, 1, false, 1)) === large)
         source.media.spoiler = true
-        check(downloadAttachment(cachedMessage(source, 10, 1, false, 0)) == null)
+        check(downloadAttachment(cachedMessage(source, 10, 1, false, 0)) === large)
         source.media.spoiler = false
+        val expiredSecret = TLRPC.TL_message().apply {
+            id = 11
+            media = TLRPC.TL_messageMediaPhoto().apply { ttl_seconds = 10; this.photo = TLRPC.TL_photoEmpty() }
+        }
+        check(downloadAttachment(cachedMessage(expiredSecret, 11, 1, false, 0)) == null)
         check(downloadAttachment(row.copy(source = null)) == null)
         prefs.edit().clear().commit(); sends = 0
         progress("same UI: choose image, preview, remove, picker cancellation, explicit confirmation, no duplicate handoff")

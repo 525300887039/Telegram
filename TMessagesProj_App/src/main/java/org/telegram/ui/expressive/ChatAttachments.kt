@@ -44,6 +44,15 @@ internal fun attachmentIntent(kind: String) = Intent(Intent.ACTION_OPEN_DOCUMENT
 }
 internal fun attachmentDirectory(context: Context, key: ChatKey) = File(context.filesDir, "expressive-attachments/${key.storageKey}")
 
+internal fun maxAttachmentBytes(isPremium: Boolean): Long =
+    if (isPremium) FileLoader.DEFAULT_MAX_FILE_SIZE_PREMIUM else FileLoader.DEFAULT_MAX_FILE_SIZE
+
+internal fun maxAttachmentBytesForAccount(accountSlot: Int): Long {
+    if (accountSlot < 0 || ApplicationLoader.applicationContext == null) return FileLoader.DEFAULT_MAX_FILE_SIZE
+    return runCatching { maxAttachmentBytes(UserConfig.getInstance(accountSlot).isPremium) }
+        .getOrDefault(FileLoader.DEFAULT_MAX_FILE_SIZE)
+}
+
 /** Copy the granted content stream, never a provider-supplied filesystem path. Originals are untouched. */
 internal suspend fun importAttachment(context: Context, key: ChatKey, uri: Uri, kind: String): DraftAttachment = withContext(Dispatchers.IO) {
     require(uri.scheme == "content") { "请选择系统文件提供器中的文件。" }
@@ -56,6 +65,7 @@ internal suspend fun importAttachment(context: Context, key: ChatKey, uri: Uri, 
         if (it.moveToFirst()) it.getString(0) else null
     }.orEmpty().replace(Regex("[\\p{Cntrl}/\\\\]"), "_").take(200).ifBlank { "附件" }
     val dir = attachmentDirectory(context, key).apply { check(mkdirs() || isDirectory) }
+    val maxBytes = maxAttachmentBytesForAccount(key.account.slot)
     // ponytail: one local copy per selection, retained until logout; reference-aware pruning if storage use becomes material.
     val file = File(dir, UUID.randomUUID().toString())
     try {
@@ -67,7 +77,7 @@ internal suspend fun importAttachment(context: Context, key: ChatKey, uri: Uri, 
                 val count = input.read(buffer)
                 if (count < 0) break
                 total += count
-                require(total < FileLoader.DEFAULT_MAX_FILE_SIZE) { "附件超过当前支持的 2000 MiB，请在原会话发送。" }
+                require(total < maxBytes) { "附件超过当前账号上限（${maxBytes / (1024L * 1024L)} MiB），请压缩后重试。" }
                 output.write(buffer, 0, count)
             }
             output.fd.sync()
@@ -79,8 +89,9 @@ internal suspend fun importAttachment(context: Context, key: ChatKey, uri: Uri, 
 
 internal fun validateAttachment(context: Context, key: ChatKey, attachment: DraftAttachment) {
     val file = File(attachment.path)
+    val maxBytes = maxAttachmentBytesForAccount(key.account.slot)
     require(file.canonicalFile.parentFile == attachmentDirectory(context, key).canonicalFile) { "附件不属于当前会话。" }
-    require(file.isFile && file.length() == attachment.bytes && attachment.bytes in 1 until FileLoader.DEFAULT_MAX_FILE_SIZE) { "附件已移除或变化，请重新选择。" }
+    require(file.isFile && file.length() == attachment.bytes && attachment.bytes in 1 until maxBytes) { "附件已移除或超出大小限制，请重新选择。" }
     require(attachment.kind in listOf("图片", "视频", "文件", "语音"))
 }
 

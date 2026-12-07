@@ -37,7 +37,9 @@ internal data class ForwardTarget(
     val dialogId: Long,
     val name: String,
     val kind: PeerKind = PeerKind.User,
-    val avatarFile: File? = null
+    val avatarFile: File? = null,
+    val topicId: Long = 0L,
+    val topicTitle: String = ""
 )
 
 internal val DEFAULT_QUICK_REACTIONS = listOf("👍", "❤️", "🔥", "😂", "🎉", "👏")
@@ -69,7 +71,8 @@ internal class ChatMessageActions(
     },
     val deleteBatch: suspend (List<CachedMessage>, Boolean) -> Unit = { list, forAll ->
         list.forEach { deleteMessage(it, forAll) }
-    }
+    },
+    val votePoll: (suspend (CachedMessage, ByteArray) -> Unit)? = null
 )
 
 internal fun copyTextToClipboard(context: Context, text: String) {
@@ -78,13 +81,13 @@ internal fun copyTextToClipboard(context: Context, text: String) {
     manager.setPrimaryClip(ClipData.newPlainText("Telegram", text))
 }
 
-internal fun nativeForwardRestriction(account: DialogAccount, targetDialogId: Long): String? {
+internal fun nativeForwardRestriction(account: DialogAccount, targetDialogId: Long, targetTopicId: Long = 0L): String? {
     if (!account.isCurrent()) return "账号已退出或重新登录，请重新打开会话。"
     if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) return "请先解锁 Telegram。"
     if (UserConfig.selectedAccount != account.slot) return "请先在 Telegram 主界面切换到此账号，再转发。"
     val controller = MessagesController.getInstance(account.slot)
     if (!DialogObject.isUserDialog(targetDialogId) && !DialogObject.isChatDialog(targetDialogId)) return "目标会话不支持转发。"
-    if (controller.blockePeers.indexOfKey(targetDialogId) >= 0) return "目标会话已被屏蔽，请在原会话处理。"
+    if (controller.blockePeers.indexOfKey(targetDialogId) >= 0) return "目标会话已被屏蔽，无法转发。"
     if (targetDialogId > 0) {
         val user = controller.getUser(targetDialogId) ?: return "目标用户资料尚未加载。"
         if (UserObject.isDeleted(user) || user is TLRPC.TL_userEmpty) return "目标用户已不可用。"
@@ -94,18 +97,79 @@ internal fun nativeForwardRestriction(account: DialogAccount, targetDialogId: Lo
         val chat = controller.getChat(-targetDialogId) ?: return "目标群组资料尚未加载。"
         if (ChatObject.isNotInChat(chat) || !ChatObject.canSendMessages(chat) ||
             (ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.canPost(chat))) return "当前没有向该目标发送消息的权限。"
-        if (ChatObject.isForum(chat) || ChatObject.isMonoForum(chat)) return "话题群或频道私信转发请在原会话处理。"
-        if (chat.slowmode_enabled && !ChatObject.hasAdminRights(chat)) return "目标群启用了慢速模式，请在原会话转发。"
+        if (ChatObject.isMonoForum(chat)) return "当前独立版暂不支持向频道私信转发。"
+        if (ChatObject.isForum(chat) && targetTopicId != 0L) {
+            val topic = controller.topicsController.findTopic(chat.id, targetTopicId)
+            if (topic != null && (topic.closed || topic.hidden)) return "目标话题已关闭或隐藏，无法转发。"
+        }
         val full = controller.getChatFull(chat.id)
         if (full?.blocked == true) return "目标会话已被屏蔽。"
+        if (full != null) {
+            val remaining = slowmodeRemainingSeconds(
+                slowmodeEnabled = chat.slowmode_enabled,
+                isAdmin = ChatObject.hasAdminRights(chat),
+                nextSendDate = full.slowmode_next_send_date,
+                currentTimeSeconds = ConnectionsManager.getInstance(account.slot).currentTime
+            )
+            formatSlowmodeNotice(remaining, "转发")?.let { return it }
+        }
     }
-    if (controller.getSendPaidMessagesStars(targetDialogId) > 0 ||
-        DialogObject.getMessagesStarsPrice(controller.isUserContactBlocked(targetDialogId, true)) > 0) {
-        return "目标会话需要付费确认，请在原会话转发。"
-    }
+    val stars = maxOf(
+        controller.getSendPaidMessagesStars(targetDialogId),
+        DialogObject.getMessagesStarsPrice(controller.isUserContactBlocked(targetDialogId, true))
+    )
+    if (stars > 0) return "目标会话需支付 $stars Stars，当前独立版暂不支持付费转发。"
     val peer = controller.getInputPeer(targetDialogId)
     if (peer == null || peer is TLRPC.TL_inputPeerEmpty) return "目标会话地址尚未就绪。"
     return null
+}
+
+private suspend fun sendMessageUpdateRequest(
+    key: ChatKey,
+    req: TLObject,
+    errorPrefix: String,
+    checkActiveAccount: () -> Unit
+) {
+    val controller = MessagesController.getInstance(key.account.slot)
+    val updates = suspendCancellableCoroutine<TLRPC.Updates> { continuation ->
+        if (!permissionIdentityValid(key)) { continuation.cancel(); return@suspendCancellableCoroutine }
+        val manager = ConnectionsManager.getInstance(key.account.slot)
+        val reqId = manager.sendRequest(req, { response, error ->
+            AndroidUtilities.runOnUIThread {
+                if (continuation.isActive) {
+                    if (!permissionIdentityValid(key)) continuation.cancel()
+                    else if (error != null || response !is TLRPC.Updates) {
+                        val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                        continuation.resumeWithException(IllegalStateException("$errorPrefix$detail，请重试。"))
+                    } else {
+                        continuation.resume(response)
+                    }
+                }
+            }
+        })
+        continuation.invokeOnCancellation { manager.cancelRequest(reqId, true) }
+    }
+    currentCoroutineContext().ensureActive()
+    checkActiveAccount()
+    controller.processUpdates(updates, false)
+}
+
+private fun resolveForwardTopMessage(
+    controller: MessagesController,
+    slot: Int,
+    target: ForwardTarget
+): MessageObject? {
+    if (target.topicId == 0L || target.dialogId >= 0) return null
+    val cachedStart = controller.topicsController.findTopic(-target.dialogId, target.topicId)?.topicStartMessage
+    val msg = cachedStart ?: TLRPC.TL_messageService().apply {
+        id = target.topicId.toInt()
+        dialog_id = target.dialogId
+        peer_id = controller.getPeer(target.dialogId)
+        action = TLRPC.TL_messageActionTopicCreate().apply {
+            title = target.topicTitle.ifBlank { "话题 #${target.topicId}" }
+        }
+    }
+    return MessageObject(slot, msg, false, false).apply { isTopicMainMessage = true }
 }
 
 internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessageActions {
@@ -262,7 +326,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             if (!key.account.isCurrent()) emptyList() else {
                 val dialogs = controller.getDialogs(0)
                     .filter { DialogObject.isUserDialog(it.id) || DialogObject.isChatDialog(it.id) }
-                val mapped = dialogs.map { d ->
+                val mapped = dialogs.flatMap { d ->
                     val user = if (DialogObject.isUserDialog(d.id)) controller.getUser(d.id) else null
                     val chat = if (user == null) controller.getChat(-d.id) else null
                     val peer = user ?: chat
@@ -274,7 +338,20 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                     }
                     val title = if (kind == PeerKind.Self) "收藏消息" else DialogObject.getDialogTitle(peer).ifBlank { "会话 ${d.id}" }
                     val avatar = if (kind == PeerKind.Self) null else localAvatarFile(key.account.slot, peer)
-                    ForwardTarget(d.id, title, kind, avatar)
+                    if (chat != null && ChatObject.isForum(chat)) {
+                        val openTopics = controller.topicsController.getTopics(chat.id).orEmpty()
+                            .filter { !it.closed && !it.hidden }
+                        if (openTopics.isNotEmpty()) {
+                            openTopics.map { topic ->
+                                val tTitle = topic.title.orEmpty().ifBlank { "话题 #${topic.id}" }
+                                ForwardTarget(d.id, "$title · $tTitle", kind, avatar, topicId = topic.id.toLong(), topicTitle = tTitle)
+                            }
+                        } else {
+                            listOf(ForwardTarget(d.id, "$title · 默认话题", kind, avatar, topicId = 1L, topicTitle = "默认话题"))
+                        }
+                    } else {
+                        listOf(ForwardTarget(d.id, title, kind, avatar))
+                    }
                 }
                 val self = mapped.firstOrNull { it.kind == PeerKind.Self }
                     ?: ForwardTarget(key.account.userId, "收藏消息", PeerKind.Self, null)
@@ -283,7 +360,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         },
         forwardMessage = { message, target ->
             checkActiveAccount()
-            val restriction = nativeForwardRestriction(key.account, target.dialogId)
+            val restriction = nativeForwardRestriction(key.account, target.dialogId, target.topicId)
             check(restriction == null) { restriction.orEmpty() }
             val fresh = loadCachedMessages(key, CacheQuery(anchorId = message.id, limit = 1)).firstOrNull { it.id == message.id }
             checkActiveAccount()
@@ -291,7 +368,8 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             val chat = currentChat()
             check(chat?.noforwards != true && MessageObject(key.account.slot, source, false, false).canForwardMessage()) { "此消息不允许转发。" }
             val messageObject = MessageObject(key.account.slot, source, false, false)
-            SendMessagesHelper.getInstance(key.account.slot).sendMessage(arrayListOf(messageObject), target.dialogId, false, false, true, 0, 0L)
+            val replyTop = resolveForwardTopMessage(controller, key.account.slot, target)
+            SendMessagesHelper.getInstance(key.account.slot).sendMessage(arrayListOf(messageObject), target.dialogId, false, false, true, 0, replyTop, -1, 0L)
         },
         privacyCopyAllowed = { message ->
             val chat = currentChat()
@@ -355,7 +433,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         },
         forwardBatch = { messages, target ->
             checkActiveAccount()
-            val restriction = nativeForwardRestriction(key.account, target.dialogId)
+            val restriction = nativeForwardRestriction(key.account, target.dialogId, target.topicId)
             check(restriction == null) { restriction.orEmpty() }
             val chat = currentChat()
             check(chat?.noforwards != true) { "当前会话受转发保护限制。" }
@@ -370,7 +448,8 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 objs.add(obj)
             }
             check(objs.isNotEmpty()) { "没有可转发的消息。" }
-            SendMessagesHelper.getInstance(key.account.slot).sendMessage(objs, target.dialogId, false, false, true, 0, 0L)
+            val replyTop = resolveForwardTopMessage(controller, key.account.slot, target)
+            SendMessagesHelper.getInstance(key.account.slot).sendMessage(objs, target.dialogId, false, false, true, 0, replyTop, -1, 0L)
         },
         deleteBatch = { messages, forAll ->
             checkActiveAccount()
@@ -386,6 +465,23 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             check(ids.isNotEmpty()) { "没有可删除的消息。" }
             val revoke = if (chat != null && ChatObject.isChannel(chat)) true else forAll
             controller.deleteMessages(ids, null, null, key.dialogId, key.topicId.toInt(), revoke, CHAT_MODE_DEFAULT)
+        },
+        votePoll = { message, optionBytes ->
+            checkActiveAccount()
+            val fresh = loadCachedMessages(key, CacheQuery(anchorId = message.id, limit = 1)).firstOrNull { it.id == message.id }
+            checkActiveAccount()
+            val source = fresh?.source ?: error("原投票消息已不可用，请刷新。")
+            val media = source.media as? TLRPC.TL_messageMediaPoll ?: error("该消息不是投票。")
+            val poll = media.poll ?: error("投票内容不可用。")
+            check(!poll.closed) { "该投票已截止。" }
+            val peer = controller.getInputPeer(key.dialogId)
+            check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
+            val req = TLRPC.TL_messages_sendVote().apply {
+                this.peer = peer
+                this.msg_id = source.id
+                this.options.add(optionBytes)
+            }
+            sendMessageUpdateRequest(key, req, "投票失败", ::checkActiveAccount)
         }
     )
 }
@@ -714,7 +810,7 @@ internal fun MessageActionDialogs(
                             Text("没有可用的目标会话", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         } else {
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                items(filtered, key = { it.dialogId }) { target ->
+                                items(filtered, key = { "${it.dialogId}:${it.topicId}" }) { target ->
                                     Surface(
                                         shape = RoundedCornerShape(16.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -857,7 +953,7 @@ internal fun BatchForwardDialog(
                         Text("没有可用的目标会话", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     } else {
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(filtered, key = { it.dialogId }) { item ->
+                            items(filtered, key = { "${it.dialogId}:${it.topicId}" }) { item ->
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = MaterialTheme.colorScheme.surfaceContainerLow,

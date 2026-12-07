@@ -700,7 +700,7 @@ import java.util.Date
                 ) {
                     Icon(ExpressiveIcons.Chat, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
                     Text(
-                        if (onLoadCloudLatest != null) "本机暂无消息缓存，可直接从云端拉取。" else "本机暂无消息缓存，可返回原会话加载。",
+                        if (onLoadCloudLatest != null) "本机暂无消息缓存，可直接从云端拉取。" else "本机暂无消息缓存，可下拉或点击刷新重新加载。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -760,7 +760,7 @@ import java.util.Date
                             }
                         } else {
                             Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                                Text("部分消息未缓存，可在原会话加载", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("部分历史消息尚未缓存，可拉取云端历史加载", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
@@ -852,11 +852,13 @@ import java.util.Date
                                 CachedAlbumGrid(items = item.items, onOpenItem = { openedId -> viewer = openedId })
                                 val caption = message.source?.message
                                 if (!caption.isNullOrBlank()) {
-                                    val accent = MaterialTheme.colorScheme.primary
-                                    val richCaption = remember(caption, message.source, accent, entityClickHandler) {
-                                        cachedRichText(caption, message.source.entities.orEmpty(), accent, entityClickHandler)
-                                    }
-                                    Text(richCaption, style = MaterialTheme.typography.bodyLarge)
+                                    SpoilerAwareRichText(
+                                        messageId = message.id,
+                                        text = caption,
+                                        entities = message.source.entities.orEmpty(),
+                                        hasTextSpoiler = message.hasTextSpoiler,
+                                        onEntityClick = entityClickHandler
+                                    )
                                 }
                             } else {
                                 CachedMessageContent(
@@ -864,7 +866,20 @@ import java.util.Date
                                     onOpenMedia = { viewer = message.id },
                                     audioEnabled = viewer == null,
                                     onClickReply = ::jumpToMessage,
-                                    onEntityClick = entityClickHandler
+                                    onEntityClick = entityClickHandler,
+                                    onVotePoll = messageActions?.votePoll?.let { vote ->
+                                        { optionBytes ->
+                                            scope.launch {
+                                                runCatching { vote(message, optionBytes) }
+                                                    .onSuccess {
+                                                        feedback = "已提交投票"
+                                                        actionError = null
+                                                        onRefresh()
+                                                    }
+                                                    .onFailure { actionError = it.message }
+                                            }
+                                        }
+                                    }
                                 )
                             }
                             if (business != null) {
@@ -916,7 +931,9 @@ import java.util.Date
                                     Text(
                                         DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(message.date * 1000L)) +
                                             (if (message.edited) " · 已编辑" else "") +
-                                            (if (message.antiDeleted) " · 已防撤回" else ""),
+                                            (if (message.antiDeleted) " · 已防撤回" else "") +
+                                            (if (message.autoDeleteSeconds > 0) " · 自动删除 ${formatTtlDuration(message.autoDeleteSeconds)}" else "") +
+                                            (if (message.secretMediaTtlSeconds > 0) " · 限时媒体" else ""),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = bubbleInk.copy(alpha = 0.68f),
                                         maxLines = 1

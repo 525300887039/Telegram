@@ -75,8 +75,8 @@ internal fun ReadOnlyDialogsCheck.checkCachedChat(activity: Activity, restore: B
         val rows = readCachedMessages(db, root)
         check(rows.size == 100 && rows.first().id == 105 && rows.last().id == 6) { "Wrong order/cache limit" }
         check(rows.none { it.id == 999 }) { "Dialog boundary crossed" }
-        check(rows[0].text.startsWith("限时消息") && !rows[0].replyable)
-        check(rows[1].text.startsWith("剧透消息") && !rows[1].replyable)
+        check(rows[0].text == "cache 105" && rows[0].autoDeleteSeconds == 30 && rows[0].replyable)
+        check(rows[1].text == "cache 104" && rows[1].hasTextSpoiler && rows[1].replyable)
         check(rows[2].text == "cache 103")
         check(readCachedMessages(db, topic).single().id == 7)
         check(readCachedMessages(db, topic.copy(topicId = 20)).single().id == 8)

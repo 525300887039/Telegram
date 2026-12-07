@@ -72,7 +72,7 @@ class ExpressiveDialogModelsTest {
             ttl_period = 30
             message = "secret"
         }
-        assertEquals("限时消息，请在原会话查看", formatDialogPreview(ttlMsg))
+        assertEquals("secret", formatDialogPreview(ttlMsg))
 
         val emptyMsg = TLRPC.TL_messageEmpty().apply {
             id = 12

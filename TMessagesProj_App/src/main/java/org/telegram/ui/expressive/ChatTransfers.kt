@@ -15,7 +15,7 @@ import org.telegram.tgnet.TLRPC
 
 internal fun downloadAttachment(message: CachedMessage): TLObject? {
     val source = message.source ?: return null
-    if (source.id <= 0 || !message.replyable || (source.media?.ttl_seconds ?: 0) != 0) return null
+    if (source.id <= 0 || !message.replyable || isExpiredSecretMedia(source.media)) return null
     return when (val media = source.media) {
         is TLRPC.TL_messageMediaDocument -> media.document?.takeIf { it.id != 0L && it.dc_id > 0 }
         is TLRPC.TL_messageMediaPhoto -> media.photo?.takeIf { it.id != 0L }?.sizes

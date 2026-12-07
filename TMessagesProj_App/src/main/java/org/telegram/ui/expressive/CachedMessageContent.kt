@@ -38,6 +38,46 @@ internal sealed interface MessageEntityClick {
 }
 
 @Immutable
+internal data class CachedPollOption(
+    val text: String,
+    val optionBytes: ByteArray,
+    val voters: Int,
+    val chosen: Boolean,
+    val correct: Boolean
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CachedPollOption) return false
+        return text == other.text &&
+            optionBytes.contentEquals(other.optionBytes) &&
+            voters == other.voters &&
+            chosen == other.chosen &&
+            correct == other.correct
+    }
+
+    override fun hashCode(): Int {
+        var result = text.hashCode()
+        result = 31 * result + optionBytes.contentHashCode()
+        result = 31 * result + voters
+        result = 31 * result + chosen.hashCode()
+        result = 31 * result + correct.hashCode()
+        return result
+    }
+}
+
+@Immutable
+internal data class CachedPoll(
+    val question: String,
+    val isQuiz: Boolean,
+    val closed: Boolean,
+    val multipleChoice: Boolean,
+    val revotingDisabled: Boolean,
+    val totalVoters: Int,
+    val options: List<CachedPollOption>,
+    val solution: String = ""
+)
+
+@Immutable
 internal data class MessageReactionChip(val emoji: String, val count: Int, val chosen: Boolean = false)
 @Immutable
 internal data class CachedMessage(val id: Int, val text: String, val date: Int, val mine: Boolean, val replyable: Boolean,
@@ -49,10 +89,18 @@ internal data class CachedMessage(val id: Int, val text: String, val date: Int, 
     val antiDeleted: Boolean = false,
     val hasComments: Boolean = false,
     val commentsCount: Int = 0,
-    val commentsChannelId: Long = 0L)
+    val commentsChannelId: Long = 0L,
+    val autoDeleteSeconds: Int = 0,
+    val secretMediaTtlSeconds: Int = 0,
+    val hasTextSpoiler: Boolean = false,
+    val hasMediaSpoiler: Boolean = false)
 @Immutable
 internal data class CachedMedia(val kind: String, val title: String, val detail: String = "", val file: File? = null, val image: File? = null,
-    val imageStamp: Long = image?.lastModified() ?: 0, val waveform: ByteArray? = null)
+    val imageStamp: Long = image?.lastModified() ?: 0, val waveform: ByteArray? = null,
+    val spoiler: Boolean = false,
+    val secretTtlSeconds: Int = 0,
+    val poll: CachedPoll? = null,
+    val extraLines: List<String> = emptyList())
 
 internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip> =
     message.reactions?.results.orEmpty().mapNotNull { rc ->
@@ -89,6 +137,143 @@ internal fun resolveEffectiveRestrictionReason(
     return null
 }
 
+internal fun formatTtlDuration(seconds: Int): String = when {
+    seconds <= 0 -> ""
+    seconds % 86400 == 0 -> "${seconds / 86400}天"
+    seconds >= 86400 -> "${seconds / 86400}天"
+    seconds % 3600 == 0 -> "${seconds / 3600}小时"
+    seconds >= 3600 -> "${seconds / 3600}小时${(seconds % 3600) / 60}分钟"
+    seconds % 60 == 0 -> "${seconds / 60}分钟"
+    seconds >= 60 -> "${seconds / 60}分${seconds % 60}秒"
+    else -> "${seconds}秒"
+}
+
+internal fun isExpiredSecretMedia(media: TLRPC.MessageMedia?): Boolean {
+    if (media == null || media.ttl_seconds <= 0) return false
+    return when (media) {
+        is TLRPC.TL_messageMediaPhoto -> media.photo == null || media.photo is TLRPC.TL_photoEmpty
+        is TLRPC.TL_messageMediaDocument -> media.document == null || media.document is TLRPC.TL_documentEmpty
+        else -> false
+    }
+}
+
+private fun isValidEntityRange(text: String, offset: Int, length: Int): Boolean {
+    val end = offset.toLong() + length.toLong()
+    if (offset < 0 || length <= 0 || end > text.length || end <= offset) return false
+    val stop = end.toInt()
+    return !((offset > 0 && text[offset].isLowSurrogate() && text[offset - 1].isHighSurrogate()) ||
+        (stop < text.length && text[stop].isLowSurrogate() && text[stop - 1].isHighSurrogate()))
+}
+
+internal fun maskSpoilerText(text: String, entities: List<TLRPC.MessageEntity>?): String {
+    if (text.isEmpty() || entities.isNullOrEmpty()) return text
+    val spans = entities.filterIsInstance<TLRPC.TL_messageEntitySpoiler>()
+        .filter { isValidEntityRange(text, it.offset, it.length) }
+        .sortedBy { it.offset }
+    if (spans.isEmpty()) return text
+    val out = StringBuilder(text.length)
+    var cursor = 0
+    for (span in spans) {
+        if (span.offset < cursor) continue
+        if (span.offset > cursor) out.append(text, cursor, span.offset)
+        out.append("•••")
+        cursor = span.offset + span.length
+    }
+    if (cursor < text.length) out.append(text, cursor, text.length)
+    return out.toString()
+}
+
+internal fun describeMediaFallback(media: TLRPC.MessageMedia?): String {
+    if (media == null || media is TLRPC.TL_messageMediaEmpty) return ""
+    val ttlSec = media.ttl_seconds
+    return when (media) {
+        is TLRPC.TL_messageMediaPhoto -> when {
+            isExpiredSecretMedia(media) -> "限时图片已过期"
+            ttlSec == Int.MAX_VALUE -> "阅后即焚图片"
+            ttlSec > 0 -> "限时图片 (${formatTtlDuration(ttlSec)})"
+            else -> "图片"
+        }
+        is TLRPC.TL_messageMediaDocument -> if (isExpiredSecretMedia(media)) {
+            "限时媒体已过期"
+        } else {
+            val base = when {
+                MessageObject.isVoiceDocument(media.document) -> "语音"
+                MessageObject.isVideoDocument(media.document) -> "视频"
+                else -> FileLoader.getDocumentFileName(media.document).orEmpty().ifBlank { "文件" }
+            }
+            when {
+                ttlSec == Int.MAX_VALUE -> "阅后即焚$base"
+                ttlSec > 0 -> "限时$base (${formatTtlDuration(ttlSec)})"
+                else -> base
+            }
+        }
+        is TLRPC.TL_messageMediaContact -> {
+            val fullName = listOfNotNull(media.first_name?.takeIf { it.isNotBlank() }, media.last_name?.takeIf { it.isNotBlank() }).joinToString(" ")
+            if (fullName.isNotBlank()) "联系人：$fullName" else "联系人"
+        }
+        is TLRPC.TL_messageMediaGeoLive -> media.title?.takeIf { it.isNotBlank() } ?: "实时位置"
+        is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaVenue -> media.title?.takeIf { it.isNotBlank() } ?: "位置"
+        is TLRPC.TL_messageMediaWebPage -> media.webpage?.let { wp ->
+            wp.title?.takeIf { it.isNotBlank() } ?: wp.site_name?.takeIf { it.isNotBlank() }
+        } ?: "网页链接"
+        is TLRPC.TL_messageMediaPoll -> {
+            val kindLabel = if (media.poll?.quiz == true) "测验" else "投票"
+            val q = media.poll?.question?.text.orEmpty().ifBlank { "未命名" }
+            "$kindLabel：$q"
+        }
+        is TLRPC.TL_messageMediaDice -> {
+            val emoji = media.emoticon?.takeIf { it.isNotBlank() } ?: "🎲"
+            if (media.value > 0) "$emoji 掷出 ${media.value}" else "$emoji 动态表情"
+        }
+        is TLRPC.TL_messageMediaStory -> "动态故事 #${media.id}"
+        is TLRPC.TL_messageMediaGiveaway -> "抽奖赠品（${media.quantity} 份）"
+        is TLRPC.TL_messageMediaGiveawayResults -> "抽奖结果（${media.winners_count} 位中奖）"
+        is TLRPC.TL_messageMediaPaidMedia -> "付费内容（${media.stars_amount} Stars）"
+        is TLRPC.TL_messageMediaGame -> "小游戏：${media.game?.title.orEmpty().ifBlank { "未命名" }}"
+        is TLRPC.TL_messageMediaInvoice -> "账单：${media.title.orEmpty().ifBlank { "支付详情" }}"
+        is TLRPC.TL_messageMediaToDo -> "待办清单：${media.todo?.title?.text.orEmpty().ifBlank { "未命名" }}"
+        else -> "媒体消息"
+    }
+}
+
+internal fun formatServiceActionFallback(action: TLRPC.MessageAction?): String = when (action) {
+    is TLRPC.TL_messageActionTopicCreate -> "创建话题：${action.title.orEmpty().ifBlank { "新话题" }}"
+    is TLRPC.TL_messageActionTopicEdit -> listOfNotNull(
+        if (action.flags and 1 != 0) "话题改名为 ${action.title}" else null,
+        if (action.flags and 2 != 0) "话题图标已更新" else null,
+        if (action.flags and 4 != 0) if (action.closed) "话题已关闭" else "话题已重新打开" else null,
+        if (action.flags and 8 != 0) if (action.hidden) "话题已隐藏" else "话题已显示" else null
+    ).joinToString(" · ").ifBlank { "话题已更新" }
+    is TLRPC.TL_messageActionBoostApply -> "为群组助力了 ${action.boosts} 次"
+    is TLRPC.TL_messageActionGiveawayLaunch -> "发起了抽奖活动"
+    is TLRPC.TL_messageActionGiveawayResults -> "公布了抽奖结果（${action.winners_count} 位中奖）"
+    is TLRPC.TL_messageActionGiftPremium -> if (action.months > 0) "赠送了 ${action.months} 个月 Telegram Premium" else "赠送了 Telegram Premium 会员"
+    is TLRPC.TL_messageActionGiftCode -> "赠送了 Telegram Premium 会员"
+    is TLRPC.TL_messageActionGiftStars -> "赠送了 ${action.stars} Stars"
+    is TLRPC.TL_messageActionPrizeStars -> "获得 ${action.stars} Stars 奖励"
+    is TLRPC.TL_messageActionStarGift, is TLRPC.TL_messageActionStarGiftUnique -> "赠送了星币礼物"
+    is TLRPC.TL_messageActionGiftTon -> "赠送了 TON 礼物"
+    is TLRPC.TL_messageActionSetChatWallPaper, is TLRPC.TL_messageActionSetSameChatWallPaper -> "更改了聊天背景"
+    is TLRPC.TL_messageActionSetChatTheme -> "更改了聊天主题"
+    is TLRPC.TL_messageActionTTLChange -> if (action.ttl > 0) "已开启消息自动删除（${formatTtlDuration(action.ttl)}）" else "已关闭消息自动删除"
+    is TLRPC.TL_messageActionSetMessagesTTL -> if (action.period > 0) "已开启消息自动删除（${formatTtlDuration(action.period)}）" else "已关闭消息自动删除"
+    is TLRPC.TL_messageActionSuggestProfilePhoto -> "建议了新头像"
+    is TLRPC.TL_messageActionSuggestBirthday -> "建议了生日日期"
+    is TLRPC.TL_messageActionGeoProximityReached -> "附近位置提醒（${action.distance} 米内）"
+    is TLRPC.TL_messageActionGameScore -> "小游戏得分：${action.score}"
+    is TLRPC.TL_messageActionPaymentSent, is TLRPC.TL_messageActionPaymentSentMe -> "已完成支付${action.currency?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()}"
+    is TLRPC.TL_messageActionPaymentRefunded, is TLRPC.TL_messageActionSuggestedPostRefund -> "已退款${action.currency?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()}"
+    is TLRPC.TL_messageActionSuggestedPostSuccess -> "推广帖已生效"
+    is TLRPC.TL_messageActionBotAllowed -> "已授权机器人访问"
+    is TLRPC.TL_messageActionWebViewDataSent, is TLRPC.TL_messageActionWebViewDataSentMe -> "向小程序发送了数据"
+    is TLRPC.TL_messageActionRequestedPeer -> "已分享所选会话"
+    is TLRPC.TL_messageActionNewCreatorPending, is TLRPC.TL_messageActionChangeCreator -> "群主权限已变更"
+    is TLRPC.TL_messageActionManagedBotCreated -> "已创建托管机器人"
+    is TLRPC.TL_messageActionChatJoinedViaCommunity -> "通过社区加入群组"
+    is TLRPC.TL_messageActionLoginUnknownLocation -> "新设备登录提醒"
+    else -> "系统通知"
+}
+
 internal fun cachedMessage(
     message: TLRPC.Message,
     id: Int,
@@ -99,31 +284,41 @@ internal fun cachedMessage(
 ): CachedMessage {
     val restrictionText = resolveEffectiveRestrictionReason(message.restriction_reason, ignoredRestrictionReasons)
     val hidden = when {
-        ttl > 0 || message.ttl_period > 0 || (message.media?.ttl_seconds ?: 0) > 0 -> "限时消息，请在原会话查看"
-        message.entities.any { it is TLRPC.TL_messageEntitySpoiler } || message.media?.spoiler == true -> "剧透消息，请在原会话查看"
         restrictionText != null -> restrictionText
         message is TLRPC.TL_messageEmpty -> "消息不可用"
         else -> null
     }
     val service = message is TLRPC.TL_messageService
     if (hidden != null) return CachedMessage(id, hidden, date, mine, false, service = service, sendState = message.send_state)
-    val fallback = when (message.media) {
-        is TLRPC.TL_messageMediaPhoto -> "图片"
-        is TLRPC.TL_messageMediaDocument -> if (MessageObject.isVoiceDocument(message.media.document)) "语音" else FileLoader.getDocumentFileName(message.media.document).orEmpty().ifBlank { "文件" }
-        is TLRPC.TL_messageMediaContact -> "联系人"
-        is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaGeoLive, is TLRPC.TL_messageMediaVenue -> "位置"
-        else -> "媒体消息，请在原会话查看"
-    }
-    val replies = if (hidden == null && !service) message.replies else null
+    val secretTtl = (message.media?.ttl_seconds ?: 0).coerceAtLeast(0)
+    val autoDelete = maxOf(ttl, message.ttl_period).coerceAtLeast(0)
+    val hasTextSpoiler = message.entities.orEmpty().any { it is TLRPC.TL_messageEntitySpoiler }
+    val hasMediaSpoiler = message.media?.spoiler == true
+    val fallback = describeMediaFallback(message.media).ifBlank { if (service) "服务消息" else "消息" }
+    val bodyText = message.message.orEmpty().ifBlank { if (service) formatServiceActionFallback(message.action) else fallback }
+    val replies = if (!service) message.replies else null
     val hasComments = replies != null && replies.comments && replies.channel_id != 0L
-    return CachedMessage(id, hidden ?: message.message.orEmpty().ifBlank { if (service) "服务消息" else fallback }, date, mine,
-        hidden == null && !service, DialogObject.getPeerDialogId(message.from_id), source = if (hidden == null) message else null,
-        edited = hidden == null && message.edit_date > 0 && !message.edit_hide, service = service, sendState = message.send_state,
-        reactions = if (hidden == null && !service) extractReactions(message) else emptyList(),
-        replyToMsgId = if (hidden == null) (message.reply_to?.reply_to_msg_id ?: 0) else 0,
+    return CachedMessage(
+        id = id,
+        text = bodyText,
+        date = date,
+        mine = mine,
+        replyable = !service,
+        senderId = DialogObject.getPeerDialogId(message.from_id),
+        source = message,
+        edited = message.edit_date > 0 && !message.edit_hide,
+        service = service,
+        sendState = message.send_state,
+        reactions = if (!service) extractReactions(message) else emptyList(),
+        replyToMsgId = message.reply_to?.reply_to_msg_id ?: 0,
         hasComments = hasComments,
         commentsCount = if (hasComments) replies!!.replies else 0,
-        commentsChannelId = if (hasComments) -replies!!.channel_id else 0L)
+        commentsChannelId = if (hasComments) -replies!!.channel_id else 0L,
+        autoDeleteSeconds = autoDelete,
+        secretMediaTtlSeconds = secretTtl,
+        hasTextSpoiler = hasTextSpoiler,
+        hasMediaSpoiler = hasMediaSpoiler
+    )
 }
 
 internal fun enrichCachedMessage(row: CachedMessage, account: Int): CachedMessage {
@@ -137,13 +332,6 @@ internal fun enrichCachedMessage(row: CachedMessage, account: Int): CachedMessag
     // Only pure service formatting branches: topic emoji / billing branches can start other subsystems.
     val text = if (row.service && source != null) runCatching {
         when (val action = source.action) {
-            is TLRPC.TL_messageActionTopicCreate -> "创建话题：${action.title}"
-            is TLRPC.TL_messageActionTopicEdit -> listOfNotNull(
-                if (action.flags and 1 != 0) "话题改名为 ${action.title}" else null,
-                if (action.flags and 2 != 0) "话题图标已更新" else null,
-                if (action.flags and 4 != 0) if (action.closed) "话题已关闭" else "话题已重新打开" else null,
-                if (action.flags and 8 != 0) if (action.hidden) "话题已隐藏" else "话题已显示" else null
-            ).joinToString(" · ")
             is TLRPC.TL_messageActionChatCreate, is TLRPC.TL_messageActionChatAddUser,
             is TLRPC.TL_messageActionChatDeleteUser, is TLRPC.TL_messageActionChatEditTitle,
             is TLRPC.TL_messageActionChatEditPhoto, is TLRPC.TL_messageActionChatDeletePhoto,
@@ -155,9 +343,9 @@ internal fun enrichCachedMessage(row: CachedMessage, account: Int): CachedMessag
             is TLRPC.TL_messageActionGroupCallScheduled, is TLRPC.TL_messageActionInviteToGroupCall,
             is TLRPC.TL_messageActionContactSignUp, is TLRPC.TL_messageActionScreenshotTaken,
             is TLRPC.TL_messageActionCustomAction -> MessageObject(account, source, false, false).messageText.toString()
-            else -> "服务消息，请在原会话查看"
-        }.ifBlank { "服务消息" }
-    }.getOrDefault("服务消息无法呈现，请在原会话查看") else row.text
+            else -> formatServiceActionFallback(action)
+        }.ifBlank { formatServiceActionFallback(source.action) }
+    }.getOrDefault(formatServiceActionFallback(source.action)) else row.text
     return row.copy(text = text, sender = if (row.mine) "我" else name(row.senderId), forwarded = forwarded)
 }
 
@@ -177,12 +365,34 @@ internal fun localAttachment(account: Int, attachment: TLObject, type: Int): Fil
 
 internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
     val media = message.media ?: return null
+    if (isExpiredSecretMedia(media)) {
+        return CachedMedia(
+            kind = "限时媒体",
+            title = "限时媒体已过期",
+            detail = "该阅后即焚或限时媒体已失效",
+            secretTtlSeconds = media.ttl_seconds.coerceAtLeast(0)
+        )
+    }
     fun photo(sizes: List<TLRPC.PhotoSize>): File? = sizes.sortedByDescending { maxOf(it.w, it.h) }
         .asSequence().mapNotNull { localAttachment(account, it, FileLoader.MEDIA_DIR_IMAGE) }.firstOrNull()
+    val secretTtl = media.ttl_seconds.coerceAtLeast(0)
     return when (media) {
         is TLRPC.TL_messageMediaPhoto -> {
             val image = photo(media.photo?.sizes.orEmpty())
-            CachedMedia("图片", if (message.grouped_id != 0L) "相册图片" else "图片", file = image, image = image)
+            val title = when {
+                secretTtl == Int.MAX_VALUE -> "阅后即焚图片"
+                secretTtl > 0 -> "限时图片 (${formatTtlDuration(secretTtl)})"
+                message.grouped_id != 0L -> "相册图片"
+                else -> "图片"
+            }
+            CachedMedia(
+                kind = "图片",
+                title = title,
+                file = image,
+                image = image,
+                spoiler = media.spoiler,
+                secretTtlSeconds = secretTtl
+            )
         }
         is TLRPC.TL_messageMediaDocument -> {
             val document = media.document ?: return CachedMedia("文件", "文件信息不可用")
@@ -202,13 +412,110 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 detail = detail,
                 file = file,
                 image = if (document.mime_type?.startsWith("image/") == true) file else photo(document.thumbs),
-                waveform = audio?.waveform
+                waveform = audio?.waveform,
+                spoiler = media.spoiler,
+                secretTtlSeconds = secretTtl
             )
         }
         is TLRPC.TL_messageMediaContact -> CachedMedia("联系人", listOfNotNull(media.first_name, media.last_name).joinToString(" "), media.phone_number.orEmpty())
-        is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaGeoLive, is TLRPC.TL_messageMediaVenue ->
+        is TLRPC.TL_messageMediaGeoLive ->
+            CachedMedia("位置", media.title?.takeIf { it.isNotBlank() } ?: "实时位置", media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
+        is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaVenue ->
             CachedMedia("位置", media.title?.takeIf { it.isNotBlank() } ?: "位置", media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
         is TLRPC.TL_messageMediaWebPage -> media.webpage?.let { CachedMedia("网页", it.title?.takeIf { t -> t.isNotBlank() } ?: it.site_name.orEmpty(), it.description.orEmpty()) }
+        is TLRPC.TL_messageMediaPoll -> {
+            val poll = media.poll ?: return null
+            val res = media.results
+            val voterList = res?.results.orEmpty()
+            val options = poll.answers.orEmpty().map { ans ->
+                val stat = voterList.firstOrNull { it.option != null && ans.option != null && it.option.contentEquals(ans.option) }
+                CachedPollOption(
+                    text = ans.text?.text.orEmpty(),
+                    optionBytes = ans.option ?: ByteArray(0),
+                    voters = stat?.voters ?: 0,
+                    chosen = stat?.chosen == true,
+                    correct = stat?.correct == true
+                )
+            }
+            val model = CachedPoll(
+                question = poll.question?.text.orEmpty().ifBlank { "投票" },
+                isQuiz = poll.quiz,
+                closed = poll.closed,
+                multipleChoice = poll.multiple_choice,
+                revotingDisabled = poll.revoting_disabled,
+                totalVoters = res?.total_voters ?: options.sumOf { it.voters },
+                options = options,
+                solution = res?.solution.orEmpty()
+            )
+            CachedMedia(
+                kind = "投票",
+                title = model.question,
+                detail = listOfNotNull(
+                    if (model.isQuiz) "测验" else "投票",
+                    if (model.closed) "已截止" else null,
+                    "${model.totalVoters} 票"
+                ).joinToString(" · "),
+                poll = model
+            )
+        }
+        is TLRPC.TL_messageMediaDice -> {
+            val emoji = media.emoticon?.takeIf { it.isNotBlank() } ?: "🎲"
+            CachedMedia("动态表情", if (media.value > 0) "$emoji 掷出 ${media.value}" else "$emoji 动态表情")
+        }
+        is TLRPC.TL_messageMediaStory -> CachedMedia(
+            kind = "故事",
+            title = "动态故事 #${media.id}",
+            detail = if (media.via_mention) "在故事中提及了此会话" else "分享了动态故事"
+        )
+        is TLRPC.TL_messageMediaGiveaway -> CachedMedia(
+            kind = "抽奖",
+            title = "抽奖赠品（${media.quantity} 份）",
+            detail = listOfNotNull(
+                if (media.months > 0) "${media.months} 个月 Premium" else null,
+                if (media.stars > 0) "${media.stars} Stars" else null
+            ).joinToString(" · "),
+            extraLines = listOfNotNull(media.prize_description?.takeIf { it.isNotBlank() })
+        )
+        is TLRPC.TL_messageMediaGiveawayResults -> CachedMedia(
+            kind = "抽奖结果",
+            title = "抽奖开奖：${media.winners_count} 位中奖",
+            detail = listOfNotNull(
+                if (media.unclaimed_count > 0) "待领 ${media.unclaimed_count} 份" else null,
+                if (media.refunded) "已退款" else null
+            ).joinToString(" · "),
+            extraLines = listOfNotNull(media.prize_description?.takeIf { it.isNotBlank() })
+        )
+        is TLRPC.TL_messageMediaPaidMedia -> CachedMedia(
+            kind = "付费内容",
+            title = "付费内容（${media.stars_amount} Stars）",
+            detail = "包含 ${media.extended_media.orEmpty().size} 项媒体"
+        )
+        is TLRPC.TL_messageMediaGame -> CachedMedia(
+            kind = "小游戏",
+            title = media.game?.title.orEmpty().ifBlank { "小游戏" },
+            detail = media.game?.description.orEmpty()
+        )
+        is TLRPC.TL_messageMediaInvoice -> CachedMedia(
+            kind = "账单",
+            title = media.title.orEmpty().ifBlank { "账单详情" },
+            detail = listOfNotNull(
+                media.currency?.takeIf { it.isNotBlank() },
+                media.description?.takeIf { it.isNotBlank() }
+            ).joinToString(" · ")
+        )
+        is TLRPC.TL_messageMediaToDo -> {
+            val doneIds = media.completions.orEmpty().mapTo(HashSet()) { it.id }
+            val lines = media.todo?.list.orEmpty().map { item ->
+                val mark = if (item.id in doneIds) "☑" else "☐"
+                "$mark ${item.title?.text.orEmpty()}"
+            }
+            CachedMedia(
+                kind = "待办清单",
+                title = media.todo?.title?.text.orEmpty().ifBlank { "待办清单" },
+                detail = "已完成 ${doneIds.size} / ${lines.size} 项",
+                extraLines = lines
+            )
+        }
         else -> null
     }
 }
@@ -218,16 +525,14 @@ internal fun cachedRichText(
     text: String,
     entities: List<TLRPC.MessageEntity>,
     accent: Color,
-    onEntityClick: ((MessageEntityClick) -> Unit)? = null
+    onEntityClick: ((MessageEntityClick) -> Unit)? = null,
+    revealSpoilers: Boolean = false
 ): AnnotatedString = buildAnnotatedString {
     append(text)
     for (entity in entities) {
+        if (!isValidEntityRange(text, entity.offset, entity.length)) continue
         val start = entity.offset
-        val end = start.toLong() + entity.length.toLong()
-        if (start < 0 || entity.length <= 0 || end > text.length || end <= start) continue
-        val stop = end.toInt()
-        if ((start > 0 && text[start].isLowSurrogate() && text[start - 1].isHighSurrogate()) ||
-            (stop < text.length && text[stop].isLowSurrogate() && text[stop - 1].isHighSurrogate())) continue
+        val stop = start + entity.length
         val style = when (entity) {
             is TLRPC.TL_messageEntityBold -> SpanStyle(fontWeight = FontWeight.Bold)
             is TLRPC.TL_messageEntityItalic -> SpanStyle(fontStyle = FontStyle.Italic)
@@ -235,6 +540,11 @@ internal fun cachedRichText(
             is TLRPC.TL_messageEntityStrike -> SpanStyle(textDecoration = TextDecoration.LineThrough)
             is TLRPC.TL_messageEntityCode, is TLRPC.TL_messageEntityPre -> SpanStyle(fontFamily = FontFamily.Monospace, background = accent.copy(alpha = .10f))
             is TLRPC.TL_messageEntityBlockquote -> SpanStyle(fontStyle = FontStyle.Italic, background = accent.copy(alpha = .08f))
+            is TLRPC.TL_messageEntitySpoiler -> if (revealSpoilers) {
+                SpanStyle(background = accent.copy(alpha = .12f))
+            } else {
+                SpanStyle(color = Color.Transparent, background = accent.copy(alpha = .28f))
+            }
             is TLRPC.TL_messageEntityUrl, is TLRPC.TL_messageEntityTextUrl -> SpanStyle(color = accent, textDecoration = TextDecoration.Underline)
             is TLRPC.TL_messageEntityMention, is TLRPC.TL_messageEntityMentionName, is TLRPC.TL_messageEntityHashtag,
             is TLRPC.TL_messageEntityBotCommand, is TLRPC.TL_messageEntityEmail, is TLRPC.TL_messageEntityPhone -> SpanStyle(color = accent)
@@ -275,12 +585,39 @@ internal fun cachedRichText(
     }
 }
 
+@Composable internal fun SpoilerAwareRichText(
+    messageId: Int,
+    text: String,
+    entities: List<TLRPC.MessageEntity>,
+    hasTextSpoiler: Boolean,
+    onEntityClick: ((MessageEntityClick) -> Unit)? = null
+) {
+    val accent = MaterialTheme.colorScheme.primary
+    var revealed by remember(messageId) { mutableStateOf(false) }
+    val annotated = remember(text, entities, accent, onEntityClick, revealed) {
+        cachedRichText(text, entities, accent, onEntityClick, revealSpoilers = revealed)
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(annotated, style = MaterialTheme.typography.bodyLarge)
+        if (hasTextSpoiler) {
+            TextButton(
+                onClick = { revealed = !revealed },
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                modifier = Modifier.heightIn(min = 28.dp)
+            ) {
+                Text(if (revealed) "隐藏剧透内容" else "显示剧透内容", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}
+
 @Composable internal fun CachedMessageContent(
     message: CachedMessage,
     onOpenMedia: (() -> Unit)? = null,
     audioEnabled: Boolean = true,
     onClickReply: ((Int) -> Unit)? = null,
-    onEntityClick: ((MessageEntityClick) -> Unit)? = null
+    onEntityClick: ((MessageEntityClick) -> Unit)? = null,
+    onVotePoll: ((ByteArray) -> Unit)? = null
 ) {
     if (message.forwarded.isNotBlank()) {
         Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
@@ -302,12 +639,16 @@ internal fun cachedRichText(
             }
         }
     }
-    message.media?.let { CachedMediaContent(it, onOpenMedia, audioEnabled) }
-    val accent = MaterialTheme.colorScheme.primary
-    val text = remember(message.text, message.source, accent, onEntityClick) {
-        cachedRichText(message.text, if (message.service) emptyList() else message.source?.entities.orEmpty(), accent, onEntityClick)
+    message.media?.let { CachedMediaContent(it, onOpenMedia, audioEnabled, onVotePoll) }
+    if (message.media == null || !message.source?.message.isNullOrBlank()) {
+        SpoilerAwareRichText(
+            messageId = message.id,
+            text = message.text,
+            entities = if (message.service) emptyList() else message.source?.entities.orEmpty(),
+            hasTextSpoiler = message.hasTextSpoiler && !message.service,
+            onEntityClick = onEntityClick
+        )
     }
-    if (message.media == null || !message.source?.message.isNullOrBlank()) Text(text, style = MaterialTheme.typography.bodyLarge)
 }
 
 internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphics.Bitmap? {
@@ -328,7 +669,12 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
         .also { if (it !== bitmap) bitmap.recycle() }
 }
 
-@Composable internal fun CachedMediaContent(media: CachedMedia, onOpen: (() -> Unit)? = null, audioEnabled: Boolean = true) {
+@Composable internal fun CachedMediaContent(
+    media: CachedMedia,
+    onOpen: (() -> Unit)? = null,
+    audioEnabled: Boolean = true,
+    onVotePoll: ((ByteArray) -> Unit)? = null
+) {
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
@@ -347,44 +693,120 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
                     }
                 }
                 Column(Modifier.weight(1f)) {
-                    Text(media.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(media.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (media.detail.isNotBlank()) {
-                        Text(media.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(media.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
-            if (media.image != null) {
-                var attempt by remember(media.image) { mutableIntStateOf(0) }
-                val fileLen = media.image.length()
-                val cached = remember(media.image, media.imageStamp, fileLen, attempt) {
-                    if (attempt == 0) ExpressiveBitmapCache.get(media.image, 1024) else null
-                }
-                val result by produceState<Result<androidx.compose.ui.graphics.ImageBitmap?>?>(
-                    if (cached != null) Result.success(cached) else null,
-                    media.image, media.imageStamp, fileLen, attempt
-                ) {
-                    if (attempt == 0) {
-                        val hit = ExpressiveBitmapCache.get(media.image, 1024)
-                        if (hit != null) {
-                            value = Result.success(hit)
-                            return@produceState
+            if (media.poll != null) {
+                val poll = media.poll
+                val canVote = !poll.closed && onVotePoll != null
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    poll.options.forEach { opt ->
+                        val pct = if (poll.totalVoters > 0) ((opt.voters * 100f) / poll.totalVoters).toInt() else 0
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (opt.chosen) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLowest,
+                            modifier = Modifier.fillMaxWidth().then(
+                                if (canVote && opt.optionBytes.isNotEmpty()) {
+                                    Modifier.clickable { onVotePoll?.invoke(opt.optionBytes) }
+                                } else Modifier
+                            )
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    (if (opt.chosen) "✓ " else "") + opt.text,
+                                    Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (opt.chosen) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                )
+                                if (poll.totalVoters > 0) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        "$pct% (${opt.voters})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                         }
                     }
-                    value = null
-                    value = runCatching { ExpressiveBitmapCache.getOrDecode(media.image, 1024, bypassCache = attempt > 0) }
+                    if (poll.solution.isNotBlank()) {
+                        Text("解析：${poll.solution}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
                 }
-                val bitmap = result?.getOrNull()
-                if (bitmap != null) {
-                    Image(
-                        bitmap,
-                        contentDescription = media.title,
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp).clip(RoundedCornerShape(12.dp)),
-                        contentScale = ContentScale.Fit
+            }
+            if (media.extraLines.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    media.extraLines.forEach { line ->
+                        Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            if (media.secretTtlSeconds > 0 && media.kind != "限时媒体") {
+                val ttlText = if (media.secretTtlSeconds == Int.MAX_VALUE) "阅后即焚媒体 · 点击进入查看器" else "限时 ${formatTtlDuration(media.secretTtlSeconds)} 媒体 · 点击进入查看器"
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                    modifier = Modifier.fillMaxWidth().then(if (onOpen != null && media.file != null) Modifier.clickable { onOpen() } else Modifier)
+                ) {
+                    Text(
+                        if (media.file == null) "$ttlText（请先下载）" else ttlText,
+                        Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
-                } else if (result == null) {
-                    Text("正在读取图片…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else if (media.image != null) {
+                var spoilerRevealed by remember(media.image, media.title) { mutableStateOf(false) }
+                if (media.spoiler && !spoilerRevealed) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth().clickable { spoilerRevealed = true }
+                    ) {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 26.dp), contentAlignment = Alignment.Center) {
+                            Text("剧透媒体 · 点击揭开预览", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                        }
+                    }
                 } else {
-                    TextButton(onClick = { attempt++ }) { Text("图片缓存不可用，点击重试") }
+                    var attempt by remember(media.image) { mutableIntStateOf(0) }
+                    val fileLen = media.image.length()
+                    val cached = remember(media.image, media.imageStamp, fileLen, attempt) {
+                        if (attempt == 0) ExpressiveBitmapCache.get(media.image, 1024) else null
+                    }
+                    val result by produceState<Result<androidx.compose.ui.graphics.ImageBitmap?>?>(
+                        if (cached != null) Result.success(cached) else null,
+                        media.image, media.imageStamp, fileLen, attempt
+                    ) {
+                        if (attempt == 0) {
+                            val hit = ExpressiveBitmapCache.get(media.image, 1024)
+                            if (hit != null) {
+                                value = Result.success(hit)
+                                return@produceState
+                            }
+                        }
+                        value = null
+                        value = runCatching { ExpressiveBitmapCache.getOrDecode(media.image, 1024, bypassCache = attempt > 0) }
+                    }
+                    val bitmap = result?.getOrNull()
+                    if (bitmap != null) {
+                        Image(
+                            bitmap,
+                            contentDescription = media.title,
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp).clip(RoundedCornerShape(12.dp)),
+                            contentScale = ContentScale.Fit
+                        )
+                    } else if (result == null) {
+                        Text("正在读取图片…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        TextButton(onClick = { attempt++ }) { Text("图片缓存不可用，点击重试") }
+                    }
                 }
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
@@ -396,10 +818,12 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
                     )
                 }
                 if (onOpen != null && media.kind in listOf("图片", "文件", "视频", "语音", "音频")) {
-                    TextButton(onClick = onOpen, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) { Text("打开本机媒体") }
+                    TextButton(onClick = onOpen, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text(if (media.secretTtlSeconds > 0) "查看限时媒体" else "打开本机媒体")
+                    }
                 }
             }
-            if (audioEnabled && (media.kind == "语音" || media.kind == "音频")) {
+            if (audioEnabled && media.secretTtlSeconds == 0 && (media.kind == "语音" || media.kind == "音频")) {
                 media.file?.let { LocalPlayback(it, waveform = media.waveform, isVoice = media.kind == "语音") }
             }
         }

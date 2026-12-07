@@ -273,7 +273,8 @@ private fun AlbumMediaTile(
     onOpenItem: (Int) -> Unit
 ) {
     val media = message.media
-    val imageFile = media?.image
+    val maskedTile = media?.spoiler == true || message.secretMediaTtlSeconds > 0
+    val imageFile = if (maskedTile) null else media?.image
     val bitmap by produceState<ImageBitmap?>(
         initialValue = imageFile?.let { ExpressiveBitmapCache.get(it, 512) },
         key1 = imageFile,
@@ -317,7 +318,12 @@ private fun AlbumMediaTile(
                     modifier = Modifier.size(22.dp)
                 )
                 Text(
-                    text = if (media?.file == null) "未缓存" else "加载中…",
+                    text = when {
+                        message.secretMediaTtlSeconds > 0 -> "阅后即焚 · 点击查看"
+                        media?.spoiler == true -> "剧透媒体 · 点击查看"
+                        media?.file == null -> "未缓存"
+                        else -> "加载中…"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

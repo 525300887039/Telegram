@@ -46,6 +46,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.telegram.messenger.SharedConfig
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -69,8 +70,10 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
     var dismissFraction by remember { mutableFloatStateOf(0f) }
     val index = items.indexOfFirst { it.id == current }
     val row = items.getOrNull(index)
+    val forceSecure = !SharedConfig.disableFlagSecureEnabled &&
+        (protectedChat || items.any { it.source?.noforwards == true || it.secretMediaTtlSeconds > 0 })
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false,
-        securePolicy = if (protectedChat || items.any { it.source?.noforwards == true }) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit)) {
+        securePolicy = if (forceSecure) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit)) {
         Surface(
             Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.surface.copy(alpha = (1f - dismissFraction * 0.55f).coerceIn(0.45f, 1f))
@@ -89,6 +92,27 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                 if (row == null) Text("消息已移除，请返回聊天。") else key(row.id) {
                     val media = checkNotNull(row.media)
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (row.secretMediaTtlSeconds > 0) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                val notice = when {
+                                    row.secretMediaTtlSeconds == Int.MAX_VALUE && SharedConfig.repeatViewOnceEnabled ->
+                                        "阅后即焚媒体 · 已开启本地重复查看"
+                                    row.secretMediaTtlSeconds == Int.MAX_VALUE ->
+                                        "阅后即焚媒体（受防截屏保护）"
+                                    else -> "限时媒体 · ${formatTtlDuration(row.secretMediaTtlSeconds)}"
+                                }
+                                Text(
+                                    notice,
+                                    Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
                         Text(media.title, style = MaterialTheme.typography.titleMedium)
                         val image = if (media.kind == "图片") media.file else if (media.kind == "文件") media.image else null
                         if (image != null) ZoomableLocalImage(

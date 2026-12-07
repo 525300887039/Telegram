@@ -12,6 +12,9 @@ import org.telegram.ui.expressive.ExpressiveLauncher
 import org.telegram.ui.expressive.parseExpressiveIntent
 import org.telegram.ui.expressive.parseExpressiveProxyUri
 import org.telegram.ui.expressive.parseExpressiveUri
+import org.telegram.ui.expressive.address
+import org.telegram.ui.expressive.port
+import org.telegram.ui.expressive.secret
 import java.io.File
 
 /** Standalone Manifest & ExpressiveIntentRouter verification on signed-out device. */

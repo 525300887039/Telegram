@@ -23,7 +23,19 @@ foreach(shim
     string(REPLACE "|" ";" shim_parts ${shim})
     list(GET shim_parts 0 shim_link)
     list(GET shim_parts 1 shim_target)
-    if (NOT EXISTS ${WEBRTC_SHIMS}/${shim_link})
+    if (CMAKE_HOST_WIN32)
+        # the shims are only include paths. On Windows, file(CREATE_LINK SYMBOLIC) writes targets that cannot be
+        # followed, user-made symlinks/junctions are refused by Redirection Guard ("untrusted mount point") in
+        # hardened environments, and clang treats copies or hard links as other files (breaking #pragma once).
+        # Forward each header to its real path instead, so every header is entered through a single path.
+        set(shim_src ${CMAKE_HOME_DIRECTORY}/${shim_target})
+        file(GLOB_RECURSE shim_headers RELATIVE ${shim_src} LIST_DIRECTORIES false
+                ${shim_src}/*.h ${shim_src}/*.hpp ${shim_src}/*.hh ${shim_src}/*.inc ${shim_src}/*.def)
+        foreach(shim_header ${shim_headers})
+            file(CONFIGURE OUTPUT ${WEBRTC_SHIMS}/${shim_link}/${shim_header}
+                    CONTENT "#include \"${shim_src}/${shim_header}\"\n" @ONLY)
+        endforeach()
+    elseif (NOT EXISTS ${WEBRTC_SHIMS}/${shim_link})
         file(CREATE_LINK ${CMAKE_HOME_DIRECTORY}/${shim_target} ${WEBRTC_SHIMS}/${shim_link} SYMBOLIC)
     endif()
 endforeach()

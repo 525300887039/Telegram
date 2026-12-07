@@ -2184,7 +2184,6 @@ public class MessagesStorage extends BaseController {
             } catch (Exception e) {
                 checkSQLException(e);
             }
-            WidgetMedia.onHeightsCleared(currentAccount);
         });
     }
 
@@ -2199,7 +2198,6 @@ public class MessagesStorage extends BaseController {
                 database.executeFast("DELETE FROM ephemeral_messages").stepThis().dispose();
                 database.executeFast("DELETE FROM widget_state").stepThis().dispose();
                 database.executeFast("DELETE FROM widget_heights").stepThis().dispose();
-                WidgetMedia.onStateCleared(currentAccount);
                 database.executeFast("DELETE FROM poll_votes_mentions").stepThis().dispose();
                 database.executeFast("DELETE FROM poll_votes_mentions_topics").stepThis().dispose();
                 database.executeFast("DELETE FROM reaction_mentions").stepThis().dispose();

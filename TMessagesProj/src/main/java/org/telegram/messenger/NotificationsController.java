@@ -385,7 +385,7 @@ public class NotificationsController extends BaseController implements Notificat
                 String message = TextUtils.isEmpty(dapp) || hidePreview
                         ? LocaleController.getString(R.string.NotificationWalletTonConnectRequest)
                         : LocaleController.formatString(R.string.NotificationWalletTonConnectRequestDapp, dapp);
-                Intent intent = new Intent(ApplicationLoader.applicationContext, LaunchActivity.class);
+                Intent intent = ExpressiveEntryIntent.createMainIntent(ApplicationLoader.applicationContext);
                 intent.setAction(Intent.ACTION_VIEW);
                 intent.setData(Uri.parse("tg://resolve?domain=sendgrams"));
                 intent.putExtra("currentAccount", currentAccount);
@@ -413,14 +413,14 @@ public class NotificationsController extends BaseController implements Notificat
         TLRPC.TL_messageActionGramTransfer action = (TLRPC.TL_messageActionGramTransfer) messageObject.messageOwner.action;
         boolean unknown = UserObject.isService(messageObject.getDialogId());
         if (unknown && !TextUtils.isEmpty(action.onramp_provider_name)) {
-            return LocaleController.formatString(R.string.NotificationGramTransferOnramp, GramWallet.formatGramsWithUnit(action.amount),
-                CurrenciesController.capitalizeFirstLetter(action.onramp_provider_name, java.util.Locale.getDefault()));
+            return LocaleController.formatString(R.string.NotificationGramTransferOnramp, WalletTextCompat.formatGramsWithUnit(action.amount),
+                WalletTextCompat.capitalizeFirstLetter(action.onramp_provider_name, java.util.Locale.getDefault()));
         }
         boolean comment = !action.comment_encrypted && !TextUtils.isEmpty(action.comment);
         int stringId = unknown
                 ? (comment ? R.string.NotificationGramTransferUnknownComment : R.string.NotificationGramTransferUnknown)
                 : (comment ? R.string.NotificationGramTransferComment : R.string.NotificationGramTransfer);
-        return LocaleController.formatString(stringId, name, GramWallet.formatGramsWithUnit(action.amount), action.comment);
+        return LocaleController.formatString(stringId, name, WalletTextCompat.formatGramsWithUnit(action.amount), action.comment);
     }
 
     public void cleanup() {

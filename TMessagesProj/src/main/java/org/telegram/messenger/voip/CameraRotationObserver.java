@@ -5,7 +5,6 @@ import android.view.Surface;
 import android.view.WindowManager;
 
 import org.telegram.messenger.ApplicationLoader;
-import org.telegram.ui.Stories.LivePlayer;
 import org.webrtc.CapturerObserver;
 import org.webrtc.VideoFrame;
 
@@ -65,7 +64,7 @@ final class CameraRotationObserver implements CapturerObserver {
 
         int devicePart;
         synchronized (this) {
-            devicePart = LivePlayer.recording != null || orientationHelper == null ? 0 : orientationHelper.getOrientation();
+            devicePart = orientationHelper == null ? 0 : orientationHelper.getOrientation();
         }
         OrientationHelper.cameraOrientation = devicePart;
         if (front) {

@@ -7,6 +7,7 @@ import android.text.TextUtils;
 import androidx.annotation.NonNull;
 
 import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_iv;
 
 import java.util.ArrayList;
 
@@ -30,6 +31,15 @@ public class ReplyQuote {
 
     public TLRPC.TodoItem task;
     public TLRPC.PollAnswer answer;
+
+    // Rich-message quotes (upstream 13.x) need the rich layout, which the standalone client does not render:
+    // quotes are always plain here, the fields exist for the shared send/draft code.
+    public boolean isRich;
+    public ArrayList<TL_iv.RichText> rich;
+
+    public int getQuoteOffset() {
+        return start;
+    }
 
     private ReplyQuote(long peerId, @NonNull MessageObject message, int start, int end) {
         this.peerId = peerId;
@@ -90,7 +100,7 @@ public class ReplyQuote {
         if (messageObject == null || messageObject.messageOwner == null || messageObject.messageOwner.message == null) {
             return null;
         }
-        return from(messageObject, 0, Math.min(MessagesController.getInstance(messageObject.currentAccount).quoteLengthMax, messageObject.messageOwner.message.length()));
+        return from(messageObject, 0, Math.min(MessagesController.getInstance(messageObject.currentAccount).config.quoteLengthMax.get(), messageObject.messageOwner.message.length()));
     }
 
     public static ReplyQuote from(MessageObject messageObject, int start, int end) {

@@ -28,7 +28,7 @@ import org.telegram.messenger.LiteMode;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.Components.CubicBezierInterpolator;
+import org.telegram.messenger.CubicBezierInterpolator;
 import org.telegram.utils.wallpaper.WallpaperGiftPatternPosition;
 
 import java.lang.ref.WeakReference;

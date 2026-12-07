@@ -2,7 +2,6 @@ package org.telegram.messenger;
 
 import androidx.annotation.NonNull;
 
-import org.telegram.ui.PhotoViewer;
 import org.telegram.utils.gallery.GalleryItem;
 
 import java.util.AbstractList;
@@ -14,7 +13,7 @@ import java.util.List;
  * and then the rows of one album, whose entries come from a {@link GalleryPhotoPool} only when
  * reached. Fixed for its lifetime: the album rows are a snapshot array. UI thread only.
  */
-public final class GalleryPhotoList extends AbstractList<Object> implements PhotoViewer.SharedLocalsList {
+public final class GalleryPhotoList extends AbstractList<Object> {
 
     private final Object[] head;
     private final GalleryItem[] items;

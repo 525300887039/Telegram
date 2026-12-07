@@ -7594,7 +7594,7 @@ public class MediaDataController extends BaseController {
             if (intersects) continue;
             boolean valid;
             try {
-                valid = WalletEngine2.isValidAddress(m.group());
+                valid = WalletTextCompat.isValidAddress(m.group());
             } catch (Throwable t) {
                 FileLog.e(t);
                 valid = false;

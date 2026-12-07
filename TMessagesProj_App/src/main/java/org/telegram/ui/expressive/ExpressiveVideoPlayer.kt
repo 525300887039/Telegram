@@ -25,14 +25,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.google.android.exoplayer2.C
-import com.google.android.exoplayer2.ExoPlayer
-import com.google.android.exoplayer2.MediaItem
-import com.google.android.exoplayer2.PlaybackParameters
-import com.google.android.exoplayer2.Player
-import com.google.android.exoplayer2.audio.AudioAttributes
-import com.google.android.exoplayer2.source.ProgressiveMediaSource
-import com.google.android.exoplayer2.video.VideoSize
+import androidx.media3.common.C
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.AudioAttributes
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.common.VideoSize
 import kotlinx.coroutines.delay
 import org.telegram.messenger.FileLoader
 import org.telegram.messenger.FileStreamLoadOperation
@@ -170,7 +170,7 @@ internal fun ExpressiveExoVideo(
                 isPlaying = playing
                 if (playing) pauseGlobalAudioIfPlaying()
             }
-            override fun onPlayerError(e: com.google.android.exoplayer2.PlaybackException) {
+            override fun onPlayerError(e: androidx.media3.common.PlaybackException) {
                 error = if (localFile != null && !localFile.isFile) "本机文件已移除，恢复后重试" else "播放失败，可重试"
             }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {

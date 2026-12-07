@@ -7,8 +7,6 @@ import android.text.TextUtils;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_iv;
-import org.telegram.ui.Cells.TextSelectionHelper;
-import org.telegram.ui.iv.RichTextStyle;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -184,7 +182,7 @@ public class RichQuote {
         }
         if (text instanceof TL_iv.textDiff) {
             final TL_iv.textDiff diff = (TL_iv.textDiff) text;
-            appendFlat(RichTextStyle.isEmpty(diff.text) ? diff.old_text : diff.text, sb, entities);
+            appendFlat(isEmptyText(diff.text) ? diff.old_text : diff.text, sb, entities);
             return;
         }
         appendFlat(text.text, sb, entities);
@@ -234,491 +232,38 @@ public class RichQuote {
         }
     }
 
-    /* ---------- building from a selection ---------- */
+    /* ---------- standalone client ----------
+     * Quoting from a selection and locating quotes need the rich message layout, which the
+     * standalone client does not render: only the flat-text and copy helpers are kept. */
 
-    private static class Position {
-        final RichMessageLayout.QuoteRootSpan root;
-        final int offset;
-        final CharSequence text;
-        final int textStart;
-
-        Position(RichMessageLayout.QuoteRootSpan root, int offset, CharSequence text, int textStart) {
-            this.root = root;
-            this.offset = offset;
-            this.text = text;
-            this.textStart = textStart;
+    private static boolean isEmptyText(TL_iv.RichText rt) {
+        if (rt == null || rt instanceof TL_iv.textEmpty) {
+            return true;
         }
-    }
-
-    public static boolean canQuote(MessageObject messageObject) {
-        return (
-            messageObject != null && messageObject.messageOwner != null && messageObject.messageOwner.rich_message != null &&
-            messageObject.richLayout != null && messageObject.richLayout.richMessage == messageObject.messageOwner.rich_message
-        );
-    }
-
-    /** start and end are offsets in RichMessageLayout.joinedText */
-    public static RichQuote fromSelection(MessageObject messageObject, int start, int end) {
-        if (!canQuote(messageObject)) {
-            return null;
+        if (rt instanceof TL_iv.textPlain) {
+            String text = ((TL_iv.textPlain) rt).text;
+            return text == null || text.isEmpty();
         }
-        final RichMessageLayout layout = messageObject.richLayout;
-        final int maxLength = MessagesController.getInstance(messageObject.currentAccount).config.quoteLengthMax.get();
-
-        final ArrayList<TL_iv.RichText> nodes = collectNodes(layout.richMessage);
-        final IdentityHashMap<TL_iv.RichText, Integer> indices = new IdentityHashMap<>();
-        for (int i = 0; i < nodes.size(); ++i) {
-            indices.put(nodes.get(i), i);
-        }
-
-        final Position from = resolve(layout, Math.min(start, end), true, indices);
-        Position to = resolve(layout, Math.max(start, end), false, indices);
-        if (from == null || to == null) {
-            return null;
-        }
-        final int fromIndex = indices.get(from.root.text);
-        int toIndex = indices.get(to.root.text);
-        if (fromIndex > toIndex || fromIndex == toIndex && from.offset >= to.offset) {
-            return null;
-        }
-
-        final Sliced first = Sliced.of(layout, from);
-        final Sliced last = fromIndex == toIndex ? first : Sliced.of(layout, to);
-        if (first == null || last == null) {
-            return null;
-        }
-        final Range range = new Range(layout, nodes, fromIndex, from.offset, first, toIndex, to.offset, last);
-
-        if (range.toIndex - range.fromIndex + 1 > MAX_FRAGMENTS) {
-            range.setEnd(range.fromIndex + MAX_FRAGMENTS - 1, Integer.MAX_VALUE);
-        }
-        // limit the length: cut the selection at the fragment where it's exceeded
-        for (int attempt = 0; attempt < 8 && range.toIndex >= range.fromIndex; ++attempt) {
-            int length = 0;
-            boolean exceeded = false;
-            for (int i = range.fromIndex; i <= range.toIndex; ++i) {
-                final String flat = flatText(range.fragment(i));
-                final int len = flat.codePointCount(0, flat.length());
-                if (length + len > maxLength) {
-                    final int remaining = maxLength - length;
-                    // the limit is in flat text, the cut is in formatted text: math and buttons are a single placeholder there
-                    final int cut = remaining <= 0 ? -1 : range.formattedOffset(i, flat.offsetByCodePoints(0, remaining));
-                    if (remaining <= 0 || cut <= range.startOffset(i) || i == range.toIndex && cut >= range.toOffset) {
-                        range.setEnd(i - 1, Integer.MAX_VALUE);
-                    } else {
-                        range.setEnd(i, cut);
-                    }
-                    exceeded = true;
-                    break;
-                }
-                length += len;
-            }
-            if (!exceeded) break;
-        }
-        if (range.toIndex < range.fromIndex) {
-            return null;
-        }
-
-        final ArrayList<TL_iv.RichText> fragments = new ArrayList<>();
-        for (int i = range.fromIndex; i <= range.toIndex; ++i) {
-            final TL_iv.RichText fragment = withoutButtons(range.fragment(i));
-            if (fragment != null && flatLength(fragment) > 0) {
-                fragments.add(fragment);
-            }
-        }
-        if (fragments.isEmpty() || fragments.size() > MAX_FRAGMENTS) {
-            return null;
-        }
-
-        int offset = 0;
-        for (int i = 0; i < fromIndex; ++i) {
-            offset += flatLength(nodes.get(i)) + 1;
-        }
-        final TL_iv.RichText prefix = first.slice(0, from.offset);
-        if (prefix != null) {
-            offset += flatLength(prefix);
-        }
-
-        return new RichQuote(fragments, offset);
-    }
-
-    /* ---------- finding a quote ---------- */
-
-    /**
-     * Finds a quote in a rich message: quote is the flat text of the quote fragments joined with \n (as filled into quote_text),
-     * which is a substring of the flat texts of all the quotable nodes joined with \n.
-     * Returns [start, end) in RichMessageLayout.joinedText or null.
-     */
-    public static int[] findQuote(MessageObject messageObject, String quote, int quoteOffset) {
-        if (messageObject == null || messageObject.richLayout == null || TextUtils.isEmpty(quote)) {
-            return null;
-        }
-        final RichMessageLayout layout = messageObject.richLayout;
-        final ArrayList<TL_iv.RichText> nodes = collectNodes(layout.richMessage);
-        if (nodes.isEmpty()) {
-            return null;
-        }
-        final int[] nodeStarts = new int[nodes.size()];
-        final StringBuilder all = new StringBuilder();
-        for (int i = 0; i < nodes.size(); ++i) {
-            if (i > 0) all.append('\n');
-            nodeStarts[i] = all.length();
-            appendFlat(nodes.get(i), all, null);
-        }
-        final int start = MessageObject.findQuoteStart(all.toString(), quote, quoteOffset);
-        if (start < 0) {
-            return null;
-        }
-        final int end = start + quote.length();
-
-        final IdentityHashMap<TL_iv.RichText, int[]> displayed = findDisplayed(layout);
-        int startNode = -1, endNode = -1;
-        for (int i = 0; i < nodes.size(); ++i) {
-            final int nodeEnd = nodeStarts[i] + flatLength(nodes.get(i));
-            if (startNode < 0 && start < nodeEnd && displayed.containsKey(nodes.get(i))) {
-                startNode = i;
-            }
-            if (nodeStarts[i] < end && displayed.containsKey(nodes.get(i))) {
-                endNode = i;
-            }
-        }
-        if (startNode < 0 || endNode < 0 || startNode > endNode) {
-            return null;
-        }
-        final int[] startPosition = displayed.get(nodes.get(startNode));
-        final int[] endPosition = displayed.get(nodes.get(endNode));
-        final int startOffset = flatToFormatted(layout, nodes.get(startNode), startPosition[2], Math.max(0, start - nodeStarts[startNode]), false);
-        final int endOffset = flatToFormatted(layout, nodes.get(endNode), endPosition[2], Math.min(flatLength(nodes.get(endNode)), end - nodeStarts[endNode]), true);
-        final int joinedStart = startPosition[0] + Math.min(startOffset, startPosition[1] - startPosition[0]);
-        final int joinedEnd = endPosition[0] + Math.min(endOffset, endPosition[1] - endPosition[0]);
-        if (joinedEnd <= joinedStart) {
-            return null;
-        }
-        return new int[] { joinedStart, joinedEnd };
-    }
-
-    /** whether the flat text of a quote is still in the message, see findQuote() */
-    public static boolean containsQuote(TL_iv.RichMessage message, String quote) {
-        if (message == null || TextUtils.isEmpty(quote)) {
+        if (rt instanceof TL_iv.textCustomEmoji) {
             return false;
         }
-        final ArrayList<TL_iv.RichText> nodes = collectNodes(message);
-        final StringBuilder all = new StringBuilder();
-        for (int i = 0; i < nodes.size(); ++i) {
-            if (i > 0) all.append('\n');
-            appendFlat(nodes.get(i), all, null);
+        if (rt instanceof TL_iv.textMath) {
+            String source = ((TL_iv.textMath) rt).source;
+            return source == null || source.isEmpty();
         }
-        return all.indexOf(quote) >= 0;
-    }
-
-    /** Collapsed details blocks hiding a part of the quote, see findQuote() */
-    public static ArrayList<RichMessageLayout.RichDetailsBlock> findCollapsedDetails(MessageObject messageObject, String quote, int quoteOffset) {
-        final ArrayList<RichMessageLayout.RichDetailsBlock> result = new ArrayList<>();
-        if (messageObject == null || messageObject.richLayout == null || TextUtils.isEmpty(quote)) {
-            return result;
-        }
-        final RichMessageLayout layout = messageObject.richLayout;
-        final ArrayList<TL_iv.RichText> nodes = collectNodes(layout.richMessage);
-        final int[] nodeStarts = new int[nodes.size()];
-        final StringBuilder all = new StringBuilder();
-        for (int i = 0; i < nodes.size(); ++i) {
-            if (i > 0) all.append('\n');
-            nodeStarts[i] = all.length();
-            appendFlat(nodes.get(i), all, null);
-        }
-        final int start = MessageObject.findQuoteStart(all.toString(), quote, quoteOffset);
-        if (start < 0) {
-            return result;
-        }
-        final int end = start + quote.length();
-
-        // root node -> block containing it, visible or not
-        final IdentityHashMap<TL_iv.RichText, RichMessageLayout.RichBlock> blocks = new IdentityHashMap<>();
-        for (RichMessageLayout.RichBlock block : layout.blocks) {
-            final TextSelectionHelper.TextLayoutBlock[] texts = block.getText();
-            if (texts == null) continue;
-            for (TextSelectionHelper.TextLayoutBlock tb : texts) {
-                final CharSequence text = getText(tb);
-                if (!(text instanceof Spanned)) continue;
-                for (RichMessageLayout.QuoteRootSpan span : ((Spanned) text).getSpans(0, text.length(), RichMessageLayout.QuoteRootSpan.class)) {
-                    if (!blocks.containsKey(span.text)) {
-                        blocks.put(span.text, block);
-                    }
+        if (rt instanceof TL_iv.textConcat) {
+            for (TL_iv.RichText child : ((TL_iv.textConcat) rt).texts) {
+                if (!isEmptyText(child)) {
+                    return false;
                 }
             }
+            return true;
         }
-        for (int i = 0; i < nodes.size(); ++i) {
-            final int nodeEnd = nodeStarts[i] + flatLength(nodes.get(i));
-            if (nodeEnd <= start || nodeStarts[i] >= end) continue;
-            final RichMessageLayout.RichBlock block = blocks.get(nodes.get(i));
-            if (block == null || block.isVisible()) continue;
-            for (RichMessageLayout.RichDetailsBlock d = block.parentDetails; d != null; d = d.parentDetails) {
-                if (!d.isOpen() && !result.contains(d)) {
-                    result.add(d);
-                }
-            }
+        if (rt instanceof TL_iv.textDiff) {
+            TL_iv.textDiff diff = (TL_iv.textDiff) rt;
+            return isEmptyText(diff.text) && isEmptyText(diff.old_text);
         }
-        return result;
-    }
-
-    /** root node -> [start, end, flags] of its text in RichMessageLayout.joinedText */
-    private static IdentityHashMap<TL_iv.RichText, int[]> findDisplayed(RichMessageLayout layout) {
-        final IdentityHashMap<TL_iv.RichText, int[]> result = new IdentityHashMap<>();
-        for (int i = 0; i < layout.textBlocks.size(); ++i) {
-            final CharSequence text = getText(layout.textBlocks.get(i));
-            if (!(text instanceof Spanned)) continue;
-            final Spanned spanned = (Spanned) text;
-            final int blockStart = layout.textBlockCharOffsets.get(i);
-            for (RichMessageLayout.QuoteRootSpan span : spanned.getSpans(0, text.length(), RichMessageLayout.QuoteRootSpan.class)) {
-                if (result.containsKey(span.text)) continue;
-                result.put(span.text, new int[] { blockStart + spanned.getSpanStart(span), blockStart + spanned.getSpanEnd(span), span.flags });
-            }
-        }
-        return result;
-    }
-
-    /** converts an offset in the flat text of a node to an offset in its formatted text */
-    private static int flatToFormatted(RichMessageLayout layout, TL_iv.RichText node, int flags, int flatOffset, boolean isEnd) {
-        final IdentityHashMap<TL_iv.RichText, int[]> ranges = new IdentityHashMap<>();
-        final CharSequence formatted = layout.formatTextRecording(node, flags, ranges);
-        final int[] position = new int[] { 0 };
-        final int result = flatToFormatted(node, ranges, flatOffset, isEnd, position);
-        return result < 0 ? formatted.length() : result;
-    }
-
-    private static int flatToFormatted(TL_iv.RichText text, IdentityHashMap<TL_iv.RichText, int[]> ranges, int flatOffset, boolean isEnd, int[] position) {
-        if (text == null || text instanceof TL_iv.textEmpty || text instanceof TL_iv.textImage) {
-            return -1;
-        }
-        final int[] range = ranges.get(text);
-        if (text instanceof TL_iv.textConcat) {
-            for (TL_iv.RichText child : text.texts) {
-                final int result = flatToFormatted(child, ranges, flatOffset, isEnd, position);
-                if (result >= 0) return result;
-            }
-            return -1;
-        }
-        if (text instanceof TL_iv.textDiff) {
-            final TL_iv.textDiff diff = (TL_iv.textDiff) text;
-            return flatToFormatted(RichTextStyle.isEmpty(diff.text) ? diff.old_text : diff.text, ranges, flatOffset, isEnd, position);
-        }
-        final boolean atomic = text instanceof TL_iv.textPlain || text instanceof TL_iv.textMath || text instanceof TL_iv.textCustomEmoji || text instanceof TL_iv.textButton;
-        if (!atomic) {
-            return flatToFormatted(text.text, ranges, flatOffset, isEnd, position);
-        }
-        final int length = flatLength(text);
-        final int local = flatOffset - position[0];
-        position[0] += length;
-        if (range == null || (isEnd ? local > length : local >= length)) {
-            return -1;
-        }
-        if (text instanceof TL_iv.textPlain && range[1] - range[0] == length) {
-            return range[0] + Math.max(0, local);
-        }
-        // math, emoji and buttons aren't cut: either the start or the end of the node
-        return !isEnd || local <= 0 ? range[0] : range[1];
-    }
-
-    private static class Range {
-        final RichMessageLayout layout;
-        final ArrayList<TL_iv.RichText> nodes;
-        final int fromIndex, fromOffset;
-        final Sliced first;
-        int toIndex, toOffset;
-        Sliced last;
-
-        Range(RichMessageLayout layout, ArrayList<TL_iv.RichText> nodes, int fromIndex, int fromOffset, Sliced first, int toIndex, int toOffset, Sliced last) {
-            this.layout = layout;
-            this.nodes = nodes;
-            this.fromIndex = fromIndex;
-            this.fromOffset = fromOffset;
-            this.first = first;
-            this.toIndex = toIndex;
-            this.toOffset = toOffset;
-            this.last = last;
-        }
-
-        void setEnd(int index, int offset) {
-            if (index != toIndex) {
-                last = null;
-            }
-            toIndex = index;
-            toOffset = offset;
-        }
-
-        int startOffset(int i) {
-            return i == fromIndex ? fromOffset : 0;
-        }
-
-        TL_iv.RichText fragment(int i) {
-            final int from = startOffset(i);
-            final int to = i == toIndex ? toOffset : Integer.MAX_VALUE;
-            if (from == 0 && to == Integer.MAX_VALUE) {
-                return nodes.get(i);
-            }
-            return slicer(i).slice(from, to);
-        }
-
-        /** converts an offset in the flat text of fragment(i) to an offset in the formatted text of nodes[i], atomic nodes are left out */
-        int formattedOffset(int i, int flatOffset) {
-            final Sliced slicer = slicer(i);
-            if (i == fromIndex && fromOffset > 0) {
-                final TL_iv.RichText prefix = first.slice(0, fromOffset);
-                if (prefix != null) {
-                    flatOffset += flatLength(prefix);
-                }
-            }
-            return flatToFormatted(layout, nodes.get(i), slicer.flags, flatOffset, false);
-        }
-
-        Sliced slicer(int i) {
-            if (i == fromIndex) return first;
-            if (i == toIndex) {
-                if (last == null) {
-                    last = Sliced.ofNode(layout, nodes.get(i));
-                }
-                return last;
-            }
-            return Sliced.ofNode(layout, nodes.get(i));
-        }
-    }
-
-    private static Position resolve(RichMessageLayout layout, int position, boolean forward, IdentityHashMap<TL_iv.RichText, Integer> indices) {
-        final int count = layout.textBlocks.size();
-        final int step = forward ? 1 : -1;
-        int i = forward ? 0 : count - 1;
-        // find the text block containing the position
-        for (; forward ? i < count : i >= 0; i += step) {
-            final int blockStart = layout.textBlockCharOffsets.get(i);
-            final CharSequence text = getText(layout.textBlocks.get(i));
-            final int blockEnd = blockStart + (text == null ? 0 : text.length());
-            if (forward ? blockEnd > position : blockStart < position) {
-                break;
-            }
-        }
-        boolean firstBlock = true;
-        for (; forward ? i < count : i >= 0; i += step, firstBlock = false) {
-            final int blockStart = layout.textBlockCharOffsets.get(i);
-            final CharSequence text = getText(layout.textBlocks.get(i));
-            if (!(text instanceof Spanned)) continue;
-            final Spanned spanned = (Spanned) text;
-            final int local = firstBlock ? Math.max(0, Math.min(text.length(), position - blockStart)) : (forward ? 0 : text.length());
-            final RichMessageLayout.QuoteRootSpan[] spans = spanned.getSpans(0, text.length(), RichMessageLayout.QuoteRootSpan.class);
-            if (spans == null || spans.length == 0) continue;
-            Arrays.sort(spans, (a, b) -> forward ? spanned.getSpanStart(a) - spanned.getSpanStart(b) : spanned.getSpanEnd(b) - spanned.getSpanEnd(a));
-            for (RichMessageLayout.QuoteRootSpan span : spans) {
-                if (!indices.containsKey(span.text)) continue;
-                final int spanStart = spanned.getSpanStart(span);
-                final int spanEnd = spanned.getSpanEnd(span);
-                if (forward ? spanEnd > local : spanStart < local) {
-                    final int offset = forward ? Math.max(local, spanStart) - spanStart : Math.min(local, spanEnd) - spanStart;
-                    return new Position(span, offset, text, spanStart);
-                }
-            }
-        }
-        return null;
-    }
-
-    private static CharSequence getText(TextSelectionHelper.TextLayoutBlock block) {
-        final Layout layout = block == null ? null : block.getLayout();
-        return layout == null ? null : layout.getText();
-    }
-
-    /* ---------- slicing ---------- */
-
-    private static class Sliced {
-        final TL_iv.RichText root;
-        final IdentityHashMap<TL_iv.RichText, int[]> ranges;
-        final int length;
-        final int flags;
-
-        Sliced(TL_iv.RichText root, IdentityHashMap<TL_iv.RichText, int[]> ranges, int length, int flags) {
-            this.root = root;
-            this.ranges = ranges;
-            this.length = length;
-            this.flags = flags;
-        }
-
-        static Sliced of(RichMessageLayout layout, Position position) {
-            final IdentityHashMap<TL_iv.RichText, int[]> ranges = new IdentityHashMap<>();
-            final CharSequence formatted = layout.formatTextRecording(position.root.text, position.root.flags, ranges);
-            // the laid out text must be exactly what we've just formatted, otherwise the offsets don't match
-            final int spanLength = ((Spanned) position.text).getSpanEnd(position.root) - position.textStart;
-            if (formatted.length() != spanLength || !TextUtils.regionMatches(formatted, 0, position.text, position.textStart, spanLength)) {
-                FileLog.e("RichQuote: laid out text doesn't match the formatted one");
-                return null;
-            }
-            return new Sliced(position.root.text, ranges, formatted.length(), position.root.flags);
-        }
-
-        static Sliced ofNode(RichMessageLayout layout, TL_iv.RichText node) {
-            final IdentityHashMap<TL_iv.RichText, int[]> ranges = new IdentityHashMap<>();
-            final CharSequence formatted = layout.formatTextRecording(node, 0, ranges);
-            return new Sliced(node, ranges, formatted.length(), 0);
-        }
-
-        TL_iv.RichText slice(int from, int to) {
-            from = Math.max(0, from);
-            to = Math.min(length, to);
-            if (from >= to) return null;
-            if (from == 0 && to == length) return root;
-            return slice(root, from, to);
-        }
-
-        private TL_iv.RichText slice(TL_iv.RichText text, int from, int to) {
-            if (text == null) return null;
-            final int[] range = ranges.get(text);
-            if (range == null) return null;
-            final int start = range[0], end = range[1];
-            if (start == end || end <= from || start >= to) {
-                return null;
-            }
-            if (from <= start && end <= to) {
-                return text;
-            }
-            if (text instanceof TL_iv.textPlain) {
-                final String s = ((TL_iv.textPlain) text).text;
-                if (s == null || s.length() != end - start) {
-                    return text;
-                }
-                int a = Math.max(from, start) - start;
-                int b = Math.min(to, end) - start;
-                // don't cut surrogate pairs
-                if (a > 0 && a < s.length() && Character.isLowSurrogate(s.charAt(a))) a--;
-                if (b > 0 && b < s.length() && Character.isLowSurrogate(s.charAt(b))) b++;
-                final TL_iv.textPlain plain = new TL_iv.textPlain();
-                plain.text = s.substring(a, b);
-                return plain;
-            }
-            if (text instanceof TL_iv.textConcat) {
-                final ArrayList<TL_iv.RichText> children = new ArrayList<>();
-                for (TL_iv.RichText child : text.texts) {
-                    final TL_iv.RichText sliced = slice(child, from, to);
-                    if (sliced != null) {
-                        children.add(sliced);
-                    }
-                }
-                if (children.isEmpty()) return null;
-                if (children.size() == 1) return children.get(0);
-                final TL_iv.textConcat concat = new TL_iv.textConcat();
-                concat.texts = children;
-                return concat;
-            }
-            if (
-                text instanceof TL_iv.textMath || text instanceof TL_iv.textCustomEmoji ||
-                text instanceof TL_iv.textDate || text instanceof TL_iv.textDiff ||
-                text instanceof TL_iv.textButton || text.text == null
-            ) {
-                // can't be cut: either whole node or nothing
-                return text;
-            }
-            final TL_iv.RichText child = slice(text.text, from, to);
-            if (child == null) return null;
-            final TL_iv.RichText copy = copy(text);
-            if (copy == null) return null;
-            copy.text = child;
-            return copy;
-        }
+        return isEmptyText(rt.text);
     }
 
     private static TL_iv.RichText copy(TL_iv.RichText text) {
@@ -737,7 +282,7 @@ public class RichQuote {
         }
         if (text instanceof TL_iv.textButton) {
             final TL_iv.textPlain plain = new TL_iv.textPlain();
-            plain.text = RichMessageLayout.getString(text.text);
+            plain.text = flatText(text.text);
             return plain;
         }
         if (text instanceof TL_iv.textConcat) {

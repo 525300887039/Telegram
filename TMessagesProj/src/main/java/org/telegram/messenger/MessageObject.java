@@ -60,6 +60,7 @@ import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.SerializedData;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.utils.code.highlight.CodeHighlighting;
 import org.telegram.tgnet.tl.TL_keyboard;
 import org.telegram.tgnet.tl.TL_iv;
 import org.telegram.tgnet.tl.TL_stories;
@@ -1621,7 +1622,7 @@ public class MessageObject {
             final float pad = AndroidUtilities.dp(COMPACT_IN_HORIZONTAL_PADDING);
             final float gap = AndroidUtilities.dp(3);
             // with the topics side menu the cells are moved past it (ChatMessageCell#updateTranslation)
-            final float contentWidth = listWidth - pad * 2 - (messages.get(0).sideMenuEnabled ? AndroidUtilities.dp(ChatActivity.SIDE_MENU_WIDTH) : 0);
+            final float contentWidth = listWidth - pad * 2 - (messages.get(0).sideMenuEnabled ? AndroidUtilities.dp(SIDE_MENU_WIDTH) : 0);
             for (int a = 0; a < count; a++) {
                 final GroupedMessagePosition first = posArray.get(a);
                 if ((first.flags & POSITION_FLAG_LEFT) == 0) {
@@ -5835,9 +5836,9 @@ public class MessageObject {
                     final TLRPC.TL_messageActionStarGiftOnchainOffer action = (TLRPC.TL_messageActionStarGiftOnchainOffer) messageOwner.action;
                     // the resolution message is its outcome lines (its bubble draws this text); the card's text is the
                     // chat list's line: the offer, or its outcome once the server edited the card (the card draws its own)
-                    messageText = org.telegram.ui.Gifts.OnchainGiftOffers.isResolution(messageOwner) ?
-                        org.telegram.ui.Gifts.OnchainGiftOffers.resolutionText(action) :
-                        org.telegram.ui.Gifts.OnchainGiftOffers.summaryText(action);
+                    messageText = WalletTextCompat.isOnchainOfferResolution(messageOwner) ?
+                        WalletTextCompat.onchainOfferResolutionText(action) :
+                        WalletTextCompat.onchainOfferSummaryText(action);
                 } else if (messageOwner.action instanceof TLRPC.TL_messageActionStarGiftPurchaseOffer) {
                     final TLRPC.TL_messageActionStarGiftPurchaseOffer action = (TLRPC.TL_messageActionStarGiftPurchaseOffer) messageOwner.action;
                     final AmountUtils.Amount amount = AmountUtils.Amount.ofSafe(action.price);
@@ -5917,23 +5918,23 @@ public class MessageObject {
                     final TLRPC.TL_messageActionGramTransfer action = (TLRPC.TL_messageActionGramTransfer) messageOwner.action;
                     final TLRPC.User user = getUser(users, sUsers, DialogObject.getPeerDialogId(messageOwner.peer_id));
                     if (isOut()) {
-                        messageText = replaceWithLink(AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionSentGrams, GramWallet.formatGramsWithUnit(action.amount))), "un1", user);
+                        messageText = replaceWithLink(AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionSentGrams, WalletTextCompat.formatGramsWithUnit(action.amount))), "un1", user);
                     } else if (UserObject.isService(DialogObject.getPeerDialogId(messageOwner.peer_id)) && !TextUtils.isEmpty(action.onramp_provider_name)) {
                         // an external top-up: the provider is named, as walletTransactionPeerOnramp does in the history
-                        messageText = AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionReceivedGramsOnramp, GramWallet.formatGramsWithUnit(action.amount), CurrenciesController.capitalizeFirstLetter(action.onramp_provider_name, java.util.Locale.getDefault())));
+                        messageText = AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionReceivedGramsOnramp, WalletTextCompat.formatGramsWithUnit(action.amount), WalletTextCompat.capitalizeFirstLetter(action.onramp_provider_name, java.util.Locale.getDefault())));
                     } else if (UserObject.isService(DialogObject.getPeerDialogId(messageOwner.peer_id))) {
-                        messageText = AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionReceivedGramsSomeone, GramWallet.formatGramsWithUnit(action.amount)));
+                        messageText = AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionReceivedGramsSomeone, WalletTextCompat.formatGramsWithUnit(action.amount)));
                     } else {
-                        messageText = replaceWithLink(AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionReceivedGrams, GramWallet.formatGramsWithUnit(action.amount))), "un1", fromObject);
+                        messageText = replaceWithLink(AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionReceivedGrams, WalletTextCompat.formatGramsWithUnit(action.amount))), "un1", fromObject);
                     }
                     if (isOut()) {
-                        messageTextShort = AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionSentGramsShort, GramWallet.formatGramsWithUnit(action.amount)));
+                        messageTextShort = AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionSentGramsShort, WalletTextCompat.formatGramsWithUnit(action.amount)));
                     } else if (UserObject.isService(DialogObject.getPeerDialogId(messageOwner.peer_id)) && !TextUtils.isEmpty(action.onramp_provider_name)) {
-                        messageTextShort = AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionReceivedGramsOnramp, GramWallet.formatGramsWithUnit(action.amount), CurrenciesController.capitalizeFirstLetter(action.onramp_provider_name, java.util.Locale.getDefault())));
+                        messageTextShort = AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionReceivedGramsOnramp, WalletTextCompat.formatGramsWithUnit(action.amount), WalletTextCompat.capitalizeFirstLetter(action.onramp_provider_name, java.util.Locale.getDefault())));
                     } else if (UserObject.isService(DialogObject.getPeerDialogId(messageOwner.peer_id))) {
-                        messageTextShort = AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionReceivedGramsSomeone, GramWallet.formatGramsWithUnit(action.amount)));
+                        messageTextShort = AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionReceivedGramsSomeone, WalletTextCompat.formatGramsWithUnit(action.amount)));
                     } else {
-                        messageTextShort = AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionReceivedGrams, GramWallet.formatGramsWithUnit(action.amount)).replace("un1", "").trim());
+                        messageTextShort = AndroidUtilities.replaceTags(LocaleController.formatString(R.string.WalletActionReceivedGrams, WalletTextCompat.formatGramsWithUnit(action.amount)).replace("un1", "").trim());
                     }
                 }
             }
@@ -6780,7 +6781,7 @@ public class MessageObject {
             } else if (messageOwner.action instanceof TLRPC.TL_messageActionSetChatTheme && ((TLRPC.TL_messageActionSetChatTheme) messageOwner.action).theme instanceof TLRPC.TL_chatThemeUniqueGift) {
                 type = TYPE_GIFT_THEME_UPDATE;
                 contentType = 1;
-            } else if (org.telegram.ui.Gifts.OnchainGiftOffers.isResolution(messageOwner)) {
+            } else if (WalletTextCompat.isOnchainOfferResolution(messageOwner)) {
                 // an on-chain offer's resolution: an ordinary service message with its outcome lines, as in the designs
                 type = TYPE_DATE;
                 contentType = 1;
@@ -8495,6 +8496,8 @@ public class MessageObject {
     }
 
     public boolean sideMenuEnabled;
+    // ChatActivity.SIDE_MENU_WIDTH upstream (the legacy chat screen is not part of the standalone client)
+    public static final int SIDE_MENU_WIDTH = 64 + 7;
     public static final int COMPACT_IN_HORIZONTAL_PADDING = 16;
 
     public int getMaxMessageTextWidth() {
@@ -8506,6 +8509,10 @@ public class MessageObject {
         }
         generatedWithDensity = AndroidUtilities.density;
         generatedWithFontSize = ThemePalette.chat_msgTextPaint != null ? ThemePalette.chat_msgTextPaint.getTextSize() : 0;
+        generatedWithCompactMode = isCompactMode();
+        // compact mode: incoming messages span the whole chat with 16dp on each side
+        final boolean compactIn = generatedWithCompactMode && !isOutOwner();
+        final int compactSideMenuWidth = sideMenuEnabled ? dp(SIDE_MENU_WIDTH) : 0;
         if (hasCode && !isSaved) {
             maxWidth = generatedWithMinSize - dp(45 + 15);
             if (compactIn) {
@@ -8539,7 +8546,7 @@ public class MessageObject {
             if (sideMenuEnabled) {
                 // A rich message fills this width: the side menu shifts its bubble as far as the cell
                 // does (ChatMessageCell#getBackgroundDrawableLeft), one dp more as for the avatar.
-                maxWidth -= dp(type == TYPE_ARTICLE ? ChatActivity.SIDE_MENU_WIDTH + 52 - 48 : 64);
+                maxWidth -= dp(type == TYPE_ARTICLE ? SIDE_MENU_WIDTH + 52 - 48 : 64);
             } else if (needDrawAvatarInternal && !isOutOwner() && !messageOwner.isThreadMessage) {
                 maxWidth -= dp(52);
             }
@@ -8705,12 +8712,6 @@ public class MessageObject {
         if (translated && messageOwner.translatedRichMessage != null) {
             return messageOwner.translatedRichMessage;
         }
-        if (messageOwner.rich_message == null && getMedia(messageOwner) instanceof TLRPC.TL_messageMediaWidget) {
-            if (widgetRichMessage == null) {
-                widgetRichMessage = WidgetMedia.richMessage(this, (TLRPC.TL_messageMediaWidget) getMedia(messageOwner));
-            }
-            return widgetRichMessage;
-        }
         return messageOwner.rich_message;
     }
 
@@ -8719,13 +8720,7 @@ public class MessageObject {
      * id, no flags) is made anew, what it kept moves to the new id.
      */
     public void onWidgetMessageSent(int oldId) {
-        if (widgetRichMessage == null || !(getMedia(messageOwner) instanceof TLRPC.TL_messageMediaWidget)) {
-            return;
-        }
-        WidgetMedia.onMessageSent(currentAccount, getDialogId(), oldId, messageOwner.id);
-        widgetRichMessage = null;
-        generateLayout(null);
-        forceUpdate = true;
+        // Standalone client: HTML widgets are not rendered, nothing to move.
     }
 
     public void generateLayout(TLRPC.User fromUser) {
@@ -8930,10 +8925,6 @@ public class MessageObject {
                     block.padTop = dp(block.first ? 8 : 6);
                     block.padBottom = dp(7);
                 }
-            } else if (block.code && compactCode) {
-                block.layoutCompactCode(range.language, noforwards);
-                block.padTop = block.compactCodeTop() + (block.first ? 0 : dp(8));
-                block.padBottom = dp(TextLayoutBlock.COMPACT_CODE_BOTTOM) + (block.last ? 0 : dp(8));
             } else if (block.code) {
                 block.layoutCode(range.language, range.end - range.start, noforwards);
                 block.padTop = dp(4) + block.languageHeight + (block.first ? 0 : dp(5));
@@ -8957,7 +8948,7 @@ public class MessageObject {
             if (block.quote) {
                 blockMaxWidth -= dp(24);
             } else if (block.code) {
-                blockMaxWidth -= block.codeInset();
+                blockMaxWidth -= dp(15);
             }
             if (blocksCount == 1) {
                 if (block.code && !block.quote && textLayout.getText() instanceof Spannable) {
@@ -9046,7 +9037,7 @@ public class MessageObject {
             if (block.quote) {
                 lastLine += AndroidUtilities.dp(32);
             } else if (block.code) {
-                lastLine += block.codeInset();
+                lastLine += dp(15);
             }
 
             int linesMaxWidth = (int) Math.ceil(lastLine);
@@ -9086,7 +9077,7 @@ public class MessageObject {
                     if (block.quote) {
                         lineWidth += AndroidUtilities.dp(32);
                     } else if (block.code) {
-                        lineWidth += block.codeInset();
+                        lineWidth += dp(15);
                     }
 
                     try {
@@ -9199,7 +9190,7 @@ public class MessageObject {
                 noforwards = MessagesController.getInstance(messageObject.currentAccount).isPeerNoForwards(dialogId);
             }
             // captions only, not poll explanations
-            final boolean compactCode = messageObject != null && messageObject.isCompactMode() && !messageObject.isOutOwner() && textPaint == Theme.chat_msgTextPaint;
+            final boolean compactCode = messageObject != null && messageObject.isCompactMode() && !messageObject.isOutOwner() && textPaint == ThemePalette.chat_msgTextPaint;
 
             hasCode = text instanceof Spanned && ((Spanned) text).getSpans(0, text.length(), CodeHighlighting.Span.class).length > 0;
             hasQuote = text instanceof Spanned && ((Spanned) text).getSpans(0, text.length(), QuoteSpan.QuoteStyleSpan.class).length > 0;
@@ -9361,10 +9352,6 @@ public class MessageObject {
                         block.padTop = dp(block.first ? 8 : 6);
                         block.padBottom = dp(7);
                     }
-                } else if (block.code && compactCode) {
-                    block.layoutCompactCode(range.language, noforwards);
-                    block.padTop = block.compactCodeTop() + (block.first ? 0 : dp(8));
-                    block.padBottom = dp(TextLayoutBlock.COMPACT_CODE_BOTTOM) + (block.last ? 0 : dp(8));
                 } else if (block.code) {
                     block.layoutCode(range.language, range.end - range.start, noforwards);
                     block.padTop = dp(4) + block.languageHeight + (block.first ? 0 : dp(5));
@@ -9387,7 +9374,7 @@ public class MessageObject {
                 if (block.quote) {
                     blockMaxWidth -= dp(32);
                 } else if (block.code) {
-                    blockMaxWidth -= block.codeInset();
+                    blockMaxWidth -= dp(15);
                 }
                 if (blocksCount == 1) {
                     if (block.code && !block.quote && textLayout.getText() instanceof Spannable) {
@@ -9502,7 +9489,7 @@ public class MessageObject {
                         if (block.quote) {
                             lineWidth += AndroidUtilities.dp(32);
                         } else if (block.code) {
-                            lineWidth += block.codeInset();
+                            lineWidth += dp(15);
                         }
 
                         try {
@@ -12026,9 +12013,6 @@ public class MessageObject {
             }
         }
         updateQualitiesCached(useFileDatabaseQueue);
-        if (!mediaExists && Boolean.TRUE.equals(videoQualitiesCached) && highestQuality != null) {
-            mediaExists = highestQuality.isCached();
-        }
     }
 
     public void setQuery(String query) {

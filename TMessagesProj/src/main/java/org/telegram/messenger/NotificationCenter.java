@@ -21,9 +21,6 @@ import androidx.annotation.Nullable;
 import androidx.annotation.UiThread;
 import androidx.collection.MutableIntList;
 
-import org.telegram.ui.ActionBar.BaseFragment;
-import org.telegram.ui.ActionBar.BottomSheet;
-import org.telegram.ui.Components.AttachSheetDialog;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -1193,21 +1190,6 @@ public class NotificationCenter {
                 } else if (delegate instanceof View) {
                     if (isContextDestroyed(((View) delegate).getContext())) {
                         FileLog.e("MEMORY_LEAK observer " + observerId + " with View with destroyed Context");
-                        list.remove(a);
-                    }
-                } else if (delegate instanceof BaseFragment) {
-                    if (((BaseFragment) delegate).isFinished) {
-                        FileLog.e("MEMORY_LEAK observer " + observerId + " with destroyed BaseFragment");
-                        list.remove(a);
-                    }
-                } else if (delegate instanceof BottomSheet) {
-                    if (((BottomSheet) delegate).isDismissed()) {
-                        FileLog.e("MEMORY_LEAK observer " + observerId + " with destroyed BottomSheet");
-                        list.remove(a);
-                    }
-                } else if (delegate instanceof AttachSheetDialog) {
-                    if (((AttachSheetDialog) delegate).isDismissed()) {
-                        FileLog.e("MEMORY_LEAK observer " + observerId + " with destroyed AttachSheetDialog");
                         list.remove(a);
                     }
                 } else {

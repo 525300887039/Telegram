@@ -203,7 +203,7 @@ public class LocationSharingService extends Service implements NotificationCente
         }
         try {
             final Context context = ApplicationLoader.applicationContext;
-            Intent intent = new Intent(context, LaunchActivity.class);
+            Intent intent = ExpressiveEntryIntent.createMainIntent(context);
             intent.setAction("org.tmessages.openlocations");
             intent.addCategory(Intent.CATEGORY_LAUNCHER);
             PendingIntent contentIntent = PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);

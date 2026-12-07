@@ -103,7 +103,6 @@
         android:requestLegacyExternalStorage="true"
         android:preserveLegacyExternalStorage="true"
         android:allowAudioPlaybackCapture="true"
-        android:zygotePreloadName="org.telegram.utils.twidget.WidgetEnginePreload"
         tools:replace="android:supportsRtl"
         android:usesCleartextTraffic="true"
         android:enableOnBackInvokedCallback="true"
@@ -164,23 +163,6 @@
                 <action android:name="android.intent.action.PHONE_STATE"/>
             </intent-filter>
         </receiver>
-
-        <!-- The widget engine (HTML widgets' code): no permissions, files or network; one process for every widget. -->
-        <service
-            android:name="org.telegram.utils.twidget.WidgetEngineService"
-            android:process=":widgets"
-            android:isolatedProcess="true"
-            android:exported="false" />
-
-        <!-- The same, its processes forked from the app zygote, which has the engine's library and bundles loaded
-             (WidgetEnginePreload). Android 10+; the client binds the one above where this does not come up. -->
-        <service
-            android:name="org.telegram.utils.twidget.WidgetEngineService$Forked"
-            android:process=":widgets"
-            android:isolatedProcess="true"
-            android:useAppZygote="true"
-            android:exported="false"
-            tools:targetApi="29" />
 
         <service
             android:name=".AuthenticatorService"

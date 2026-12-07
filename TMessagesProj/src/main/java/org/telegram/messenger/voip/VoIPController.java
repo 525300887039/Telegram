@@ -162,8 +162,8 @@ public class VoIPController {
 		SharedPreferences preferences = MessagesController.getGlobalMainSettings();
 		boolean dump = preferences.getBoolean("dbg_dump_call_stats", false);
 		nativeSetConfig(nativeInst, recvTimeout, initTimeout, dataSavingOption,
-				!(sysAecAvailable && VoIPServerConfig.getBoolean("use_system_aec", true)),
-				!(sysNsAvailable && VoIPServerConfig.getBoolean("use_system_ns", true)),
+				!(sysAecAvailable && true),
+				!(sysNsAvailable && true),
 				true, BuildVars.DEBUG_VERSION ? getLogFilePath("voip" + callID) : getLogFilePath(callID), BuildVars.DEBUG_VERSION && dump ? getLogFilePath("voipStats") : null,
 				BuildVars.DEBUG_VERSION);
 	}

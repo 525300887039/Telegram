@@ -1848,11 +1848,6 @@ public class MessagesController extends BaseController implements NotificationCe
         config.backgroundConnection.addListener(pushServiceSettingsChanged);
         config.directPaymentsCurrency.addListener(() ->
             NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.billingProductDetailsUpdated));
-        config.widgetsDisabled.addListener(() -> {
-            if (config.widgetsDisabled.get()) {
-                WidgetMedia.onKillSwitch();
-            }
-        });
 
         final boolean paidReactionsActual = (System.currentTimeMillis() - paidReactionsPrivacyTime) < 1000 * 60 * 60 * 2;
         paidReactionsPrivacy = null;
@@ -13456,7 +13451,7 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void addUserToChat(
-        long chatId, TLRPC.User user, int forwardCount, String botHash, BaseFragment fragment,
+        long chatId, TLRPC.User user, int forwardCount, String botHash, Object fragment,
         boolean ignoreIfAlreadyExists, Runnable onFinishRunnable, ErrorDelegate onError,
         Utilities.Callback<TLRPC.TL_messages_invitedUsers> processInvitedUsers, boolean forNews
     ) {
@@ -13961,7 +13956,6 @@ public class MessagesController extends BaseController implements NotificationCe
 
     public void performLogout(int type) {
         if (type == 1) {
-            GramWalletStorage.wipeForUser(ApplicationLoader.applicationContext, currentAccount, getUserConfig().getClientUserId());
             unregistedPush();
             TLRPC.TL_auth_logOut req = new TLRPC.TL_auth_logOut();
             getConnectionsManager().sendRequest(req, (response, error) -> {
@@ -13978,7 +13972,6 @@ public class MessagesController extends BaseController implements NotificationCe
             getConnectionsManager().cleanup(type == 2);
         }
         getUserConfig().clearConfig();
-        FeedReports.loggedOut(currentAccount);
         SharedPrefsHelper.cleanupAccount(currentAccount);
 
         if (UserConfig.selectedAccount == currentAccount) {
@@ -17344,7 +17337,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         TLRPC.TL_messageActionWalletTonConnectRequest request =
                                 (TLRPC.TL_messageActionWalletTonConnectRequest) message.action;
                         if (request.accepted || request.declined) {
-                            GramWallet.getInstance(currentAccount).tonConnect.markProcessed(request.session_id, message.id);
+                            // standalone: no wallet, TON Connect requests are not tracked
                         }
                     }
                 });
@@ -17379,7 +17372,6 @@ public class MessagesController extends BaseController implements NotificationCe
                 TL_update.TL_updateMessageWidgetData update = (TL_update.TL_updateMessageWidgetData) baseUpdate;
                 long dialogId = MessageObject.getPeerId(update.peer);
                 getMessagesStorage().updateMessageWidgetData(dialogId, update.msg_id, update.public_data, update.public_data_hash, update.chat_data);
-                AndroidUtilities.runOnUIThread(() -> org.telegram.utils.twidget.WidgetMedia.onDataEdited(currentAccount, dialogId, update.msg_id, update.public_data, update.public_data_hash, update.chat_data));
             } else if (baseUpdate instanceof TL_update.TL_updateGroupCallConnection) {
 
             } else if (baseUpdate instanceof TL_update.TL_updateLangPack) {
@@ -18175,13 +18167,13 @@ public class MessagesController extends BaseController implements NotificationCe
                     } else if (baseUpdate instanceof TL_update.TL_updateSavedReactionTags) {
                         getSavedReactionTags(0, true);
                     } else if (baseUpdate instanceof TL_update.TL_updateSentWalletTransaction) {
-                        GramWallet.getInstance(currentAccount).onUpdate((TL_update.TL_updateSentWalletTransaction) baseUpdate);
+                        // standalone: the wallet is not part of this client
                     } else if (baseUpdate instanceof TL_update.TL_updateWalletGaslessInfo) {
-                        GramWallet.getInstance(currentAccount).onUpdate((TL_update.TL_updateWalletGaslessInfo) baseUpdate);
+                        // standalone: the wallet is not part of this client
                     } else if (baseUpdate instanceof TL_update.TL_updateWalletState) {
-                        GramWallet.getInstance(currentAccount).onUpdate((TL_update.TL_updateWalletState) baseUpdate);
+                        // standalone: the wallet is not part of this client
                     } else if (baseUpdate instanceof TL_update.TL_updateWalletTonConnectSession) {
-                        GramWallet.getInstance(currentAccount).tonConnect.onSessionUpdate(((TL_update.TL_updateWalletTonConnectSession) baseUpdate).session);
+                        // standalone: the wallet is not part of this client
                     } else if (baseUpdate instanceof TL_update.TL_updateFavedStickers) {
                         getMediaDataController().loadRecents(MediaDataController.TYPE_FAVE, false, false, true);
                     } else if (baseUpdate instanceof TL_update.TL_updateContactsReset) {
@@ -18473,7 +18465,6 @@ public class MessagesController extends BaseController implements NotificationCe
                             full.bot_profile_widget.chat_data = update.chat_data;
                             getMessagesStorage().updateUserInfo(full, true);
                         }
-                        org.telegram.utils.twidget.WidgetMedia.onProfileDataEdited(currentAccount, update.bot_id, update.chat_data);
                     } else if (baseUpdate instanceof TL_update.TL_updateReadChannelDiscussionInbox) {
                         TL_update.TL_updateReadChannelDiscussionInbox update = (TL_update.TL_updateReadChannelDiscussionInbox) baseUpdate;
                         getNotificationCenter().postNotificationName(NotificationCenter.threadMessagesRead, -update.channel_id, update.top_msg_id, update.read_max_id, 0);

@@ -19,6 +19,10 @@ public final class RLottieNative {
         mMetaData = metaData;
     }
 
+    public static RLottieNative createFromFile(String path) {
+        return createFromFile(path, null, 0, 0, false, null, false, 0);
+    }
+
     public static RLottieNative createFromFile(
             String path, String json, int w, int h, boolean precache,
             int[] colorReplacement, boolean limitFps, int fitzModifier) {

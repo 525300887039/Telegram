@@ -711,61 +711,6 @@ public class AndroidUtilities {
         return spannableStringBuilder;
     }
 
-    /** like replaceSingleLink(str, color, onClick), but the link color is read from the theme on every draw */
-    public static SpannableStringBuilder replaceSingleLinkKey(String str, int colorKey, Theme.ResourcesProvider resourcesProvider, Runnable onClick) {
-        return replaceSingleLinkKey(str, colorKey, resourcesProvider, onClick, false);
-    }
-
-    /** like replaceSingleLinkBold(str, color, onClick), but the link color is read from the theme on every draw */
-    public static SpannableStringBuilder replaceSingleLinkBoldKey(String str, int colorKey, Theme.ResourcesProvider resourcesProvider, Runnable onClick) {
-        return replaceSingleLinkKey(str, colorKey, resourcesProvider, onClick, true);
-    }
-
-    private static SpannableStringBuilder replaceSingleLinkKey(String str, int colorKey, Theme.ResourcesProvider resourcesProvider, Runnable onClick, boolean bold) {
-        int startIndex = str.indexOf("**");
-        int endIndex = str.indexOf("**", startIndex + 1);
-        str = str.replace("**", "");
-        int index = -1;
-        int len = 0;
-        if (startIndex >= 0 && endIndex >= 0 && endIndex - startIndex > 2) {
-            len = endIndex - startIndex - 2;
-            index = startIndex;
-        }
-        SpannableStringBuilder spannableStringBuilder = new SpannableStringBuilder(str);
-        if (index >= 0) {
-            if (onClick != null) {
-                spannableStringBuilder.setSpan(new ClickableSpan() {
-                    @Override
-                    public void updateDrawState(@NonNull TextPaint ds) {
-                        super.updateDrawState(ds);
-                        ds.setUnderlineText(false);
-                        if (bold) {
-                            ds.setTypeface(AndroidUtilities.bold());
-                        }
-                        ds.setColor(Theme.getColor(colorKey, resourcesProvider));
-                    }
-
-                    @Override
-                    public void onClick(@NonNull View view) {
-                        onClick.run();
-                    }
-                }, index, index + len, 0);
-            } else {
-                spannableStringBuilder.setSpan(new CharacterStyle() {
-                    @Override
-                    public void updateDrawState(@NonNull TextPaint ds) {
-                        ds.setUnderlineText(false);
-                        if (bold) {
-                            ds.setTypeface(AndroidUtilities.bold());
-                        }
-                        ds.setColor(Theme.getColor(colorKey, resourcesProvider));
-                    }
-                }, index, index + len, 0);
-            }
-        }
-        return spannableStringBuilder;
-    }
-
     public static SpannableStringBuilder replaceSingleLinkBold(String str, int color) {
         return replaceSingleLinkBold(str, color, null);
     }

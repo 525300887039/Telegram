@@ -25,7 +25,7 @@ import org.json.JSONObject;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLog;
-import org.telegram.ui.Components.ForegroundDetector;
+import org.telegram.messenger.ForegroundDetector;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;

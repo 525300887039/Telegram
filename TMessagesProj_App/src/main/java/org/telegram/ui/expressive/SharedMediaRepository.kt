@@ -135,9 +135,10 @@ internal fun nativeSharedMediaRepository(account: DialogAccount, dialogId: Long)
             check(permissionIdentityValid(key)) { "账号或锁定状态已变化。" }
             controller.putUsers(response.users, false)
             controller.putChats(ArrayList(response.chats.filter { it !is TLRPC.TL_community }), false)
+            val ignoredRestrictions = ignoredRestrictionReasonsForAccount(account.slot)
             val items = response.messages.mapNotNull { msg ->
                 if (msg is TLRPC.TL_messageEmpty) return@mapNotNull null
-                val safe = cachedMessage(msg, msg.id, msg.date, msg.out, msg.ttl_period)
+                val safe = cachedMessage(msg, msg.id, msg.date, msg.out, msg.ttl_period, ignoredRestrictions)
                 val media = safe.source?.let { cachedMedia(it, account.slot) }
                 val enriched = enrichCachedMessage(safe.copy(media = media), account.slot)
                 val firstUrl = msg.entities.orEmpty().firstNotNullOfOrNull { entity ->

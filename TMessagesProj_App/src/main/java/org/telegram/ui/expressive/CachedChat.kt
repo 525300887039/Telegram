@@ -72,7 +72,8 @@ import java.util.Date
             NotificationCenter.topicsDidLoaded, NotificationCenter.updateInterfaces, NotificationCenter.updateMessageMedia,
             NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed, NotificationCenter.messageReceivedByServer,
             NotificationCenter.messageSendError, NotificationCenter.chatInfoDidLoad, NotificationCenter.userInfoDidLoad,
-            NotificationCenter.blockedUsersDidLoad, NotificationCenter.channelRightsUpdated)
+            NotificationCenter.blockedUsersDidLoad, NotificationCenter.channelRightsUpdated,
+            NotificationCenter.contentSettingsLoaded)
         val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
             val relevant = when (id) {
                 NotificationCenter.didReceiveNewMessages,

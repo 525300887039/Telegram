@@ -197,6 +197,7 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
             currentCoroutineContext().ensureActive()
             check(dialogAccountIdentityValid(account)) { "账号或锁定状态已变化。" }
             putSafePeers(response.users, response.chats)
+            val ignoredRestrictions = ignoredRestrictionReasonsForAccount(account.slot)
             val items = response.messages.mapNotNull { msg ->
                 val did = DialogObject.getPeerDialogId(msg.peer_id)
                 if (did == 0L) return@mapNotNull null
@@ -211,7 +212,7 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
                     else -> PeerKind.User
                 }
                 val title = if (kind == PeerKind.Self) "收藏消息" else DialogObject.getDialogTitle(obj).ifBlank { "会话 $did" }
-                val safe = cachedMessage(msg, msg.id, msg.date, msg.out, msg.ttl_period)
+                val safe = cachedMessage(msg, msg.id, msg.date, msg.out, msg.ttl_period, ignoredRestrictions)
                 GlobalSearchMessage(
                     dialogId = did,
                     dialogName = title,

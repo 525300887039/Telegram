@@ -15,8 +15,11 @@ internal data class DialogFolder(
     val isArchive: Boolean = false
 )
 
-internal fun formatDialogPreview(message: TLRPC.Message): String {
-    val safe = cachedMessage(message, message.id, message.date, message.out, message.ttl_period)
+internal fun formatDialogPreview(
+    message: TLRPC.Message,
+    ignoredRestrictionReasons: Set<String> = emptySet()
+): String {
+    val safe = cachedMessage(message, message.id, message.date, message.out, message.ttl_period, ignoredRestrictionReasons)
     return safe.text.replace('\n', ' ').trim()
 }
 

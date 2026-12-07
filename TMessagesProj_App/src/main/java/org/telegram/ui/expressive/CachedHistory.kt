@@ -42,6 +42,7 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
     val order = if (query.ascending) "ASC" else "DESC"
     val limit = if (query.limit != null) { args.add(query.limit); " LIMIT ?" } else ""
     val cursor = database.queryFinalized("SELECT mid, data, date, out, ttl, send_state FROM $table WHERE $where ORDER BY date $order, mid $order$limit", *args.toTypedArray())
+    val ignoredRestrictions = ignoredRestrictionReasonsForAccount(key.account.slot)
     val messages = ArrayList<CachedMessage>()
     try {
         while (cursor.next()) {
@@ -57,7 +58,7 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
                 val random = database.queryFinalized("SELECT random_id FROM randoms_v2 WHERE mid = ? AND uid = ?", message.id, key.dialogId)
                 try { if (random.next()) message.random_id = random.longValue(0) } finally { random.dispose() }
             }
-            messages.add(cachedMessage(message, message.id, message.date, message.out, cursor.intValue(4)))
+            messages.add(cachedMessage(message, message.id, message.date, message.out, cursor.intValue(4), ignoredRestrictions))
         }
     } finally { cursor.dispose() }
     val holesTable = if (key.topicId == 0L) "messages_holes" else "messages_holes_topics"
@@ -90,7 +91,7 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
                         val buffer = replyCursor.byteBufferValue(0)
                         if (buffer == null) "原消息无法读取 #$replyId" else try {
                             val source = TLRPC.Message.TLdeserialize(buffer, buffer.readInt32(false), false)
-                            if (source == null) "原消息无法读取 #$replyId" else cachedMessage(source, replyId, source.date, source.out, replyCursor.intValue(1)).text.ifBlank { "媒体消息" }.take(180)
+                            if (source == null) "原消息无法读取 #$replyId" else cachedMessage(source, replyId, source.date, source.out, replyCursor.intValue(1), ignoredRestrictions).text.ifBlank { "媒体消息" }.take(180)
                         } finally { buffer.reuse() }
                     }
                 } finally { replyCursor.dispose() }

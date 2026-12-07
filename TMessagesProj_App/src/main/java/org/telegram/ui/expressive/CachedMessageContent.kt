@@ -60,11 +60,48 @@ internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip>
         if (rc.count <= 0) null else MessageReactionChip(emoji, rc.count, rc.chosen)
     }
 
-internal fun cachedMessage(message: TLRPC.Message, id: Int, date: Int, mine: Boolean, ttl: Int): CachedMessage {
+internal fun ignoredRestrictionReasonsForAccount(account: Int): Set<String> {
+    if (account < 0 || ApplicationLoader.applicationContext == null) return emptySet()
+    return runCatching {
+        MessagesController.getInstance(account).ignoreRestrictionReasons?.toSet() ?: emptySet()
+    }.getOrDefault(emptySet())
+}
+
+internal fun resolveEffectiveRestrictionReason(
+    reasons: List<TLRPC.RestrictionReason>?,
+    ignoredReasons: Set<String> = emptySet(),
+    enforcePlayStoreAndroid: Boolean = false
+): String? {
+    if (reasons.isNullOrEmpty()) return null
+    val ignored = if (ignoredReasons.isEmpty()) emptySet()
+    else ignoredReasons.mapTo(HashSet()) { it.trim().lowercase(Locale.ROOT) }
+    for (entry in reasons) {
+        val reasonKey = entry.reason?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (reasonKey == "sensitive" || (reasonKey.isNotEmpty() && reasonKey in ignored)) continue
+        val platform = entry.platform?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val applies = platform == "all" ||
+            platform == "android-all" ||
+            (platform == "android" && enforcePlayStoreAndroid)
+        if (applies) {
+            return entry.text?.trim()?.takeIf { it.isNotEmpty() } ?: "此消息受限"
+        }
+    }
+    return null
+}
+
+internal fun cachedMessage(
+    message: TLRPC.Message,
+    id: Int,
+    date: Int,
+    mine: Boolean,
+    ttl: Int,
+    ignoredRestrictionReasons: Set<String> = emptySet()
+): CachedMessage {
+    val restrictionText = resolveEffectiveRestrictionReason(message.restriction_reason, ignoredRestrictionReasons)
     val hidden = when {
         ttl > 0 || message.ttl_period > 0 || (message.media?.ttl_seconds ?: 0) > 0 -> "限时消息，请在原会话查看"
         message.entities.any { it is TLRPC.TL_messageEntitySpoiler } || message.media?.spoiler == true -> "剧透消息，请在原会话查看"
-        !message.restriction_reason.isNullOrEmpty() -> "此消息受限，请在原会话查看"
+        restrictionText != null -> restrictionText
         message is TLRPC.TL_messageEmpty -> "消息不可用"
         else -> null
     }

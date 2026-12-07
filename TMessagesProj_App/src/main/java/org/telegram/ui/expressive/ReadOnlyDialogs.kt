@@ -71,7 +71,8 @@ private val bootstrappedDialogAccounts = HashSet<String>()
             NotificationCenter.appDidLogout,
             NotificationCenter.dialogFiltersUpdated,
             NotificationCenter.fileLoaded,
-            NotificationCenter.onDatabaseReset
+            NotificationCenter.onDatabaseReset,
+            NotificationCenter.contentSettingsLoaded
         )
         for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) for (e in events) NotificationCenter.getInstance(a).addObserver(observer, e)
         val global = NotificationCenter.getGlobalInstance()
@@ -98,6 +99,7 @@ private val bootstrappedDialogAccounts = HashSet<String>()
         LaunchedEffect(selected.key) {
             if (selected.isCurrent() && bootstrappedDialogAccounts.add(selected.key)) {
                 controller.loadGlobalNotificationsSettings()
+                controller.getContentSettings(null)
                 if (controller.getDialogs(0).isEmpty() && !controller.isLoadingDialogs(0)) {
                     controller.loadDialogs(0, 0, 100, true)
                 }
@@ -157,6 +159,7 @@ private val bootstrappedDialogAccounts = HashSet<String>()
                     }
                 }
             }
+            val ignoredRestrictions = ignoredRestrictionReasonsForAccount(selected.slot)
             sourceDialogs.map { d ->
                 val user = if (DialogObject.isUserDialog(d.id)) controller.getUser(d.id) else null
                 val chat = if (user == null) controller.getChat(-d.id) else null
@@ -169,7 +172,7 @@ private val bootstrappedDialogAccounts = HashSet<String>()
                 }
                 val title = if (kind == PeerKind.Self) "收藏消息" else DialogObject.getDialogTitle(peer).ifBlank { "未加载名称" }
                 val latest = controller.dialogMessage.get(d.id)?.firstOrNull()?.messageOwner
-                val preview = latest?.let { formatDialogPreview(it) }.orEmpty()
+                val preview = latest?.let { formatDialogPreview(it, ignoredRestrictions) }.orEmpty()
                 val time = formatDialogTime(latest?.date ?: d.last_message_date)
                 val muted = runCatching { controller.isDialogMuted(d.id, 0) }.getOrDefault(false)
                 val avatar = if (kind == PeerKind.Self) null else avatarCache.getOrPut(d.id) { localAvatarFile(selected.slot, peer) }

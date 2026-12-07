@@ -76,7 +76,7 @@ internal fun nativeChannelCommentsLoader(): ChannelCommentsLoader = ChannelComme
     val root = response.messages.firstOrNull() ?: error("未找到关联讨论消息。")
     val discussionDialogId = DialogObject.getPeerDialogId(root.peer_id)
     check(discussionDialogId != 0L) { "关联讨论群地址无效。" }
-    val safe = cachedMessage(root, root.id, root.date, root.out, root.ttl_period)
+    val safe = cachedMessage(root, root.id, root.date, root.out, root.ttl_period, ignoredRestrictionReasonsForAccount(selection.account.slot))
     DiscussionAnchor(
         discussionDialogId = discussionDialogId,
         rootMessageId = root.id,

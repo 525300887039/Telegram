@@ -83,8 +83,6 @@
     <uses-permission android:name="com.android.vending.BILLING"/>
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" tools:node="replace" />
 
-    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
-
     <queries>
         <package android:name="com.google.android.apps.maps"/>
         <intent>
@@ -105,10 +103,18 @@
         android:requestLegacyExternalStorage="true"
         android:preserveLegacyExternalStorage="true"
         android:allowAudioPlaybackCapture="true"
+        android:zygotePreloadName="org.telegram.utils.twidget.WidgetEnginePreload"
         tools:replace="android:supportsRtl"
         android:usesCleartextTraffic="true"
         android:enableOnBackInvokedCallback="true"
     >
+
+        <!-- media3-session (1.11+) adds it so that Bluetooth on API 36/37 lists a
+             MediaLibraryService app as a media player. Telegram has no MediaLibraryService. -->
+        <activity
+            android:name="androidx.media3.session.BluetoothValidationActivity"
+            tools:node="remove" />
+
         <!-- usesCleartextTraffic for browser supporting opening http:// links -->
         <activity
             android:name="org.telegram.messenger.OpenChatReceiver"
@@ -158,6 +164,23 @@
                 <action android:name="android.intent.action.PHONE_STATE"/>
             </intent-filter>
         </receiver>
+
+        <!-- The widget engine (HTML widgets' code): no permissions, files or network; one process for every widget. -->
+        <service
+            android:name="org.telegram.utils.twidget.WidgetEngineService"
+            android:process=":widgets"
+            android:isolatedProcess="true"
+            android:exported="false" />
+
+        <!-- The same, its processes forked from the app zygote, which has the engine's library and bundles loaded
+             (WidgetEnginePreload). Android 10+; the client binds the one above where this does not come up. -->
+        <service
+            android:name="org.telegram.utils.twidget.WidgetEngineService$Forked"
+            android:process=":widgets"
+            android:isolatedProcess="true"
+            android:useAppZygote="true"
+            android:exported="false"
+            tools:targetApi="29" />
 
         <service
             android:name=".AuthenticatorService"
@@ -224,7 +247,7 @@
             android:name=".LocationSharingService"
             android:enabled="true"
             android:exported="true"
-            android:foregroundServiceType="location|dataSync"
+            android:foregroundServiceType="location"
         />
         <service
             android:name=".voip.VoIPService"

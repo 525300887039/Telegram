@@ -33,7 +33,7 @@ import android.view.View;
 
 import androidx.annotation.Keep;
 
-import com.google.android.exoplayer2.util.Log;
+
 
 import org.telegram.messenger.spans.AnimatedEmojiSpan;
 import org.telegram.tgnet.TLObject;
@@ -1026,9 +1026,10 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
             setImageBackup.parentObject = currentParentObject;
         }
         if (!ignoreNotifications) {
-            NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.didReplacedPhotoInMemCache);
-            NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.stopAllHeavyOperations);
-            NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.startAllHeavyOperations);
+            if (observersGroup != null) {
+                observersGroup.removeAllObservers();
+                observersGroup = null;
+            }
         }
 
         if (staticThumbDrawable != null) {
@@ -1065,6 +1066,8 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
         return false;
     }
 
+    private NotificationCenter.ObserversGroup observersGroup;
+
     public boolean onAttachedToWindow() {
         if (attachedToWindow) {
             return false;
@@ -1073,9 +1076,15 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
         currentOpenedLayerFlags = NotificationCenter.getGlobalInstance().getCurrentHeavyOperationFlags();
         currentOpenedLayerFlags &= ~currentLayerNum;
         if (!ignoreNotifications) {
-            NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.didReplacedPhotoInMemCache);
-            NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.stopAllHeavyOperations);
-            NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.startAllHeavyOperations);
+            if (observersGroup != null) {
+                observersGroup.removeAllObservers();
+                observersGroup = null;
+            }
+            observersGroup = NotificationCenter.getGlobalInstance()
+                .createWeakObserversGroup(this)
+                .add(NotificationCenter.didReplacedPhotoInMemCache)
+                .add(NotificationCenter.stopAllHeavyOperations)
+                .add(NotificationCenter.startAllHeavyOperations);
         }
         if (setBackupImage()) {
             return true;

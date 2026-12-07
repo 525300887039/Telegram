@@ -94,15 +94,15 @@ public class ColoredImageSpan extends ReplacementSpan {
 
     public void setTranslateX(float tx) { translateX = tx; }
     public void setTranslateY(float ty) { translateY = ty; }
-    public void translate(float tx, float ty) { translateX = tx; translateY = ty; }
+    public ColoredImageSpan translate(float tx, float ty) { translateX = tx; translateY = ty; return this; }
     public void rotate(float r) { rotate = r; }
     public void setWidth(int width) { sizeWidth = width; }
-    public void setColorKey(int colorKey) { this.colorKey = colorKey; usePaintColor = colorKey < 0; }
+    public ColoredImageSpan setColorKey(int colorKey) { this.colorKey = colorKey; usePaintColor = colorKey < 0; return this; }
     public void setTopOffset(int topOffset) { this.topOffset = topOffset; }
     public void setCheckColorDelegate(Runnable checkColorDelegate) { this.checkColorDelegate = checkColorDelegate; }
-    public void setScale(float sx) { scaleX = sx; }
-    public void setScale(float sx, float sy) { scaleX = sx; scaleY = sy; }
-    public void setOverrideColor(int color) { overrideColor = color; }
+    public ColoredImageSpan setScale(float sx) { scaleX = sx; return this; }
+    public ColoredImageSpan setScale(float sx, float sy) { scaleX = sx; scaleY = sy; return this; }
+    public ColoredImageSpan setOverrideColor(int color) { overrideColor = color; return this; }
     public void setAlpha(float v) { this.alpha = v; }
 
     @Override

@@ -629,6 +629,33 @@ public class TextureRenderer {
     }
 
     private void drawEntity(VideoEditedInfo.MediaEntity entity, int textColor, long time) {
+        if (entity.type == VideoEditedInfo.MediaEntity.TYPE_CAPTION) {
+            // a caption is drawn only in its time; its bitmap is made when it starts and dropped when it ends
+            final long ms = time / 1_000_000L;
+            if (ms < entity.captionStart || ms >= entity.captionEnd) {
+                if (entity.bitmap != null && ms >= entity.captionEnd) {
+                    entity.bitmap.recycle();
+                    entity.bitmap = null;
+                }
+                return;
+            }
+            if (entity.bitmap == null) {
+                try {
+                    initTextEntity(entity);
+                } catch (Throwable e) {
+                    FileLog.e(e);
+                    return;
+                }
+            }
+            if (entity.captionWords != null && entity.view instanceof EditTextOutline && entity.canvas != null && entity.bitmap != null) {
+                // the word being said: the caption is drawn again whenever its highlight changes
+                final EditTextOutline editText = (EditTextOutline) entity.view;
+                if (editText.setSpokenTime(ms)) {
+                    entity.bitmap.eraseColor(Color.TRANSPARENT);
+                    editText.draw(entity.canvas);
+                }
+            }
+        }
         if (entity.lottieNative != null) {
             if (entity.bitmap == null || entity.W <= 0 || entity.H <= 0) {
                 return;
@@ -997,7 +1024,7 @@ public class TextureRenderer {
                 return;
             }
             entity.bitmap = Bitmap.createBitmap(entity.W, entity.H, Bitmap.Config.ARGB_8888);
-            entity.lottieNative = RLottieNative.createFromFile(entity.text, null, entity.W, entity.H, false, null, false, 0);
+            entity.lottieNative = RLottieNative.createFromFile(entity.text);
             entity.framesPerDraw = entity.lottieNative != null ? entity.lottieNative.getFps() / videoFps : 0;
         } else {
             String path = entity.text;
@@ -1118,7 +1145,9 @@ public class TextureRenderer {
                     matrix.postScale(orientation.second == 1 ? -1 : 1, orientation.second == 2 ? -1 : 1);
                 if (orientation.first != 0)
                     matrix.postRotate(orientation.first);
-                bitmap = Bitmaps.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, true);
+                int width1 = bitmap.getWidth();
+                int height1 = bitmap.getHeight();
+                bitmap = Bitmap.createBitmap(bitmap, 0, 0, width1, height1, matrix, true);
             }
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0);
             width.set(bitmap.getWidth());

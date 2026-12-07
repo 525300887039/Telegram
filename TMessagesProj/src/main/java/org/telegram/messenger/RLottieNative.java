@@ -112,7 +112,7 @@ public final class RLottieNative {
         try {
             String[] layerNames = layerColors == null ? null : layerColors.keySet().toArray(new String[0]);
             int[] layerValues = layerColors == null ? null : layerNamesToColors(layerNames, layerColors);
-            return nCreate(src, json, w, h, params, precache, colorReplacement, limitFps, fitzModifier, layerNames, layerValues);
+            return nCreate(src, json, params, colorReplacement, fitzModifier, layerNames, layerValues);
         } finally {
             Trace.endSection();
         }
@@ -121,7 +121,7 @@ public final class RLottieNative {
     private static long createWithJson(String json, String name, int[] params, int[] colorReplacement, String[] layerNames, int[] layerColors) {
         Trace.beginSection("RLottieNative#createWithJson");
         try {
-            return nCreateWithJson(json, name, params, colorReplacement, layerNames, layerColors);
+            return nCreateWithJson(json, params, colorReplacement, layerNames, layerColors);
         } finally {
             Trace.endSection();
         }
@@ -174,8 +174,8 @@ public final class RLottieNative {
         return 0;
     }
 
-    private static native long nCreate(String src, String json, int w, int h, int[] params, boolean precache, int[] colorReplacement, boolean limitFps, int fitzModifier, String[] layerNames, int[] layerColors);
-    private static native long nCreateWithJson(String json, String name, int[] params, int[] colorReplacement, String[] layerNames, int[] layerColors);
+    private static native long nCreate(String src, String json, int[] params, int[] colorReplacement, int fitzModifier, String[] layerNames, int[] layerColors);
+    private static native long nCreateWithJson(String json, int[] params, int[] colorReplacement, String[] layerNames, int[] layerColors);
     private static native int nGetFrame(long ptr, int frame, Bitmap bitmap, boolean clear);
     private static native void nDestroy(long ptr);
 }

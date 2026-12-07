@@ -216,6 +216,9 @@ internal fun ExpressiveCreateGroupScreen(
                                     controller.processUpdates(res.updates, false)
                                     controller.putUsers(res.updates.users, false)
                                     controller.putChats(res.updates.chats, false)
+                                    if (res.missing_invitees.isNotEmpty()) {
+                                        inviteWarning = "群组已创建，另有 ${res.missing_invitees.size} 位成员因隐私设置无法直接邀请，可稍后发送邀请链接。"
+                                    }
                                     res.updates.chats.firstOrNull()
                                 } else {
                                     val req = TLRPC.TL_channels_createChannel().apply {
@@ -239,7 +242,15 @@ internal fun ExpressiveCreateGroupScreen(
                                                 }
                                             }
                                             if (invite.users.isNotEmpty()) {
-                                                sendExpressiveRpc(account.slot, invite)
+                                                val inviteRes = sendExpressiveRpc(account.slot, invite)
+                                                if (inviteRes is TLRPC.TL_messages_invitedUsers) {
+                                                    inviteRes.updates?.let { controller.processUpdates(it, false) }
+                                                    if (inviteRes.missing_invitees.isNotEmpty()) {
+                                                        inviteWarning = "群组已创建，另有 ${inviteRes.missing_invitees.size} 位成员因隐私设置无法直接邀请，可稍后发送邀请链接。"
+                                                    }
+                                                } else if (inviteRes is TLRPC.Updates) {
+                                                    controller.processUpdates(inviteRes, false)
+                                                }
                                             }
                                         }
                                         inviteResult.exceptionOrNull()?.let { err ->

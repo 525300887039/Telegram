@@ -99,9 +99,11 @@ internal fun rememberSecretChatStarter(slot: Int, onCreated: (Long) -> Unit): (a
     return remember(slot) {
         { context, userId ->
             val user = MessagesController.getInstance(slot).getUser(userId)
-            if (user != null && context is android.app.Activity) {
+            val activity = context.findActivity()
+            if (user != null && activity != null) {
                 waiting = true
-                SecretChatHelper.getInstance(slot).startSecretChat(context, user)
+                runCatching { SecretChatHelper.getInstance(slot).startSecretChat(activity, user) }
+                    .onFailure { waiting = false }
             }
         }
     }
@@ -111,6 +113,12 @@ internal fun rememberSecretChatStarter(slot: Int, onCreated: (Long) -> Unit): (a
 @Composable
 internal fun SecretChatInfoDialog(slot: Int, dialogId: Long, onFeedback: (String) -> Unit, onDismiss: () -> Unit) {
     var revision by remember { mutableIntStateOf(0) }
+    DisposableEffect(slot, dialogId) {
+        val center = NotificationCenter.getInstance(slot)
+        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> revision++ }
+        center.addObserver(observer, NotificationCenter.encryptedChatUpdated)
+        onDispose { center.removeObserver(observer, NotificationCenter.encryptedChatUpdated) }
+    }
     val chat = remember(revision) { secretChatOf(slot, dialogId) }
     val state = secretChatState(chat)
     val user = remember(chat) { chat?.let { MessagesController.getInstance(slot).getUser(it.user_id) } }

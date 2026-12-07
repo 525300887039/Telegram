@@ -276,7 +276,7 @@ private fun AlbumMediaTile(
     val maskedTile = media?.spoiler == true || message.secretMediaTtlSeconds > 0
     val imageFile = if (maskedTile) null else media?.image
     val bitmap by produceState<ImageBitmap?>(
-        initialValue = imageFile?.let { ExpressiveBitmapCache.get(it, 512) },
+        initialValue = imageFile?.let { ExpressiveBitmapCache.getCached(it.absolutePath, 512) },
         key1 = imageFile,
         key2 = media?.imageStamp
     ) {
@@ -284,7 +284,9 @@ private fun AlbumMediaTile(
             value = null
             return@produceState
         }
-        val cached = ExpressiveBitmapCache.get(imageFile, 512)
+        val cached = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            ExpressiveBitmapCache.get(imageFile, 512)
+        }
         if (cached != null) {
             value = cached
             return@produceState

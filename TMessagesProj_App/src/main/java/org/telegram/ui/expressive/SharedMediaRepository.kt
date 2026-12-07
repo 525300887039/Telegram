@@ -1,10 +1,12 @@
 package org.telegram.ui.expressive
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
@@ -90,6 +92,7 @@ internal fun nativeSharedMediaRepository(account: DialogAccount, dialogId: Long)
     val controller = MessagesController.getInstance(account.slot)
     return SharedMediaRepository(
         loadCounts = {
+            if (isSecretDialog(dialogId)) return@SharedMediaRepository emptyMap()
             val peer = controller.getInputPeer(dialogId)
             if (peer == null || peer is TLRPC.TL_inputPeerEmpty) return@SharedMediaRepository emptyMap()
             val tabs = SharedMediaTab.entries
@@ -119,6 +122,7 @@ internal fun nativeSharedMediaRepository(account: DialogAccount, dialogId: Long)
             result
         },
         loadPage = { tab, offsetId, limit ->
+            if (isSecretDialog(dialogId)) return@SharedMediaRepository SharedMediaPage(reachedEnd = true)
             val peer = controller.getInputPeer(dialogId)
             check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未就绪，请返回列表重试。" }
             val req = TLRPC.TL_messages_search().apply {
@@ -141,41 +145,43 @@ internal fun nativeSharedMediaRepository(account: DialogAccount, dialogId: Long)
             controller.putUsers(response.users, false)
             controller.putChats(ArrayList(response.chats.filter { it !is TLRPC.TL_community }), false)
             val ignoredRestrictions = ignoredRestrictionReasonsForAccount(account.slot)
-            val items = response.messages.mapNotNull { msg ->
-                if (msg is TLRPC.TL_messageEmpty) return@mapNotNull null
-                val safe = cachedMessage(msg, msg.id, msg.date, msg.out, msg.ttl_period, ignoredRestrictions)
-                val media = safe.source?.let { cachedMedia(it, account.slot) }
-                val enriched = enrichCachedMessage(safe.copy(media = media), account.slot)
-                val firstUrl = msg.entities.orEmpty().firstNotNullOfOrNull { entity ->
-                    when (entity) {
-                        is TLRPC.TL_messageEntityTextUrl -> entity.url
-                        is TLRPC.TL_messageEntityUrl -> {
-                            val s = entity.offset
-                            val e = s + entity.length
-                            if (s >= 0 && e <= msg.message.orEmpty().length) msg.message.substring(s, e) else null
+            val items = withContext(Dispatchers.IO) {
+                response.messages.mapNotNull { msg ->
+                    if (msg is TLRPC.TL_messageEmpty) return@mapNotNull null
+                    val safe = cachedMessage(msg, msg.id, msg.date, msg.out, msg.ttl_period, ignoredRestrictions)
+                    val media = safe.source?.let { cachedMedia(it, account.slot) }
+                    val enriched = enrichCachedMessage(safe.copy(media = media), account.slot)
+                    val firstUrl = msg.entities.orEmpty().firstNotNullOfOrNull { entity ->
+                        when (entity) {
+                            is TLRPC.TL_messageEntityTextUrl -> entity.url
+                            is TLRPC.TL_messageEntityUrl -> {
+                                val s = entity.offset
+                                val e = s + entity.length
+                                if (s >= 0 && e <= msg.message.orEmpty().length) msg.message.substring(s, e) else null
+                            }
+                            else -> null
                         }
-                        else -> null
+                    }.orEmpty()
+                    val title = when (tab) {
+                        SharedMediaTab.Links -> firstUrl.ifBlank { enriched.text.take(80) }
+                        else -> media?.title?.takeIf { it.isNotBlank() } ?: enriched.text.take(80).ifBlank { tab.label }
                     }
-                }.orEmpty()
-                val title = when (tab) {
-                    SharedMediaTab.Links -> firstUrl.ifBlank { enriched.text.take(80) }
-                    else -> media?.title?.takeIf { it.isNotBlank() } ?: enriched.text.take(80).ifBlank { tab.label }
+                    val subtitle = listOfNotNull(
+                        media?.detail?.takeIf { it.isNotBlank() },
+                        formatDialogTime(msg.date).takeIf { it.isNotBlank() }
+                    ).joinToString(" · ")
+                    SharedMediaItem(
+                        messageId = msg.id,
+                        tab = tab,
+                        title = title,
+                        subtitle = subtitle,
+                        date = msg.date,
+                        cachedFile = media?.file,
+                        thumbFile = media?.image,
+                        url = firstUrl,
+                        cachedMessage = enriched
+                    )
                 }
-                val subtitle = listOfNotNull(
-                    media?.detail?.takeIf { it.isNotBlank() },
-                    formatDialogTime(msg.date).takeIf { it.isNotBlank() }
-                ).joinToString(" · ")
-                SharedMediaItem(
-                    messageId = msg.id,
-                    tab = tab,
-                    title = title,
-                    subtitle = subtitle,
-                    date = msg.date,
-                    cachedFile = media?.file,
-                    thumbFile = media?.image,
-                    url = firstUrl,
-                    cachedMessage = enriched
-                )
             }
             val lastId = response.messages.lastOrNull()?.id ?: 0
             val reachedEnd = response.messages.size < limit || response is TLRPC.TL_messages_messages || lastId <= 0

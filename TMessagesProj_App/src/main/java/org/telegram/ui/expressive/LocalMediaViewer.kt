@@ -51,7 +51,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.telegram.messenger.FileLoader
+import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.SharedConfig
+import org.telegram.tgnet.TLRPC
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -106,6 +109,17 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
     val row = items.getOrNull(index)
     val forceSecure = !SharedConfig.disableFlagSecureEnabled &&
         (protectedChat || items.any { it.source?.noforwards == true || it.secretMediaTtlSeconds > 0 })
+    var fileLoadGen by remember(accountSlot) { mutableIntStateOf(0) }
+    DisposableEffect(accountSlot) {
+        val center = NotificationCenter.getInstance(accountSlot)
+        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> fileLoadGen++ }
+        center.addObserver(obs, NotificationCenter.fileLoaded)
+        center.addObserver(obs, NotificationCenter.fileLoadFailed)
+        onDispose {
+            center.removeObserver(obs, NotificationCenter.fileLoaded)
+            center.removeObserver(obs, NotificationCenter.fileLoadFailed)
+        }
+    }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false,
         securePolicy = if (forceSecure) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit)) {
         Surface(
@@ -167,7 +181,7 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                     val active = active && isCurrentPage
                     val media = checkNotNull(row.media)
                     val rowExportable = media.file != null && canExport(row)
-                    if (row.secretMediaTtlSeconds > 0 && isCurrentPage) SecretMediaLifecycle(row, accountSlot, onExpired = onClose)
+                    if (row.secretMediaTtlSeconds > 0 && isCurrentPage && row.media?.file != null) SecretMediaLifecycle(row, accountSlot, onExpired = onClose)
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (row.secretMediaTtlSeconds > 0) {
                             Surface(
@@ -252,13 +266,52 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                        } else if (image != null) ZoomableLocalImage(
-                            file = image,
-                            onDismiss = onClose,
-                            onDismissFractionChange = { dismissFraction = it }
-                        )
-                        else if (media.kind == "视频" && row.source != null && row.id > 0 && media.secretTtlSeconds == 0)
-                            ExpressiveExoVideo(accountSlot, row, active = active)
+                        } else if (image != null) {
+                            val origState by produceState<Pair<File?, Boolean>>(null to false, row.id, image, fileLoadGen) {
+                                value = if (media.kind != "图片" || row.id <= 0 || media.secretTtlSeconds > 0) {
+                                    null to false
+                                } else {
+                                    withContext(Dispatchers.IO) {
+                                        val photo = (row.source?.media as? TLRPC.TL_messageMediaPhoto)?.photo
+                                        val origSize = largestOriginalPhotoSize(photo)
+                                        val origFile = origSize?.let { sz ->
+                                            runCatching { FileLoader.getInstance(accountSlot).getPathToAttach(sz, true) }
+                                                .getOrNull()
+                                                ?.takeIf { f -> f.isFile && f.length() > 0L }
+                                        }
+                                        origFile to (origSize != null && origFile == null)
+                                    }
+                                }
+                            }
+                            val displayImage = origState.first ?: image
+                            val canLoadOriginal = origState.second
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ZoomableLocalImage(
+                                    file = displayImage,
+                                    onDismiss = onClose,
+                                    onDismissFractionChange = { dismissFraction = it }
+                                )
+                                if (canLoadOriginal) {
+                                    val origSize = remember(row.id) {
+                                        largestOriginalPhotoSize((row.source?.media as? TLRPC.TL_messageMediaPhoto)?.photo)
+                                    }
+                                    val origName = remember(origSize) { origSize?.let { FileLoader.getAttachFileName(it) }.orEmpty() }
+                                    val origLoading = origName.isNotEmpty() && runCatching { FileLoader.getInstance(accountSlot).isLoadingFile(origName) }.getOrDefault(false)
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                        FilledTonalButton(
+                                            enabled = !origLoading,
+                                            onClick = {
+                                                startOriginalPhotoDownload(accountSlot, row)
+                                                fileLoadGen++
+                                            },
+                                            shape = RoundedCornerShape(14.dp),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                        ) { Text(if (origLoading) "正在加载原图…" else "加载原图") }
+                                    }
+                                }
+                            }
+                        } else if (media.kind == "视频" && row.source != null && row.id > 0 && media.secretTtlSeconds == 0)
+                            ExpressiveExoVideo(accountSlot, row, active = active, forceSecure = forceSecure)
                         else if (media.kind in listOf("视频", "语音", "音频") && media.file != null)
                             LocalPlayback(
                                 file = media.file,
@@ -683,8 +736,9 @@ private fun SecretMediaLifecycle(row: CachedMessage, accountSlot: Int, onExpired
     } else if (consume) {
         Text("关闭查看器后此媒体将被销毁", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
     }
+    val latestRow by rememberUpdatedState(row)
     DisposableEffect(row.id) {
-        onDispose { if (consume) consumeSecretMedia(accountSlot, row) }
+        onDispose { if (consume) consumeSecretMedia(accountSlot, latestRow) }
     }
 }
 

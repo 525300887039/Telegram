@@ -73,7 +73,9 @@ internal data class ManagedMember(
     val role: ManageRole = ManageRole.Member,
     val restricted: Boolean = false,
     val avatarFile: File? = null,
-    val kicked: Boolean = false
+    val kicked: Boolean = false,
+    val adminRights: TLRPC.TL_chatAdminRights? = null,
+    val adminRank: String = ""
 )
 
 internal data class JoinRequestRow(
@@ -198,6 +200,7 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
                         is TLRPC.TL_channelParticipantAdmin -> ManageRole.Admin
                         else -> ManageRole.Member
                     }
+                    val admin = p as? TLRPC.TL_channelParticipantAdmin
                     val restricted = p is TLRPC.TL_channelParticipantBanned
                     val kicked = restricted && (p as TLRPC.TL_channelParticipantBanned).banned_rights?.view_messages == true
                     if (filter == MemberFilter.Admins && role == ManageRole.Member) return@mapNotNull null
@@ -206,12 +209,15 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
                     ManagedMember(
                         userId = uid,
                         name = DialogObject.getDialogTitle(user).ifBlank { "用户 $uid" },
-                        subtitle = user?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                        subtitle = admin?.rank?.takeIf { it.isNotBlank() }
+                            ?: user?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }
                             ?: when { kicked -> "已封禁"; restricted -> "受限成员"; else -> role.label },
                         role = role,
                         restricted = restricted,
                         avatarFile = localAvatarFile(slot, user),
-                        kicked = kicked
+                        kicked = kicked,
+                        adminRights = admin?.admin_rights,
+                        adminRank = admin?.rank.orEmpty()
                     )
                 }
             } else if (pageOffset > 0) {
@@ -487,35 +493,37 @@ internal fun GroupManagementScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("角色：${member.role.label}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (perms.canAddAdmins && !member.kicked) {
+                    if (perms.canAddAdmins && !member.kicked && (member.role == ManageRole.Member || member.role == ManageRole.Admin)) {
                         Button(
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             onClick = { memberSheet = null; promoteTarget = member }
-                        ) { Text("设为管理员") }
+                        ) { Text(if (member.role == ManageRole.Admin) "编辑或撤销管理员" else "设为管理员") }
                     }
-                    val nowSec = (System.currentTimeMillis() / 1000L).toInt()
-                    FilledTonalButton(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        onClick = {
-                            memberSheet = null
-                            pendingMemberAction = Triple(member, "禁言 1 小时", (nowSec + 3600) to false)
-                        }
-                    ) { Text("禁言 1 小时") }
-                    FilledTonalButton(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        onClick = {
-                            memberSheet = null
-                            pendingMemberAction = Triple(member, "禁言 24 小时", (nowSec + 86400) to false)
-                        }
-                    ) { Text("禁言 24 小时") }
-                    FilledTonalButton(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        onClick = {
-                            memberSheet = null
-                            pendingMemberAction = Triple(member, "永久禁言", 0 to false)
-                        }
-                    ) { Text("永久禁言") }
-                    if (member.restricted) {
+                    if (perms.canBlockUsers && !member.kicked && member.role == ManageRole.Member) {
+                        val nowSec = (System.currentTimeMillis() / 1000L).toInt()
+                        FilledTonalButton(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            onClick = {
+                                memberSheet = null
+                                pendingMemberAction = Triple(member, "禁言 1 小时", (nowSec + 3600) to false)
+                            }
+                        ) { Text("禁言 1 小时") }
+                        FilledTonalButton(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            onClick = {
+                                memberSheet = null
+                                pendingMemberAction = Triple(member, "禁言 24 小时", (nowSec + 86400) to false)
+                            }
+                        ) { Text("禁言 24 小时") }
+                        FilledTonalButton(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            onClick = {
+                                memberSheet = null
+                                pendingMemberAction = Triple(member, "永久禁言", 0 to false)
+                            }
+                        ) { Text("永久禁言") }
+                    }
+                    if (perms.canBlockUsers && member.restricted && member.role == ManageRole.Member) {
                         val unbanLabel = if (member.kicked) "解除封禁" else "解除限制"
                         FilledTonalButton(
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -525,14 +533,16 @@ internal fun GroupManagementScreen(
                             }
                         ) { Text(unbanLabel) }
                     }
-                    OutlinedButton(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                        onClick = {
-                            memberSheet = null
-                            pendingMemberAction = Triple(member, "移出群组", 0 to true)
-                        }
-                    ) { Text("移出群组") }
+                    if (perms.canBlockUsers && !member.kicked && member.role == ManageRole.Member) {
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            onClick = {
+                                memberSheet = null
+                                pendingMemberAction = Triple(member, "移出群组", 0 to true)
+                            }
+                        ) { Text("移出群组") }
+                    }
                 }
             },
             confirmButton = { TextButton(onClick = { memberSheet = null }) { Text(Ex.close) } }
@@ -733,7 +743,8 @@ internal fun GroupManagementScreen(
                         }
                     }
                     items(members, key = { it.userId }) { member ->
-                        val actionable = (perms.canBlockUsers || perms.canAddAdmins) && member.role == ManageRole.Member
+                        val actionable = ((perms.canBlockUsers || perms.canAddAdmins) && member.role == ManageRole.Member) ||
+                            (perms.canAddAdmins && member.role == ManageRole.Admin)
                         Surface(
                             shape = RoundedCornerShape(18.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerLow,

@@ -153,7 +153,14 @@ internal fun validatePollVote(poll: CachedPoll, selected: List<ByteArray>): Stri
 }
 
 @Immutable
-internal data class MessageReactionChip(val emoji: String, val count: Int, val chosen: Boolean = false)
+internal data class MessageReactionChip(
+    val emoji: String,
+    val count: Int,
+    val chosen: Boolean = false,
+    val customDocumentId: Long = 0L
+) {
+    val isCustom: Boolean get() = customDocumentId != 0L
+}
 @Immutable
 internal data class CachedMessage(val id: Int, val text: String, val date: Int, val mine: Boolean, val replyable: Boolean,
     val senderId: Long = 0, val sender: String = "", val source: TLRPC.Message? = null,
@@ -174,14 +181,15 @@ internal data class CachedMessage(val id: Int, val text: String, val date: Int, 
     val unread: Boolean = false)
 
 /** P1-1: an outgoing message is read when its read_state bit 1 is set or it is at/below read_outbox_max_id. */
-internal fun isOutgoingMessageRead(id: Int, readState: Int, outboxMaxId: Int): Boolean =
-    id > 0 && ((readState and 1) != 0 || (outboxMaxId > 0 && id <= outboxMaxId))
+internal fun isOutgoingMessageRead(id: Int, readState: Int, outboxMaxId: Int, encrypted: Boolean = false): Boolean =
+    if (encrypted) id < 0 && (readState and 1) != 0
+    else id > 0 && ((readState and 1) != 0 || (outboxMaxId > 0 && id <= outboxMaxId))
 
-internal fun formatOutgoingStatus(sendState: Int, id: Int, unread: Boolean): String = when (sendState) {
+internal fun formatOutgoingStatus(sendState: Int, id: Int, unread: Boolean, encrypted: Boolean = false): String = when (sendState) {
     org.telegram.messenger.MessageObject.MESSAGE_SEND_STATE_SENDING -> "发送中"
     org.telegram.messenger.MessageObject.MESSAGE_SEND_STATE_SEND_ERROR -> "发送失败"
     else -> when {
-        id <= 0 -> "等待发送状态"
+        id == 0 || (!encrypted && id < 0) -> "等待发送状态"
         unread -> "已送达 ✓"
         else -> "已读 ✓✓"
     }
@@ -203,10 +211,27 @@ internal data class CachedMedia(val kind: String, val title: String, val detail:
     val isRound: Boolean = false,
     val durationSeconds: Int = 0)
 
+internal fun formatCustomReactionTag(documentId: Long): String =
+    "✨#${(documentId and 0xFFFFL).toString(16).uppercase()}"
+
 internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip> =
     message.reactions?.results.orEmpty().mapNotNull { rc ->
-        val emoji = (rc.reaction as? TLRPC.TL_reactionEmoji)?.emoticon?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-        if (rc.count <= 0) null else MessageReactionChip(emoji, rc.count, rc.chosen)
+        if (rc.count <= 0) return@mapNotNull null
+        when (val reaction = rc.reaction) {
+            is TLRPC.TL_reactionEmoji -> {
+                val emoji = reaction.emoticon?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                MessageReactionChip(emoji, rc.count, rc.chosen)
+            }
+            is TLRPC.TL_reactionCustomEmoji -> {
+                MessageReactionChip(
+                    emoji = formatCustomReactionTag(reaction.document_id),
+                    count = rc.count,
+                    chosen = rc.chosen,
+                    customDocumentId = reaction.document_id
+                )
+            }
+            else -> null
+        }
     }
 
 internal fun ignoredRestrictionReasonsForAccount(account: Int): Set<String> {
@@ -553,6 +578,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             val sizes = media.photo?.sizes.orEmpty()
             val bestSize = sizes.maxByOrNull { maxOf(it.w, it.h) }
             val image = photo(sizes)
+                ?: message.attachPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile && it.length() > 0 }
             val title = when {
                 secretTtl == Int.MAX_VALUE -> "阅后即焚图片"
                 secretTtl > 0 -> "限时图片 (${formatTtlDuration(secretTtl)})"
@@ -938,6 +964,17 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
         .also { if (it !== bitmap) bitmap.recycle() }
 }
 
+/** Plays via MediaController only for real activated-account server documents; synthetic/local fixtures use LocalPlayback. */
+internal fun shouldUseNativeAudioPlayer(
+    source: TLRPC.Message?,
+    hasLocalFile: Boolean,
+    accountActivated: Boolean
+): Boolean = accountActivated &&
+    hasLocalFile &&
+    source != null &&
+    source.id > 0 &&
+    (source.media?.document?.id ?: 0L) > 0L
+
 @Composable internal fun CachedMediaContent(
     media: CachedMedia,
     onOpen: (() -> Unit)? = null,
@@ -1114,17 +1151,19 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
                     }
                 } else {
                     var attempt by remember(media.image) { mutableIntStateOf(0) }
-                    // P2-A2: no stat() during composition; imageStamp was captured off the main thread.
+                    // P2-A2: no stat() during composition; check non-statting memory cache synchronously and validate on IO.
                     val fileLen = media.imageStamp
                     val cached = remember(media.image, media.imageStamp, fileLen, attempt) {
-                        if (attempt == 0) ExpressiveBitmapCache.get(media.image, 1024) else null
+                        if (attempt == 0) ExpressiveBitmapCache.getCached(media.image.absolutePath, 1024) else null
                     }
                     val result by produceState<Result<androidx.compose.ui.graphics.ImageBitmap?>?>(
                         if (cached != null) Result.success(cached) else null,
                         media.image, media.imageStamp, fileLen, attempt
                     ) {
                         if (attempt == 0) {
-                            val hit = ExpressiveBitmapCache.get(media.image, 1024)
+                            val hit = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                ExpressiveBitmapCache.get(media.image, 1024)
+                            }
                             if (hit != null) {
                                 value = Result.success(hit)
                                 return@produceState
@@ -1164,9 +1203,12 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
             }
             if (audioEnabled && media.secretTtlSeconds == 0 && (media.kind == "语音" || media.kind == "音频")) {
                 val src = sourceForPlayback
-                if (src != null && src.id > 0 && media.file != null) {
+                val accountActivated = runCatching {
+                    org.telegram.messenger.UserConfig.getInstance(accountSlot).isClientActivated
+                }.getOrDefault(false)
+                if (shouldUseNativeAudioPlayer(src, media.file != null, accountActivated)) {
                     // P2-B2: real messages play through MediaController so playback survives navigation.
-                    NativeMessageAudioPlayer(accountSlot, src, isVoice = media.kind == "语音")
+                    NativeMessageAudioPlayer(accountSlot, src!!, isVoice = media.kind == "语音")
                 } else {
                     media.file?.let { LocalPlayback(it, waveform = media.waveform, isVoice = media.kind == "语音") }
                 }

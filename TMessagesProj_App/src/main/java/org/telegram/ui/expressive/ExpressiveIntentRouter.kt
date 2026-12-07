@@ -181,8 +181,10 @@ internal fun parseExpressiveTelegramUrl(rawUrl: String?): ExpressiveIncomingActi
             "resolve" -> {
                 val domain = queryParams["domain"]?.trim()?.removePrefix("@").orEmpty()
                 val post = queryParams["post"]?.toIntOrNull() ?: 0
+                val topicId = queryParams["thread"]?.toLongOrNull() ?: queryParams["topic"]?.toLongOrNull() ?: 0L
+                val commentId = queryParams["comment"]?.toIntOrNull() ?: 0
                 val start = queryParams["start"]?.trim()?.takeIf { it.isNotEmpty() }
-                if (domain.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(domain, post, start) else null
+                if (domain.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(domain, post, start, topicId = topicId, commentId = commentId) else null
             }
             "openmessage" -> {
                 val userId = queryParams["user_id"]?.toLongOrNull() ?: 0L
@@ -207,7 +209,9 @@ internal fun parseExpressiveTelegramUrl(rawUrl: String?): ExpressiveIncomingActi
             "privatepost" -> {
                 val channel = queryParams["channel"]?.toLongOrNull() ?: 0L
                 val post = queryParams["post"]?.toIntOrNull() ?: 0
-                if (channel > 0L) ExpressiveIncomingAction.OpenPrivateChannelPost(channel, post) else null
+                val topicId = queryParams["thread"]?.toLongOrNull() ?: queryParams["topic"]?.toLongOrNull() ?: 0L
+                val commentId = queryParams["comment"]?.toIntOrNull() ?: 0
+                if (channel > 0L) ExpressiveIncomingAction.OpenPrivateChannelPost(channel, post, topicId = topicId, commentId = commentId) else null
             }
             else -> null
         }
@@ -330,8 +334,10 @@ internal fun parseExpressiveUri(uri: Uri?): ExpressiveIncomingAction? {
             "resolve" -> {
                 val domain = uri.getQueryParameter("domain")?.trim()?.removePrefix("@").orEmpty()
                 val post = uri.getQueryParameter("post")?.toIntOrNull() ?: 0
+                val topicId = uri.getQueryParameter("thread")?.toLongOrNull() ?: uri.getQueryParameter("topic")?.toLongOrNull() ?: 0L
+                val commentId = uri.getQueryParameter("comment")?.toIntOrNull() ?: 0
                 val start = uri.getQueryParameter("start")?.trim()?.takeIf { it.isNotEmpty() }
-                if (domain.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(domain, post, start) else null
+                if (domain.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(domain, post, start, topicId = topicId, commentId = commentId) else null
             }
             "openmessage" -> {
                 val userId = uri.getQueryParameter("user_id")?.toLongOrNull() ?: 0L
@@ -359,7 +365,9 @@ internal fun parseExpressiveUri(uri: Uri?): ExpressiveIncomingAction? {
             "privatepost" -> {
                 val channel = uri.getQueryParameter("channel")?.toLongOrNull() ?: 0L
                 val post = uri.getQueryParameter("post")?.toIntOrNull() ?: 0
-                if (channel > 0L) ExpressiveIncomingAction.OpenPrivateChannelPost(channel, post) else null
+                val topicId = uri.getQueryParameter("thread")?.toLongOrNull() ?: uri.getQueryParameter("topic")?.toLongOrNull() ?: 0L
+                val commentId = uri.getQueryParameter("comment")?.toIntOrNull() ?: 0
+                if (channel > 0L) ExpressiveIncomingAction.OpenPrivateChannelPost(channel, post, topicId = topicId, commentId = commentId) else null
             }
             else -> null
         }

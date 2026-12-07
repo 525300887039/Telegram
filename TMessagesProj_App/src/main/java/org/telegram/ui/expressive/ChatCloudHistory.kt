@@ -169,14 +169,27 @@ internal fun nativeDialogUnreadState(key: ChatKey): Pair<Int, Boolean> {
     return dialog.unread_count to dialog.unread_mark
 }
 
-internal fun nativeMarkDialogAsRead(key: ChatKey, newestPositiveId: Int, newestDate: Int) {
+internal fun nativeMarkDialogAsRead(key: ChatKey, newestMessageId: Int, newestDate: Int) {
     check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
     check(UserConfig.selectedAccount == key.account.slot) { "请先在 Telegram 主界面切换到此账号，再标记已读。" }
     val controller = MessagesController.getInstance(key.account.slot)
     val dialog = controller.dialogs_dict.get(key.dialogId)
-    val topic = if (key.topicId != 0L && key.dialogId < 0) controller.topicsController.findTopic(-key.dialogId, key.topicId) else null
-    val topId = if (topic != null) maxOf(newestPositiveId, topic.top_message) else maxOf(newestPositiveId, dialog?.top_message ?: 0)
     val maxDate = maxOf(newestDate, dialog?.last_message_date ?: 0)
+    if (isSecretDialog(key.dialogId)) {
+        val dlgTopNeg = dialog?.top_message?.takeIf { it < 0 } ?: 0
+        val argNeg = newestMessageId.takeIf { it < 0 } ?: 0
+        val maxNegativeId = when {
+            dlgTopNeg < 0 && argNeg < 0 -> minOf(dlgTopNeg, argNeg)
+            argNeg < 0 -> argNeg
+            dlgTopNeg < 0 -> dlgTopNeg
+            else -> 0
+        }
+        check(maxNegativeId < 0 || maxDate > 0) { "尚无可标记已读的消息。" }
+        controller.markDialogAsRead(key.dialogId, 0, maxNegativeId, maxDate, false, 0L, 0, true, 0)
+        return
+    }
+    val topic = if (key.topicId != 0L && key.dialogId < 0) controller.topicsController.findTopic(-key.dialogId, key.topicId) else null
+    val topId = if (topic != null) maxOf(newestMessageId, topic.top_message) else maxOf(newestMessageId, dialog?.top_message ?: 0)
     check(topId > 0) { "尚无可标记已读的消息。" }
     controller.markDialogAsRead(key.dialogId, topId, topId, maxDate, false, key.topicId, 0, true, 0)
 }

@@ -120,9 +120,12 @@ internal fun ExpressiveContactsTab(
     var editTarget by remember(account) { mutableStateOf<ContactRow?>(null) }
     var deleteTarget by remember(account) { mutableStateOf<ContactRow?>(null) }
     var note by remember(account) { mutableStateOf<String?>(null) }
+    var pendingSecretTarget by remember(account) { mutableStateOf<ContactRow?>(null) }
     val startSecretChat = rememberSecretChatStarter(account.slot) { dialogId ->
-        val row = menuTarget
-        onOpenDialog?.invoke(account, dialogId, secretChatTitle(account.slot, dialogId), row?.avatarFile)
+        val row = pendingSecretTarget
+        pendingSecretTarget = null
+        val fallbackAvatar = row?.avatarFile ?: secretChatUser(account.slot, dialogId)?.let { localAvatarFile(account.slot, it) }
+        onOpenDialog?.invoke(account, dialogId, secretChatTitle(account.slot, dialogId), fallbackAvatar)
     }
     val syncAction: () -> Unit = {
         scope.launch {
@@ -151,7 +154,11 @@ internal fun ExpressiveContactsTab(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (onOpenDialog != null) {
-                        FilledTonalButton(modifier = Modifier.fillMaxWidth(), onClick = { startSecretChat(context, row.userId) }) { Text("🔒 发起私密加密聊天") }
+                        FilledTonalButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                            pendingSecretTarget = row
+                            menuTarget = null
+                            startSecretChat(context, row.userId)
+                        }) { Text("🔒 发起私密加密聊天") }
                     }
                     FilledTonalButton(modifier = Modifier.fillMaxWidth(), onClick = { editTarget = row; menuTarget = null }) { Text("编辑联系人姓名") }
                     OutlinedButton(

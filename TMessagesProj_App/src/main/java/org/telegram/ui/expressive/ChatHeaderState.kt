@@ -60,7 +60,22 @@ internal fun rememberChatHeaderSubtitle(selection: ChatSelection, topicId: Long 
             val printing = runCatching {
                 controller.getPrintingString(selection.dialogId, topicId, false)?.toString()
             }.getOrNull()
-            if (selection.dialogId > 0) {
+            if (isSecretDialog(selection.dialogId)) {
+                val enc = secretChatOf(selection.account.slot, selection.dialogId)
+                val user = enc?.let { controller.getUser(it.user_id) }
+                val baseStatus = when (val st = secretChatState(enc)) {
+                    SecretChatState.Ready -> user?.let {
+                        runCatching { LocaleController.formatUserStatus(selection.account.slot, it) }.getOrNull()
+                    }.takeIf { !it.isNullOrBlank() } ?: "端到端加密"
+                    SecretChatState.Waiting -> "等待对方完成密钥交换"
+                    SecretChatState.Discarded -> "私密聊天已结束"
+                    SecretChatState.Missing -> "私密聊天"
+                }
+                ChatHeaderSubtitle(
+                    text = printing?.trim()?.takeIf { it.isNotEmpty() } ?: baseStatus,
+                    highlighted = !printing.isNullOrBlank()
+                )
+            } else if (selection.dialogId > 0) {
                 val user = controller.getUser(selection.dialogId)
                 val status = if (user != null) {
                     runCatching { LocaleController.formatUserStatus(selection.account.slot, user) }.getOrNull()
@@ -90,23 +105,31 @@ internal fun rememberChatHeaderSubtitle(selection: ChatSelection, topicId: Long 
 /** Latest pinned message id from chat_pinned_v2 (kept current by didLoadPinnedMessages / updates). */
 internal suspend fun loadNativePinnedMessageId(key: ChatKey, metadata: PermissionMetadata? = null): Int {
     val fallback = readNativePinnedMessageId(key, metadata)
-    if (!key.account.isCurrent()) return fallback
-    val stored = kotlinx.coroutines.suspendCancellableCoroutine<Int?> { cont ->
+    if (!key.account.isCurrent() || isSecretDialog(key.dialogId)) return fallback
+    val res = kotlinx.coroutines.suspendCancellableCoroutine<Pair<Int?, Int?>> { cont ->
         val storage = MessagesStorage.getInstance(key.account.slot)
         storage.storageQueue.postRunnable {
             val result = runCatching {
-                val c = storage.database.queryFinalized("SELECT mid FROM chat_pinned_v2 WHERE uid = ? ORDER BY mid DESC LIMIT 1", key.dialogId)
-                try { if (c.next()) c.intValue(0) else 0 } finally { c.dispose() }
-            }.getOrNull()
+                val mid = storage.database.queryFinalized("SELECT mid FROM chat_pinned_v2 WHERE uid = ? ORDER BY mid DESC LIMIT 1", key.dialogId).let { c ->
+                    try { if (c.next()) c.intValue(0) else 0 } finally { c.dispose() }
+                }
+                val cnt = storage.database.queryFinalized("SELECT count FROM chat_pinned_count WHERE uid = ?", key.dialogId).let { c ->
+                    try { if (c.next()) c.intValue(0) else null } finally { c.dispose() }
+                }
+                mid to cnt
+            }.getOrDefault(null to null)
             AndroidUtilities.runOnUIThread { if (cont.isActive) cont.resumeWith(Result.success(result)) }
         }
     }
+    val (stored, pinCount) = res
+    // Once chat_pinned_count records 0 pins (after unpinning the last one), ignore stale ChatFull/UserFull.
+    if (pinCount == 0 && (stored ?: 0) <= 0) return 0
     // chat_pinned_v2 may be empty when pins were never synced locally; fall back to ChatFull then.
     return stored?.takeIf { it > 0 } ?: fallback
 }
 
 internal fun readNativePinnedMessageId(key: ChatKey, metadata: PermissionMetadata? = null): Int {
-    if (!key.account.isCurrent()) return 0
+    if (!key.account.isCurrent() || isSecretDialog(key.dialogId)) return 0
     val controller = MessagesController.getInstance(key.account.slot)
     return if (key.dialogId > 0) {
         metadata?.userFull?.pinned_msg_id ?: controller.getUserFull(key.dialogId)?.pinned_msg_id ?: 0

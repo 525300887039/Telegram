@@ -472,12 +472,9 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
                         scope.launch {
                             try {
                                 check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
-                                val pinnedIds = buildList {
-                                    val sp = draft.existing?.pinnedDialogs
-                                    if (sp != null) {
-                                        for (i in 0 until sp.size()) add(sp.keyAt(i))
-                                    }
-                                }
+                                val pinnedIds = draft.existing?.pinnedDialogs?.let { sp ->
+                                    (0 until sp.size()).map { sp.keyAt(it) to sp.valueAt(it) }.sortedBy { it.second }.map { it.first }
+                                }.orEmpty()
                                 // Fetch the server copy so emoticon / title entities / chatlist structure survive the edit.
                                 val remote = if (draft.existing != null) runCatching {
                                     (sendExpressiveRpc(accountSlot, TLRPC.TL_messages_getDialogFilters()) as? TLRPC.TL_messages_dialogFilters)

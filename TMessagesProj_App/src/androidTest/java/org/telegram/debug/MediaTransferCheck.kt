@@ -50,9 +50,13 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
     }
     try {
         progress("content URI import, type validation, private scope, durable attachment, photo/video/document parameters")
-        for ((kind, mime) in listOf("图片" to "image/*", "视频" to "video/*", "文件" to "*/*")) {
+        for ((kind, mime) in listOf("图片" to "*/*", "视频" to "video/*", "文件" to "*/*")) {
             val intent = attachmentIntent(kind)
             check(intent.action == android.content.Intent.ACTION_OPEN_DOCUMENT && intent.type == mime && intent.hasCategory(android.content.Intent.CATEGORY_OPENABLE))
+            if (kind == "图片") {
+                check(intent.getStringArrayExtra(android.content.Intent.EXTRA_MIME_TYPES)?.contentEquals(arrayOf("image/*", "video/*")) == true)
+                check(intent.getBooleanExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, false))
+            }
         }
         runBlocking {
             check(runCatching { importAttachment(fixtureContext, key, Uri.fromFile(file), "文件") }.isFailure)
@@ -129,8 +133,8 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         }
         await("tools button") { hasDescription("附件与工具") }
         tapDescription("附件与工具")
-        await("picker actions") { has("选择图片") }
-        tap("选择图片"); await("selected image preview") { has("关闭查看器") && nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
+        await("picker actions") { has("选择照片/视频") }
+        tap("选择照片/视频"); await("selected image preview") { has("关闭查看器") && nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
         capture("preview"); check(sends == 0)
         tap("关闭查看器"); await("selected attachment") { hasDescription("发送附件") }
         check(store.read(key).attachment?.kind == "图片")

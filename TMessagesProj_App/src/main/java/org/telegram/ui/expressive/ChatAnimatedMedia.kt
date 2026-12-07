@@ -76,12 +76,11 @@ internal fun StaticBitmapImage(
     contentScale: ContentScale = ContentScale.Fit,
     modifier: Modifier = Modifier
 ) {
-    // P2-A2: one stat per file instance instead of two on every recomposition.
-    val (stamp, len) = remember(file) { (file?.lastModified() ?: 0L) to (file?.length() ?: 0L) }
-    val cached = remember(file, stamp, len, maxPx) { ExpressiveBitmapCache.get(file, maxPx) }
-    val imageBitmap by produceState(cached, file, stamp, len, maxPx) {
+    val cached = remember(file, maxPx) { ExpressiveBitmapCache.getCached(file?.absolutePath, maxPx) }
+    val imageBitmap by produceState(cached, file, maxPx) {
         value = if (file == null) null
-        else ExpressiveBitmapCache.get(file, maxPx) ?: ExpressiveBitmapCache.getOrDecode(file, maxPx)
+        else kotlinx.coroutines.withContext(Dispatchers.IO) { ExpressiveBitmapCache.get(file, maxPx) }
+            ?: ExpressiveBitmapCache.getOrDecode(file, maxPx)
     }
     if (imageBitmap != null) {
         Image(

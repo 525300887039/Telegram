@@ -22,6 +22,21 @@ internal fun resolveFileRefParent(slot: Int, source: TLRPC.Message): MessageObje
 /** Display/download photo size: 1280px like auto-download, unless the full-size original is already local. */
 internal const val EXPRESSIVE_PHOTO_SIDE = 1280
 
+internal fun largestOriginalPhotoSize(photo: TLRPC.Photo?): TLRPC.PhotoSize? =
+    photo?.sizes.orEmpty()
+        .filter { it.location != null && it !is TLRPC.TL_photoStrippedSize && it !is TLRPC.TL_photoSizeEmpty && it !is TLRPC.TL_photoPathSize }
+        .maxByOrNull { it.w.toLong() * it.h }
+
+internal fun startOriginalPhotoDownload(slot: Int, row: CachedMessage) {
+    val source = row.source ?: return
+    val media = source.media as? TLRPC.TL_messageMediaPhoto ?: return
+    val size = largestOriginalPhotoSize(media.photo) ?: return
+    val loader = FileLoader.getInstance(slot)
+    val parent = resolveFileRefParent(slot, source)
+    val cacheType = if (isTtlSecretMedia(source.media)) 1 else 0
+    loader.loadFile(ImageLocation.getForPhoto(size, media.photo), parent, "jpg", FileLoader.PRIORITY_HIGH, cacheType)
+}
+
 internal fun selectDownloadPhotoSize(sizes: List<TLRPC.PhotoSize>?, largestIsLocal: (TLRPC.PhotoSize) -> Boolean = { false }): TLRPC.PhotoSize? {
     val usable = sizes.orEmpty().filter { it.location != null && it !is TLRPC.TL_photoStrippedSize && it !is TLRPC.TL_photoSizeEmpty && it !is TLRPC.TL_photoPathSize }
     if (usable.isEmpty()) return null
@@ -151,20 +166,45 @@ internal fun uploadPath(message: TLRPC.Message, account: Int): String = if (mess
         dismissButton = { TextButton(enabled = !busy, onClick = { confirm = false }) { Text("继续发送") } })
 }
 
+private data class ResolvedTransferTarget(
+    val alreadyLocal: Boolean,
+    val native: MediaTransfer?,
+    val filename: String
+)
+
 @Composable internal fun NativeMessageTransfer(key: ChatKey, message: CachedMessage, onRefresh: () -> Unit) {
     val upload = message.mine && message.id < 0 && message.sendState == MessageObject.MESSAGE_SEND_STATE_SENDING
     val source = message.source ?: return
-    // P2-A2: the local-file probe (stat + file database) runs once per message/media state on IO.
-    val alreadyLocal by produceState<Boolean?>(null, key, message.id, message.media?.file, message.media?.imageStamp) {
-        value = if (upload || message.id <= 0) false else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            downloadAttachment(message, key.account.slot)?.let {
-                localAttachment(key.account.slot, it, if (it is TLRPC.PhotoSize) FileLoader.MEDIA_DIR_IMAGE else if (message.media?.kind == "视频") FileLoader.MEDIA_DIR_VIDEO else if (message.media?.kind == "语音") FileLoader.MEDIA_DIR_AUDIO else FileLoader.MEDIA_DIR_DOCUMENT)
-            } != null
+    // P2-A2: run file-existence/stat checks off the main thread before creating transfer state.
+    val resolved by produceState<ResolvedTransferTarget?>(null, key, message.id, message.sendState, message.media?.file, message.media?.imageStamp) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            if (!upload && message.id <= 0) return@withContext null
+            val attachment = downloadAttachment(message, key.account.slot)
+            val alreadyLocal = if (upload || message.id <= 0) false else {
+                attachment?.let {
+                    localAttachment(
+                        key.account.slot,
+                        it,
+                        if (it is TLRPC.PhotoSize) FileLoader.MEDIA_DIR_IMAGE
+                        else if (message.media?.kind == "视频") FileLoader.MEDIA_DIR_VIDEO
+                        else if (message.media?.kind == "语音") FileLoader.MEDIA_DIR_AUDIO
+                        else FileLoader.MEDIA_DIR_DOCUMENT
+                    )
+                } != null
+            }
+            if (!upload && alreadyLocal) {
+                ResolvedTransferTarget(alreadyLocal = true, native = null, filename = "")
+            } else {
+                val native = nativeMediaTransfer(key, message, upload)
+                val filename = if (upload) uploadPath(source, key.account.slot) else attachment?.let { FileLoader.getAttachFileName(it) }.orEmpty()
+                ResolvedTransferTarget(alreadyLocal = alreadyLocal, native = native, filename = filename)
+            }
         }
     }
-    if (!upload && (message.id <= 0 || alreadyLocal != false)) return
-    val native = remember(key, message) { nativeMediaTransfer(key, message, upload) } ?: return
-    val filename = remember(key, message) { if (upload) uploadPath(source, key.account.slot) else downloadAttachment(message, key.account.slot)?.let { FileLoader.getAttachFileName(it) }.orEmpty() }
+    val target = resolved ?: return
+    if (!upload && (message.id <= 0 || target.alreadyLocal)) return
+    val native = target.native ?: return
+    val filename = target.filename
     var state by remember(key, filename) { mutableStateOf(native.state()) }
     DisposableEffect(key, filename, native) {
         val center = NotificationCenter.getInstance(key.account.slot)

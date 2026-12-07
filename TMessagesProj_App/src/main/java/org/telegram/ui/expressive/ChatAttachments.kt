@@ -303,7 +303,7 @@ internal suspend fun attachmentSendParams(
                         try {
                             val small = ImageLoader.scaleAndSaveImage(frame, 90f, 90f, 55, false)
                             val big = ImageLoader.scaleAndSaveImage(frame, 320f, 320f, 80, false)
-                            listOfNotNull(small, big).forEach { thumbs.add(it) }
+                            listOfNotNull(big, small).forEach { thumbs.add(it) }
                             if (thumbs.isNotEmpty()) flags = flags or 1
                         } finally {
                             frame.recycle()
@@ -382,7 +382,7 @@ internal fun rememberAttachmentPickerController(
     // P2-A6: a photo/video taken right before the process was killed is attached once the chat is back.
     LaunchedEffect(key, recoveredCapture) {
         if (current.submission.isNotEmpty()) return@LaunchedEffect
-        val (uri, isVideo) = recoveredCapture?.invoke() ?: return@LaunchedEffect
+        val (uri, isVideo) = recoveredCapture?.invoke(key.account.slot, key.dialogId) ?: return@LaunchedEffect
         runCatching {
             importAttachment(context, key, uri, if (isVideo) "视频" else "图片")
         }.onSuccess { imported ->

@@ -32,7 +32,9 @@ internal sealed interface ExpressiveAuthStep {
         val deliveryHint: String,
         val codeLength: Int,
         /** P1-10: TL_auth_sentCodeTypeEmailCode → sign in with TL_emailVerificationCode. */
-        val viaEmail: Boolean = false
+        val viaEmail: Boolean = false,
+        val alphanumeric: Boolean = false,
+        val emailSetupRequired: Boolean = false
     ) : ExpressiveAuthStep
     data class Password(
         val phoneFormatted: String,
@@ -137,6 +139,12 @@ internal fun describeSentCodeType(type: TLRPC.auth_SentCodeType?): Pair<String, 
 }
 
 internal fun isEmailSentCode(sent: TLRPC.auth_SentCode): Boolean = sent.type is TLRPC.TL_auth_sentCodeTypeEmailCode
+
+internal fun isAlphanumericSentCode(type: TLRPC.auth_SentCodeType?): Boolean =
+    type is TLRPC.TL_auth_sentCodeTypeSmsWord || type is TLRPC.TL_auth_sentCodeTypeSmsPhrase
+
+internal fun isEmailSetupRequiredSentCode(type: TLRPC.auth_SentCodeType?): Boolean =
+    type is TLRPC.TL_auth_sentCodeTypeSetUpEmailRequired
 
 internal fun activateExpressiveAccount(accountSlot: Int, auth: TLRPC.TL_auth_authorization, afterSignup: Boolean = false) {
     val user = auth.user ?: return
@@ -400,7 +408,19 @@ internal fun ExpressiveAuthScreen(
                                                 } else {
                                                     val (hint, len) = describeCodeDelivery(sent)
                                                     codeInput = ""
-                                                    step = ExpressiveAuthStep.Code(digits, sent.phone_code_hash.orEmpty(), hint, len, viaEmail = isEmailSentCode(sent))
+                                                    if (isEmailSetupRequiredSentCode(sent.type)) {
+                                                        error = hint
+                                                    } else {
+                                                        step = ExpressiveAuthStep.Code(
+                                                            phoneFormatted = digits,
+                                                            phoneCodeHash = sent.phone_code_hash.orEmpty(),
+                                                            deliveryHint = hint,
+                                                            codeLength = len,
+                                                            viaEmail = isEmailSentCode(sent),
+                                                            alphanumeric = isAlphanumericSentCode(sent.type),
+                                                            emailSetupRequired = false
+                                                        )
+                                                    }
                                                 }
                                             }
                                             .onFailure { error = formatAuthError(it) }
@@ -423,16 +443,20 @@ internal fun ExpressiveAuthScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            OutlinedTextField(
-                                value = codeInput,
-                                onValueChange = { codeInput = it.filter(Char::isDigit).take(8) },
-                                label = { Text("${current.codeLength} 位验证码") },
-                                singleLine = true,
-                                enabled = !busy,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                shape = RoundedCornerShape(18.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                            if (!current.emailSetupRequired) {
+                                OutlinedTextField(
+                                    value = codeInput,
+                                    onValueChange = { raw ->
+                                        codeInput = if (current.alphanumeric) raw.take(64) else raw.filter(Char::isDigit).take(8)
+                                    },
+                                    label = { Text(if (current.alphanumeric) "短信单词或短语" else "${current.codeLength} 位验证码") },
+                                    singleLine = true,
+                                    enabled = !busy,
+                                    keyboardOptions = KeyboardOptions(keyboardType = if (current.alphanumeric) KeyboardType.Text else KeyboardType.Number),
+                                    shape = RoundedCornerShape(18.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
                                     onClick = { step = ExpressiveAuthStep.Phone; error = null },
@@ -452,8 +476,18 @@ internal fun ExpressiveAuthScreen(
                                                 } as TLRPC.auth_SentCode
                                             }.onSuccess { sent ->
                                                 val (hint, len) = describeCodeDelivery(sent)
-                                                step = current.copy(phoneCodeHash = sent.phone_code_hash.orEmpty(), deliveryHint = hint, codeLength = len, viaEmail = isEmailSentCode(sent))
-                                                statusNote = "已重新发送验证码"
+                                                if (isEmailSetupRequiredSentCode(sent.type)) {
+                                                    error = hint
+                                                }
+                                                step = current.copy(
+                                                    phoneCodeHash = sent.phone_code_hash.orEmpty(),
+                                                    deliveryHint = hint,
+                                                    codeLength = len,
+                                                    viaEmail = isEmailSentCode(sent),
+                                                    alphanumeric = isAlphanumericSentCode(sent.type),
+                                                    emailSetupRequired = isEmailSetupRequiredSentCode(sent.type)
+                                                )
+                                                statusNote = if (isEmailSetupRequiredSentCode(sent.type)) null else "已重新发送验证码"
                                             }.onFailure { error = formatAuthError(it) }
                                             busy = false
                                         }
@@ -461,13 +495,15 @@ internal fun ExpressiveAuthScreen(
                                     enabled = !busy
                                 ) { Text("重新发送") }
                                 Spacer(Modifier.weight(1f))
-                                Button(
-                                    onClick = {
-                                        val code = codeInput.trim()
-                                        if (code.length < minOf(4, current.codeLength)) {
-                                            error = "请输入收到的验证码。"
-                                            return@Button
-                                        }
+                                val minCodeLen = if (current.alphanumeric) 1 else minOf(4, current.codeLength)
+                                if (!current.emailSetupRequired) {
+                                    Button(
+                                        onClick = {
+                                            val code = codeInput.trim()
+                                            if (code.length < minCodeLen) {
+                                                error = "请输入收到的验证码。"
+                                                return@Button
+                                            }
                                         busy = true; error = null; statusNote = null
                                         scope.launch {
                                             fun buildSignIn() = TLRPC.TL_auth_signIn().apply {
@@ -505,9 +541,10 @@ internal fun ExpressiveAuthScreen(
                                             busy = false
                                         }
                                     },
-                                    enabled = !busy && codeInput.length >= minOf(4, current.codeLength),
+                                    enabled = !busy && codeInput.trim().length >= minCodeLen,
                                     shape = RoundedCornerShape(18.dp)
                                 ) { Text(if (busy) "验证中…" else "登录") }
+                                }
                             }
                         }
 

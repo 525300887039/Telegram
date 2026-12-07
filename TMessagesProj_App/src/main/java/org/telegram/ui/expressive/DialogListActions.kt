@@ -69,7 +69,9 @@ internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0):
                     val dialog = controller.dialogs_dict.get(dialogId)
                     val topId = dialog?.top_message ?: 0
                     val maxDate = dialog?.last_message_date ?: 0
-                    if (topId > 0) {
+                    if (isSecretDialog(dialogId) && (topId < 0 || maxDate > 0)) {
+                        controller.markDialogAsRead(dialogId, 0, topId.takeIf { it < 0 } ?: 0, maxDate, false, 0L, 0, true, 0)
+                    } else if (!isSecretDialog(dialogId) && topId > 0) {
                         controller.markDialogAsRead(dialogId, topId, topId, maxDate, false, 0L, 0, true, 0)
                     } else if (dialog?.unread_mark == true) {
                         controller.markDialogAsUnread(dialogId, controller.getInputPeer(dialogId), 0)
@@ -96,18 +98,21 @@ internal suspend fun pinDialogInFolder(slot: Int, folderId: Int, dialogId: Long,
     val sp = filter.pinnedDialogs
     val currentPinned = (0 until sp.size()).map { sp.keyAt(it) to sp.valueAt(it) }.sortedBy { it.second }.map { it.first }
     val nextPinned = updateFolderPinnedIds(currentPinned, dialogId, pin)
-    val includes = filter.alwaysShow.filter { it !in nextPinned }
     val remote = runCatching {
         (sendExpressiveRpc(slot, TLRPC.TL_messages_getDialogFilters()) as? TLRPC.TL_messages_dialogFilters)
             ?.filters?.firstOrNull { it.id == folderId && it !is TLRPC.TL_dialogFilterDefault }
     }.getOrNull()
+    val include = remote?.include_peers?.toList()
+        ?: buildInputPeersFromIds(controller, filter.alwaysShow.filter { it !in currentPinned && it !in nextPinned })
+    val exclude = (remote as? TLRPC.TL_dialogFilter)?.exclude_peers?.toList()
+        ?: buildInputPeersFromIds(controller, filter.neverShow)
     val tlFilter = buildTlDialogFilterFromInternalFlags(
         id = folderId,
         title = filter.name.orEmpty(),
         internalFlags = filter.flags,
         pinned = buildInputPeersFromIds(controller, nextPinned),
-        include = buildInputPeersFromIds(controller, includes),
-        exclude = buildInputPeersFromIds(controller, filter.neverShow),
+        include = include,
+        exclude = exclude,
         existingColor = filter.color,
         remote = remote,
         existingTitleEntities = filter.entities,

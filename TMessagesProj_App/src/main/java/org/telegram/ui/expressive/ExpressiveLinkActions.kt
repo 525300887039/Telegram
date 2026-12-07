@@ -27,12 +27,17 @@ internal fun StickerSetLinkDialog(
     inputOverride: TLRPC.InputStickerSet? = null
 ) {
     val scope = rememberCoroutineScope()
-    var set by remember(shortName) { mutableStateOf<TLRPC.TL_messages_stickerSet?>(null) }
-    var error by remember(shortName) { mutableStateOf<String?>(null) }
-    var busy by remember(shortName) { mutableStateOf(false) }
-    var installed by remember(shortName) { mutableStateOf(false) }
-    val input = remember(shortName, inputOverride) { inputOverride ?: TLRPC.TL_inputStickerSetShortName().apply { short_name = shortName } }
-    LaunchedEffect(shortName) {
+    val overrideKey = when (inputOverride) {
+        is TLRPC.TL_inputStickerSetID -> "id:${inputOverride.id}"
+        is TLRPC.TL_inputStickerSetShortName -> "sn:${inputOverride.short_name}"
+        else -> ""
+    }
+    var set by remember(shortName, overrideKey) { mutableStateOf<TLRPC.TL_messages_stickerSet?>(null) }
+    var error by remember(shortName, overrideKey) { mutableStateOf<String?>(null) }
+    var busy by remember(shortName, overrideKey) { mutableStateOf(false) }
+    var installed by remember(shortName, overrideKey) { mutableStateOf(false) }
+    val input = remember(shortName, overrideKey) { inputOverride ?: TLRPC.TL_inputStickerSetShortName().apply { short_name = shortName } }
+    LaunchedEffect(shortName, overrideKey) {
         runCatching {
             sendExpressiveRpc(accountSlot, TLRPC.TL_messages_getStickerSet().apply { stickerset = input; hash = 0 }) as? TLRPC.TL_messages_stickerSet
                 ?: error("贴纸包不存在或已被删除。")

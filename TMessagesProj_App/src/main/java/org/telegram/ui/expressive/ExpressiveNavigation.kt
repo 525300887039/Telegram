@@ -58,7 +58,8 @@ internal sealed interface ExpressiveDestination {
         val selection: ChatSelection,
         val channelMessageId: Int,
         val discussionDialogId: Long,
-        val postPreview: String = ""
+        val postPreview: String = "",
+        val commentId: Int = 0
     ) : ExpressiveDestination
     data class CreateGroup(val account: DialogAccount) : ExpressiveDestination
     data class CreateChannel(val account: DialogAccount) : ExpressiveDestination

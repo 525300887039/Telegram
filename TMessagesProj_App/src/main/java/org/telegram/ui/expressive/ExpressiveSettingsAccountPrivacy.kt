@@ -819,10 +819,11 @@ private fun saveNewPasscode(accountSlot: Int, passcodeType: Int, rawSecret: Stri
     SharedConfig.passcodeSalt = salt
     SharedConfig.passcodeHash = Utilities.bytesToHex(Utilities.computeSHA256(bytes, 0, bytes.size.toLong()))
     SharedConfig.passcodeType = passcodeType
-    SharedConfig.allowScreenCapture = true
+    SharedConfig.allowScreenCapture = false
     SharedConfig.badPasscodeTries = 0
     SharedConfig.passcodeRetryInMs = 0
     SharedConfig.saveConfig()
+    ExpressiveSecureState.bump()
     MediaDataController.getInstance(accountSlot).buildShortcuts()
     NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.didSetPasscode)
 }
@@ -864,6 +865,7 @@ internal fun ExpressivePrivacySettingsScreen(
 
     val hasPasscode = remember(revision) { SharedConfig.passcodeHash.isNotEmpty() }
     val useBiometric = remember(revision) { SharedConfig.useFingerprintLock }
+    val allowScreenCapture = remember(revision) { SharedConfig.allowScreenCapture }
     val autoLockIn = remember(revision) { SharedConfig.autoLockIn }
     val contactsController = remember(accountSlot, revision) { ContactsController.getInstance(accountSlot) }
     val messagesController = remember(accountSlot, revision) { MessagesController.getInstance(accountSlot) }
@@ -934,6 +936,17 @@ internal fun ExpressivePrivacySettingsScreen(
                             }
                         )
                     }
+                    SettingsSwitchRow(
+                        title = "允许截屏与最近任务预览",
+                        subtitle = "关闭时将在应用及最近任务缩略图中屏蔽截屏内容",
+                        checked = allowScreenCapture,
+                        onCheckedChange = { want ->
+                            SharedConfig.allowScreenCapture = want
+                            SharedConfig.saveConfig()
+                            ExpressiveSecureState.bump()
+                            revision++
+                        }
+                    )
                     Text("自动锁定时间", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(

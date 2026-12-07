@@ -5,6 +5,8 @@ import android.util.Base64
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -14,7 +16,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.OffsetMapping
@@ -287,12 +294,13 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
             validateScheduleDate(options.scheduleDate, nowSec)?.let { throw NotSubmitted(it) }
         }
         if (attachments.size >= 2) {
-            val (mediaList, replyObj, topObj) = try {
+            val (preparedTriple, quoteObj, _) = try {
                 attachments.forEach { checkCurrent(it.kind) }
                 val sender = sendAsId()
                 val reply = if (draft.replyId == 0) null else {
+                    val allowNegativeReply = isSecretDialog(key.dialogId)
                     loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
-                        .firstOrNull { it.id == draft.replyId && it.replyable && it.id > 0 }?.source
+                        .firstOrNull { it.id == draft.replyId && it.replyable && (it.id > 0 || (allowNegativeReply && it.id < 0 && it.sendState == 0)) }?.source
                         ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
                 }
                 val top = resolveThreadTopMessage(key)
@@ -304,18 +312,22 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                 check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
                 val topMessageObj = top?.let { MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = !key.isCommentThread } }
                 val replyMessageObj = reply?.let { MessageObject(key.account.slot, it, false, false) } ?: topMessageObj
-                Triple(prepared, replyMessageObj, topMessageObj)
+                val quoteObj = if (replyMessageObj != null && draftQuoteText(draft, reply?.message) != null) {
+                    runCatching { org.telegram.messenger.ReplyQuote.from(replyMessageObj, draft.quoteStart, draft.quoteEnd) }.getOrNull()
+                } else null
+                Triple(Triple(prepared, replyMessageObj, topMessageObj), quoteObj, Unit)
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
+            val (preparedList, replyObj, topObj) = preparedTriple
             val forceDoc = attachments.any { it.kind == "文件" }
             SendMessagesHelper.prepareSendingMedia(
                 AccountInstance.getInstance(key.account.slot),
-                mediaList,
+                preparedList,
                 key.dialogId,
                 replyObj,
                 topObj,
                 null,
-                null,
+                quoteObj,
                 forceDoc,
                 !forceDoc,
                 null,
@@ -337,8 +349,9 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                 checkCurrent(firstKind)
                 val sender = sendAsId()
                 val reply = if (draft.replyId == 0) null else {
+                    val allowNegativeReply = isSecretDialog(key.dialogId)
                     loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
-                        .firstOrNull { it.id == draft.replyId && it.replyable && it.id > 0 }?.source
+                        .firstOrNull { it.id == draft.replyId && it.replyable && (it.id > 0 || (allowNegativeReply && it.id < 0 && it.sendState == 0)) }?.source
                         ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
                 }
                 checkCurrent(firstKind)
@@ -377,11 +390,16 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
         },
         mediaPermission = { restriction(it) },
         destination = {
-            val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
-            val recipient = DialogObject.getDialogTitle(chat ?: controller.getUser(key.dialogId))
-            val senderId = if (chat != null) ChatObject.getSendAsPeerId(chat, controller.getChatFull(chat.id), true) else key.account.userId
-            val sender = DialogObject.getDialogTitle(if (senderId < 0) controller.getChat(-senderId) else controller.getUser(senderId))
-            "${sender.ifBlank { "账号 ${key.account.slot + 1}" }} → ${recipient.ifBlank { key.dialogId.toString() }}"
+            if (isSecretDialog(key.dialogId)) {
+                val sender = DialogObject.getDialogTitle(controller.getUser(key.account.userId))
+                "${sender.ifBlank { "账号 ${key.account.slot + 1}" }} → ${secretChatTitle(key.account.slot, key.dialogId)}"
+            } else {
+                val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
+                val recipient = DialogObject.getDialogTitle(chat ?: controller.getUser(key.dialogId))
+                val senderId = if (chat != null) ChatObject.getSendAsPeerId(chat, controller.getChatFull(chat.id), true) else key.account.userId
+                val sender = DialogObject.getDialogTitle(if (senderId < 0) controller.getChat(-senderId) else controller.getUser(senderId))
+                "${sender.ifBlank { "账号 ${key.account.slot + 1}" }} → ${recipient.ifBlank { key.dialogId.toString() }}"
+            }
         },
         syncNativeDraft = { text, replyId ->
             if (Looper.myLooper() == Looper.getMainLooper() &&
@@ -413,7 +431,7 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
             }
         },
         isBlockedPeer = {
-            permissionIdentityValid(key) && (
+            permissionIdentityValid(key) && !isSecretDialog(key.dialogId) && (
                 controller.blockePeers.indexOfKey(key.dialogId) >= 0 ||
                     (key.dialogId > 0 && (metadata?.userFull?.blocked == true || controller.getUserFull(key.dialogId)?.blocked == true)) ||
                     (key.dialogId < 0 && controller.getChatFull(-key.dialogId)?.blocked == true)
@@ -422,6 +440,7 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
         unblockPeer = { onDone ->
             if (Looper.myLooper() == Looper.getMainLooper() &&
                 permissionIdentityValid(key) &&
+                !isSecretDialog(key.dialogId) &&
                 UserConfig.selectedAccount == key.account.slot
             ) {
                 controller.unblockPeer(key.dialogId) { onDone() }
@@ -469,7 +488,7 @@ internal fun textSendParams(
     val captionLimit = runCatching { MessagesController.getInstance(key.account.slot).captionMaxLengthLimit }.getOrDefault(1024).coerceIn(1, 4096)
     require((draft.text.isNotBlank() || hasAttachments) && draft.text.length <= if (!hasAttachments) 4096 else captionLimit)
     require(token.isNotBlank())
-    require(draft.replyId == 0 || reply?.id == draft.replyId && reply.id > 0)
+    require(draft.replyId == 0 || (reply?.id == draft.replyId && (reply.id > 0 || (isSecretDialog(key.dialogId) && reply.id < 0))))
     require(key.topicId == 0L || top?.id?.toLong() == key.topicId)
     val topObject = top?.let { MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = !key.isCommentThread } }
     val resolvedEntities = buildTlMessageEntities(draft.text, draft.entitySpans) { uid ->
@@ -503,7 +522,11 @@ internal suspend fun submitChatDraft(
     options: SendOptions = SendOptions()
 ): LocalChatDraft {
     val attachments = draft.allAttachments
-    check((draft.text.isNotBlank() || attachments.isNotEmpty()) && draft.text.length <= if (attachments.isEmpty()) 4096 else 1024) { "文字最多 4096 字符，媒体说明最多 1024 字符。" }
+    val captionLimit = runCatching { MessagesController.getInstance(key.account.slot).captionMaxLengthLimit }.getOrDefault(1024).coerceIn(1, 4096)
+    val limit = if (attachments.isEmpty()) 4096 else captionLimit
+    check((draft.text.isNotBlank() || attachments.isNotEmpty()) && draft.text.length <= limit) {
+        if (attachments.isEmpty()) "文字最多 4096 字符。" else "媒体说明最多 $captionLimit 字符。"
+    }
     val current = store.read(key)
     check(draft.submission.isEmpty() && current.submission.isEmpty()) { "这份草稿已提交，请查看消息状态。" }
     check(current.text == draft.text && current.replyId == draft.replyId && current.allAttachments == attachments) { "本机草稿已变化，请重新核对。" }
@@ -601,10 +624,16 @@ internal suspend fun submitChatDraft(
         }
     }
     val attachments = draft.allAttachments
-    val restriction = remember(attachments, draft.submission, slowmodeTick) {
-        if (attachments.isEmpty()) business.permission() else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
-    }
-    val voiceRestriction = remember(draft.submission, slowmodeTick) { business.mediaPermission("语音") }
+    var permissionTick by remember(key) { mutableIntStateOf(0) }
+    var complexDraftDismissed by remember(key) { mutableStateOf(false) }
+    // Read business.permission() directly in composition so Compose state updates (permissions.ready, unblock) re-evaluate immediately.
+    @Suppress("UNUSED_EXPRESSION")
+    permissionTick
+    @Suppress("UNUSED_EXPRESSION")
+    slowmodeTick
+    val restriction = if (attachments.isEmpty()) business.permission()
+        else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
+    val voiceRestriction = business.mediaPermission("语音")
     val hasPickerProvider = LocalAttachmentPicker.current != null || LocalMultiAttachmentPicker.current != null
     val pickerController = rememberAttachmentPickerController(key, draft, onDraft)
     LaunchedEffect(confirm != null || busy || sendOptionsOpen) {
@@ -672,6 +701,59 @@ internal suspend fun submitChatDraft(
         }
     }
 
+    val complexNativeDraft = remember(key, draft.text, draft.replyId, panel, permissionTick) {
+        runCatching { business.readDraft() }.getOrNull()?.takeIf { !it.empty && !it.simple }
+    }
+    if (complexNativeDraft != null && !complexDraftDismissed) {
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    "检测到含格式/引用的云端草稿（不阻止发新消息）",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+                TextButton(
+                    enabled = draft.submission.isEmpty(),
+                    onClick = {
+                        runCatching { mergeNativeDraft(draft, complexNativeDraft, allowPlainTextFallback = true) }
+                            .onSuccess { merged ->
+                                textSelection = TextRange(merged.text.length)
+                                cursorState?.pendingSelection = TextRange(merged.text.length)
+                                onDraft(merged)
+                                complexDraftDismissed = true
+                                error = null
+                            }
+                            .onFailure { error = it.message }
+                    },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                ) { Text("按纯文本导入") }
+                if (business.clearNativeDraft != null) {
+                    TextButton(
+                        onClick = {
+                            runCatching { business.clearNativeDraft.invoke() }
+                                .onSuccess { permissionTick++; error = null }
+                                .onFailure { error = it.message }
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) { Text("清空云端", color = MaterialTheme.colorScheme.error) }
+                }
+                TextButton(
+                    onClick = { complexDraftDismissed = true },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                ) { Text(Ex.close) }
+            }
+        }
+    }
+
     if (sendOptions != SendOptions()) {
         Surface(
             color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
@@ -685,6 +767,7 @@ internal suspend fun submitChatDraft(
             ) {
                 val summary = buildList {
                     if (!sendOptions.notify) add("静音发送")
+                    if (!sendOptions.linkPreview) add("无网页预览")
                     if (sendOptions.scheduleDate > 0) add("定时 · ${formatScheduleLabel(sendOptions.scheduleDate)}")
                 }.joinToString(" · ")
                 Text(summary, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onTertiaryContainer)
@@ -696,6 +779,14 @@ internal suspend fun submitChatDraft(
         }
     }
 
+    val onVoiceReady = { voiceAtt: DraftAttachment -> onDraft(draft.withAttachments(listOf(voiceAtt))) }
+    val voiceController = rememberVoiceRecorderController(
+        key = key,
+        enabled = draft.submission.isEmpty(),
+        voiceRestriction = voiceRestriction,
+        onVoiceReady = onVoiceReady
+    )
+
     if (hasPickerProvider || pickerController.canCapture) {
         AttachmentBannerAndPreview(draft, pickerController, onDraft)
     }
@@ -703,9 +794,10 @@ internal suspend fun submitChatDraft(
         key = key,
         enabled = draft.submission.isEmpty(),
         voiceRestriction = voiceRestriction,
-        onVoiceReady = { voiceAtt -> onDraft(draft.withAttachments(listOf(voiceAtt))) },
+        onVoiceReady = onVoiceReady,
         showIdleButton = false,
-        triggerRecordNonce = voiceTriggerNonce
+        triggerRecordNonce = voiceTriggerNonce,
+        controller = voiceController
     )
 
     if (draft.submission.isEmpty() && restriction == null) {
@@ -740,7 +832,8 @@ internal suspend fun submitChatDraft(
             },
             onInlineSent = {
                 textSelection = TextRange(0)
-                onDraft(draft.copy(text = "", entitySpans = emptyList(), replyId = 0))
+                cursorState?.pendingSelection = TextRange(0)
+                onDraft(draft.copy(text = "", entitySpans = emptyList(), replyId = 0, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0))
                 onRefresh()
             },
             onError = { error = it }
@@ -800,7 +893,7 @@ internal suspend fun submitChatDraft(
             Text(it, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (business.isBlockedPeer?.invoke() == true && business.unblockPeer != null) {
                 TextButton(
-                    onClick = { business.unblockPeer.invoke { error = null; onRefresh() } },
+                    onClick = { business.unblockPeer.invoke { error = null; permissionTick++; onRefresh() } },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                 ) { Text("解除屏蔽") }
             }
@@ -956,17 +1049,72 @@ internal suspend fun submitChatDraft(
                 }
             }
         } else {
-            IconButton(
-                enabled = draft.submission.isEmpty() && voiceRestriction == null,
-                onClick = { voiceTriggerNonce++ },
-                modifier = Modifier.size(44.dp)
+            val voiceEnabled = draft.submission.isEmpty() && voiceRestriction == null
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            val lockPx = with(density) { 72.dp.toPx() }
+            val cancelPx = with(density) { 96.dp.toPx() }
+            Surface(
+                shape = CircleShape,
+                color = if (voiceController.recording || voiceController.holdActive) {
+                    MaterialTheme.colorScheme.tertiaryContainer
+                } else Color.Transparent,
+                modifier = Modifier
+                    .size(44.dp)
+                    .semantics {
+                        contentDescription = "录制语音"
+                        role = Role.Button
+                        onClick(label = "录制语音") {
+                            if (voiceEnabled && !voiceController.recording && !voiceController.stopping && voiceController.recordedFile == null) {
+                                voiceController.requestAndStartRecording()
+                                true
+                            } else false
+                        }
+                    }
+                    .then(
+                        if (!voiceEnabled) Modifier else Modifier.pointerInput(key, voiceEnabled) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val downMs = android.os.SystemClock.uptimeMillis()
+                                if (voiceController.recording || voiceController.stopping || voiceController.recordedFile != null) {
+                                    return@awaitEachGesture
+                                }
+                                voiceController.beginHold()
+                                var decided = RecordGesture.None
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    val dx = change.position.x - down.position.x
+                                    val dy = change.position.y - down.position.y
+                                    if (decided == RecordGesture.None) {
+                                        decided = classifyRecordGesture(dx, dy, lockPx, cancelPx)
+                                        when (decided) {
+                                            RecordGesture.Lock -> voiceController.lockHold()
+                                            RecordGesture.Cancel -> voiceController.cancelHold()
+                                            RecordGesture.None -> Unit
+                                        }
+                                    }
+                                    if (!change.pressed) break
+                                    change.consume()
+                                }
+                                if (decided == RecordGesture.None) {
+                                    voiceController.finishHold(android.os.SystemClock.uptimeMillis() - downMs)
+                                }
+                            }
+                        }
+                    )
             ) {
-                Icon(
-                    ExpressiveIcons.Mic,
-                    contentDescription = "录制语音",
-                    tint = if (draft.submission.isEmpty() && voiceRestriction == null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(22.dp)
-                )
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        ExpressiveIcons.Mic,
+                        contentDescription = null,
+                        tint = when {
+                            voiceController.recording || voiceController.holdActive -> MaterialTheme.colorScheme.tertiary
+                            voiceEnabled -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
             }
         }
     }
@@ -1125,7 +1273,13 @@ internal suspend fun submitChatDraft(
             check(business.readDraft() == snapshot) { "原生草稿已变化，请重新打开。" }
             val snap = checkNotNull(snapshot)
             mergeNativeDraft(draft, snap, allowPlainTextFallback = !snap.simple)
-        }.onSuccess { onDraft(it); panel = false; error = null }.onFailure { error = it.message; panel = false }
+        }.onSuccess { merged ->
+            textSelection = TextRange(merged.text.length)
+            cursorState?.pendingSelection = TextRange(merged.text.length)
+            onDraft(merged)
+            panel = false
+            error = null
+        }.onFailure { error = it.message; panel = false }
     }) {
         Text(
             if (snapshot?.simple == false) "按纯文本导入"
@@ -1140,6 +1294,7 @@ internal suspend fun submitChatDraft(
             if (sendOptions != SendOptions()) {
                 val extra = buildList {
                     if (!sendOptions.notify) add("静音发送")
+                    if (!sendOptions.linkPreview) add("无网页预览")
                     if (sendOptions.scheduleDate > 0) add("定时 · ${formatScheduleLabel(sendOptions.scheduleDate)}")
                 }.joinToString(" · ")
                 Text(extra, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)

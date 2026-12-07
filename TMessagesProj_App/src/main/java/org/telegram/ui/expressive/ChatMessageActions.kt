@@ -183,7 +183,13 @@ internal fun canSendProtectedCopy(slot: Int, source: TLRPC.Message, chat: TLRPC.
  * P1-3: sends a header-less copy instead of messages.forwardMessages (which the server rejects with
  * CHAT_FORWARDS_RESTRICTED): text + entities as a new message, downloaded media re-uploaded from disk.
  */
-internal fun sendProtectedCopy(slot: Int, source: TLRPC.Message, targetDialogId: Long, replyTop: MessageObject?) {
+internal fun sendProtectedCopy(
+    slot: Int,
+    source: TLRPC.Message,
+    targetDialogId: Long,
+    replyTop: MessageObject?,
+    notify: Boolean = true
+) {
     val text = source.message.orEmpty()
     val media = source.media
     val helper = SendMessagesHelper.getInstance(slot)
@@ -194,13 +200,15 @@ internal fun sendProtectedCopy(slot: Int, source: TLRPC.Message, targetDialogId:
             if (!source.entities.isNullOrEmpty()) entities = ArrayList(source.entities)
             replyToTopMsg = replyTop
             replyToMsg = replyTop
+            this.notify = notify
         }
         helper.sendMessage(params)
         return
     }
     val local = listOfNotNull(
         source.attachPath?.takeIf { it.isNotBlank() }?.let { java.io.File(it) },
-        runCatching { FileLoader.getInstance(slot).getPathToMessage(source) }.getOrNull()
+        runCatching { FileLoader.getInstance(slot).getPathToMessage(source) }.getOrNull(),
+        runCatching { cachedMedia(source, slot)?.file }.getOrNull()
     ).firstOrNull { it.isFile && it.length() > 0L } ?: error("受保护的媒体需先下载到本机后才能以副本转发。")
     val caption = text.takeIf { it.isNotBlank() }
     val isPhoto = media is TLRPC.TL_messageMediaPhoto
@@ -215,13 +223,13 @@ internal fun sendProtectedCopy(slot: Int, source: TLRPC.Message, targetDialogId:
         }
         SendMessagesHelper.prepareSendingMedia(
             AccountInstance.getInstance(slot), arrayListOf(info), targetDialogId, replyTop, replyTop, null, null,
-            false, false, null, true, 0, 0, CHAT_MODE_DEFAULT, false, null, null, 0L, false, 0L, 0L, null
+            false, false, null, notify, 0, 0, CHAT_MODE_DEFAULT, false, null, null, 0L, false, 0L, 0L, null
         )
     } else {
         val paths = arrayListOf(local.absolutePath)
         SendMessagesHelper.prepareSendingDocuments(
             AccountInstance.getInstance(slot), paths, paths, null, caption, media.document?.mime_type,
-            targetDialogId, replyTop, replyTop, null, null, null, true, 0, null, null, 0L, false, 0L
+            targetDialogId, replyTop, replyTop, null, null, null, notify, 0, null, null, 0L, false, 0L
         )
     }
 }
@@ -261,12 +269,16 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         },
         canDelete = { message ->
             val source = message.source
-            message.id > 0 && source != null &&
-                runCatching { MessageObject(key.account.slot, source, false, false).canDeleteMessage(false, currentChat()) }.getOrDefault(false)
+            val secret = isSecretDialog(key.dialogId)
+            source != null && (
+                (secret && message.id < 0) ||
+                    (message.id > 0 && runCatching { MessageObject(key.account.slot, source, false, false).canDeleteMessage(false, currentChat()) }.getOrDefault(false))
+                )
         },
         canDeleteForAll = { message ->
             val chat = currentChat()
             when {
+                isSecretDialog(key.dialogId) -> false
                 key.dialogId == key.account.userId -> false
                 key.dialogId > 0 -> true
                 chat != null && !ChatObject.isChannel(chat) -> message.mine || ChatObject.canUserDoAction(chat, ChatObject.ACTION_DELETE_MESSAGES)
@@ -276,7 +288,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         canForward = { message ->
             val source = message.source
             val chat = currentChat()
-            message.id > 0 && !message.service && source != null && (
+            !isSecretDialog(key.dialogId) && message.id > 0 && !message.service && source != null && (
                 (chat?.noforwards != true && !source.noforwards &&
                     runCatching { MessageObject(key.account.slot, source, false, false).canForwardMessage() }.getOrDefault(false)) ||
                     canSendProtectedCopy(key.account.slot, source, chat)
@@ -290,7 +302,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         canReact = { message ->
             val chat = currentChat()
             val full = chat?.let { controller.getChatFull(it.id) }
-            message.id > 0 && !message.service && message.source != null && message.sendState == 0 &&
+            !isSecretDialog(key.dialogId) && message.id > 0 && !message.service && message.source != null && message.sendState == 0 &&
                 full?.available_reactions !is TLRPC.TL_chatReactionsNone
         },
         quickReactions = {
@@ -308,17 +320,16 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             val source = fresh?.source ?: error("原消息已不可用，请刷新。")
             val peer = controller.getInputPeer(key.dialogId)
             check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
-            val alreadyChosen = source.reactions?.results.orEmpty().any { rc ->
-                rc.chosen && (rc.reaction as? TLRPC.TL_reactionEmoji)?.emoticon == emoji
-            }
+            val currentChosen = nativeChosenReactions(fresh)
+            val targetOption = ReactionOption(emoji = emoji)
+            val nextChosen = toggleReactionSelection(currentChosen, targetOption, nativeMaxReactions(key.account.slot))
+            val adding = targetOption in nextChosen
             val req = TLRPC.TL_messages_sendReaction().apply {
                 this.peer = peer
                 this.msg_id = source.id
                 this.flags = this.flags or TLObject.FLAG_0
-                if (!alreadyChosen) {
-                    this.add_to_recent = true
-                    this.reaction.add(TLRPC.TL_reactionEmoji().apply { emoticon = emoji })
-                }
+                if (adding) this.add_to_recent = true
+                nextChosen.forEach { opt -> this.reaction.add(opt.toTl()) }
             }
             val updates = suspendCancellableCoroutine<TLRPC.Updates> { continuation ->
                 if (!permissionIdentityValid(key)) { continuation.cancel(); return@suspendCancellableCoroutine }
@@ -487,7 +498,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         },
         canPin = { message ->
             val chat = currentChat()
-            message.id > 0 && !message.service && message.source != null && message.sendState == 0 && (
+            !isSecretDialog(key.dialogId) && message.id > 0 && !message.service && message.source != null && message.sendState == 0 && (
                 key.dialogId > 0 || (chat != null && (
                     ChatObject.canUserDoAction(chat, ChatObject.ACTION_PIN) ||
                         (ChatObject.isChannel(chat) && !chat.megagroup && chat.admin_rights?.edit_messages == true)
@@ -497,7 +508,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         pinMessage = { message, unpin, oneSide, notify ->
             checkActiveAccount()
             val chat = currentChat()
-            val user = if (key.dialogId > 0) controller.getUser(key.dialogId) else null
+            val user = if (!isSecretDialog(key.dialogId) && key.dialogId > 0) controller.getUser(key.dialogId) else null
             check(chat != null || user != null) { "会话资料尚未加载。" }
             controller.pinMessage(chat, user, message.id, unpin, oneSide, notify)
         },
@@ -533,7 +544,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 })
             }
             if (protectedCopies) {
-                sources.forEach { sendProtectedCopy(key.account.slot, it, target.dialogId, replyTop) }
+                sources.forEach { sendProtectedCopy(key.account.slot, it, target.dialogId, replyTop, notify = !options.silent) }
             } else {
                 val objs = ArrayList(sources.map { MessageObject(key.account.slot, it, false, false) })
                 helper.sendMessage(objs, target.dialogId, options.hideSender || options.hideCaptions, options.hideCaptions, !options.silent, 0, replyTop, -1, 0L)
@@ -675,7 +686,8 @@ internal fun MessageActionDialogs(
     pinnedMessageId: Int = 0,
     onEnterMultiSelect: ((CachedMessage) -> Unit)? = null,
     /** P2-B5: quote-reply with (start, end) offsets into the message text. */
-    onQuoteReply: ((CachedMessage, Int, Int) -> Unit)? = null
+    onQuoteReply: ((CachedMessage, Int, Int) -> Unit)? = null,
+    mediaCaptionLimit: Int = 1024
 ) {
     var modal by remember(selectedMessage) {
         mutableStateOf<MessageActionModal?>(selectedMessage?.let { MessageActionModal.Menu(it) })
@@ -795,7 +807,7 @@ internal fun MessageActionDialogs(
                             }
                         }
                         if (actions.canPin(msg)) {
-                            val isPinned = pinnedMessageId != 0 && pinnedMessageId == msg.id
+                            val isPinned = (pinnedMessageId != 0 && pinnedMessageId == msg.id) || msg.source?.pinned == true
                             ActionSheetItem(
                                 if (isPinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin,
                                 if (isPinned) "取消置顶" else "置顶消息"
@@ -892,7 +904,7 @@ internal fun MessageActionDialogs(
             val initial = remember(msg) { msg.source?.message ?: msg.text }
             // Web page previews are not media: they keep the 4096 text limit and the "edit text" title.
             val hasMedia = msg.media != null && msg.media.kind != "网页"
-            val maxLen = if (hasMedia) 1024 else 4096
+            val maxLen = if (hasMedia) mediaCaptionLimit.coerceIn(1, 4096) else 4096
             var text by remember(msg) { mutableStateOf(initial) }
             val trimmed = text.trim()
             val unchanged = trimmed == initial.trim()

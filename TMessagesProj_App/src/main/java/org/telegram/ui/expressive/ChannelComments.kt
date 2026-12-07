@@ -172,8 +172,15 @@ internal fun ColumnScope.ChannelCommentsScreen(
     LaunchedEffect(target, mediaActive) { if (mediaActive && !permissions.ready) permissions.load() }
     DisposableEffect(permissions) { onDispose { permissions.close() } }
     DisposableEffect(cloudHistory) { onDispose { cloudHistory.close() } }
+    val commentAnchorId = destination.commentId
+    LaunchedEffect(target, commentAnchorId) {
+        if (commentAnchorId > 0) ensureMessageCached(target, commentAnchorId)
+        history.open(commentAnchorId)
+    }
     LaunchedEffect(generation) {
-        if (history.initialized) history.refresh() else history.open(0)
+        if (generation > 0) {
+            if (history.initialized) history.refresh() else history.open(commentAnchorId)
+        }
     }
     LaunchedEffect(mediaRevision) {
         if (mediaRevision > 0 && history.initialized) history.remapMedia(target.account.slot)
@@ -207,6 +214,8 @@ internal fun ColumnScope.ChannelCommentsScreen(
         onOpenUsername = onOpenUsername,
         onOpenUrl = onOpenUrl,
         stickerProvider = remember(target) { nativeStickerPanelProvider(target) },
+        onOpenDialogWithDraft = null,
+        initialAnchorId = commentAnchorId,
         onRegisterBackHandler = onRegisterBackHandler,
         onRefresh = { generation++ }
     )

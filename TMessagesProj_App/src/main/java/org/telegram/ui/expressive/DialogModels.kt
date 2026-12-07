@@ -74,10 +74,17 @@ internal fun buildDialogSubtitle(row: DialogRow): DialogSubtitle = when {
     else -> DialogSubtitle(row.preview, highlight = false, prefix = row.senderPrefix.takeIf { it.isNotBlank() }?.let { "$it：" }.orEmpty())
 }
 
-internal fun resolveDialogOutState(out: Boolean, messageId: Int, sendState: Int, readOutboxMaxId: Int): DialogOutState = when {
+internal fun resolveDialogOutState(
+    out: Boolean,
+    messageId: Int,
+    sendState: Int,
+    readOutboxMaxId: Int,
+    encrypted: Boolean = false
+): DialogOutState = when {
     !out -> DialogOutState.None
     sendState == 2 -> DialogOutState.Failed
-    sendState == 1 || messageId < 0 -> DialogOutState.Sending
+    sendState == 1 || (!encrypted && messageId < 0) || messageId == 0 -> DialogOutState.Sending
+    encrypted -> DialogOutState.Sent
     messageId <= readOutboxMaxId -> DialogOutState.Read
     else -> DialogOutState.Sent
 }

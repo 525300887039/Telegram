@@ -85,8 +85,10 @@ internal fun rememberGlobalAudioState(): State<GlobalAudioState> {
     DisposableEffect(Unit) {
         val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> state.value = readGlobalAudioState() }
         for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) PLAYER_EVENTS.forEach { NotificationCenter.getInstance(a).addObserver(obs, it) }
+        NotificationCenter.getGlobalInstance().addObserver(obs, NotificationCenter.messagePlayingSpeedChanged)
         onDispose {
             for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) PLAYER_EVENTS.forEach { NotificationCenter.getInstance(a).removeObserver(obs, it) }
+            NotificationCenter.getGlobalInstance().removeObserver(obs, NotificationCenter.messagePlayingSpeedChanged)
         }
     }
     return state
@@ -140,14 +142,17 @@ internal fun NativeMessageAudioPlayer(accountSlot: Int, source: TLRPC.Message, i
 
 /** P2-B2: mini player shown at the top of the app while any voice / audio message plays. */
 @Composable
-internal fun ExpressiveAudioPlayerBar(onOpenMessage: (Int, Long, Int) -> Unit) {
+internal fun ExpressiveAudioPlayerBar(
+    modifier: Modifier = Modifier,
+    onOpenMessage: (Int, Long, Int) -> Unit
+) {
     val state by rememberGlobalAudioState()
     if (!state.active) return
     val mc = MediaController.getInstance()
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
         Column {
             Row(

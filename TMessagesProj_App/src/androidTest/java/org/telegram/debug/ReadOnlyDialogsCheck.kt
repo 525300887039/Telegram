@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import org.telegram.messenger.ExpressiveHostBridge
 import org.telegram.messenger.LocaleController
 import org.telegram.messenger.UserConfig
 import java.io.File
@@ -126,7 +127,12 @@ class ReadOnlyDialogsCheck : Instrumentation() {
                 "am start -n ${targetContext.packageName}/org.telegram.ui.expressive.ExpressiveActivity -a org.telegram.messenger.DEBUG_EXPRESSIVE"
             )).use { it.readBytes() }
             await("study reopened") { has("真实会话") }
-            runLayoutChecks(activity)
+            await("reopened host activity") {
+                val current = ExpressiveHostBridge.getCurrentActivity()
+                current != null && current !== activity && !current.isFinishing && !current.isDestroyed
+            }
+            val reopened = checkNotNull(ExpressiveHostBridge.getCurrentActivity()) { "Reopened host activity missing" }
+            runLayoutChecks(reopened)
             check(UserConfig.selectedAccount == selectedBefore)
             return
         }

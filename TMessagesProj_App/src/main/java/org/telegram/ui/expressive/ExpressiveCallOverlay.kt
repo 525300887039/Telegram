@@ -179,18 +179,37 @@ internal suspend fun acceptExpressiveIncomingCall(
     if (svc == null && pre == null) return false
     val isVideo = svc?.let { it.videoCall || it.isVideoAvailable() } ?: pre?.isCallingVideo() ?: VoIPPreNotificationService.isVideo()
     val needed = requiredCallPermissions(isVideo) { activity.isPermissionGranted(it) }
+    var audioOnlyFallback = false
     if (needed.isNotEmpty()) {
-        val granted = requestPermissions?.invoke(needed) ?: false
-        if (!granted || requiredCallPermissions(isVideo) { activity.isPermissionGranted(it) }.contains(Manifest.permission.RECORD_AUDIO)) {
+        requestPermissions?.invoke(needed)
+        if (!activity.isPermissionGranted(Manifest.permission.RECORD_AUDIO)) {
             Toast.makeText(activity, "未获得麦克风权限，无法接听通话。", Toast.LENGTH_SHORT).show()
             return false
+        }
+        if (isVideo && !activity.isPermissionGranted(Manifest.permission.CAMERA)) {
+            audioOnlyFallback = true
+            Toast.makeText(activity, "未获得相机权限，将以语音模式接听。", Toast.LENGTH_SHORT).show()
         }
     }
     val liveSvc = VoIPService.getSharedInstance()
     val livePre = VoIPPreNotificationService.getState()
     when {
-        liveSvc != null -> liveSvc.acceptIncomingCall()
-        livePre != null -> livePre.acceptIncomingCall()
+        liveSvc != null -> {
+            if (audioOnlyFallback) {
+                liveSvc.videoCall = false
+                liveSvc.setVideoState(false, Instance.VIDEO_STATE_INACTIVE)
+            }
+            liveSvc.acceptIncomingCall()
+        }
+        livePre != null -> {
+            livePre.acceptIncomingCall()
+            if (audioOnlyFallback) {
+                VoIPService.getSharedInstance()?.apply {
+                    videoCall = false
+                    setVideoState(false, Instance.VIDEO_STATE_INACTIVE)
+                }
+            }
+        }
         else -> return false
     }
     VoIPService.getSharedInstance()?.updateCurrentForegroundType()
@@ -495,7 +514,10 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, onCallPresence
                         }
                     },
                     onRelease = { view ->
-                        if (remoteRenderer === view) remoteRenderer = null
+                        if (remoteRenderer === view) {
+                            VoIPService.getSharedInstance()?.setRemoteSink(null, false)
+                            remoteRenderer = null
+                        }
                         runCatching { view.release() }
                     },
                     modifier = Modifier.fillMaxSize()
@@ -518,7 +540,10 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, onCallPresence
                             view.setMirror(state.isFrontCamera)
                         },
                         onRelease = { view ->
-                            if (localRenderer === view) localRenderer = null
+                            if (localRenderer === view) {
+                                VoIPService.getSharedInstance()?.setLocalSink(null, false)
+                                localRenderer = null
+                            }
                             runCatching { view.release() }
                         },
                         modifier = Modifier

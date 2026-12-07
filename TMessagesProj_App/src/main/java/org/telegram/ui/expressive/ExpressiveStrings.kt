@@ -14,6 +14,8 @@ import org.telegram.messenger.NotificationCenter
  * Telegram language. The Chinese literal is the last resort (JVM tests / early startup).
  */
 internal fun exs(res: Int, fallback: String): String {
+    // Observe language revision in Compose so strings update in place without wiping navigation state.
+    ExpressiveLocaleState.revision
     val value = try {
         if (systemChineseOverridesTelegram()) systemLocaleResources().getString(res) else LocaleController.getString(res)
     } catch (_: Throwable) {
@@ -28,8 +30,18 @@ private fun systemLocale(): java.util.Locale {
     return if (android.os.Build.VERSION.SDK_INT >= 24) sys.locales[0] else sys.locale
 }
 
-private fun systemChineseOverridesTelegram(): Boolean =
-    systemLocale().language == "zh" && LocaleController.getInstance().currentLocale?.language != "zh"
+private fun systemChineseOverridesTelegram(): Boolean {
+    if (systemLocale().language != "zh") return false
+    val controller = LocaleController.getInstance()
+    if (controller.currentLocale?.language == "zh") return false
+    val explicit = runCatching {
+        org.telegram.messenger.MessagesController.getGlobalMainSettings()
+            .getString("expressive_explicit_language", "").orEmpty()
+    }.getOrDefault("")
+    val current = controller.currentLocaleInfo?.shortName.orEmpty()
+    if (explicit.isNotEmpty() && explicit == current) return false
+    return true
+}
 
 private var cachedSystemResources: Pair<java.util.Locale, android.content.res.Resources>? = null
 
@@ -73,6 +85,6 @@ internal fun ExpressiveLocaleProvider(content: @Composable () -> Unit) {
     val revision = ExpressiveLocaleState.revision
     val direction = remember(revision) { if (isExpressiveRtl()) LayoutDirection.Rtl else LayoutDirection.Ltr }
     CompositionLocalProvider(LocalLayoutDirection provides direction) {
-        key(revision) { content() }
+        content()
     }
 }

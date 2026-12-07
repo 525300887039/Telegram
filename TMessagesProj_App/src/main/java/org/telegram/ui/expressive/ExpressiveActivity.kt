@@ -16,9 +16,15 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -43,8 +49,9 @@ import java.util.UUID
 
 internal val LocalNotificationPermissionRequester = staticCompositionLocalOf<(suspend () -> Boolean)?> { null }
 internal val LocalCameraCapturer = staticCompositionLocalOf<(suspend (Boolean) -> Uri?)?> { null }
-/** P2-A6: a camera result that arrived after process death; consuming it returns (uri, isVideo) once. */
-internal val LocalRecoveredCameraCapture = staticCompositionLocalOf<(() -> Pair<Uri, Boolean>?)?> { null }
+internal data class RecoveredCameraCapture(val uri: Uri, val isVideo: Boolean, val accountSlot: Int, val dialogId: Long)
+/** P2-A6: a camera result that arrived after process death; consuming it matches (accountSlot, dialogId) once. */
+internal val LocalRecoveredCameraCapture = staticCompositionLocalOf<((Int, Long) -> Pair<Uri, Boolean>?)?> { null }
 internal val LocalImageUriPicker = staticCompositionLocalOf<(suspend () -> Uri?)?> { null }
 /** P0-9: requests several runtime permissions and resumes with true when all were granted. */
 internal val LocalPermissionsRequester = staticCompositionLocalOf<(suspend (Array<String>) -> Boolean)?> { null }
@@ -153,7 +160,9 @@ class ExpressiveActivity : FragmentActivity() {
     /** P2-A6: survives process death via onSaveInstanceState. */
     private var pendingCameraPath: String? = null
     private var pendingCameraIsVideo = false
-    private var recoveredCameraCapture by mutableStateOf<Pair<Uri, Boolean>?>(null)
+    private var pendingCameraAccountSlot = -1
+    private var pendingCameraDialogId = 0L
+    private var recoveredCameraCapture by mutableStateOf<RecoveredCameraCapture?>(null)
 
     private fun onCameraResult(success: Boolean) {
         val cont = cameraCaptureContinuation
@@ -161,28 +170,38 @@ class ExpressiveActivity : FragmentActivity() {
         if (cont?.isActive == true) {
             cont.resumeWith(Result.success(success))
         } else {
-            // The process was recreated while the camera app was open: hand the file to the composer later.
+            // The process was recreated while the camera app was open: hand the file to the originating chat only.
             val path = pendingCameraPath
             val file = path?.let(::File)
-            if (success && file != null && file.isFile && file.length() > 0L) {
+            val slot = pendingCameraAccountSlot
+            val dialogId = pendingCameraDialogId
+            if (success && file != null && file.isFile && file.length() > 0L && slot >= 0 && dialogId != 0L) {
                 runCatching { FileProvider.getUriForFile(this, "${packageName}.provider", file) }.getOrNull()?.let {
-                    recoveredCameraCapture = it to pendingCameraIsVideo
+                    recoveredCameraCapture = RecoveredCameraCapture(it, pendingCameraIsVideo, slot, dialogId)
                 }
             } else {
                 file?.let { runCatching { it.delete() } }
             }
         }
         pendingCameraPath = null
+        pendingCameraAccountSlot = -1
+        pendingCameraDialogId = 0L
     }
 
-    private fun consumeRecoveredCameraCapture(): Pair<Uri, Boolean>? =
-        recoveredCameraCapture?.also { recoveredCameraCapture = null }
+    private fun consumeRecoveredCameraCapture(accountSlot: Int, dialogId: Long): Pair<Uri, Boolean>? {
+        val cap = recoveredCameraCapture ?: return null
+        if (cap.accountSlot != accountSlot || cap.dialogId != dialogId) return null
+        recoveredCameraCapture = null
+        return cap.uri to cap.isVideo
+    }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         pendingCameraPath?.let {
             outState.putString(STATE_CAMERA_PATH, it)
             outState.putBoolean(STATE_CAMERA_VIDEO, pendingCameraIsVideo)
+            outState.putInt(STATE_CAMERA_SLOT, pendingCameraAccountSlot)
+            outState.putLong(STATE_CAMERA_DIALOG, pendingCameraDialogId)
         }
     }
 
@@ -197,6 +216,11 @@ class ExpressiveActivity : FragmentActivity() {
         savedInstanceState?.getString(STATE_CAMERA_PATH)?.let {
             pendingCameraPath = it
             pendingCameraIsVideo = savedInstanceState.getBoolean(STATE_CAMERA_VIDEO, false)
+            pendingCameraAccountSlot = savedInstanceState.getInt(STATE_CAMERA_SLOT, -1)
+            pendingCameraDialogId = savedInstanceState.getLong(STATE_CAMERA_DIALOG, 0L)
+        }
+        if (isCallLaunchIntentOrActive(intent)) {
+            setCallWindowFlags(true)
         }
         NotificationCenter.getGlobalInstance().addObserver(activeAccountObserver, NotificationCenter.activeAccountChanged)
         // P2-A5: production crash-loop breaker (markHealthy fires after the home screen survives).
@@ -325,6 +349,7 @@ class ExpressiveActivity : FragmentActivity() {
                         }
                     }
                 }
+                val pendingCamera = recoveredCameraCapture
                 CompositionLocalProvider(
                     LocalChatMediaActive provides mediaActive,
                     LocalAttachmentPicker provides ::pickAttachment,
@@ -332,40 +357,51 @@ class ExpressiveActivity : FragmentActivity() {
                     LocalAudioPermissionRequester provides ::requestAudioPermission,
                     LocalNotificationPermissionRequester provides ::requestNotificationPermission,
                     LocalCameraCapturer provides ::captureCameraMedia,
-                    LocalRecoveredCameraCapture provides ::consumeRecoveredCameraCapture,
+                    LocalRecoveredCameraCapture provides remember(pendingCamera) {
+                        if (pendingCamera != null) ({ slot, did -> consumeRecoveredCameraCapture(slot, did) }) else null
+                    },
                     LocalImageUriPicker provides ::pickStandaloneImage,
                     LocalPermissionsRequester provides ::requestPermissions
                 ) {
                     ExpressiveLocaleProvider {
+                    val audioState by rememberGlobalAudioState()
+                    val showAudioBar = !locked && !passcodeLocked && audioState.active
                     Box(Modifier.fillMaxSize()) {
-                        ExpressiveRootScreen(
-                            nav = nav,
-                            chatDrafts = chatDrafts,
-                            launcherHome = !isDebugStudy,
-                            accountRevision = accountRevision,
-                            passcodeLocked = passcodeLocked,
-                            onUnlocked = { passcodeLocked = false },
-                            onPasscodeLockedChanged = { passcodeLocked = it },
-                            addAccountSlot = addAccountSlot,
-                            onAddAccountSlotChanged = { addAccountSlot = it },
-                            inChat = inChat,
-                            onInChatChanged = { inChat = it },
-                            pendingIncomingAction = pendingIncomingAction,
-                            onConsumeIncomingAction = { pendingIncomingAction = null },
-                            onRegisterChatBackHandler = { handler -> chatBackHandler = handler },
-                            onImeVisibleChanged = { imeVisible = it },
-                            callbacks = callbacks
-                        )
-                        if (!locked && !passcodeLocked) {
-                            // P2-B2: global mini player; tapping it jumps back to the playing message.
+                        Column(Modifier.fillMaxSize()) {
+                            if (showAudioBar) {
+                                // Docked top bar with statusBarsPadding so it never obscures the bottom composer.
+                                ExpressiveAudioPlayerBar(
+                                    modifier = Modifier.statusBarsPadding(),
+                                    onOpenMessage = { slot, dialogId, msgId ->
+                                        pendingIncomingAction = ExpressiveIncomingAction.OpenChatById(slot, dialogId, msgId)
+                                    }
+                                )
+                            }
+                            @OptIn(ExperimentalLayoutApi::class)
                             Box(
-                                Modifier.align(androidx.compose.ui.Alignment.BottomCenter)
-                                    .then(Modifier.navigationBarsPadding())
-                                    .padding(bottom = 72.dp)
+                                Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .then(if (showAudioBar) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier)
                             ) {
-                                ExpressiveAudioPlayerBar { slot, dialogId, msgId ->
-                                    pendingIncomingAction = ExpressiveIncomingAction.OpenChatById(slot, dialogId, msgId)
-                                }
+                                ExpressiveRootScreen(
+                                    nav = nav,
+                                    chatDrafts = chatDrafts,
+                                    launcherHome = !isDebugStudy,
+                                    accountRevision = accountRevision,
+                                    passcodeLocked = passcodeLocked,
+                                    onUnlocked = { passcodeLocked = false },
+                                    onPasscodeLockedChanged = { passcodeLocked = it },
+                                    addAccountSlot = addAccountSlot,
+                                    onAddAccountSlotChanged = { addAccountSlot = it },
+                                    inChat = inChat,
+                                    onInChatChanged = { inChat = it },
+                                    pendingIncomingAction = pendingIncomingAction,
+                                    onConsumeIncomingAction = { pendingIncomingAction = null },
+                                    onRegisterChatBackHandler = { handler -> chatBackHandler = handler },
+                                    onImeVisibleChanged = { imeVisible = it },
+                                    callbacks = callbacks
+                                )
                             }
                         }
                         ExpressiveCallOverlay(onCallPresenceChanged = ::setCallWindowFlags)
@@ -380,7 +416,17 @@ class ExpressiveActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (isCallLaunchIntentOrActive(intent)) {
+            setCallWindowFlags(true)
+        }
         consumeIncomingIntent(intent)
+    }
+
+    private fun isCallLaunchIntentOrActive(intent: Intent?): Boolean {
+        val action = intent?.action
+        return action == "voip" || action == "voip_answer" ||
+            org.telegram.messenger.voip.VoIPService.getSharedInstance() != null ||
+            org.telegram.messenger.voip.VoIPPreNotificationService.getState() != null
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -581,7 +627,9 @@ class ExpressiveActivity : FragmentActivity() {
             return
         }
         val data = intent?.data
-        if (intent?.action == Intent.ACTION_VIEW && data != null && isUnsupportedInternalLink(data.toString())) {
+        if (intent?.action == Intent.ACTION_VIEW && data != null &&
+            (isUnsupportedInternalLink(data.toString()) || intent.getBooleanExtra(Browser.EXTRA_FROM_INTERNAL_BROWSER, false))
+        ) {
             openUnsupportedInternalLink(data.toString())
         }
     }
@@ -752,6 +800,8 @@ class ExpressiveActivity : FragmentActivity() {
         val outputUri = FileProvider.getUriForFile(this, authority, tempFile)
         pendingCameraPath = tempFile.absolutePath
         pendingCameraIsVideo = isVideo
+        pendingCameraAccountSlot = identity.slot
+        pendingCameraDialogId = selection.dialogId
         val ok = suspendCancellableCoroutine<Boolean> { cont ->
             check(cameraCaptureContinuation == null) { "相机正在打开中。" }
             cameraCaptureContinuation = cont
@@ -778,3 +828,5 @@ class ExpressiveActivity : FragmentActivity() {
 
 private const val STATE_CAMERA_PATH = "expressive_pending_camera_path"
 private const val STATE_CAMERA_VIDEO = "expressive_pending_camera_video"
+private const val STATE_CAMERA_SLOT = "expressive_pending_camera_slot"
+private const val STATE_CAMERA_DIALOG = "expressive_pending_camera_dialog"

@@ -55,12 +55,13 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
     var editingTarget by remember { mutableStateOf<Pair<Boolean, SharedConfig.ProxyInfo?>?>(null) }
     var deleteCandidate by remember { mutableStateOf<SharedConfig.ProxyInfo?>(null) }
 
-    // P2-A6: leaving the proxy page cancels outstanding ping requests.
+    // P2-A6: ignore late ping callbacks and reset local checking state when leaving the proxy page.
+    val disposed = remember(accountSlot) { java.util.concurrent.atomic.AtomicBoolean(false) }
     DisposableEffect(accountSlot) {
         onDispose {
+            disposed.set(true)
             SharedConfig.proxyList.toList().forEach { info ->
-                if (info.checking && info.proxyCheckPingId != 0L) {
-                    runCatching { ConnectionsManager.getInstance(accountSlot).cancelRequest(info.proxyCheckPingId.toInt(), true) }
+                if (info.checking || info.proxyCheckPingId != 0L) {
                     info.checking = false
                     info.proxyCheckPingId = 0L
                 }
@@ -80,9 +81,10 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
             info.secret.orEmpty()
         ) { time ->
             AndroidUtilities.runOnUIThread {
-                info.availableCheckTime = SystemClock.elapsedRealtime()
                 info.checking = false
                 info.proxyCheckPingId = 0L
+                if (disposed.get()) return@runOnUIThread
+                info.availableCheckTime = SystemClock.elapsedRealtime()
                 if (time == -1L) {
                     info.available = false
                     info.ping = 0
@@ -941,6 +943,9 @@ internal fun ExpressiveLanguageSettingsScreen(
                     color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceContainerLow,
                     modifier = Modifier.fillMaxWidth().clickable(enabled = applyingKey == null) {
                         applyingKey = itemKey
+                        MessagesController.getGlobalMainSettings().edit()
+                            .putString("expressive_explicit_language", info.shortName.orEmpty())
+                            .apply()
                         val reqId = LocaleController.getInstance().applyLanguage(
                             info,
                             true,
@@ -951,12 +956,14 @@ internal fun ExpressiveLanguageSettingsScreen(
                         ) {
                             AndroidUtilities.runOnUIThread {
                                 applyingKey = null
+                                ExpressiveLocaleState.bump()
                                 revision++
                                 onLanguageApplied()
                             }
                         }
                         if (reqId == 0) {
                             applyingKey = null
+                            ExpressiveLocaleState.bump()
                             revision++
                             onLanguageApplied()
                         }

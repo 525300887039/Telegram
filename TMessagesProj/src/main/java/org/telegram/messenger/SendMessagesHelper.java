@@ -586,6 +586,15 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         }
     });
 
+    private static HashMap<String, String> expressiveDocParams(SendingMediaInfo info) {
+        if (info == null || info.params == null || info.params.isEmpty()) {
+            return null;
+        }
+        HashMap<String, String> docParams = new HashMap<>();
+        copyExpressiveParams(info, docParams);
+        return docParams.isEmpty() ? null : docParams;
+    }
+
     /** Expressive: keep "expressive_*" submission markers on album items so they can be tracked, cancelled and retried. */
     private static void copyExpressiveParams(SendingMediaInfo info, HashMap<String, String> params) {
         if (info == null || info.params == null || params == null) {
@@ -8683,6 +8692,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     private final static int ERROR_TYPE_FILE_TOO_LARGE = 2;
 
     private static int prepareSendingDocumentInternal(AccountInstance accountInstance, String path, String originalPath, Uri uri, String mime, long dialogId, MessageObject replyToMsg, MessageObject replyToTopMsg, TL_stories.StoryItem storyItem, ReplyQuote quote, final ArrayList<TLRPC.MessageEntity> entities, final MessageObject editingMessageObject, long[] groupId, boolean isGroupFinal, CharSequence caption, boolean notify, int scheduleDate, int scheduleRepeatPeriod, Integer[] docType, boolean forceDocument, SendMessageChatArguments sendMessageChatArguments, long effectId, boolean invertMedia, long payStars, long monoForumPeerId, MessageSuggestionParams suggestionParams) {
+        return prepareSendingDocumentInternal(accountInstance, path, originalPath, uri, mime, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, entities, editingMessageObject, groupId, isGroupFinal, caption, notify, scheduleDate, scheduleRepeatPeriod, docType, forceDocument, sendMessageChatArguments, effectId, invertMedia, payStars, monoForumPeerId, suggestionParams, null);
+    }
+
+    private static int prepareSendingDocumentInternal(AccountInstance accountInstance, String path, String originalPath, Uri uri, String mime, long dialogId, MessageObject replyToMsg, MessageObject replyToTopMsg, TL_stories.StoryItem storyItem, ReplyQuote quote, final ArrayList<TLRPC.MessageEntity> entities, final MessageObject editingMessageObject, long[] groupId, boolean isGroupFinal, CharSequence caption, boolean notify, int scheduleDate, int scheduleRepeatPeriod, Integer[] docType, boolean forceDocument, SendMessageChatArguments sendMessageChatArguments, long effectId, boolean invertMedia, long payStars, long monoForumPeerId, MessageSuggestionParams suggestionParams, HashMap<String, String> extraParams) {
         if ((path == null || path.length() == 0) && uri == null) {
             return ERROR_TYPE_UNSUPPORTED;
         }
@@ -8936,6 +8949,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         final String pathFinal = path;
         final String parentFinal = parentObject;
         final HashMap<String, String> params = new HashMap<>();
+        if (extraParams != null) {
+            params.putAll(extraParams);
+        }
         if (originalPath != null) {
             params.put("originalPath", originalPath);
         }
@@ -10267,6 +10283,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             ArrayList<Uri> sendAsDocumentsUri = null;
             ArrayList<String> sendAsDocumentsCaptions = null;
             ArrayList<ArrayList<TLRPC.MessageEntity>> sendAsDocumentsEntities = null;
+            ArrayList<HashMap<String, String>> sendAsDocumentsParams = null;
 
             String extension = null;
             int mediaCount = 0;
@@ -10746,12 +10763,14 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 sendAsDocumentsCaptions = new ArrayList<>();
                                 sendAsDocumentsEntities = new ArrayList<>();
                                 sendAsDocumentsUri = new ArrayList<>();
+                                sendAsDocumentsParams = new ArrayList<>();
                             }
                             sendAsDocuments.add(info.path);
                             sendAsDocumentsOriginal.add(info.path);
                             sendAsDocumentsUri.add(info.uri);
                             sendAsDocumentsCaptions.add(info.caption);
                             sendAsDocumentsEntities.add(info.entities);
+                            sendAsDocumentsParams.add(expressiveDocParams(info));
                             //prepareSendingDocumentInternal(accountInstance, info.path, info.path, null, null, dialogId, replyToMsg, replyToTopMsg, info.caption, info.entities, editingMessageObject, null, false, forceDocument, notify, scheduleDate, null);
                         }
                     } else {
@@ -10834,12 +10853,14 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 sendAsDocumentsCaptions = new ArrayList<>();
                                 sendAsDocumentsEntities = new ArrayList<>();
                                 sendAsDocumentsUri = new ArrayList<>();
+                                sendAsDocumentsParams = new ArrayList<>();
                             }
                             sendAsDocuments.add(tempPath);
                             sendAsDocumentsOriginal.add(originalPath);
                             sendAsDocumentsUri.add(info.uri);
                             sendAsDocumentsCaptions.add(info.caption);
                             sendAsDocumentsEntities.add(info.entities);
+                            sendAsDocumentsParams.add(expressiveDocParams(info));
                         } else {
                             if (tempPath != null) {
                                 File temp = new File(tempPath);
@@ -10983,7 +11004,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         mediaCount = 0;
                     }
                     mediaCount++;
-                    int error = prepareSendingDocumentInternal(accountInstance, sendAsDocuments.get(a), sendAsDocumentsOriginal.get(a), sendAsDocumentsUri.get(a), extension, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, sendAsDocumentsEntities.get(a), editingMessageObject, groupId2, mediaCount == 10 || a == documentsCount - 1, sendAsDocumentsCaptions.get(a), notify, scheduleDate, 0, null, forceDocument, sendMessageChatArguments, effectId, invertMedia, payStars, monoForumPeerId, suggestionParams);
+                    int error = prepareSendingDocumentInternal(accountInstance, sendAsDocuments.get(a), sendAsDocumentsOriginal.get(a), sendAsDocumentsUri.get(a), extension, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, sendAsDocumentsEntities.get(a), editingMessageObject, groupId2, mediaCount == 10 || a == documentsCount - 1, sendAsDocumentsCaptions.get(a), notify, scheduleDate, 0, null, forceDocument, sendMessageChatArguments, effectId, invertMedia, payStars, monoForumPeerId, suggestionParams, sendAsDocumentsParams != null ? sendAsDocumentsParams.get(a) : null);
                     handleError(error, accountInstance);
                 }
             }

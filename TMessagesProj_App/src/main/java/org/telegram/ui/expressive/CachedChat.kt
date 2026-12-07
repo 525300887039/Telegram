@@ -31,6 +31,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,6 +76,7 @@ internal fun shouldAutoMarkDialogRead(
     selection: ChatSelection,
     store: ChatDraftStore,
     autoOpenSearch: Boolean = false,
+    draftReloadNonce: Int = 0,
     onOpenReactionRank: ((List<CachedMessage>) -> Unit)? = null,
     onOpenComments: ((CachedMessage) -> Unit)? = null,
     onOpenUsername: ((String) -> Unit)? = null,
@@ -102,11 +104,12 @@ internal fun shouldAutoMarkDialogRead(
     }
     val active = remember(generation, account) { account.isCurrent() }
     if (!active) { LaunchedEffect(Unit) { onAccountGone() }; return }
+    val topicsController = MessagesController.getInstance(account.slot).topicsController
     val topics = remember(generation, selection) {
-        MessagesController.getInstance(account.slot).topicsController.getTopics(-selection.dialogId).orEmpty()
+        topicsController.getTopics(-selection.dialogId).orEmpty()
             .map { CachedTopic(it.id.toLong(), it.title.orEmpty()) }
     }
-    if (topicId != 0L && topics.none { it.id == topicId }) {
+    if (topicId != 0L && topics.isNotEmpty() && topicsController.endIsReached(-selection.dialogId) && topics.none { it.id == topicId }) {
         LaunchedEffect(topics) { topicId = 0 }
         return
     }
@@ -157,14 +160,15 @@ internal fun shouldAutoMarkDialogRead(
             // P2-A1: downloads only re-resolve local media paths, never re-query SQLite.
             if (mediaRevision > 0 && history.initialized) history.remapMedia(account.slot)
         }
+        LaunchedEffect(target, selection.initialAnchorId) {
+            val initialAnchor = if (selection.initialAnchorId > 0) selection.initialAnchorId
+            else runCatching { store.read(target).anchor }.getOrDefault(0)
+            if (selection.initialAnchorId > 0) ensureMessageCached(target, selection.initialAnchorId)
+            history.open(initialAnchor)
+        }
         LaunchedEffect(generation) {
-            if (history.initialized) {
+            if (generation > 0 && history.initialized) {
                 history.refresh()
-            } else {
-                val initialAnchor = if (selection.initialAnchorId > 0) selection.initialAnchorId
-                else runCatching { store.read(target).anchor }.getOrDefault(0)
-                if (selection.initialAnchorId > 0) ensureMessageCached(target, selection.initialAnchorId)
-                history.open(initialAnchor)
             }
         }
         // Automatically pull one read-only cloud page when a real chat has sparse local cache.
@@ -215,17 +219,19 @@ internal fun shouldAutoMarkDialogRead(
             unreadCount = unreadCount,
             unreadMark = unreadMark,
             onMarkRead = {
-                val newest = history.messages.firstOrNull { it.id > 0 }
+                val secret = isSecretDialog(target.dialogId)
+                val newest = if (secret) history.messages.firstOrNull { it.id < 0 } else history.messages.firstOrNull { it.id > 0 }
                 nativeMarkDialogAsRead(target, newest?.id ?: 0, newest?.date ?: 0)
                 generation++
             },
             messageActions = messageActions,
             pinnedMessageId = pinnedMessageId,
             autoOpenSearch = autoOpenSearch,
+            draftReloadNonce = draftReloadNonce,
+            onEnsureJumpTarget = { msgId -> ensureMessageCached(target, msgId) },
             onJumpToMessage = { msgId ->
                 scope.launch {
-                    // P1-2: fetch the page around an uncached anchor from the server before opening it.
-                    if (ensureMessageCached(target, msgId)) history.open(msgId)
+                    history.open(msgId)
                 }
             },
             initialAnchorId = selection.initialAnchorId,
@@ -239,7 +245,8 @@ internal fun shouldAutoMarkDialogRead(
             confirmBeforeSend = livePrefs.confirmBeforeSend,
             autoMarkReadEnabled = livePrefs.autoMarkRead,
             onAutoMarkAsRead = {
-                val newest = history.messages.firstOrNull { it.id > 0 }
+                val secret = isSecretDialog(target.dialogId)
+                val newest = if (secret) history.messages.firstOrNull { it.id < 0 } else history.messages.firstOrNull { it.id > 0 }
                 nativeMarkDialogAsRead(target, newest?.id ?: 0, newest?.date ?: 0)
                 generation++
             },
@@ -291,6 +298,8 @@ internal fun shouldAutoMarkDialogRead(
     pinnedMessageId: Int = 0,
     pinnedMessagePreview: String = "",
     autoOpenSearch: Boolean = false,
+    draftReloadNonce: Int = 0,
+    onEnsureJumpTarget: (suspend (Int) -> Boolean)? = null,
     onJumpToMessage: ((Int) -> Unit)? = null,
     initialAnchorId: Int = 0,
     onOpenUsername: ((String) -> Unit)? = null,
@@ -360,6 +369,13 @@ internal fun shouldAutoMarkDialogRead(
     val composeContext = LocalContext.current
     fun save(next: LocalChatDraft) { store.write(target, next); draft = next }
     val composerCursor = remember(target) { ComposerCursorState() }
+    LaunchedEffect(draftReloadNonce) {
+        if (draftReloadNonce > 0) {
+            val reloaded = runCatching { store.read(target) }.getOrNull() ?: return@LaunchedEffect
+            draft = reloaded
+            composerCursor.pendingSelection = TextRange(reloaded.text.length)
+        }
+    }
 
     // Debounced native draft sync (1.5s) and flush on dispose (respects non-simple native draft guard).
     val latestDraft by rememberUpdatedState(draft)
@@ -397,31 +413,37 @@ internal fun shouldAutoMarkDialogRead(
 
     val typingCallback by rememberUpdatedState(onTypingActivity)
     var typingSent by remember(target) { mutableStateOf(false) }
-    // P2-A5: keystrokes restart this effect; the timestamp survives restarts so the RPC goes out ≤ once / 4s.
-    val lastTypingSentMs = remember(target) { longArrayOf(0L) }
+    var lastTypingSentMs by remember(target) { mutableLongStateOf(0L) }
+    // Keystroke-driven 4s throttle; cancels once after 6s of idle instead of looping forever.
     LaunchedEffect(target, draft.text, draft.submission, business, bottomBarMode) {
         if (business == null || bottomBarMode != ChatBottomBarMode.Normal || draft.text.isBlank() || draft.submission.isNotEmpty()) {
-            if (typingSent) {
+            if (typingSent || lastTypingSentMs != 0L) {
                 typingSent = false
-                lastTypingSentMs[0] = 0L
+                lastTypingSentMs = 0L
                 typingCallback?.invoke(false)
             }
             return@LaunchedEffect
         }
-        typingSent = true
-        while (isActive) {
-            val wait = typingDelayBeforeNextSend(android.os.SystemClock.elapsedRealtime(), lastTypingSentMs[0])
-            if (wait > 0L) {
-                delay(wait)
-                continue
-            }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (typingDelayBeforeNextSend(now, lastTypingSentMs) == 0L) {
+            typingSent = true
+            lastTypingSentMs = now
             typingCallback?.invoke(true)
-            lastTypingSentMs[0] = android.os.SystemClock.elapsedRealtime()
+        }
+        delay(6_000L)
+        if (typingSent || lastTypingSentMs != 0L) {
+            typingSent = false
+            lastTypingSentMs = 0L
+            typingCallback?.invoke(false)
         }
     }
     DisposableEffect(target) {
         onDispose {
-            if (typingSent) typingCallback?.invoke(false)
+            if (typingSent) {
+                typingSent = false
+                lastTypingSentMs = 0L
+                typingCallback?.invoke(false)
+            }
         }
     }
 
@@ -453,14 +475,19 @@ internal fun shouldAutoMarkDialogRead(
         }
     }
     var lastAutoMarkedKey by remember(target) { mutableStateOf("") }
-    val latestPositiveId = messages.firstOrNull { it.id > 0 }?.id ?: 0
+    val secretDialog = isSecretDialog(target.dialogId)
+    val latestVisibleId = if (secretDialog) {
+        messages.firstOrNull { it.id < 0 }?.id ?: 0
+    } else {
+        messages.firstOrNull { it.id > 0 }?.id ?: 0
+    }
     val autoMarkCallback by rememberUpdatedState(onAutoMarkAsRead)
-    LaunchedEffect(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestPositiveId) {
+    LaunchedEffect(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestVisibleId) {
         val trigger = autoMarkCallback ?: return@LaunchedEffect
-        if (shouldAutoMarkDialogRead(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestPositiveId, lastAutoMarkedKey)) {
+        if (shouldAutoMarkDialogRead(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestVisibleId, lastAutoMarkedKey)) {
             delay(600)
-            if (shouldAutoMarkDialogRead(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestPositiveId, lastAutoMarkedKey)) {
-                lastAutoMarkedKey = "$latestPositiveId:$unreadCount:$unreadMark"
+            if (shouldAutoMarkDialogRead(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestVisibleId, lastAutoMarkedKey)) {
+                lastAutoMarkedKey = "$latestVisibleId:$unreadCount:$unreadMark"
                 runCatching { trigger() }
             }
         }
@@ -530,14 +557,26 @@ internal fun shouldAutoMarkDialogRead(
     }
 
     fun jumpToMessage(msgId: Int) {
-        if (msgId <= 0) return
+        if (msgId == 0) return
         val idx = displayItems.indexOfFirst { msgId in it.allIds }
         if (idx >= 0) {
             highlightMessageId = msgId
             scope.launch { position.animateScrollToItem(idx + if (hasNewer) 1 else 0) }
         } else if (onJumpToMessage != null) {
             pendingJumpId = msgId
-            onJumpToMessage(msgId)
+            if (onEnsureJumpTarget != null && msgId > 0) {
+                scope.launch {
+                    val found = runCatching { onEnsureJumpTarget(msgId) }.getOrDefault(false)
+                    if (!found) {
+                        if (pendingJumpId == msgId) pendingJumpId = null
+                        feedback = "目标消息已被删除或无法访问。"
+                    } else {
+                        onJumpToMessage(msgId)
+                    }
+                }
+            } else {
+                onJumpToMessage(msgId)
+            }
         } else {
             feedback = "原消息未缓存，可先拉取云端历史"
         }
@@ -553,7 +592,10 @@ internal fun shouldAutoMarkDialogRead(
             is MessageEntityClick.BotCommand -> {
                 if (draft.submission.isEmpty()) {
                     val nextText = if (draft.text.isBlank()) click.command else "${draft.text.trimEnd()} ${click.command}"
-                    if (nextText.length <= 4096) save(draft.copy(text = nextText))
+                    if (nextText.length <= 4096) {
+                        composerCursor.pendingSelection = TextRange(nextText.length)
+                        save(draft.copy(text = nextText))
+                    }
                 }
             }
             is MessageEntityClick.Username -> {
@@ -784,11 +826,14 @@ internal fun shouldAutoMarkDialogRead(
         )
     }
     if (messageActions != null) {
+        val mediaCaptionLimit = runCatching {
+            MessagesController.getInstance(target.account.slot).captionMaxLengthLimit
+        }.getOrDefault(1024)
         MessageActionDialogs(
             selectedMessage = actionTarget,
             actions = messageActions,
             canReply = draft.submission.isEmpty(),
-            onReply = { save(draft.copy(replyId = it.id)) },
+            onReply = { save(draft.copy(replyId = it.id, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0)) },
             onFeedback = { feedback = it; actionError = null },
             onRefresh = onRefresh,
             onDismiss = { actionTarget = null },
@@ -796,7 +841,8 @@ internal fun shouldAutoMarkDialogRead(
             onEnterMultiSelect = { msg -> selectedIds = setOf(msg.id) },
             onQuoteReply = { msg, start, end ->
                 save(draft.copy(replyId = msg.id, quoteReplyId = msg.id, quoteStart = start, quoteEnd = end))
-            }
+            },
+            mediaCaptionLimit = mediaCaptionLimit
         )
         if (batchForwardOpen && selectedMessages.isNotEmpty()) {
             AdvancedForwardDialog(
@@ -1059,6 +1105,7 @@ internal fun shouldAutoMarkDialogRead(
         }
     }
     Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
+        CompositionLocalProvider(LocalChatMediaActive provides (LocalChatMediaActive.current && viewer == null)) {
         Box(Modifier.fillMaxSize().expressiveChatBackground(MaterialTheme.colorScheme.surfaceContainer)) {
         LazyColumn(
             Modifier.fillMaxSize(),
@@ -1198,7 +1245,7 @@ internal fun shouldAutoMarkDialogRead(
                         buildList {
                             if (message.replyable && draft.submission.isEmpty()) {
                                 add(CustomAccessibilityAction("回复此消息") {
-                                    save(draft.copy(replyId = message.id))
+                                    save(draft.copy(replyId = message.id, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0))
                                     true
                                 })
                             }
@@ -1252,7 +1299,10 @@ internal fun shouldAutoMarkDialogRead(
                                     mine = message.mine,
                                     timeLabel = timeLabel,
                                     selected = isSelected,
-                                    onOpenViewer = if (message.media?.file != null || message.media?.image != null) ({ viewer = message.id }) else null,
+                                    onOpenViewer = if (message.media?.file != null || message.media?.image != null) ({
+                                        val set = stickerSetOfMessage(message.source)
+                                        if (set != null) stickerSetInput = set else viewer = message.id
+                                    }) else null,
                                     onLongPress = { if (selectable) toggleSelection() else if (messageActions != null) actionTarget = message },
                                     onClickAction = if (multiSelectMode && selectable) ({ toggleSelection() }) else null
                                 )
@@ -1347,7 +1397,18 @@ internal fun shouldAutoMarkDialogRead(
                                                 contentColor = if (chip.chosen) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
                                                 modifier = if (!canReact) Modifier else Modifier.clickable {
                                                     scope.launch {
-                                                        runCatching { messageActions.toggleReaction(message, chip.emoji) }
+                                                        runCatching {
+                                                            if (chip.isCustom && chip.customDocumentId != 0L && messageActions.setReactions != null) {
+                                                                val nextList = toggleReactionSelection(
+                                                                    nativeChosenReactions(message),
+                                                                    ReactionOption(documentId = chip.customDocumentId),
+                                                                    nativeMaxReactions(target.account.slot)
+                                                                )
+                                                                messageActions.setReactions.invoke(message, nextList)
+                                                            } else {
+                                                                messageActions.toggleReaction(message, chip.emoji)
+                                                            }
+                                                        }
                                                             .onSuccess {
                                                                 feedback = if (chip.chosen) "已取消 ${chip.emoji} 反应" else "已添加 ${chip.emoji} 反应"
                                                                 actionError = null
@@ -1385,7 +1446,7 @@ internal fun shouldAutoMarkDialogRead(
                                         )
                                         if (message.mine) {
                                             Text(
-                                                formatOutgoingStatus(message.sendState, message.id, message.unread),
+                                                formatOutgoingStatus(message.sendState, message.id, message.unread, encrypted = secretDialog),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) MaterialTheme.colorScheme.error else bubbleInk.copy(alpha = 0.72f),
                                                 fontWeight = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) FontWeight.SemiBold else FontWeight.Medium,
@@ -1397,7 +1458,7 @@ internal fun shouldAutoMarkDialogRead(
                                         if (message.replyable) {
                                             TextButton(
                                                 enabled = draft.submission.isEmpty(),
-                                                onClick = { save(draft.copy(replyId = message.id)) },
+                                                onClick = { save(draft.copy(replyId = message.id, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0)) },
                                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                                 modifier = Modifier.minimumInteractiveComponentSize().heightIn(min = 36.dp)
                                             ) {
@@ -1525,6 +1586,7 @@ internal fun shouldAutoMarkDialogRead(
                                             if (!action.samePeer && onOpenDialogWithDraft != null) {
                                                 switchInlinePick = queryText
                                             } else if (draft.submission.isEmpty()) {
+                                                composerCursor.pendingSelection = TextRange(queryText.length)
                                                 save(draft.copy(text = queryText, attachment = null, attachments = emptyList(), entitySpans = emptyList()))
                                                 feedback = "已填入行内查询内容"
                                             }
@@ -1604,6 +1666,7 @@ internal fun shouldAutoMarkDialogRead(
                     }
                 }
             }
+        }
         }
         }
     }
@@ -1776,12 +1839,17 @@ internal fun shouldAutoMarkDialogRead(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
-                        TextButton(enabled = draft.submission.isEmpty(), onClick = { save(draft.copy(replyId = 0)) }) { Text("取消回复") }
+                        TextButton(enabled = draft.submission.isEmpty(), onClick = { save(draft.copy(replyId = 0, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0)) }) { Text("取消回复") }
                     }
                 }
             }
             if (store.writeFailed) TextButton(onClick = { store.flush() }, modifier = Modifier.padding(horizontal = 12.dp)) { Text("草稿保存失败，点此重试") }
-            if (tooLong) Text("草稿最多 4096 字符，原内容已保留", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            if (tooLong) {
+                val activeLimit = if (draft.hasAttachments) runCatching {
+                    MessagesController.getInstance(target.account.slot).captionMaxLengthLimit
+                }.getOrDefault(1024) else 4096
+                Text("草稿最多 $activeLimit 字符，原内容已保留", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
             actionError?.let { Text(it, Modifier.padding(horizontal = 12.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             if (business != null) {
                 NativeChatActions(
@@ -1848,28 +1916,30 @@ internal fun shouldAutoMarkDialogRead(
                 )
             }
             if (emojiPanelOpen && stickerProvider != null) {
-                ChatEmojiStickerPanel(
-                    provider = stickerProvider,
-                    onInsertEmoji = { emoji ->
-                        if (draft.submission.isEmpty() && draft.text.length + emoji.length <= 4096) {
-                            if (business != null) {
-                                val (nextText, nextSel) = insertAtSelection(draft.text, composerCursor.selection, emoji)
-                                composerCursor.pendingSelection = nextSel
-                                save(draft.copy(text = nextText, entitySpans = adjustEntitySpansForTextEdit(draft.text, nextText, draft.entitySpans)))
-                            } else {
-                                save(draft.copy(text = draft.text + emoji))
+                CompositionLocalProvider(LocalChatMediaActive provides (LocalChatMediaActive.current && viewer == null)) {
+                    ChatEmojiStickerPanel(
+                        provider = stickerProvider,
+                        onInsertEmoji = { emoji ->
+                            if (draft.submission.isEmpty() && draft.text.length + emoji.length <= 4096) {
+                                if (business != null) {
+                                    val (nextText, nextSel) = insertAtSelection(draft.text, composerCursor.selection, emoji)
+                                    composerCursor.pendingSelection = nextSel
+                                    save(draft.copy(text = nextText, entitySpans = adjustEntitySpansForTextEdit(draft.text, nextText, draft.entitySpans)))
+                                } else {
+                                    save(draft.copy(text = draft.text + emoji))
+                                }
                             }
-                        }
-                    },
-                    onStickerSent = { msg ->
-                        feedback = msg
-                        if (draft.replyId != 0 && draft.submission.isEmpty()) save(draft.copy(replyId = 0))
-                        onRefresh()
-                    },
-                    onClose = { emojiPanelOpen = false },
-                    confirmBeforeSend = confirmBeforeSend,
-                    replyToId = if (draft.submission.isEmpty()) draft.replyId else 0
-                )
+                        },
+                        onStickerSent = { msg ->
+                            feedback = msg
+                            if (draft.replyId != 0 && draft.submission.isEmpty()) save(draft.copy(replyId = 0, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0))
+                            onRefresh()
+                        },
+                        onClose = { emojiPanelOpen = false },
+                        confirmBeforeSend = confirmBeforeSend,
+                        replyToId = if (draft.submission.isEmpty()) draft.replyId else 0
+                    )
+                }
             } else if (replyKeyboardOpen && activeReplyKeyboard != null) {
                 ReplyKeyboardPanel(
                     keyboard = activeReplyKeyboard,

@@ -76,6 +76,18 @@ internal fun releaseDraftAttachmentFiles(removed: List<DraftAttachment>) {
     org.telegram.messenger.Utilities.globalQueue.postRunnable { removed.forEach { runCatching { File(it.path).delete() } } }
 }
 
+internal fun LocalChatDraft.resetAfterSubmission(): LocalChatDraft = copy(
+    text = "",
+    replyId = 0,
+    quoteReplyId = 0,
+    quoteStart = 0,
+    quoteEnd = 0,
+    submission = "",
+    attachment = null,
+    attachments = emptyList(),
+    entitySpans = emptyList()
+)
+
 /** Editing remains local; submission is a separate explicit action, persisted before handoff. */
 internal class ChatDraftStore(private val prefs: SharedPreferences, private val attachments: File? = null) {
     var writeFailed by mutableStateOf(false)
@@ -140,14 +152,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         // Retain every submitted copy until this login identity is removed, including uncertain handoffs.
         prefs.edit().putString("${key.storageKey}:sent:${previous.submission}", prefs.getString(key.storageKey, null)).apply()
         check(flush()) { "提交副本保存失败，原草稿保留。" }
-        return previous.copy(
-            text = "",
-            replyId = 0,
-            submission = "",
-            attachment = null,
-            attachments = emptyList(),
-            entitySpans = emptyList()
-        )
+        return previous.resetAfterSubmission()
             .also { write(key, it); check(flush()) { "新草稿保存失败，请重试。" } }
     }
 

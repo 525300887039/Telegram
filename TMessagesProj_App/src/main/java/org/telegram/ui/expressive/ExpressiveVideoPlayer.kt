@@ -25,18 +25,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.google.android.exoplayer2.C
 import com.google.android.exoplayer2.ExoPlayer
 import com.google.android.exoplayer2.MediaItem
 import com.google.android.exoplayer2.PlaybackParameters
 import com.google.android.exoplayer2.Player
+import com.google.android.exoplayer2.audio.AudioAttributes
 import com.google.android.exoplayer2.source.ProgressiveMediaSource
 import com.google.android.exoplayer2.video.VideoSize
 import kotlinx.coroutines.delay
 import org.telegram.messenger.FileLoader
 import org.telegram.messenger.FileStreamLoadOperation
 import org.telegram.messenger.ImageLocation
+import org.telegram.messenger.MediaController
 import org.telegram.messenger.MessageObject
 import org.telegram.messenger.SharedConfig
+import androidx.compose.ui.window.SecureFlagPolicy
 import org.telegram.messenger.secretmedia.ExtendedDefaultDataSourceFactory
 import org.telegram.tgnet.TLRPC
 import java.util.Locale
@@ -65,7 +69,7 @@ internal fun startViewerDownload(slot: Int, row: CachedMessage) {
     }
 }
 
-private fun Context.findActivity(): Activity? {
+internal fun Context.findActivity(): Activity? {
     var c: Context? = this
     while (c is ContextWrapper) {
         if (c is Activity) return c
@@ -81,7 +85,13 @@ internal fun formatVideoTime(ms: Long): String {
 }
 
 @Composable
-internal fun ExpressiveExoVideo(slot: Int, row: CachedMessage, active: Boolean, modifier: Modifier = Modifier) {
+internal fun ExpressiveExoVideo(
+    slot: Int,
+    row: CachedMessage,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    forceSecure: Boolean = false
+) {
     val context = LocalContext.current
     val uri = remember(row.id, row.media?.file) { resolveVideoPlaybackUri(slot, row, SharedConfig.streamMedia) }
     if (uri == null) {
@@ -94,11 +104,18 @@ internal fun ExpressiveExoVideo(slot: Int, row: CachedMessage, active: Boolean, 
         return
     }
     val player = remember(uri) {
-        ExoPlayer.Builder(context).build().apply {
-            val factory = ExtendedDefaultDataSourceFactory(context, "Mozilla/5.0")
-            setMediaSource(ProgressiveMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri(uri)))
-            prepare()
-        }
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+        ExoPlayer.Builder(context)
+            .setAudioAttributes(audioAttributes, true)
+            .build()
+            .apply {
+                val factory = ExtendedDefaultDataSourceFactory(context, "Mozilla/5.0")
+                setMediaSource(ProgressiveMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri(uri)))
+                prepare()
+            }
     }
     var isPlaying by remember(player) { mutableStateOf(false) }
     var ratio by remember(player) { mutableFloatStateOf(if (row.media?.width ?: 0 > 0 && row.media?.height ?: 0 > 0) row.media!!.width.toFloat() / row.media.height else 16f / 9f) }
@@ -120,18 +137,27 @@ internal fun ExpressiveExoVideo(slot: Int, row: CachedMessage, active: Boolean, 
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
+    fun pauseGlobalAudioIfPlaying() {
+        val mc = MediaController.getInstance()
+        val playingObj = mc.playingMessageObject
+        if (playingObj != null && !mc.isMessagePaused) {
+            mc.pauseMessage(playingObj)
+        }
+    }
     fun togglePlay() {
         when {
             error != null || (localFile != null && !localFile.isFile) -> {
                 if (localFile != null && !localFile.isFile) { player.pause(); error = "本机文件已移除，恢复后重试"; return }
                 // Retry: re-read the source from scratch.
                 error = null
+                pauseGlobalAudioIfPlaying()
                 // Resume where it broke off, unless that is (nearly) the end: then start over.
                 val resume = player.currentPosition.takeIf { durationMs <= 0 || it < durationMs - 1000 } ?: 0L
                 player.stop(); player.prepare(); player.seekTo(resume); player.play(); started = true
             }
             player.isPlaying -> player.pause()
             else -> {
+                pauseGlobalAudioIfPlaying()
                 if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
                 if (player.playbackState == Player.STATE_IDLE) player.prepare()
                 player.play(); started = true
@@ -140,7 +166,10 @@ internal fun ExpressiveExoVideo(slot: Int, row: CachedMessage, active: Boolean, 
     }
     DisposableEffect(player) {
         val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(playing: Boolean) { isPlaying = playing }
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+                if (playing) pauseGlobalAudioIfPlaying()
+            }
             override fun onPlayerError(e: com.google.android.exoplayer2.PlaybackException) {
                 error = if (localFile != null && !localFile.isFile) "本机文件已移除，恢复后重试" else "播放失败，可重试"
             }
@@ -180,9 +209,17 @@ internal fun ExpressiveExoVideo(slot: Int, row: CachedMessage, active: Boolean, 
     fun VideoSurface(m: Modifier) {
         AndroidView(
             factory = { ctx -> TextureView(ctx).also { player.setVideoTextureView(it) } },
-            update = { player.setVideoTextureView(it) },
+            onRelease = { player.clearVideoTextureView(it) },
             modifier = m
         )
+    }
+
+    fun exitFullscreen() {
+        fullscreen = false
+        if (landscape) {
+            landscape = false
+            context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
     }
 
     @Composable
@@ -221,18 +258,27 @@ internal fun ExpressiveExoVideo(slot: Int, row: CachedMessage, active: Boolean, 
                 TextButton(onClick = { muted = !muted; player.volume = if (muted) 0f else 1f }) {
                     Text(if (muted) "取消静音" else "静音", color = contentColor)
                 }
-                TextButton(onClick = { fullscreen = !fullscreen }) { Text(if (fullscreen) "退出全屏" else "全屏", color = contentColor) }
+                TextButton(onClick = { if (fullscreen) exitFullscreen() else fullscreen = true }) { Text(if (fullscreen) "退出全屏" else "全屏", color = contentColor) }
             }
         }
     }
 
     if (fullscreen) {
-        Dialog(onDismissRequest = {
-            fullscreen = false
-            if (landscape) { landscape = false; context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
-        }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Box(Modifier.fillMaxSize().background(Color.Black)) {
-                VideoSurface(Modifier.align(Alignment.Center).fillMaxWidth().aspectRatio(ratio))
+        Dialog(
+            onDismissRequest = ::exitFullscreen,
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                securePolicy = if (forceSecure) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
+            )
+        ) {
+            BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+                val boxRatio = if (maxHeight > 0.dp) maxWidth / maxHeight else 16f / 9f
+                val videoModifier = if (ratio > boxRatio) {
+                    Modifier.align(Alignment.Center).fillMaxWidth().aspectRatio(ratio)
+                } else {
+                    Modifier.align(Alignment.Center).fillMaxHeight().aspectRatio(ratio)
+                }
+                VideoSurface(videoModifier)
                 Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color.Black.copy(alpha = 0.55f)).padding(8.dp)) {
                     Controls(Color.White)
                     TextButton(onClick = {

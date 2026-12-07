@@ -111,7 +111,7 @@ internal object ExpressiveOpusCoordinator {
 /** P0-5: the Ogg EOS packet must always be written for a kept recording, even when the tail is empty. */
 internal fun shouldWriteOpusTail(discarded: Boolean): Boolean = !discarded
 
-private sealed interface VoiceRecorderEngine {
+internal sealed interface VoiceRecorderEngine {
     val file: File
     val mime: String
     fun currentAmplitude(): Float
@@ -208,103 +208,110 @@ private fun startNativeOpusEngine(output: File): VoiceRecorderEngine? {
             audioRecord.release()
             return null
         }
-        val active = AtomicBoolean(true)
-        val deleteOnDiscard = AtomicBoolean(false)
-        val amplitudeRef = AtomicReference(0.08f)
-        val frameBuffer = ByteBuffer.allocateDirect(1920).order(ByteOrder.LITTLE_ENDIAN)
-        val readBuffer = ByteArray(1920)
-        audioRecord.startRecording()
-        val worker = Thread({
-            try {
-                while (active.get()) {
-                    val read = audioRecord.read(readBuffer, 0, readBuffer.size)
-                    if (read <= 0) continue
-                    var sumSq = 0.0
-                    val sampleCount = read / 2
-                    for (i in 0 until sampleCount) {
-                        val lo = readBuffer[i * 2].toInt() and 0xFF
-                        val hi = readBuffer[i * 2 + 1].toInt()
-                        val sample = ((hi shl 8) or lo).toShort().toDouble()
-                        sumSq += sample * sample
-                    }
-                    if (sampleCount > 0) {
-                        val rms = sqrt(sumSq / sampleCount).toFloat()
-                        amplitudeRef.set((rms / 12000f).coerceIn(0.08f, 1f))
-                    }
-                    var pos = 0
-                    while (pos < read) {
-                        val space = frameBuffer.remaining()
-                        val copyLen = minOf(space, read - pos)
-                        frameBuffer.put(readBuffer, pos, copyLen)
-                        pos += copyLen
-                        if (!frameBuffer.hasRemaining()) {
-                            frameBuffer.rewind()
-                            if (ExpressiveOpusCoordinator.isCurrent(token)) {
-                                ExpressiveOpusCoordinator.withNative { mc.writeOpusFrame(frameBuffer, 1920) }
+        try {
+            val active = AtomicBoolean(true)
+            val deleteOnDiscard = AtomicBoolean(false)
+            val amplitudeRef = AtomicReference(0.08f)
+            val frameBuffer = ByteBuffer.allocateDirect(1920).order(ByteOrder.LITTLE_ENDIAN)
+            val readBuffer = ByteArray(1920)
+            audioRecord.startRecording()
+            val worker = Thread({
+                try {
+                    while (active.get()) {
+                        val read = audioRecord.read(readBuffer, 0, readBuffer.size)
+                        if (read <= 0) continue
+                        var sumSq = 0.0
+                        val sampleCount = read / 2
+                        for (i in 0 until sampleCount) {
+                            val lo = readBuffer[i * 2].toInt() and 0xFF
+                            val hi = readBuffer[i * 2 + 1].toInt()
+                            val sample = ((hi shl 8) or lo).toShort().toDouble()
+                            sumSq += sample * sample
+                        }
+                        if (sampleCount > 0) {
+                            val rms = sqrt(sumSq / sampleCount).toFloat()
+                            amplitudeRef.set((rms / 12000f).coerceIn(0.08f, 1f))
+                        }
+                        var pos = 0
+                        while (pos < read) {
+                            val space = frameBuffer.remaining()
+                            val copyLen = minOf(space, read - pos)
+                            frameBuffer.put(readBuffer, pos, copyLen)
+                            pos += copyLen
+                            if (!frameBuffer.hasRemaining()) {
+                                frameBuffer.rewind()
+                                if (ExpressiveOpusCoordinator.isCurrent(token)) {
+                                    ExpressiveOpusCoordinator.withNative { mc.writeOpusFrame(frameBuffer, 1920) }
+                                }
+                                frameBuffer.clear()
                             }
-                            frameBuffer.clear()
                         }
                     }
+                    if (shouldWriteOpusTail(deleteOnDiscard.get()) && ExpressiveOpusCoordinator.isCurrent(token)) {
+                        // len/2 < frame_size marks the final packet: audio.c writes e_o_s=1 with the exact granulepos
+                        // and flushes the Ogg page, even when tailLen == 0.
+                        val tailLen = frameBuffer.position()
+                        frameBuffer.rewind()
+                        ExpressiveOpusCoordinator.withNative { mc.writeOpusFrame(frameBuffer, tailLen) }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    if (ExpressiveOpusCoordinator.isCurrent(token)) {
+                        runCatching { ExpressiveOpusCoordinator.withNative { mc.stopOpusRecord() } }
+                    }
+                    runCatching { audioRecord.release() }
+                    if (deleteOnDiscard.get()) {
+                        output.delete()
+                    }
                 }
-                if (shouldWriteOpusTail(deleteOnDiscard.get()) && ExpressiveOpusCoordinator.isCurrent(token)) {
-                    // len/2 < frame_size marks the final packet: audio.c writes e_o_s=1 with the exact granulepos
-                    // and flushes the Ogg page, even when tailLen == 0.
-                    val tailLen = frameBuffer.position()
-                    frameBuffer.rewind()
-                    ExpressiveOpusCoordinator.withNative { mc.writeOpusFrame(frameBuffer, tailLen) }
-                }
-            } catch (_: Throwable) {
-            } finally {
-                if (ExpressiveOpusCoordinator.isCurrent(token)) {
-                    runCatching { ExpressiveOpusCoordinator.withNative { mc.stopOpusRecord() } }
-                }
-                runCatching { audioRecord.release() }
-                if (deleteOnDiscard.get()) {
-                    output.delete()
-                }
+            }, "expressive-opus-rec")
+            ExpressiveOpusCoordinator.registerWorker(worker)
+            worker.start()
+            NativeOpusRecorderEngine(output, audioRecord, active, deleteOnDiscard, amplitudeRef, worker)
+        } catch (t: Throwable) {
+            if (ExpressiveOpusCoordinator.isCurrent(token)) {
+                runCatching { ExpressiveOpusCoordinator.withNative { mc.stopOpusRecord() } }
             }
-        }, "expressive-opus-rec")
-        ExpressiveOpusCoordinator.registerWorker(worker)
-        worker.start()
-        NativeOpusRecorderEngine(output, audioRecord, active, deleteOnDiscard, amplitudeRef, worker)
+            runCatching { audioRecord.release() }
+            output.delete()
+            throw t
+        }
     }.getOrNull()
 }
 
-@Composable
-internal fun ChatVoiceRecorderBar(
-    key: ChatKey,
-    enabled: Boolean,
-    voiceRestriction: String?,
-    onVoiceReady: (DraftAttachment) -> Unit,
-    showIdleButton: Boolean = true,
-    triggerRecordNonce: Int = 0
+@Stable
+internal class VoiceRecorderController(
+    private val context: Context,
+    private val scope: kotlinx.coroutines.CoroutineScope,
+    private val key: ChatKey,
+    private val permissionRequester: (suspend () -> Boolean)?
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val permissionRequester = LocalAudioPermissionRequester.current
-    val mediaActive = LocalChatMediaActive.current
+    var enabled by mutableStateOf(true)
+    var voiceRestriction by mutableStateOf<String?>(null)
+    var onVoiceReady: (DraftAttachment) -> Unit = {}
 
-    var recording by remember(key) { mutableStateOf(false) }
-    var stopping by remember(key) { mutableStateOf(false) }
-    var elapsedSeconds by remember(key) { mutableIntStateOf(0) }
-    var amplitudeLevel by remember(key) { mutableFloatStateOf(0.08f) }
-    var recordedFile by remember(key) { mutableStateOf<File?>(null) }
-    var recordedMime by remember(key) { mutableStateOf("audio/ogg") }
-    var recordedWaveform by remember(key) { mutableStateOf<ByteArray?>(null) }
-    var engine by remember(key) { mutableStateOf<VoiceRecorderEngine?>(null) }
-    var error by remember(key) { mutableStateOf<String?>(null) }
-    var starting by remember(key) { mutableStateOf(false) }
+    var recording by mutableStateOf(false)
+    var stopping by mutableStateOf(false)
+    var elapsedSeconds by mutableIntStateOf(0)
+    var amplitudeLevel by mutableFloatStateOf(0.08f)
+    var recordedFile by mutableStateOf<File?>(null)
+    var recordedMime by mutableStateOf("audio/ogg")
+    var recordedWaveform by mutableStateOf<ByteArray?>(null)
+    var engine by mutableStateOf<VoiceRecorderEngine?>(null)
+    var error by mutableStateOf<String?>(null)
+    var starting by mutableStateOf(false)
     /** P2-B2: hold-to-talk: release attaches directly; slide up locks; slide left cancels. */
-    var holdActive by remember(key) { mutableStateOf(false) }
-    var holdLocked by remember(key) { mutableStateOf(false) }
-    var attachWhenReady by remember(key) { mutableStateOf(false) }
+    var holdActive by mutableStateOf(false)
+    var holdLocked by mutableStateOf(false)
+    var attachWhenReady by mutableStateOf(false)
     /** Gesture ended while the recorder was still starting: 1 = stop + attach, 2 = cancel. */
-    var pendingAfterStart by remember(key) { mutableIntStateOf(0) }
+    var pendingAfterStart by mutableIntStateOf(0)
 
     fun finishStop(keepFile: Boolean) {
         val currentEngine = engine ?: return
         engine = null
         recording = false
+        holdActive = false
         ExpressiveOpusCoordinator.abandonFocus(context)
         if (!keepFile) {
             currentEngine.cancelQuick()
@@ -348,44 +355,7 @@ internal fun ChatVoiceRecorderBar(
         }
     }
 
-    LaunchedEffect(mediaActive) {
-        if (!mediaActive && recording) {
-            finishStop(keepFile = true)
-        }
-    }
-    DisposableEffect(key) {
-        onDispose {
-            engine?.cancelQuick()
-            if (engine != null) ExpressiveOpusCoordinator.abandonFocus(context)
-            engine = null
-            recordedFile?.delete()
-            recordedFile = null
-            recordedWaveform = null
-        }
-    }
-
-    LaunchedEffect(recording, pendingAfterStart) {
-        if (recording && pendingAfterStart != 0) {
-            val action = pendingAfterStart
-            pendingAfterStart = 0
-            if (action == 2) attachWhenReady = false
-            delay(if (action == 1) 400 else 0) // keep a minimal clip instead of an empty file
-            finishStop(keepFile = action == 1)
-        }
-    }
-
-    LaunchedEffect(recording) {
-        if (recording) {
-            val startMs = System.currentTimeMillis()
-            while (recording) {
-                elapsedSeconds = ((System.currentTimeMillis() - startMs) / 1000L).toInt()
-                amplitudeLevel = engine?.currentAmplitude() ?: 0.08f
-                delay(150)
-            }
-        }
-    }
-
-    fun startAacFallback(dir: File) {
+    private fun startAacFallback(dir: File) {
         val m4aOutput = File(dir, "voice_${UUID.randomUUID()}.m4a")
         try {
             @Suppress("DEPRECATION")
@@ -411,10 +381,12 @@ internal fun ChatVoiceRecorderBar(
         }
     }
 
-    fun startRecording() {
+    private fun startRecording() {
         error = null
-        if (voiceRestriction != null) {
-            error = voiceRestriction
+        val restr = voiceRestriction
+        if (restr != null) {
+            error = restr
+            holdActive = false
             return
         }
         if (starting) return
@@ -427,9 +399,10 @@ internal fun ChatVoiceRecorderBar(
             val opus = try {
                 withContext(Dispatchers.IO) { startNativeOpusEngine(oggOutput).also { holder.set(it) } }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                // Screen left while the engine was starting: never leave a native session running.
                 holder.get()?.cancelQuick()
                 ExpressiveOpusCoordinator.abandonFocus(context)
+                starting = false
+                holdActive = false
                 throw cancelled
             }
             starting = false
@@ -450,8 +423,9 @@ internal fun ChatVoiceRecorderBar(
     fun requestAndStartRecording() {
         error = null
         if (!enabled || stopping || starting) return
-        if (voiceRestriction != null) {
-            error = voiceRestriction
+        val restr = voiceRestriction
+        if (restr != null) {
+            error = restr
             return
         }
         if (hasRecordAudioPermission(context)) {
@@ -467,13 +441,126 @@ internal fun ChatVoiceRecorderBar(
         }
     }
 
-    LaunchedEffect(triggerRecordNonce) {
-        if (triggerRecordNonce > 0 && !recording && !stopping && recordedFile == null) {
+    fun beginHold() {
+        holdLocked = false
+        attachWhenReady = false
+        pendingAfterStart = 0
+        error = null
+        if (!enabled || stopping || starting || recording || recordedFile != null) return
+        val restr = voiceRestriction
+        if (restr != null) {
+            error = restr
+            return
+        }
+        if (!hasRecordAudioPermission(context)) {
+            // Do not latch holdActive while waiting on the system permission prompt.
+            holdActive = false
             requestAndStartRecording()
+            return
+        }
+        holdActive = true
+        startRecording()
+    }
+
+    fun lockHold() {
+        if (!holdActive) return
+        holdLocked = true
+    }
+
+    fun cancelHold() {
+        if (!holdActive) return
+        holdActive = false
+        holdLocked = false
+        attachWhenReady = false
+        if (engine == null) pendingAfterStart = 2 else finishStop(keepFile = false)
+    }
+
+    fun finishHold(elapsedMs: Long) {
+        if (!holdActive) return
+        holdActive = false
+        if (holdLocked) return
+        if (elapsedMs < 250L) {
+            // Quick tap enters normal recording / trial mode rather than aborting or auto-attaching.
+            return
+        }
+        attachWhenReady = true
+        if (engine == null) pendingAfterStart = 1 else finishStop(keepFile = true)
+    }
+
+    fun disposeSession() {
+        engine?.cancelQuick()
+        if (engine != null) ExpressiveOpusCoordinator.abandonFocus(context)
+        engine = null
+        holdActive = false
+        recordedFile?.delete()
+        recordedFile = null
+        recordedWaveform = null
+    }
+}
+
+@Composable
+internal fun rememberVoiceRecorderController(
+    key: ChatKey,
+    enabled: Boolean,
+    voiceRestriction: String?,
+    onVoiceReady: (DraftAttachment) -> Unit
+): VoiceRecorderController {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val permissionRequester = LocalAudioPermissionRequester.current
+    val mediaActive = LocalChatMediaActive.current
+    val controller = remember(key) { VoiceRecorderController(context, scope, key, permissionRequester) }
+    controller.enabled = enabled
+    controller.voiceRestriction = voiceRestriction
+    controller.onVoiceReady = onVoiceReady
+
+    LaunchedEffect(controller, mediaActive) {
+        if (!mediaActive && controller.recording) {
+            controller.finishStop(keepFile = true)
+        }
+    }
+    DisposableEffect(controller) {
+        onDispose { controller.disposeSession() }
+    }
+    LaunchedEffect(controller, controller.recording, controller.pendingAfterStart) {
+        if (controller.recording && controller.pendingAfterStart != 0) {
+            val action = controller.pendingAfterStart
+            controller.pendingAfterStart = 0
+            if (action == 2) controller.attachWhenReady = false
+            delay(if (action == 1) 400 else 0)
+            controller.finishStop(keepFile = action == 1)
+        }
+    }
+    LaunchedEffect(controller, controller.recording) {
+        if (controller.recording) {
+            val startMs = System.currentTimeMillis()
+            while (controller.recording) {
+                controller.elapsedSeconds = ((System.currentTimeMillis() - startMs) / 1000L).toInt()
+                controller.amplitudeLevel = controller.engine?.currentAmplitude() ?: 0.08f
+                delay(150)
+            }
+        }
+    }
+    return controller
+}
+
+@Composable
+internal fun ChatVoiceRecorderBar(
+    key: ChatKey,
+    enabled: Boolean,
+    voiceRestriction: String?,
+    onVoiceReady: (DraftAttachment) -> Unit,
+    showIdleButton: Boolean = true,
+    triggerRecordNonce: Int = 0,
+    controller: VoiceRecorderController = rememberVoiceRecorderController(key, enabled, voiceRestriction, onVoiceReady)
+) {
+    LaunchedEffect(triggerRecordNonce) {
+        if (triggerRecordNonce > 0 && !controller.recording && !controller.stopping && controller.recordedFile == null) {
+            controller.requestAndStartRecording()
         }
     }
 
-    if (recording || stopping) {
+    if (controller.recording || controller.stopping) {
         Surface(
             color = MaterialTheme.colorScheme.tertiaryContainer,
             contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
@@ -487,7 +574,7 @@ internal fun ChatVoiceRecorderBar(
             ) {
                 Icon(ExpressiveIcons.Mic, contentDescription = "正在录音", modifier = Modifier.size(18.dp))
                 Text(
-                    if (stopping) "正在封装语音…" else String.format(Locale.ROOT, "录音中 %d:%02d", elapsedSeconds / 60, elapsedSeconds % 60),
+                    if (controller.stopping) "正在封装语音…" else String.format(Locale.ROOT, "录音中 %d:%02d", controller.elapsedSeconds / 60, controller.elapsedSeconds % 60),
                     style = MaterialTheme.typography.labelLarge
                 )
                 Box(
@@ -500,34 +587,34 @@ internal fun ChatVoiceRecorderBar(
                     Box(
                         Modifier
                             .fillMaxHeight()
-                            .fillMaxWidth(amplitudeLevel)
+                            .fillMaxWidth(controller.amplitudeLevel)
                             .clip(RoundedCornerShape(4.dp))
                             .background(MaterialTheme.colorScheme.tertiary)
                     )
                 }
-                if (holdActive && !holdLocked) {
+                if (controller.holdActive && !controller.holdLocked) {
                     Text("↑ 上滑锁定 · ← 左滑取消", style = MaterialTheme.typography.labelSmall)
                 }
-                TextButton(enabled = !stopping, onClick = { attachWhenReady = false; finishStop(keepFile = false) }) { Text(Ex.cancel) }
-                if (holdLocked) {
+                TextButton(enabled = !controller.stopping, onClick = { controller.attachWhenReady = false; controller.finishStop(keepFile = false) }) { Text(Ex.cancel) }
+                if (controller.holdLocked) {
                     Button(
-                        enabled = !stopping,
-                        onClick = { holdLocked = false; attachWhenReady = true; finishStop(keepFile = true) },
+                        enabled = !controller.stopping,
+                        onClick = { controller.holdLocked = false; controller.attachWhenReady = true; controller.finishStop(keepFile = true) },
                         shape = RoundedCornerShape(14.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) { Text(Ex.done) }
                 }
                 FilledTonalButton(
-                    enabled = !stopping,
-                    onClick = { finishStop(keepFile = true) },
+                    enabled = !controller.stopping,
+                    onClick = { controller.holdLocked = false; controller.finishStop(keepFile = true) },
                     shape = RoundedCornerShape(14.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) { Text("停止试听") }
             }
         }
-    } else if (recordedFile != null) {
-        val file = recordedFile!!
-        val ext = if (recordedMime == "audio/ogg") "ogg" else "m4a"
+    } else if (controller.recordedFile != null) {
+        val file = controller.recordedFile!!
+        val ext = if (controller.recordedMime == "audio/ogg") "ogg" else "m4a"
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = RoundedCornerShape(16.dp),
@@ -535,17 +622,17 @@ internal fun ChatVoiceRecorderBar(
         ) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    String.format(Locale.ROOT, "语音试听 · %d:%02d", elapsedSeconds / 60, elapsedSeconds % 60) +
-                        if (recordedMime == "audio/ogg") " · Opus" else " · AAC（设备不支持 Opus，将作为音频文件发送）",
+                    String.format(Locale.ROOT, "语音试听 · %d:%02d", controller.elapsedSeconds / 60, controller.elapsedSeconds % 60) +
+                        if (controller.recordedMime == "audio/ogg") " · Opus" else " · AAC（设备不支持 Opus，将作为音频文件发送）",
                     style = MaterialTheme.typography.titleSmall
                 )
-                LocalPlayback(file, waveform = recordedWaveform, isVoice = true)
+                LocalPlayback(file, waveform = controller.recordedWaveform, isVoice = true)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = {
                         file.delete()
-                        recordedFile = null
-                        recordedWaveform = null
-                        elapsedSeconds = 0
+                        controller.recordedFile = null
+                        controller.recordedWaveform = null
+                        controller.elapsedSeconds = 0
                     }) { Text("丢弃") }
                     Spacer(Modifier.width(6.dp))
                     Button(
@@ -554,37 +641,40 @@ internal fun ChatVoiceRecorderBar(
                         onClick = {
                             val attachment = DraftAttachment(
                                 path = file.absolutePath,
-                                name = "voice_${elapsedSeconds}s.$ext",
-                                mime = recordedMime,
+                                name = "voice_${controller.elapsedSeconds}s.$ext",
+                                mime = controller.recordedMime,
                                 kind = "语音",
                                 bytes = file.length(),
-                                waveform = recordedWaveform
+                                waveform = controller.recordedWaveform
                             )
-                            recordedFile = null
-                            recordedWaveform = null
-                            elapsedSeconds = 0
+                            controller.recordedFile = null
+                            controller.recordedWaveform = null
+                            controller.elapsedSeconds = 0
                             onVoiceReady(attachment)
                         }
                     ) { Text("加入语音草稿") }
                 }
             }
         }
-    } else if (showIdleButton) {
+    }
+    if (showIdleButton && controller.recordedFile == null && !controller.stopping && (controller.holdActive || !controller.recording)) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            FilledTonalButton(
-                enabled = enabled && voiceRestriction == null,
-                shape = RoundedCornerShape(16.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.heightIn(min = 36.dp),
-                onClick = ::requestAndStartRecording
-            ) {
-                Icon(ExpressiveIcons.Mic, contentDescription = null, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("录制语音", style = MaterialTheme.typography.labelMedium)
+            if (!controller.recording) {
+                FilledTonalButton(
+                    enabled = enabled && voiceRestriction == null,
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 36.dp),
+                    onClick = { controller.requestAndStartRecording() }
+                ) {
+                    Icon(ExpressiveIcons.Mic, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("录制语音", style = MaterialTheme.typography.labelMedium)
+                }
             }
             if (enabled && voiceRestriction == null) {
                 val density = androidx.compose.ui.platform.LocalDensity.current
@@ -596,10 +686,8 @@ internal fun ChatVoiceRecorderBar(
                     modifier = Modifier.heightIn(min = 36.dp).pointerInput(key) {
                         awaitEachGesture {
                             val down = awaitFirstDown()
-                            holdActive = true
-                            holdLocked = false
-                            attachWhenReady = false
-                            requestAndStartRecording()
+                            val downMs = android.os.SystemClock.uptimeMillis()
+                            controller.beginHold()
                             var decided = RecordGesture.None
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -609,22 +697,16 @@ internal fun ChatVoiceRecorderBar(
                                 if (decided == RecordGesture.None) {
                                     decided = classifyRecordGesture(dx, dy, lockPx, cancelPx)
                                     when (decided) {
-                                        RecordGesture.Lock -> holdLocked = true
-                                        RecordGesture.Cancel -> {
-                                            attachWhenReady = false
-                                            if (engine == null) pendingAfterStart = 2 else finishStop(keepFile = false)
-                                        }
+                                        RecordGesture.Lock -> controller.lockHold()
+                                        RecordGesture.Cancel -> controller.cancelHold()
                                         RecordGesture.None -> Unit
                                     }
                                 }
                                 if (!change.pressed) break
                                 change.consume()
                             }
-                            holdActive = false
                             if (decided == RecordGesture.None) {
-                                // Released without lock / cancel: stop and attach the voice draft at once.
-                                attachWhenReady = true
-                                if (engine == null) pendingAfterStart = 1 else finishStop(keepFile = true)
+                                controller.finishHold(android.os.SystemClock.uptimeMillis() - downMs)
                             }
                         }
                     }
@@ -642,7 +724,7 @@ internal fun ChatVoiceRecorderBar(
             }
         }
     }
-    error?.let {
+    controller.error?.let {
         Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
     }
 }

@@ -263,7 +263,7 @@ internal fun ExpressiveRootScreen(
                         nav.homeTab = HomeTab.Chats
                         if (action.commentId > 0 && action.anchorMessageId > 0 && sel.kind == PeerKind.Channel) {
                             nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
-                            nav.push(ExpressiveDestination.ChannelComments(sel, action.anchorMessageId, 0L))
+                            nav.push(ExpressiveDestination.ChannelComments(sel, action.anchorMessageId, 0L, commentId = action.commentId))
                         } else {
                             nav.popToChatOrOpen(
                                 sel.copy(botStartParam = action.botStartParam, initialTopicId = action.topicId),
@@ -284,7 +284,7 @@ internal fun ExpressiveRootScreen(
                     nav.homeTab = HomeTab.Chats
                     nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
                     if (action.commentId > 0 && action.anchorMessageId > 0 && sel.kind == PeerKind.Channel) {
-                        nav.push(ExpressiveDestination.ChannelComments(sel, action.anchorMessageId, 0L))
+                        nav.push(ExpressiveDestination.ChannelComments(sel, action.anchorMessageId, 0L, commentId = action.commentId))
                     }
                 } else {
                     Toast.makeText(context, "尚未加入该私有频道或群组", Toast.LENGTH_SHORT).show()
@@ -953,11 +953,13 @@ internal fun ExpressiveRootScreen(
                             when (destination) {
                                 is ExpressiveDestination.Chat -> {
                                     val reading = destination.selection
+                                    var draftReloadNonce by remember(reading, destination.initialAnchorId) { mutableIntStateOf(0) }
                                     key(reading, destination.initialAnchorId) {
                                         CachedChat(
                                             selection = reading.copy(initialAnchorId = destination.initialAnchorId),
                                             store = chatDrafts,
                                             autoOpenSearch = destination.autoOpenSearch,
+                                            draftReloadNonce = draftReloadNonce,
                                             onOpenReactionRank = { loaded ->
                                                 if (reading.dialogId < 0 && reading.account.isCurrent()) {
                                                     hideKeyboardNow()
@@ -991,6 +993,9 @@ internal fun ExpressiveRootScreen(
                                                     val existing = runCatching { chatDrafts.read(draftKey) }.getOrNull()
                                                     if (existing != null && existing.submission.isEmpty()) {
                                                         runCatching { chatDrafts.write(draftKey, existing.copy(text = text, entitySpans = emptyList())) }
+                                                    }
+                                                    if (sel.dialogId == reading.dialogId && sel.account == reading.account) {
+                                                        draftReloadNonce++
                                                     }
                                                     hideKeyboardNow()
                                                     nav.openChat(sel.copy(initialTopicId = topicId))

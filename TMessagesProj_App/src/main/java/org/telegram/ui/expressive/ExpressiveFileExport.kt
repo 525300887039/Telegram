@@ -86,7 +86,12 @@ internal fun exportFallbackExt(kind: String, mimeHint: String, header: ByteArray
     }
 }
 
-internal fun isMessageProtectedFromExport(target: ChatKey, message: CachedMessage): Boolean {
+internal fun isMessageProtectedFromExport(
+    target: ChatKey,
+    message: CachedMessage,
+    repeatViewOnceEnabled: Boolean = SharedConfig.repeatViewOnceEnabled
+): Boolean {
+    if (message.secretMediaTtlSeconds > 0 && !repeatViewOnceEnabled) return true
     val source = message.source
     val msgProtected = source?.noforwards == true
     val chatNoForwards = target.dialogId < 0L && runCatching {

@@ -402,13 +402,13 @@ internal fun localInlineBotState(key: ChatKey, botUsername: String): Boolean? {
     return user.bot
 }
 
-/** P1-6 / P1-7: reply_to for inline results honours forum topics and comment threads; General (1) gets none. */
+/** P1-6 / P1-7 / P0-6: reply_to for inline results honours forum topics and comment threads; General (1) gets none. */
 internal fun buildAssistReplyTo(replyToId: Int, topicId: Long, isCommentThread: Boolean): TLRPC.TL_inputReplyToMessage? {
     val top = if (topicId > 1L || (isCommentThread && topicId > 0L)) topicId.toInt() else 0
     if (replyToId <= 0 && top <= 0) return null
     return TLRPC.TL_inputReplyToMessage().apply {
         reply_to_msg_id = if (replyToId > 0) replyToId else top
-        if (top > 0 && !isCommentThread) {
+        if (top > 0 && (!isCommentThread || replyToId > 0)) {
             top_msg_id = top
             flags = flags or 1
         }

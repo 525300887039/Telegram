@@ -99,91 +99,117 @@ private class QrCameraController(
     private var reader: ImageReader? = null
     private var previewSurface: Surface? = null
     private val delivered = AtomicBoolean(false)
-    private val closed = AtomicBoolean(false)
+    private val released = AtomicBoolean(false)
     private var lastDecodeAt = 0L
     var previewSize: Size = Size(1280, 720)
         private set
 
-    private fun pickBackCamera(manager: CameraManager): Pair<String, Size>? {
-        for (id in manager.cameraIdList) {
-            val chars = manager.getCameraCharacteristics(id)
-            if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
-            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+    private fun pickCamera(manager: CameraManager): Pair<String, Size>? {
+        val candidates = manager.cameraIdList.mapNotNull { id ->
+            val chars = runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: return@mapNotNull null
+            val facing = chars.get(CameraCharacteristics.LENS_FACING) ?: -1
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return@mapNotNull null
             val sizes = map.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
             val best = sizes.filter { it.width <= 1920 && it.height <= 1080 }
-                .minByOrNull { kotlin.math.abs(it.width * it.height - 1280 * 720) } ?: sizes.firstOrNull() ?: continue
-            return id to best
-        }
-        return null
+                .minByOrNull { kotlin.math.abs(it.width * it.height - 1280 * 720) } ?: sizes.firstOrNull()
+                ?: return@mapNotNull null
+            val priority = when (facing) {
+                CameraCharacteristics.LENS_FACING_BACK -> 0
+                CameraCharacteristics.LENS_FACING_FRONT -> 1
+                else -> 2
+            }
+            Triple(priority, id, best)
+        }.sortedBy { it.first }
+        return candidates.firstOrNull()?.let { it.second to it.third }
+    }
+
+    private fun closeCameraResourcesLocked() {
+        runCatching { session?.close() }; session = null
+        runCatching { camera?.close() }; camera = null
+        runCatching { reader?.close() }; reader = null
+        runCatching { previewSurface?.release() }; previewSurface = null
     }
 
     @android.annotation.SuppressLint("MissingPermission")
     fun start(texture: SurfaceTexture) {
+        if (released.get()) return
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val (id, size) = runCatching { pickBackCamera(manager) }.getOrNull() ?: run { onError("未找到可用的后置相机。"); return }
+        val (id, size) = runCatching { pickCamera(manager) }.getOrNull() ?: run { onError("未找到可用的相机。"); return }
         previewSize = size
+        delivered.set(false)
         val imageReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
-        reader = imageReader
-        imageReader.setOnImageAvailableListener({ r ->
-            val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-            try {
-                val now = SystemClock.elapsedRealtime()
-                if (delivered.get() || now - lastDecodeAt < 250) return@setOnImageAvailableListener
-                lastDecodeAt = now
-                val plane = image.planes[0]
-                val w = image.width
-                val h = image.height
-                val rowStride = plane.rowStride
-                val buffer = plane.buffer
-                val luma = ByteArray(w * h)
-                for (row in 0 until h) {
-                    buffer.position(row * rowStride)
-                    buffer.get(luma, row * w, w)
-                }
-                val text = decodeQr(PlanarYUVLuminanceSource(luma, w, h, 0, 0, w, h, false))
-                if (text != null && delivered.compareAndSet(false, true)) onDecoded(text)
-            } catch (_: Exception) {
-            } finally {
-                image.close()
-            }
-        }, handler)
         texture.setDefaultBufferSize(size.width, size.height)
-        val surface = Surface(texture).also { previewSurface = it }
-        runCatching {
-            manager.openCamera(id, object : CameraDevice.StateCallback() {
-                override fun onOpened(device: CameraDevice) {
-                    if (closed.get()) { device.close(); return }
-                    camera = device
-                    @Suppress("DEPRECATION")
-                    device.createCaptureSession(listOf(surface, imageReader.surface), object : CameraCaptureSession.StateCallback() {
-                        override fun onConfigured(s: CameraCaptureSession) {
-                            if (closed.get()) return
-                            session = s
-                            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                addTarget(surface)
-                                addTarget(imageReader.surface)
-                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                            }
-                            runCatching { s.setRepeatingRequest(req.build(), null, handler) }
-                        }
-
-                        override fun onConfigureFailed(s: CameraCaptureSession) = onError("相机预览配置失败。")
-                    }, handler)
+        val surface = Surface(texture)
+        handler.post {
+            if (released.get()) {
+                runCatching { imageReader.close() }
+                runCatching { surface.release() }
+                return@post
+            }
+            closeCameraResourcesLocked()
+            reader = imageReader
+            previewSurface = surface
+            imageReader.setOnImageAvailableListener({ r ->
+                val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                try {
+                    val now = SystemClock.elapsedRealtime()
+                    if (delivered.get() || now - lastDecodeAt < 250) return@setOnImageAvailableListener
+                    lastDecodeAt = now
+                    val plane = image.planes[0]
+                    val w = image.width
+                    val h = image.height
+                    val rowStride = plane.rowStride
+                    val buffer = plane.buffer
+                    val luma = ByteArray(w * h)
+                    for (row in 0 until h) {
+                        buffer.position(row * rowStride)
+                        buffer.get(luma, row * w, w)
+                    }
+                    val text = decodeQr(PlanarYUVLuminanceSource(luma, w, h, 0, 0, w, h, false))
+                    if (text != null && delivered.compareAndSet(false, true)) onDecoded(text)
+                } catch (_: Exception) {
+                } finally {
+                    image.close()
                 }
-
-                override fun onDisconnected(device: CameraDevice) { device.close() }
-                override fun onError(device: CameraDevice, error: Int) { device.close(); onError("相机打开失败（$error）。") }
             }, handler)
-        }.onFailure { onError("无法打开相机：${it.message.orEmpty()}") }
+            runCatching {
+                manager.openCamera(id, object : CameraDevice.StateCallback() {
+                    override fun onOpened(device: CameraDevice) {
+                        if (released.get() || previewSurface !== surface) { device.close(); return }
+                        camera = device
+                        @Suppress("DEPRECATION")
+                        device.createCaptureSession(listOf(surface, imageReader.surface), object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(s: CameraCaptureSession) {
+                                if (released.get() || camera !== device) return
+                                session = s
+                                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                    addTarget(surface)
+                                    addTarget(imageReader.surface)
+                                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                }
+                                runCatching { s.setRepeatingRequest(req.build(), null, handler) }
+                            }
+
+                            override fun onConfigureFailed(s: CameraCaptureSession) = onError("相机预览配置失败。")
+                        }, handler)
+                    }
+
+                    override fun onDisconnected(device: CameraDevice) { device.close(); if (camera === device) camera = null }
+                    override fun onError(device: CameraDevice, error: Int) { device.close(); if (camera === device) camera = null; onError("相机打开失败（$error）。") }
+                }, handler)
+            }.onFailure { onError("无法打开相机：${it.message.orEmpty()}") }
+        }
     }
 
-    fun stop() {
-        if (!closed.compareAndSet(false, true)) return
+    fun stopPreview() {
+        if (released.get()) return
+        handler.post { closeCameraResourcesLocked() }
+    }
+
+    fun release() {
+        if (!released.compareAndSet(false, true)) return
         handler.post {
-            runCatching { session?.close() }
-            runCatching { camera?.close() }
-            runCatching { reader?.close() }
-            runCatching { previewSurface?.release() }
+            closeCameraResourcesLocked()
             thread.quitSafely()
         }
     }
@@ -230,14 +256,30 @@ internal fun QrScannerDialog(onResult: (String) -> Unit, onDismiss: () -> Unit) 
                                     onError = { msg -> android.os.Handler(android.os.Looper.getMainLooper()).post { error = msg } }
                                 )
                             }
-                            DisposableEffect(controller) { onDispose { controller.stop() } }
+                            DisposableEffect(controller) { onDispose { controller.release() } }
+                            val qrLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+                            var textureRef by remember { mutableStateOf<TextureView?>(null) }
+                            DisposableEffect(qrLifecycle, controller) {
+                                val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                                    when (event) {
+                                        androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> controller.stopPreview()
+                                        androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                                            textureRef?.takeIf { it.isAvailable }?.surfaceTexture?.let { controller.start(it) }
+                                        }
+                                        else -> Unit
+                                    }
+                                }
+                                qrLifecycle.addObserver(obs)
+                                onDispose { qrLifecycle.removeObserver(obs) }
+                            }
                             AndroidView(
                                 factory = { ctx ->
                                     TextureView(ctx).apply {
+                                        textureRef = this
                                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) = controller.start(st)
                                             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
-                                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { controller.stop(); return true }
+                                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { controller.stopPreview(); return true }
                                             override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                                         }
                                     }

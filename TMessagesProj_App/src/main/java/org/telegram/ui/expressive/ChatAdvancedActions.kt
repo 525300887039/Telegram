@@ -64,7 +64,7 @@ internal fun scheduleEpochFromLocal(year: Int, month0: Int, day: Int, hour: Int,
 /** A selectable reaction: plain emoji or a custom-emoji document. */
 internal data class ReactionOption(val emoji: String = "", val documentId: Long = 0L) {
     val isCustom: Boolean get() = documentId != 0L
-    val label: String get() = if (isCustom) "✦" else emoji
+    val label: String get() = if (isCustom) formatCustomReactionTag(documentId) else emoji
     fun toTl(): TLRPC.Reaction =
         if (isCustom) TLRPC.TL_reactionCustomEmoji().apply { document_id = documentId }
         else TLRPC.TL_reactionEmoji().apply { emoticon = emoji }
@@ -405,7 +405,7 @@ internal fun FullReactionPickerDialog(
                         }
                     }
                 }
-                if (options.any { it.isCustom }) Text("✦ 为会员自定义表情回应。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (options.any { it.isCustom }) Text("✨ 为会员自定义表情回应。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
         },

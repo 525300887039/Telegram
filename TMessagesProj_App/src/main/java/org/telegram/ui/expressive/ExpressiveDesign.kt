@@ -207,14 +207,13 @@ internal fun ExpressiveAvatar(
     )
     val (bg, fg) = if (kind == PeerKind.Self) colors.primaryContainer to colors.onPrimaryContainer
     else palettes[(abs(dialogId) % palettes.size).toInt()]
-    val avatarStamp = avatarFile?.lastModified() ?: 0L
-    val avatarLen = avatarFile?.length() ?: 0L
-    val cached = remember(avatarFile, avatarStamp, avatarLen) { ExpressiveBitmapCache.get(avatarFile, 256) }
-    val imageBitmap by produceState(cached, avatarFile, avatarStamp, avatarLen) {
+    val cached = remember(avatarFile) { ExpressiveBitmapCache.getCached(avatarFile?.absolutePath, 256) }
+    val imageBitmap by produceState(cached, avatarFile) {
         if (avatarFile == null) {
             value = null
         } else {
-            value = ExpressiveBitmapCache.get(avatarFile, 256) ?: ExpressiveBitmapCache.getOrDecode(avatarFile, 256)
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ExpressiveBitmapCache.get(avatarFile, 256) }
+                ?: ExpressiveBitmapCache.getOrDecode(avatarFile, 256)
         }
     }
     Box(Modifier.size(size).clip(shape).background(bg).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {

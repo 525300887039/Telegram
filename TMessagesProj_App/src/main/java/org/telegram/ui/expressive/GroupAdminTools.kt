@@ -68,9 +68,22 @@ internal data class PollDraftInput(
     val solution: String = ""
 )
 
+internal fun compactPollOptions(options: List<String>, correctIndex: Int): Pair<List<String>, Int> {
+    val compacted = ArrayList<String>(options.size)
+    var remapped = -1
+    options.forEachIndexed { idx, raw ->
+        val trimmed = raw.trim()
+        if (trimmed.isNotEmpty()) {
+            if (idx == correctIndex) remapped = compacted.size
+            compacted.add(trimmed)
+        }
+    }
+    return compacted to remapped
+}
+
 /** Returns an error message, or null when the poll can be sent. */
 internal fun validatePollDraft(draft: PollDraftInput): String? {
-    val options = draft.options.map { it.trim() }.filter { it.isNotEmpty() }
+    val (options, mappedCorrect) = compactPollOptions(draft.options, draft.correctIndex)
     return when {
         draft.question.isBlank() -> "请输入投票问题。"
         draft.question.trim().length > 255 -> "问题最多 255 个字符。"
@@ -79,16 +92,19 @@ internal fun validatePollDraft(draft: PollDraftInput): String? {
         options.any { it.length > 100 } -> "每个选项最多 100 个字符。"
         options.distinct().size != options.size -> "选项不能重复。"
         draft.quiz && draft.multipleChoice -> "测验模式只能单选。"
-        draft.quiz && draft.correctIndex !in options.indices -> "请为测验选择正确答案。"
+        draft.quiz && mappedCorrect !in options.indices -> "请为测验选择正确答案。"
         draft.solution.length > 200 -> "解析最多 200 个字符。"
         else -> null
     }
 }
 
-internal fun buildInputMediaPoll(draft: PollDraftInput): TLRPC.TL_inputMediaPoll {
-    val options = draft.options.map { it.trim() }.filter { it.isNotEmpty() }
+internal fun buildInputMediaPoll(
+    draft: PollDraftInput,
+    pollId: Long = Utilities.random.nextLong()
+): TLRPC.TL_inputMediaPoll {
+    val (options, mappedCorrect) = compactPollOptions(draft.options, draft.correctIndex)
     val poll = TLRPC.TL_poll().apply {
-        id = Utilities.random.nextLong()
+        id = pollId
         question = TLRPC.TL_textWithEntities().apply { text = draft.question.trim() }
         public_voters = !draft.anonymous
         multiple_choice = draft.multipleChoice && !draft.quiz
@@ -97,8 +113,8 @@ internal fun buildInputMediaPoll(draft: PollDraftInput): TLRPC.TL_inputMediaPoll
     }
     return TLRPC.TL_inputMediaPoll().apply {
         this.poll = poll
-        if (draft.quiz && draft.correctIndex in options.indices) {
-            correct_answers.add(draft.correctIndex)
+        if (draft.quiz && mappedCorrect in options.indices) {
+            correct_answers.add(mappedCorrect)
             flags = flags or 1
             if (draft.solution.isNotBlank()) {
                 solution = draft.solution.trim()
@@ -114,7 +130,10 @@ internal fun buildInputMediaPoll(draft: PollDraftInput): TLRPC.TL_inputMediaPoll
 
 private suspend fun adminRpc(slot: Int, req: TLObject): TLObject {
     val res = sendExpressiveRpc(slot, req)
-    if (res is TLRPC.Updates) MessagesController.getInstance(slot).processUpdates(res, false)
+    when (res) {
+        is TLRPC.Updates -> MessagesController.getInstance(slot).processUpdates(res, false)
+        is TLRPC.TL_messages_invitedUsers -> res.updates?.let { MessagesController.getInstance(slot).processUpdates(it, false) }
+    }
     return res
 }
 
@@ -170,11 +189,40 @@ internal fun GroupSettingsPanel(selection: ChatSelection, onDeleted: () -> Unit,
     val controller = MessagesController.getInstance(slot)
     val chatId = -selection.dialogId
     var revision by remember { mutableIntStateOf(0) }
+    DisposableEffect(slot, chatId) {
+        runCatching { controller.loadFullChat(chatId, 0, true) }
+        val nc = NotificationCenter.getInstance(slot)
+        val obs = NotificationCenter.NotificationCenterDelegate { id, _, args ->
+            if (id == NotificationCenter.chatInfoDidLoad) {
+                val loadedFull = args.firstOrNull() as? TLRPC.ChatFull
+                if (loadedFull == null || loadedFull.id == chatId) revision++
+            } else if (id == NotificationCenter.updateInterfaces) {
+                revision++
+            }
+        }
+        nc.addObserver(obs, NotificationCenter.chatInfoDidLoad)
+        nc.addObserver(obs, NotificationCenter.updateInterfaces)
+        onDispose {
+            nc.removeObserver(obs, NotificationCenter.chatInfoDidLoad)
+            nc.removeObserver(obs, NotificationCenter.updateInterfaces)
+        }
+    }
     val chat = remember(revision) { controller.getChat(chatId) }
     val full = remember(revision) { controller.getChatFull(chatId) }
     val scope = rememberCoroutineScope()
     var title by remember(chat?.id) { mutableStateOf(chat?.title.orEmpty()) }
-    var about by remember(chat?.id, full != null) { mutableStateOf(full?.about.orEmpty()) }
+    var about by remember(chat?.id) { mutableStateOf(full?.about.orEmpty()) }
+    var syncedAbout by remember(chat?.id) { mutableStateOf(full?.about.orEmpty()) }
+    LaunchedEffect(full?.about) {
+        val loaded = full?.about.orEmpty()
+        if (about == syncedAbout && loaded != syncedAbout) {
+            about = loaded
+            syncedAbout = loaded
+        } else if (about.isEmpty() && loaded.isNotEmpty() && syncedAbout.isEmpty()) {
+            about = loaded
+            syncedAbout = loaded
+        }
+    }
     var username by remember(chat?.id) { mutableStateOf(chat?.username.orEmpty()) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -284,7 +332,7 @@ internal fun GroupSettingsPanel(selection: ChatSelection, onDeleted: () -> Unit,
             SettingsCard("成员默认权限") {
                 val current = chat.default_banned_rights ?: TLRPC.TL_chatBannedRights()
                 val toggles = listOf<Triple<String, (TLRPC.TL_chatBannedRights) -> Boolean, (TLRPC.TL_chatBannedRights, Boolean) -> Unit>>(
-                    Triple("发送消息", { it.send_messages }, { r, v -> r.send_messages = v }),
+                    Triple("发送消息", { it.send_messages || it.send_plain }, { r, v -> r.send_messages = v; r.send_plain = v }),
                     Triple("发送媒体", { it.send_media }, { r, v -> r.send_media = v; r.send_photos = v; r.send_videos = v; r.send_docs = v; r.send_audios = v; r.send_voices = v; r.send_roundvideos = v }),
                     Triple("贴纸与 GIF", { it.send_stickers }, { r, v -> r.send_stickers = v; r.send_gifs = v; r.send_games = v; r.send_inline = v }),
                     Triple("投票", { it.send_polls }, { r, v -> r.send_polls = v }),
@@ -300,15 +348,7 @@ internal fun GroupSettingsPanel(selection: ChatSelection, onDeleted: () -> Unit,
                             checked = !get(current),
                             enabled = !busy,
                             onCheckedChange = { allowed ->
-                                val next = TLRPC.TL_chatBannedRights().apply {
-                                    val src = current
-                                    send_messages = src.send_messages; send_media = src.send_media; send_stickers = src.send_stickers
-                                    send_gifs = src.send_gifs; send_games = src.send_games; send_inline = src.send_inline
-                                    embed_links = src.embed_links; send_polls = src.send_polls; change_info = src.change_info
-                                    invite_users = src.invite_users; pin_messages = src.pin_messages; manage_topics = src.manage_topics
-                                    send_photos = src.send_photos; send_videos = src.send_videos; send_roundvideos = src.send_roundvideos
-                                    send_audios = src.send_audios; send_voices = src.send_voices; send_docs = src.send_docs
-                                    send_plain = src.send_plain
+                                val next = TLRPC.TL_chatBannedRights.clone(current).apply {
                                     until_date = 0
                                 }
                                 set(next, !allowed)
@@ -373,17 +413,30 @@ internal fun InviteLinksPanel(selection: ChatSelection, modifier: Modifier = Mod
     var message by remember { mutableStateOf<String?>(null) }
     var reload by remember { mutableIntStateOf(0) }
     var createOpen by remember { mutableStateOf(false) }
+    var editingInvite by remember { mutableStateOf<TLRPC.TL_chatInviteExported?>(null) }
     LaunchedEffect(reload) {
         loading = true
         try {
             val me = UserConfig.getInstance(slot).currentUser ?: error("账号未就绪。")
-            val res = sendExpressiveRpc(slot, TLRPC.TL_messages_getExportedChatInvites().apply {
+            val activeRes = sendExpressiveRpc(slot, TLRPC.TL_messages_getExportedChatInvites().apply {
                 peer = controller.getInputPeer(selection.dialogId)
                 admin_id = controller.getInputUser(me)
+                revoked = false
                 limit = 50
             }) as? TLRPC.TL_messages_exportedChatInvites ?: error("邀请链接格式异常。")
-            controller.putUsers(res.users, false)
-            links = res.invites.filterIsInstance<TLRPC.TL_chatInviteExported>()
+            controller.putUsers(activeRes.users, false)
+            val revokedRes = runCatching {
+                sendExpressiveRpc(slot, TLRPC.TL_messages_getExportedChatInvites().apply {
+                    peer = controller.getInputPeer(selection.dialogId)
+                    admin_id = controller.getInputUser(me)
+                    revoked = true
+                    limit = 50
+                }) as? TLRPC.TL_messages_exportedChatInvites
+            }.getOrNull()
+            revokedRes?.users?.let { controller.putUsers(it, false) }
+            val activeList = activeRes.invites.filterIsInstance<TLRPC.TL_chatInviteExported>()
+            val revokedList = revokedRes?.invites.orEmpty().filterIsInstance<TLRPC.TL_chatInviteExported>()
+            links = (activeList + revokedList).distinctBy { it.link }
         } catch (c: CancellationException) { throw c }
         catch (e: Exception) { message = formatExpressiveRpcError(e, "加载邀请链接失败") }
         finally { loading = false }
@@ -413,6 +466,9 @@ internal fun InviteLinksPanel(selection: ChatSelection, modifier: Modifier = Mod
                         )
                         Row {
                             TextButton(onClick = { runCatching { copyTextToClipboard(context, invite.link) }; message = "已复制链接" }) { Text(Ex.copy) }
+                            if (!invite.revoked && !invite.permanent) {
+                                TextButton(onClick = { editingInvite = invite }) { Text(Ex.edit) }
+                            }
                             if (!invite.revoked) TextButton(onClick = {
                                 scope.launch {
                                     try {
@@ -427,11 +483,86 @@ internal fun InviteLinksPanel(selection: ChatSelection, modifier: Modifier = Mod
                                     catch (e: Exception) { message = formatExpressiveRpcError(e, "吊销失败") }
                                 }
                             }) { Text("吊销", color = MaterialTheme.colorScheme.error) }
+                            if (invite.revoked) TextButton(onClick = {
+                                scope.launch {
+                                    try {
+                                        sendExpressiveRpc(slot, TLRPC.TL_messages_deleteExportedChatInvite().apply {
+                                            peer = controller.getInputPeer(selection.dialogId)
+                                            link = invite.link
+                                        })
+                                        message = "已删除吊销的链接"
+                                        reload++
+                                    } catch (c: CancellationException) { throw c }
+                                    catch (e: Exception) { message = formatExpressiveRpcError(e, "删除失败") }
+                                }
+                            }) { Text(Ex.delete, color = MaterialTheme.colorScheme.error) }
                         }
                     }
                 }
             }
         }
+    }
+    editingInvite?.let { invite ->
+        var linkTitle by remember(invite.link) { mutableStateOf(invite.title.orEmpty()) }
+        var expireDays by remember(invite.link) { mutableIntStateOf(-1) }
+        var usageLimit by remember(invite.link) { mutableStateOf(if (invite.usage_limit > 0) invite.usage_limit.toString() else "") }
+        var needApproval by remember(invite.link) { mutableStateOf(invite.request_needed) }
+        var busy by remember(invite.link) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!busy) editingInvite = null },
+            title = { Text("编辑邀请链接") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(linkTitle, { linkTitle = it.take(32) }, label = { Text("名称（可选）") }, singleLine = true)
+                    Text("有效期", style = MaterialTheme.typography.labelMedium)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(-1 to "保持不变", 0 to "永久", 1 to "1 天", 7 to "7 天", 30 to "30 天").forEach { (d, label) ->
+                            FilterChip(selected = expireDays == d, onClick = { expireDays = d }, label = { Text(label) })
+                        }
+                    }
+                    OutlinedTextField(usageLimit, { usageLimit = it.filter(Char::isDigit).take(5) }, label = { Text("人数上限（留空不限）") }, singleLine = true, enabled = !needApproval)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("需管理员审批", Modifier.weight(1f))
+                        Switch(needApproval, { needApproval = it })
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !busy, onClick = {
+                    busy = true
+                    scope.launch {
+                        try {
+                            sendExpressiveRpc(slot, TLRPC.TL_messages_editExportedChatInvite().apply {
+                                peer = controller.getInputPeer(selection.dialogId)
+                                link = invite.link
+                                revoked = false
+                                title = linkTitle.trim()
+                                flags = flags or 16
+                                request_needed = needApproval
+                                flags = flags or 8
+                                if (expireDays == 0) {
+                                    expire_date = 0
+                                    flags = flags or 1
+                                } else if (expireDays > 0) {
+                                    expire_date = org.telegram.tgnet.ConnectionsManager.getInstance(slot).currentTime + expireDays * 86_400
+                                    flags = flags or 1
+                                }
+                                if (!needApproval) {
+                                    usage_limit = usageLimit.toIntOrNull() ?: 0
+                                    flags = flags or 2
+                                }
+                            })
+                            editingInvite = null
+                            message = "已更新邀请链接"
+                            reload++
+                        } catch (c: CancellationException) { throw c }
+                        catch (e: Exception) { message = formatExpressiveRpcError(e, "编辑失败") }
+                        finally { busy = false }
+                    }
+                }) { Text(Ex.save) }
+            },
+            dismissButton = { TextButton(enabled = !busy, onClick = { editingInvite = null }) { Text(Ex.cancel) } }
+        )
     }
     if (createOpen) {
         var linkTitle by remember { mutableStateOf("") }
@@ -506,16 +637,25 @@ internal fun PromoteAdminDialog(selection: ChatSelection, member: ManagedMember,
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf<String?>(null) }
-    var rank by remember { mutableStateOf("") }
-    val rights = remember {
+    val initialRights = member.adminRights
+    var rank by remember(member.userId) { mutableStateOf(member.adminRank) }
+    val rights = remember(member.userId) {
         mutableStateMapOf(
-            "修改群信息" to true, "删除消息" to true, "封禁用户" to true, "邀请成员" to true,
-            "置顶消息" to true, "管理语音聊天" to true, "添加管理员" to false, "管理话题" to false, "发布消息（频道）" to true
+            "修改群信息" to (initialRights?.change_info ?: true),
+            "删除消息" to (initialRights?.delete_messages ?: true),
+            "封禁用户" to (initialRights?.ban_users ?: true),
+            "邀请成员" to (initialRights?.invite_users ?: true),
+            "置顶消息" to (initialRights?.pin_messages ?: true),
+            "管理语音聊天" to (initialRights?.manage_call ?: true),
+            "添加管理员" to (initialRights?.add_admins ?: false),
+            "管理话题" to (initialRights?.manage_topics ?: false),
+            "发布消息（频道）" to (initialRights?.post_messages ?: true)
         )
     }
+    val isEditingAdmin = member.role == ManageRole.Admin
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("设为管理员：${member.name}") },
+        title = { Text(if (isEditingAdmin) "管理管理员：${member.name}" else "设为管理员：${member.name}") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 OutlinedTextField(rank, { rank = it.take(16) }, label = { Text("头衔（可选）") }, singleLine = true)
@@ -524,6 +664,40 @@ internal fun PromoteAdminDialog(selection: ChatSelection, member: ManagedMember,
                         Checkbox(rights[key] == true, { rights[key] = it })
                         Text(key)
                     }
+                }
+                if (isEditingAdmin) {
+                    OutlinedButton(
+                        enabled = !busy && chat != null,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        onClick = {
+                            busy = true
+                            scope.launch {
+                                try {
+                                    val c = chat ?: error("群组未加载。")
+                                    val user = controller.getUser(member.userId) ?: error("用户资料未就绪。")
+                                    if (ChatObject.isChannel(c)) {
+                                        adminRpc(slot, TLRPC.TL_channels_editAdmin().apply {
+                                            channel = controller.getInputChannel(c.id)
+                                            user_id = controller.getInputUser(user)
+                                            admin_rights = TLRPC.TL_chatAdminRights()
+                                            this.rank = ""
+                                        })
+                                    } else {
+                                        sendExpressiveRpc(slot, TLRPC.TL_messages_editChatAdmin().apply {
+                                            chat_id = c.id
+                                            user_id = controller.getInputUser(user)
+                                            is_admin = false
+                                        })
+                                    }
+                                    refreshChat(slot, c.id)
+                                    onDone("已撤销 ${member.name} 的管理员身份")
+                                } catch (c: CancellationException) { throw c }
+                                catch (e: Exception) { err = formatExpressiveRpcError(e, "撤销管理员失败") }
+                                finally { busy = false }
+                            }
+                        }
+                    ) { Text("撤销管理员") }
                 }
                 err?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
@@ -584,7 +758,19 @@ internal fun AddMembersDialog(selection: ChatSelection, onDone: (String) -> Unit
     val picked = remember { mutableStateListOf<Long>() }
     var busy by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf<String?>(null) }
-    val contacts = remember {
+    var contactsRev by remember { mutableIntStateOf(0) }
+    DisposableEffect(slot) {
+        val contactsCtrl = ContactsController.getInstance(slot)
+        runCatching {
+            contactsCtrl.checkContacts()
+            if (contactsCtrl.contacts.isNullOrEmpty()) contactsCtrl.loadContacts(false, 0)
+        }
+        val nc = NotificationCenter.getInstance(slot)
+        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> contactsRev++ }
+        nc.addObserver(obs, NotificationCenter.contactsDidLoad)
+        onDispose { nc.removeObserver(obs, NotificationCenter.contactsDidLoad) }
+    }
+    val contacts = remember(contactsRev) {
         ContactsController.getInstance(slot).contacts.orEmpty().mapNotNull { c ->
             controller.getUser(c.user_id)?.takeIf { !it.self && !it.deleted }?.let { it.id to DialogObject.getDialogTitle(it) }
         }
@@ -614,27 +800,39 @@ internal fun AddMembersDialog(selection: ChatSelection, onDone: (String) -> Unit
                 scope.launch {
                     val chat = controller.getChat(-selection.dialogId)
                     var failed = 0
+                    var missingInvitees = 0
                     var lastErr: Throwable? = null
                     try {
                         checkNotNull(chat) { "群组未加载。" }
                         if (ChatObject.isChannel(chat)) {
                             runCatching {
-                                adminRpc(slot, TLRPC.TL_channels_inviteToChannel().apply {
+                                val res = adminRpc(slot, TLRPC.TL_channels_inviteToChannel().apply {
                                     channel = controller.getInputChannel(chat.id)
                                     picked.forEach { uid -> controller.getUser(uid)?.let { users.add(controller.getInputUser(it)) } }
                                 })
+                                if (res is TLRPC.TL_messages_invitedUsers) {
+                                    missingInvitees += res.missing_invitees.size
+                                }
                             }.onFailure { failed = picked.size; lastErr = it }
                         } else {
                             picked.forEach { uid ->
                                 val u = controller.getUser(uid) ?: return@forEach
                                 runCatching {
-                                    adminRpc(slot, TLRPC.TL_messages_addChatUser().apply { chat_id = chat.id; user_id = controller.getInputUser(u); fwd_limit = 50 })
+                                    val res = adminRpc(slot, TLRPC.TL_messages_addChatUser().apply { chat_id = chat.id; user_id = controller.getInputUser(u); fwd_limit = 50 })
+                                    if (res is TLRPC.TL_messages_invitedUsers) {
+                                        missingInvitees += res.missing_invitees.size
+                                    }
                                 }.onFailure { failed++; lastErr = it }
                             }
                         }
                         refreshChat(slot, chat.id)
-                        if (failed == 0) onDone("已添加 ${picked.size} 位成员")
-                        else err = formatExpressiveRpcError(lastErr ?: IllegalStateException(), "$failed 位成员未能加入")
+                        val added = (picked.size - failed - missingInvitees).coerceAtLeast(0)
+                        when {
+                            failed == 0 && missingInvitees == 0 -> onDone("已添加 $added 位成员")
+                            failed == 0 && added > 0 -> onDone("已添加 $added 位成员，另有 $missingInvitees 位因隐私设置无法直接邀请")
+                            failed == 0 -> err = "所选成员因隐私设置无法直接拉入群组，请改用邀请链接。"
+                            else -> err = formatExpressiveRpcError(lastErr ?: IllegalStateException(), "$failed 位成员未能加入")
+                        }
                     } catch (c: CancellationException) { throw c }
                     catch (e: Exception) { err = formatExpressiveRpcError(e, "添加失败") }
                     finally { busy = false }
@@ -713,7 +911,14 @@ internal fun CreatePollDialog(key: ChatKey, replyToId: Int, onSent: (String) -> 
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (quiz) RadioButton(selected = correct == idx, onClick = { correct = idx })
                         OutlinedTextField(value, { options[idx] = it.take(100) }, label = { Text("选项 ${idx + 1}") }, singleLine = true, modifier = Modifier.weight(1f))
-                        if (options.size > 2) TextButton(onClick = { options.removeAt(idx); if (correct >= options.size) correct = -1 }) { Text(Ex.delete) }
+                        if (options.size > 2) TextButton(onClick = {
+                            options.removeAt(idx)
+                            correct = when {
+                                correct == idx -> -1
+                                correct > idx -> correct - 1
+                                else -> correct
+                            }
+                        }) { Text(Ex.delete) }
                     }
                 }
                 if (options.size < 12) TextButton(onClick = { options.add("") }) { Text("添加选项") }

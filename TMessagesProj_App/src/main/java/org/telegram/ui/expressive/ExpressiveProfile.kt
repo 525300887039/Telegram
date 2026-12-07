@@ -98,12 +98,13 @@ internal fun ProfileLiveEffect(selection: ChatSelection, onChanged: () -> Unit) 
         val controller = MessagesController.getInstance(slot)
         val classGuid = org.telegram.tgnet.ConnectionsManager.generateClassGuid()
         runCatching {
-            if (selection.dialogId > 0) {
-                controller.getUser(selection.dialogId)?.let { user ->
+            val targetUserId = if (isSecretDialog(selection.dialogId)) secretChatOf(slot, selection.dialogId)?.user_id ?: 0L else selection.dialogId
+            if (targetUserId > 0) {
+                controller.getUser(targetUserId)?.let { user ->
                     controller.loadUserInfo(user, true, classGuid)
                     user.photo?.photo_big?.let { FileLoader.getInstance(slot).loadFile(ImageLocation.getForUser(user, ImageLocation.TYPE_BIG), user, null, FileLoader.PRIORITY_NORMAL, 1) }
                 }
-            } else {
+            } else if (!isSecretDialog(selection.dialogId)) {
                 val chatId = -selection.dialogId
                 controller.loadFullChat(chatId, classGuid, true)
                 controller.getChat(chatId)?.let { chat ->
@@ -116,7 +117,8 @@ internal fun ProfileLiveEffect(selection: ChatSelection, onChanged: () -> Unit) 
             NotificationCenter.chatInfoDidLoad,
             NotificationCenter.fileLoaded,
             NotificationCenter.blockedUsersDidLoad,
-            NotificationCenter.updateInterfaces
+            NotificationCenter.updateInterfaces,
+            NotificationCenter.encryptedChatUpdated
         )
         val center = NotificationCenter.getInstance(slot)
         val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> latest.value() }
@@ -154,15 +156,27 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
     if (!selection.account.isCurrent()) return ProfileSnapshot(selection, statusText = "会话")
     val slot = selection.account.slot
     val controller = MessagesController.getInstance(slot)
+    val isSecret = isSecretDialog(selection.dialogId)
+    val encChat = if (isSecret) secretChatOf(slot, selection.dialogId) else null
+    val peerUserId = if (isSecret) encChat?.user_id ?: 0L else selection.dialogId
     val muted = runCatching { controller.isDialogMuted(selection.dialogId, 0) }.getOrDefault(false)
-    val blocked = controller.blockePeers.indexOfKey(selection.dialogId) >= 0
-    if (selection.dialogId > 0) {
-        val user = controller.getUser(selection.dialogId)
-        val full = controller.getUserFull(selection.dialogId)
-        val status = if (selection.kind == PeerKind.Self) "个人云端收藏"
-        else if (user?.bot == true) "机器人"
-        else user?.let { runCatching { LocaleController.formatUserStatus(slot, it) }.getOrNull() }.orEmpty().ifBlank { "私聊" }
+    val blocked = if (peerUserId > 0) controller.blockePeers.indexOfKey(peerUserId) >= 0 else false
+    if (isSecret || selection.dialogId > 0) {
+        val user = if (peerUserId > 0) controller.getUser(peerUserId) else null
+        val full = if (peerUserId > 0) controller.getUserFull(peerUserId) else null
+        val status = when {
+            isSecret -> when (secretChatState(encChat)) {
+                SecretChatState.Ready -> user?.let { runCatching { LocaleController.formatUserStatus(slot, it) }.getOrNull() }.takeIf { !it.isNullOrBlank() } ?: "端到端加密"
+                SecretChatState.Waiting -> "等待对方完成密钥交换"
+                SecretChatState.Discarded -> "私密聊天已结束"
+                SecretChatState.Missing -> "私密聊天"
+            }
+            selection.kind == PeerKind.Self -> "个人云端收藏"
+            user?.bot == true -> "机器人"
+            else -> user?.let { runCatching { LocaleController.formatUserStatus(slot, it) }.getOrNull() }.orEmpty().ifBlank { "私聊" }
+        }
         val badge = when {
+            isSecret -> "端到端加密"
             selection.kind == PeerKind.Self -> "收藏"
             user?.verified == true -> "已认证"
             user?.bot == true -> "机器人"
@@ -181,8 +195,10 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
             commonChatsCount = full?.common_chats_count ?: 0,
             muted = muted,
             blocked = blocked || full?.blocked == true,
-            canCall = selection.kind == PeerKind.User && user != null && !user.bot && !UserObject.isDeleted(user),
-            canVideoCall = selection.kind == PeerKind.User && full?.video_calls_available == true,
+            canCall = (!isSecret || secretChatState(encChat) == SecretChatState.Ready) &&
+                selection.kind == PeerKind.User && user != null && !user.bot && !UserObject.isDeleted(user),
+            canVideoCall = (!isSecret || secretChatState(encChat) == SecretChatState.Ready) &&
+                selection.kind == PeerKind.User && full?.video_calls_available == true,
             highResAvatarFile = avatarBig
         )
     } else {
@@ -267,11 +283,15 @@ internal fun nativeProfileActions(
         },
         toggleBlock = { block ->
             checkActive()
-            if (block) controller.blockPeer(selection.dialogId) else controller.unblockPeer(selection.dialogId)
+            val targetUserId = if (isSecretDialog(selection.dialogId)) {
+                secretChatOf(slot, selection.dialogId)?.user_id ?: 0L
+            } else selection.dialogId
+            check(targetUserId > 0L) { "用户信息尚未加载。" }
+            if (block) controller.blockPeer(targetUserId) else controller.unblockPeer(targetUserId)
         },
         leaveOrDelete = {
             checkActive()
-            controller.deleteDialog(selection.dialogId, 0, false)
+            controller.deleteDialog(selection.dialogId, 0, isSecretDialog(selection.dialogId))
         },
         copyText = { text -> copyTextToClipboard(context, text) },
         startCall = { video ->
@@ -288,7 +308,10 @@ internal fun nativeProfileActions(
         openMembers = onOpenMembers,
         loadCommonChats = {
             checkActive()
-            val user = controller.getUser(selection.dialogId) ?: error("用户资料尚未加载。")
+            val targetUserId = if (isSecretDialog(selection.dialogId)) {
+                secretChatOf(slot, selection.dialogId)?.user_id ?: 0L
+            } else selection.dialogId
+            val user = controller.getUser(targetUserId) ?: error("用户资料尚未加载。")
             val res = sendExpressiveRpc(slot, TLRPC.TL_messages_getCommonChats().apply {
                 user_id = controller.getInputUser(user)
                 max_id = 0
@@ -361,11 +384,24 @@ internal fun ExpressiveProfileScreen(
     var mediaError by remember(snapshot.selection, activeTab) { mutableStateOf<String?>(null) }
     var loadingMore by remember(snapshot.selection, activeTab) { mutableStateOf(false) }
     var mediaReloadEpoch by remember(snapshot.selection) { mutableIntStateOf(0) }
+    val downloadingIds = remember(snapshot.selection, activeTab) { mutableStateMapOf<Int, Boolean>() }
+    val profileContext = androidx.compose.ui.platform.LocalContext.current
+    val isSecretProfile = isSecretDialog(snapshot.selection.dialogId)
+    val exportActions = remember(snapshot.selection) {
+        if (!snapshot.selection.account.isCurrent()) null
+        else nativeChatMessageActions(ChatKey(snapshot.selection.account, snapshot.selection.dialogId), profileContext)
+    }
 
     LaunchedEffect(snapshot.selection, sharedMedia) {
-        runCatching { sharedMedia.loadCounts() }.onSuccess { counts = it }
+        if (!isSecretProfile) runCatching { sharedMedia.loadCounts() }.onSuccess { counts = it }
     }
     LaunchedEffect(snapshot.selection, activeTab, sharedMedia, mediaReloadEpoch) {
+        if (isSecretProfile) {
+            mediaItems = emptyList()
+            reachedEnd = true
+            mediaLoading = false
+            return@LaunchedEffect
+        }
         mediaLoading = true
         mediaError = null
         try {
@@ -381,6 +417,44 @@ internal fun ExpressiveProfileScreen(
             mediaLoading = false
         }
     }
+    DisposableEffect(snapshot.selection, activeTab) {
+        if (isSecretProfile || !snapshot.selection.account.isCurrent()) return@DisposableEffect onDispose {}
+        val slot = snapshot.selection.account.slot
+        val center = NotificationCenter.getInstance(slot)
+        val obs = NotificationCenter.NotificationCenterDelegate { id, _, _ ->
+            if (downloadingIds.isEmpty()) return@NotificationCenterDelegate
+            if (id == NotificationCenter.fileLoadFailed) {
+                downloadingIds.keys.toList().forEach { mid -> downloadingIds[mid] = false }
+            } else if (id == NotificationCenter.fileLoaded) {
+                val pending = mediaItems.filter { it.cachedFile == null && downloadingIds[it.messageId] == true }
+                if (pending.isNotEmpty()) {
+                    scope.launch {
+                        val updated = withContext(Dispatchers.IO) {
+                            mediaItems.map { item ->
+                                if (item.cachedFile != null) return@map item
+                                val src = item.cachedMessage?.source ?: return@map item
+                                val refreshedMedia = runCatching { cachedMedia(src, slot) }.getOrNull() ?: return@map item
+                                if (refreshedMedia.file == null) item
+                                else item.copy(
+                                    cachedFile = refreshedMedia.file,
+                                    thumbFile = refreshedMedia.image ?: item.thumbFile,
+                                    cachedMessage = item.cachedMessage.copy(media = refreshedMedia)
+                                )
+                            }
+                        }
+                        mediaItems = updated
+                        updated.filter { it.cachedFile != null }.forEach { downloadingIds.remove(it.messageId) }
+                    }
+                }
+            }
+        }
+        center.addObserver(obs, NotificationCenter.fileLoaded)
+        center.addObserver(obs, NotificationCenter.fileLoadFailed)
+        onDispose {
+            center.removeObserver(obs, NotificationCenter.fileLoaded)
+            center.removeObserver(obs, NotificationCenter.fileLoadFailed)
+        }
+    }
 
     if (avatarPreviewOpen && snapshot.highResAvatarFile != null) {
         val avatarMsg = CachedMessage(
@@ -391,10 +465,20 @@ internal fun ExpressiveProfileScreen(
             replyable = false,
             media = CachedMedia("图片", snapshot.selection.name, "", snapshot.highResAvatarFile, snapshot.highResAvatarFile)
         )
-        LocalMediaViewer(listOf(avatarMsg), 1) { avatarPreviewOpen = false }
+        LocalMediaViewer(listOf(avatarMsg), 1, accountSlot = snapshot.selection.account.slot) { avatarPreviewOpen = false }
     }
     viewerItem?.cachedMessage?.let { msg ->
-        LocalMediaViewer(listOf(msg), msg.id) { viewerItem = null }
+        val chatProtected = isSecretProfile || (snapshot.selection.dialogId < 0L && snapshot.selection.account.isCurrent() &&
+            MessagesController.getInstance(snapshot.selection.account.slot).getChat(-snapshot.selection.dialogId)?.noforwards == true)
+        LocalMediaViewer(
+            messages = listOf(msg),
+            selected = msg.id,
+            protectedChat = chatProtected,
+            accountSlot = snapshot.selection.account.slot,
+            canExport = { m -> exportActions?.canExportMedia?.invoke(m) ?: false },
+            onOpenExternal = exportActions?.openExternal,
+            onSaveToLocal = exportActions?.saveMedia
+        ) { viewerItem = null }
     }
 
     dangerConfirm?.let { mode ->
@@ -405,7 +489,7 @@ internal fun ExpressiveProfileScreen(
             title = {
                 Text(
                     when (mode) {
-                        "leave" -> if (snapshot.isBroadcastChannel) "取消订阅频道？" else "退出群组？"
+                        "leave" -> if (isSecretProfile) "结束私密聊天？" else if (snapshot.isBroadcastChannel) "取消订阅频道？" else "退出群组？"
                         "block" -> "屏蔽此用户？"
                         else -> "解除屏蔽？"
                     },
@@ -415,7 +499,8 @@ internal fun ExpressiveProfileScreen(
             text = {
                 Text(
                     when (mode) {
-                        "leave" -> "确认退出「${snapshot.selection.name}」？退出后将从会话列表中移除。"
+                        "leave" -> if (isSecretProfile) "确认结束与「${snapshot.selection.name}」的私密聊天并清除对话记录？"
+                        else "确认退出「${snapshot.selection.name}」？退出后将从会话列表中移除。"
                         "block" -> "屏蔽后对方将无法向你发送消息。"
                         else -> "解除屏蔽后对方可恢复与你联系。"
                     }
@@ -449,7 +534,7 @@ internal fun ExpressiveProfileScreen(
                             finally { busy = false }
                         }
                     }
-                ) { Text(if (isLeave) "确认退出" else if (mode == "block") "确认屏蔽" else "确认解除") }
+                ) { Text(if (isLeave) (if (isSecretProfile) "确认结束" else "确认退出") else if (mode == "block") "确认屏蔽" else "确认解除") }
             },
             dismissButton = { TextButton(enabled = !busy, onClick = { dangerConfirm = null }) { Text(Ex.cancel) } }
         )
@@ -481,7 +566,7 @@ internal fun ExpressiveProfileScreen(
                             snapshot.selection.name,
                             snapshot.selection.dialogId,
                             snapshot.selection.kind,
-                            snapshot.selection.avatarFile,
+                            snapshot.highResAvatarFile ?: snapshot.selection.avatarFile,
                             size = 76.dp
                         )
                     }
@@ -692,6 +777,18 @@ internal fun ExpressiveProfileScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (isSecretProfile) {
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(16.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                onClick = { dangerConfirm = "leave" }
+                            ) {
+                                Icon(ExpressiveIcons.Delete, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("结束并删除私密聊天")
+                            }
+                        }
                         if (snapshot.selection.kind == PeerKind.User) {
                             OutlinedButton(
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -705,7 +802,7 @@ internal fun ExpressiveProfileScreen(
                                 Spacer(Modifier.width(6.dp))
                                 Text(if (blocked) "解除屏蔽" else "屏蔽用户")
                             }
-                        } else {
+                        } else if (!isSecretProfile) {
                             OutlinedButton(
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(16.dp),
@@ -725,26 +822,43 @@ internal fun ExpressiveProfileScreen(
         item("shared-media-header") {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("共享媒体", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                FlowRow(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    SharedMediaTab.entries.forEach { tab ->
-                        val c = counts[tab]
-                        val label = if (c != null && c > 0) "${tab.label} · $c" else tab.label
-                        FilterChip(
-                            selected = activeTab == tab,
-                            onClick = { activeTab = tab },
-                            label = { Text(label) },
-                            shape = RoundedCornerShape(14.dp)
-                        )
+                if (!isSecretProfile) {
+                    FlowRow(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        SharedMediaTab.entries.forEach { tab ->
+                            val c = counts[tab]
+                            val label = if (c != null && c > 0) "${tab.label} · $c" else tab.label
+                            FilterChip(
+                                selected = activeTab == tab,
+                                onClick = { activeTab = tab },
+                                label = { Text(label) },
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                        }
                     }
                 }
             }
         }
 
-        if (mediaLoading) {
+        if (isSecretProfile) {
+            item("media-secret-notice") {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "端到端加密私密聊天不提供云端共享媒体索引，请在对话内查看媒体消息。",
+                        Modifier.padding(18.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else if (mediaLoading) {
             item("media-loading") {
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 12.dp),
@@ -785,7 +899,7 @@ internal fun ExpressiveProfileScreen(
                     )
                 }
             }
-        } else {
+        } else if (!isSecretProfile) {
             items(mediaItems, key = { "${it.tab}:${it.messageId}" }) { item ->
                 Surface(
                     shape = RoundedCornerShape(18.dp),
@@ -830,17 +944,18 @@ internal fun ExpressiveProfileScreen(
                                 Text(item.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             if (item.tab == SharedMediaTab.Media && item.cachedFile == null) {
-                                Text("未下载到本机（定位原消息后可手动下载）", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("未下载到本机，点击「下载」可直接获取", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                         if (item.cachedFile != null && item.cachedMessage != null) {
                             TextButton(onClick = { viewerItem = item }) { Text(Ex.view) }
                         } else if (item.tab != SharedMediaTab.Links && item.cachedMessage != null) {
                             // P2-B7: download straight from the list.
-                            var requested by remember(item.messageId) { mutableStateOf(false) }
+                            val requested = downloadingIds[item.messageId] == true
                             TextButton(enabled = !requested, onClick = {
-                                requested = true
+                                downloadingIds[item.messageId] = true
                                 runCatching { startViewerDownload(snapshot.selection.account.slot, item.cachedMessage) }
+                                    .onFailure { downloadingIds[item.messageId] = false }
                             }) { Text(if (requested) "下载中" else "下载") }
                         } else if (item.tab == SharedMediaTab.Links && item.url.isNotBlank()) {
                             TextButton(onClick = { actions.openUrl(item.url) }) { Text(Ex.open) }

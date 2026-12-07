@@ -15,9 +15,9 @@ internal enum class ChatEventKind { Ignore, Reload, Media }
 internal val CHAT_RELEVANT_UPDATE_MASK: Int
     get() = MessagesController.UPDATE_MASK_NAME or MessagesController.UPDATE_MASK_AVATAR or
         MessagesController.UPDATE_MASK_CHAT or MessagesController.UPDATE_MASK_CHAT_NAME or
-        MessagesController.UPDATE_MASK_CHAT_AVATAR or MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE or
-        MessagesController.UPDATE_MASK_MESSAGE_TEXT or MessagesController.UPDATE_MASK_SEND_STATE or
-        MessagesController.UPDATE_MASK_NEW_MESSAGE or MessagesController.UPDATE_MASK_REACTIONS_READ
+        MessagesController.UPDATE_MASK_CHAT_AVATAR or
+        MessagesController.UPDATE_MASK_SEND_STATE or
+        MessagesController.UPDATE_MASK_REACTIONS_READ
 
 /** Pure classification used by the chat observer (P2-A1: no unbounded "else -> true" reloads). */
 internal fun classifyChatEvent(id: Int, args: Array<out Any?>, dialogId: Long): ChatEventKind {
@@ -60,6 +60,10 @@ internal fun classifyChatEvent(id: Int, args: Array<out Any?>, dialogId: Long): 
             val msg = args.getOrNull(0) as? TLRPC.Message
             reloadIf(msg == null || msg.dialog_id == 0L || msg.dialog_id == dialogId)
         }
+        NotificationCenter.encryptedChatUpdated -> {
+            val chat = args.getOrNull(0) as? TLRPC.EncryptedChat
+            reloadIf(chat == null || org.telegram.messenger.DialogObject.makeEncryptedDialogId(chat.id.toLong()) == dialogId)
+        }
         NotificationCenter.didUpdatePollResults,
         NotificationCenter.dialogsNeedReload, NotificationCenter.appDidLogout, NotificationCenter.topicsDidLoaded,
         NotificationCenter.blockedUsersDidLoad, NotificationCenter.channelRightsUpdated,
@@ -76,6 +80,7 @@ internal val CHAT_OBSERVED_EVENTS: IntArray get() = intArrayOf(
     NotificationCenter.messageSendError, NotificationCenter.chatInfoDidLoad, NotificationCenter.userInfoDidLoad,
     NotificationCenter.blockedUsersDidLoad, NotificationCenter.channelRightsUpdated,
     NotificationCenter.contentSettingsLoaded,
+    NotificationCenter.encryptedChatUpdated,
     // P1-1: read receipts, reactions, polls and pins.
     NotificationCenter.messagesRead, NotificationCenter.threadMessagesRead, NotificationCenter.didUpdateReactions,
     NotificationCenter.didUpdatePollResults, NotificationCenter.didLoadPinnedMessages, NotificationCenter.pinnedInfoDidLoad

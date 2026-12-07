@@ -263,13 +263,13 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
                     val fromId = MessageObject.getPeerId(latest.from_id)
                     if (fromId > 0) controller.getUser(fromId)?.let { UserObject.getFirstName(it) }.orEmpty() else ""
                 }
-                val outState = if (latest == null || kind == PeerKind.Self) DialogOutState.None
-                    else resolveDialogOutState(latest.out, latest.id, latest.send_state, d.read_outbox_max_id)
+                val outState = if (latest == null || kind == PeerKind.Self || kind == PeerKind.Channel) DialogOutState.None
+                    else resolveDialogOutState(latest.out, latest.id, latest.send_state, d.read_outbox_max_id, encrypted = secret)
                 val online = user != null && !user.bot && kind != PeerKind.Self &&
                     (user.status?.expires ?: 0) > ConnectionsManager.getInstance(selected.slot).currentTime
                 DialogRow(
                     d.id, title, d.unread_count, d.unread_mark, preview, time, pinnedHere, muted, kind, avatar, archived = d.folder_id == 1,
-                    draft = if (d.unread_count == 0) draftText else "",
+                    draft = draftText,
                     typing = typing,
                     mentions = d.unread_mentions_count,
                     unreadReactions = d.unread_reactions_count,
@@ -326,6 +326,9 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
         ReadOnlyDialogRows(
             onPullRefresh = {
                 val folder = if (activeFolderId == ARCHIVE_FOLDER_ID) 1 else 0
+                runCatching { ConnectionsManager.getInstance(selected.slot).resumeNetworkMaybe() }
+                runCatching { controller.getDifference() }
+                runCatching { controller.loadPinnedDialogs(folder, 0, null) }
                 if (!controller.isLoadingDialogs(folder)) controller.loadDialogs(folder, 0, 100, true)
                 var waited = 0
                 delay(300)

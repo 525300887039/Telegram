@@ -272,6 +272,7 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
                             onSetAdFree = { settingsState = settingsState.copy(adFreeEnabled = it) },
                             onSetDownloadBoost = { settingsState = settingsState.copy(downloadSpeedBoostMode = it) },
                             onSetAntiDelete = { settingsState = settingsState.copy(antiDeleteEnabled = it) },
+                            onSetConfirmBeforeSend = { settingsState = settingsState.copy(confirmBeforeSend = it) },
                             onOpenNativeSetting = { openedNativeSetting = it }
                         )
                     )
@@ -279,18 +280,27 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
             }
         }
     }
-    await("settings mounted") { has("测试账号一") && has("Expressive 界面偏好") }
+    await("settings mounted") { has("测试账号一") && has("外观与主题") }
     capture("settings")
-    if (!has("去广告模式")) scrollDown()
+    var scrollAttempts = 0
+    while (!has("发送前二次确认") && scrollAttempts++ < 4) scrollDown()
+    await("chat and media UX card visible") { has("聊天与媒体体验") && has("发送前二次确认") }
+    tap("发送前二次确认")
+    await("confirm-before-send toggled in fixture") { settingsState.confirmBeforeSend }
+    scrollAttempts = 0
+    while (!has("去广告模式") && scrollAttempts++ < 4) scrollDown()
     await("enhancements visible") { has("本分支增强功能") && has("去广告模式") }
     tap("去广告模式")
     await("ad-free toggled in fixture") { settingsState.adFreeEnabled }
-    if (!has("极速")) scrollDown()
+    scrollAttempts = 0
+    while (!has("极速") && scrollAttempts++ < 4) scrollDown()
     tap("极速")
     await("download boost updated") { settingsState.downloadSpeedBoostMode == SharedConfig.DOWNLOAD_SPEED_BOOST_EXTREME }
-    if (!has("展开")) scrollDown()
+    scrollAttempts = 0
+    while (!has("展开") && scrollAttempts++ < 4) scrollDown()
     tap("展开")
-    if (!has("防撤回（保留已删消息）")) scrollDown()
+    scrollAttempts = 0
+    while (!has("防撤回（保留已删消息）") && scrollAttempts++ < 4) scrollDown()
     await("privacy panel expanded") { has("防撤回（保留已删消息）") }
     tap("防撤回（保留已删消息）")
     await("anti-delete toggled in fixture") { settingsState.antiDeleteEnabled }

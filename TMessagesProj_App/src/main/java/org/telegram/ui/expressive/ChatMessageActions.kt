@@ -72,7 +72,10 @@ internal class ChatMessageActions(
     val deleteBatch: suspend (List<CachedMessage>, Boolean) -> Unit = { list, forAll ->
         list.forEach { deleteMessage(it, forAll) }
     },
-    val votePoll: (suspend (CachedMessage, ByteArray) -> Unit)? = null
+    val votePoll: (suspend (CachedMessage, ByteArray) -> Unit)? = null,
+    val canExportMedia: (CachedMessage) -> Boolean = { false },
+    val openExternal: ((CachedMessage) -> Unit)? = null,
+    val saveMedia: (suspend (CachedMessage) -> Result<String>)? = null
 )
 
 internal fun copyTextToClipboard(context: Context, text: String) {
@@ -482,6 +485,24 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 this.options.add(optionBytes)
             }
             sendMessageUpdateRequest(key, req, "投票失败", ::checkActiveAccount)
+        },
+        canExportMedia = { message ->
+            val file = message.media?.file
+            file != null && file.isFile && file.length() > 0L && !isMessageProtectedFromExport(key, message)
+        },
+        openExternal = { message ->
+            val media = message.media ?: error("没有可打开的本机媒体。")
+            val file = media.file ?: error("文件尚未下载到本机。")
+            val doc = (message.source?.media as? TLRPC.TL_messageMediaDocument)?.document
+            val mime = doc?.mime_type.orEmpty()
+            openFileWithSystemApp(context, file, media.title, mime, media.kind).getOrThrow()
+        },
+        saveMedia = { message ->
+            val media = message.media ?: return@ChatMessageActions Result.failure(IllegalStateException("没有可保存的本机媒体。"))
+            val file = media.file ?: return@ChatMessageActions Result.failure(IllegalStateException("文件尚未下载到本机。"))
+            val doc = (message.source?.media as? TLRPC.TL_messageMediaDocument)?.document
+            val mime = doc?.mime_type.orEmpty()
+            saveFileToLocalStorage(context, file, media.title, mime, media.kind)
         }
     )
 }
@@ -640,6 +661,31 @@ internal fun MessageActionDialogs(
                             ActionSheetItem(ExpressiveIcons.Reply, "回复此消息") {
                                 onReply(msg)
                                 closeAll()
+                            }
+                        }
+                        if (msg.media?.file != null && actions.canExportMedia(msg)) {
+                            actions.openExternal?.let { opener ->
+                                ActionSheetItem(ExpressiveIcons.File, "用系统应用打开") {
+                                    runCatching { opener(msg) }
+                                        .onSuccess { closeAll() }
+                                        .onFailure { dialogError = it.message ?: "无法使用系统应用打开" }
+                                }
+                            }
+                            actions.saveMedia?.let { saver ->
+                                ActionSheetItem(ExpressiveIcons.Download, "保存到本地") {
+                                    busy = true; dialogError = null
+                                    scope.launch {
+                                        val res = saver(msg)
+                                        busy = false
+                                        res.onSuccess { notice ->
+                                            onFeedback(notice)
+                                            modal = null
+                                            onDismiss()
+                                        }.onFailure { err ->
+                                            dialogError = err.message ?: "保存失败，请重试。"
+                                        }
+                                    }
+                                }
                             }
                         }
                         if (editable) {

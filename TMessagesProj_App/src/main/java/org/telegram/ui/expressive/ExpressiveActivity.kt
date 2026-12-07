@@ -183,6 +183,7 @@ class ExpressiveActivity : FragmentActivity() {
                         onMarkHealthy = { ExpressiveLauncher.guardFor(this@ExpressiveActivity).markHealthy() }
                     )
                 }
+                val isDebugStudy = BuildConfig.DEBUG && intent?.action == "org.telegram.messenger.DEBUG_EXPRESSIVE"
                 CompositionLocalProvider(
                     LocalLayoutDirection provides if (LocaleController.isRTL) LayoutDirection.Rtl else LayoutDirection.Ltr,
                     LocalChatMediaActive provides mediaActive,
@@ -194,7 +195,7 @@ class ExpressiveActivity : FragmentActivity() {
                         ExpressiveRootScreen(
                             nav = nav,
                             chatDrafts = chatDrafts,
-                            launcherHome = true,
+                            launcherHome = !isDebugStudy,
                             accountRevision = accountRevision,
                             passcodeLocked = passcodeLocked,
                             onUnlocked = { passcodeLocked = false },

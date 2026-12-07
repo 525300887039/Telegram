@@ -17,10 +17,14 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** One chat lifetime. Cancellation/identity checks precede both shared writes and UI delivery. */
-internal class ChatPermissions(private val current: () -> Boolean, private val fetch: suspend () -> Unit) {
+internal class ChatPermissions(
+    private val current: () -> Boolean,
+    initialReady: Boolean = false,
+    private val fetch: suspend () -> Unit
+) {
     var loading by mutableStateOf(false); private set
     var error by mutableStateOf<String?>(null); private set
-    var ready by mutableStateOf(false); private set
+    var ready by mutableStateOf(initialReady); private set
     private var closed = false
     suspend fun load(timeoutMillis: Long = 20_000) {
         if (closed || loading || !current()) return
@@ -36,6 +40,12 @@ internal class ChatPermissions(private val current: () -> Boolean, private val f
             if (!closed && current()) error = failure.message ?: "权限资料加载失败，请重试。"
         } finally { loading = false }
     }
+    suspend fun reload(timeoutMillis: Long = 20_000) {
+        if (!closed && current()) {
+            ready = false
+        }
+        load(timeoutMillis)
+    }
     fun close() { closed = true }
 }
 
@@ -46,6 +56,28 @@ internal class PermissionMetadata {
 
 internal fun permissionIdentityValid(key: ChatKey) = key.account.isCurrent() &&
     !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter && !AndroidUtilities.needShowPasscode(true)
+
+internal fun isPermissionMetadataCached(key: ChatKey, metadata: PermissionMetadata): Boolean {
+    if (!permissionIdentityValid(key)) return false
+    val controller = MessagesController.getInstance(key.account.slot)
+    if (key.dialogId > 0L) {
+        if (key.dialogId == key.account.userId) return true
+        controller.getUser(key.dialogId) ?: return false
+        val full = controller.getUserFull(key.dialogId) ?: return false
+        metadata.userFull = full
+        return true
+    }
+    val chat = controller.getChat(-key.dialogId) ?: return false
+    if (chat is TLRPC.TL_community) return false
+    if (ChatObject.isChannel(chat) && chat.left && !chat.kicked && !chat.deactivated) return true
+    controller.getChatFull(chat.id) ?: return false
+    if (ChatObject.isForum(chat) && !ChatObject.isMonoForum(chat)) {
+        val topics = controller.topicsController
+        return if (key.topicId != 0L) topics.findTopic(chat.id, key.topicId) != null
+        else !topics.getTopics(chat.id).isNullOrEmpty()
+    }
+    return true
+}
 
 internal suspend fun permissionRequest(key: ChatKey, request: TLObject): TLObject = suspendCancellableCoroutine { continuation ->
     if (!permissionIdentityValid(key)) { continuation.cancel(); return@suspendCancellableCoroutine }

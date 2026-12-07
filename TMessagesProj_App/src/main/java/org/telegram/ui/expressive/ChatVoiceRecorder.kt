@@ -33,7 +33,9 @@ internal fun ChatVoiceRecorderBar(
     key: ChatKey,
     enabled: Boolean,
     voiceRestriction: String?,
-    onVoiceReady: (DraftAttachment) -> Unit
+    onVoiceReady: (DraftAttachment) -> Unit,
+    showIdleButton: Boolean = true,
+    triggerRecordNonce: Int = 0
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -121,6 +123,32 @@ internal fun ChatVoiceRecorderBar(
         }
     }
 
+    fun requestAndStartRecording() {
+        error = null
+        if (!enabled) return
+        if (voiceRestriction != null) {
+            error = voiceRestriction
+            return
+        }
+        if (hasRecordAudioPermission(context)) {
+            startRecording()
+        } else if (permissionRequester != null) {
+            scope.launch {
+                val granted = runCatching { permissionRequester() }.getOrDefault(false)
+                if (granted) startRecording()
+                else error = "未获得麦克风权限，请在系统设置中开启录音权限后重试。"
+            }
+        } else {
+            error = "未获得麦克风权限，请在系统设置中开启录音权限后重试。"
+        }
+    }
+
+    LaunchedEffect(triggerRecordNonce) {
+        if (triggerRecordNonce > 0 && !recording && recordedFile == null) {
+            requestAndStartRecording()
+        }
+    }
+
     if (recording) {
         Surface(
             color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -196,7 +224,7 @@ internal fun ChatVoiceRecorderBar(
                 }
             }
         }
-    } else {
+    } else if (showIdleButton) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -207,20 +235,7 @@ internal fun ChatVoiceRecorderBar(
                 shape = RoundedCornerShape(16.dp),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 modifier = Modifier.heightIn(min = 36.dp),
-                onClick = {
-                    error = null
-                    if (hasRecordAudioPermission(context)) {
-                        startRecording()
-                    } else if (permissionRequester != null) {
-                        scope.launch {
-                            val granted = runCatching { permissionRequester() }.getOrDefault(false)
-                            if (granted) startRecording()
-                            else error = "未获得麦克风权限，请在系统设置中开启录音权限后重试。"
-                        }
-                    } else {
-                        error = "未获得麦克风权限，请在系统设置中开启录音权限后重试。"
-                    }
-                }
+                onClick = ::requestAndStartRecording
             ) {
                 Icon(ExpressiveIcons.Mic, contentDescription = null, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(4.dp))

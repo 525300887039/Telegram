@@ -2,14 +2,20 @@ package org.telegram.ui.expressive
 
 import android.os.Looper
 import android.util.Base64
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -17,6 +23,10 @@ import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.SerializedData
 import org.telegram.tgnet.TLRPC
+import java.text.DateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.TimeZone
 import java.util.UUID
 
 internal data class NativeDraft(val text: String = "", val replyId: Int = 0, val token: String = "", val simple: Boolean = true) {
@@ -61,6 +71,66 @@ internal fun mergeNativeDraft(
     return local.copy(text = text, replyId = if (local.replyId != 0) local.replyId else native.replyId)
 }
 
+internal data class SendOptions(
+    val notify: Boolean = true,
+    val scheduleDate: Int = 0
+)
+
+internal enum class SchedulePreset(val label: String) {
+    In10Min("10 分钟后"),
+    In1Hour("1 小时后"),
+    Tonight21("今晚 21:00"),
+    Tomorrow9("明天 09:00")
+}
+
+internal fun computeScheduleEpochSeconds(
+    preset: SchedulePreset,
+    nowMillis: Long,
+    zone: TimeZone = TimeZone.getDefault()
+): Int = when (preset) {
+    SchedulePreset.In10Min -> ((nowMillis / 1000L) + 10L * 60L).toInt()
+    SchedulePreset.In1Hour -> ((nowMillis / 1000L) + 60L * 60L).toInt()
+    SchedulePreset.Tonight21 -> {
+        val cal = Calendar.getInstance(zone).apply {
+            timeInMillis = nowMillis
+            set(Calendar.HOUR_OF_DAY, 21)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (timeInMillis <= nowMillis + 5L * 60_000L) {
+                add(Calendar.DAY_OF_YEAR, 1)
+            }
+        }
+        (cal.timeInMillis / 1000L).toInt()
+    }
+    SchedulePreset.Tomorrow9 -> {
+        val cal = Calendar.getInstance(zone).apply {
+            timeInMillis = nowMillis
+            add(Calendar.DAY_OF_YEAR, 1)
+            set(Calendar.HOUR_OF_DAY, 9)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        (cal.timeInMillis / 1000L).toInt()
+    }
+}
+
+internal fun validateScheduleDate(scheduleDate: Int, nowSeconds: Int): String? {
+    if (scheduleDate == 0) return null
+    val minAllowed = nowSeconds.toLong() + 60L
+    val maxAllowed = nowSeconds.toLong() + 365L * 86_400L
+    return when {
+        scheduleDate.toLong() < minAllowed -> "定时发送时间至少需在 1 分钟之后。"
+        scheduleDate.toLong() > maxAllowed -> "定时发送时间不能超过 365 天。"
+        else -> null
+    }
+}
+
+internal fun formatScheduleLabel(scheduleDate: Int): String =
+    if (scheduleDate <= 0) ""
+    else DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(scheduleDate * 1000L))
+
 /** Callbacks allow isolated checks to exercise the same actions without a Telegram account or network. */
 internal class ChatBusiness(
     val readDraft: () -> NativeDraft,
@@ -73,7 +143,8 @@ internal class ChatBusiness(
     val clearNativeDraft: (() -> Unit)? = null,
     val isBlockedPeer: (() -> Boolean)? = null,
     val unblockPeer: ((() -> Unit) -> Unit)? = null,
-    val slowmodeRemaining: (() -> Int)? = null
+    val slowmodeRemaining: (() -> Int)? = null,
+    val sendWithOptions: (suspend (LocalChatDraft, String, NativeDraft, SendOptions) -> Unit)? = null
 )
 
 internal fun nativeSendRestriction(key: ChatKey, kind: String? = null, metadata: PermissionMetadata? = null): String? {
@@ -151,83 +222,89 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
         if (permissions != null && !permissions.ready) "发送权限资料尚未就绪。"
         else nativeSendRestriction(key, kind, metadata)
     fun checkCurrent(kind: String? = null) { check(Looper.myLooper() == Looper.getMainLooper()); check(restriction(kind) == null) { restriction(kind).orEmpty() } }
+    suspend fun dispatchWithOptions(draft: LocalChatDraft, token: String, expected: NativeDraft, options: SendOptions) {
+        val attachments = draft.allAttachments
+        val firstKind = attachments.firstOrNull()?.kind
+        if (options.scheduleDate > 0) {
+            val nowSec = ConnectionsManager.getInstance(key.account.slot).currentTime
+            validateScheduleDate(options.scheduleDate, nowSec)?.let { throw NotSubmitted(it) }
+        }
+        if (attachments.size >= 2) {
+            val (mediaList, replyObj, topObj) = try {
+                attachments.forEach { checkCurrent(it.kind) }
+                val sender = sendAsId()
+                val reply = if (draft.replyId == 0) null else {
+                    loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
+                        .firstOrNull { it.id == draft.replyId && it.replyable && it.id > 0 }?.source
+                        ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
+                }
+                val top = if (key.topicId != 0L) controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage else null
+                if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
+                check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
+                val prepared = prepareGroupedMediaInfo(ApplicationLoader.applicationContext, key, draft, token)
+                attachments.forEach { checkCurrent(it.kind) }
+                check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
+                check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
+                val topMessageObj = top?.let { MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = true } }
+                val replyMessageObj = reply?.let { MessageObject(key.account.slot, it, false, false) } ?: topMessageObj
+                Triple(prepared, replyMessageObj, topMessageObj)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
+            val forceDoc = attachments.any { it.kind == "文件" }
+            SendMessagesHelper.prepareSendingMedia(
+                AccountInstance.getInstance(key.account.slot),
+                mediaList,
+                key.dialogId,
+                replyObj,
+                topObj,
+                null,
+                null,
+                forceDoc,
+                !forceDoc,
+                null,
+                options.notify,
+                options.scheduleDate,
+                0,
+                0,
+                false,
+                null,
+                null,
+                0L,
+                false,
+                0L,
+                0L,
+                null
+            )
+        } else {
+            val params = try {
+                checkCurrent(firstKind)
+                val sender = sendAsId()
+                val reply = if (draft.replyId == 0) null else {
+                    loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
+                        .firstOrNull { it.id == draft.replyId && it.replyable && it.id > 0 }?.source
+                        ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
+                }
+                checkCurrent(firstKind)
+                check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
+                val top = if (key.topicId != 0L) controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage else null
+                if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
+                check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
+                val prepared = if (attachments.isEmpty()) textSendParams(key, draft, reply, top, token, options)
+                else attachmentSendParams(ApplicationLoader.applicationContext, key, draft, reply, top, token, options)
+                checkCurrent(firstKind)
+                check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
+                check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
+                prepared
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
+            SendMessagesHelper.getInstance(key.account.slot).sendMessage(params)
+        }
+    }
     return ChatBusiness(
         readDraft = { check(key.account.isCurrent()) { "账号已变化。" }; nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) },
         permission = { restriction() },
-        send = { draft, token, expected ->
-            val attachments = draft.allAttachments
-            val firstKind = attachments.firstOrNull()?.kind
-            if (attachments.size >= 2) {
-                val (mediaList, replyObj, topObj) = try {
-                    attachments.forEach { checkCurrent(it.kind) }
-                    val sender = sendAsId()
-                    val reply = if (draft.replyId == 0) null else {
-                        loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
-                            .firstOrNull { it.id == draft.replyId && it.replyable && it.id > 0 }?.source
-                            ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
-                    }
-                    val top = if (key.topicId != 0L) controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage else null
-                    if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
-                    check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-                    val prepared = prepareGroupedMediaInfo(ApplicationLoader.applicationContext, key, draft, token)
-                    attachments.forEach { checkCurrent(it.kind) }
-                    check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
-                    check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-                    val topMessageObj = top?.let { MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = true } }
-                    val replyMessageObj = reply?.let { MessageObject(key.account.slot, it, false, false) } ?: topMessageObj
-                    Triple(prepared, replyMessageObj, topMessageObj)
-                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
-                val forceDoc = attachments.any { it.kind == "文件" }
-                SendMessagesHelper.prepareSendingMedia(
-                    AccountInstance.getInstance(key.account.slot),
-                    mediaList,
-                    key.dialogId,
-                    replyObj,
-                    topObj,
-                    null,
-                    null,
-                    forceDoc,
-                    !forceDoc,
-                    null,
-                    true,
-                    0,
-                    0,
-                    0,
-                    false,
-                    null,
-                    null,
-                    0L,
-                    false,
-                    0L,
-                    0L,
-                    null
-                )
-            } else {
-                val params = try {
-                    checkCurrent(firstKind)
-                    val sender = sendAsId()
-                    val reply = if (draft.replyId == 0) null else {
-                        loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
-                            .firstOrNull { it.id == draft.replyId && it.replyable && it.id > 0 }?.source
-                            ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
-                    }
-                    checkCurrent(firstKind)
-                    check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
-                    val top = if (key.topicId != 0L) controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage else null
-                    if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
-                    check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-                    val prepared = if (attachments.isEmpty()) textSendParams(key, draft, reply, top, token)
-                    else attachmentSendParams(ApplicationLoader.applicationContext, key, draft, reply, top, token)
-                    checkCurrent(firstKind)
-                    check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
-                    check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-                    prepared
-                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
-                SendMessagesHelper.getInstance(key.account.slot).sendMessage(params)
-            }
-        },
+        send = { draft, token, expected -> dispatchWithOptions(draft, token, expected, SendOptions()) },
+        sendWithOptions = ::dispatchWithOptions,
         retry = { message ->
             checkCurrent(message.source?.params?.get("expressive_media_kind") ?: message.media?.kind)
             check(!SendMessagesHelper.getInstance(key.account.slot).isSendingMessage(message.id)) { "原消息已在发送中。" }
@@ -308,7 +385,29 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
     )
 }
 
-internal fun textSendParams(key: ChatKey, draft: LocalChatDraft, reply: TLRPC.Message?, top: TLRPC.Message?, token: String): SendMessagesHelper.SendMessageParams {
+internal fun sendNativeTypingAction(target: ChatKey, cancel: Boolean = false) {
+    if (!permissionIdentityValid(target) || target.dialogId == target.account.userId) return
+    val controller = MessagesController.getInstance(target.account.slot)
+    if (target.dialogId < 0L) {
+        val chat = controller.getChat(-target.dialogId) ?: return
+        if (ChatObject.isChannelAndNotMegaGroup(chat)) return
+    }
+    if (cancel) {
+        controller.cancelTyping(0, target.dialogId, target.topicId)
+        controller.sendTyping(target.dialogId, target.topicId, 2, 0)
+    } else {
+        controller.sendTyping(target.dialogId, target.topicId, 0, 0)
+    }
+}
+
+internal fun textSendParams(
+    key: ChatKey,
+    draft: LocalChatDraft,
+    reply: TLRPC.Message?,
+    top: TLRPC.Message?,
+    token: String,
+    options: SendOptions = SendOptions()
+): SendMessagesHelper.SendMessageParams {
     val hasAttachments = draft.hasAttachments
     require((draft.text.isNotBlank() || hasAttachments) && draft.text.length <= if (!hasAttachments) 4096 else 1024)
     require(token.isNotBlank())
@@ -316,7 +415,8 @@ internal fun textSendParams(key: ChatKey, draft: LocalChatDraft, reply: TLRPC.Me
     require(key.topicId == 0L || top?.id?.toLong() == key.topicId)
     val topObject = top?.let { MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = true } }
     return SendMessagesHelper.SendMessageParams.of(draft.text, key.dialogId).apply {
-        notify = true; searchLinks = false
+        notify = options.notify; searchLinks = false
+        scheduleDate = options.scheduleDate
         replyToTopMsg = topObject
         replyToMsg = reply?.let { MessageObject(key.account.slot, it, false, false) } ?: topObject
         params = hashMapOf("expressive_submission" to token)
@@ -326,8 +426,15 @@ internal fun textSendParams(key: ChatKey, draft: LocalChatDraft, reply: TLRPC.Me
 internal class NotSubmitted(message: String) : IllegalStateException(message)
 
 /** Persist a submission lock before dispatch. An uncertain/crashed handoff is never automatically resent. */
-internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft: LocalChatDraft, store: ChatDraftStore,
-    business: ChatBusiness, onPending: (LocalChatDraft) -> Unit = {}): LocalChatDraft {
+internal suspend fun submitChatDraft(
+    key: ChatKey,
+    expected: NativeDraft,
+    draft: LocalChatDraft,
+    store: ChatDraftStore,
+    business: ChatBusiness,
+    onPending: (LocalChatDraft) -> Unit = {},
+    options: SendOptions = SendOptions()
+): LocalChatDraft {
     val attachments = draft.allAttachments
     check((draft.text.isNotBlank() || attachments.isNotEmpty()) && draft.text.length <= if (attachments.isEmpty()) 4096 else 1024) { "文字最多 4096 字符，媒体说明最多 1024 字符。" }
     val current = store.read(key)
@@ -343,20 +450,49 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
     store.write(key, pending)
     if (!store.flush()) { store.write(key, draft); store.flush(); throw NotSubmitted("草稿未能落盘，未提交发送。") }
     onPending(pending)
-    try { business.send(pending, pending.submission, expected) }
+    try {
+        val dispatch = business.sendWithOptions
+        if (dispatch != null) dispatch(pending, pending.submission, expected, options)
+        else business.send(pending, pending.submission, expected)
+    }
     catch (error: NotSubmitted) { store.write(key, draft); store.flush(); throw error }
     return pending
 }
 
-@Composable internal fun NativeChatActions(key: ChatKey, draft: LocalChatDraft, store: ChatDraftStore, business: ChatBusiness,
-    onDraft: (LocalChatDraft) -> Unit, onRefresh: () -> Unit, onSendReviewChange: (Boolean) -> Unit = {}) {
+@OptIn(ExperimentalFoundationApi::class)
+@Composable internal fun NativeChatActions(
+    key: ChatKey,
+    draft: LocalChatDraft,
+    store: ChatDraftStore,
+    business: ChatBusiness,
+    confirmBeforeSend: Boolean = false,
+    tooLong: Boolean = false,
+    onTooLongChange: (Boolean) -> Unit = {},
+    onDraft: (LocalChatDraft) -> Unit,
+    onRefresh: () -> Unit,
+    onSendReviewChange: (Boolean) -> Unit = {},
+    hasStickerProvider: Boolean = false,
+    emojiPanelOpen: Boolean = false,
+    onToggleEmojiPanel: () -> Unit = {},
+    replyKeyboardPlaceholder: String = "",
+    hasReplyKeyboard: Boolean = false,
+    replyKeyboardOpen: Boolean = false,
+    onToggleReplyKeyboard: () -> Unit = {},
+    externalSendNonce: Int = 0,
+    externalDraftToSend: LocalChatDraft? = null,
+    onExternalSendConsumed: () -> Unit = {}
+) {
     val scope = rememberCoroutineScope()
-    var panel by remember { mutableStateOf(false) }
-    var confirm by remember { mutableStateOf<NativeDraft?>(null) }
-    var snapshot by remember { mutableStateOf<NativeDraft?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var copies by remember { mutableStateOf<List<String>?>(null) }
+    var toolsOpen by remember(key) { mutableStateOf(false) }
+    var panel by remember(key) { mutableStateOf(false) }
+    var confirm by remember(key) { mutableStateOf<NativeDraft?>(null) }
+    var snapshot by remember(key) { mutableStateOf<NativeDraft?>(null) }
+    var error by remember(key) { mutableStateOf<String?>(null) }
+    var busy by remember(key) { mutableStateOf(false) }
+    var copies by remember(key) { mutableStateOf<List<String>?>(null) }
+    var sendOptionsOpen by remember(key) { mutableStateOf(false) }
+    var sendOptions by remember(key) { mutableStateOf(SendOptions()) }
+    var voiceTriggerNonce by remember(key) { mutableIntStateOf(0) }
     val active = LocalChatMediaActive.current
     val slowmodeLeftInitial = business.slowmodeRemaining?.invoke() ?: 0
     var slowmodeTick by remember { mutableIntStateOf(0) }
@@ -370,56 +506,110 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
     val restriction = remember(attachments, draft.submission, slowmodeTick) {
         if (attachments.isEmpty()) business.permission() else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
     }
-    LaunchedEffect(confirm != null || busy) { onSendReviewChange(confirm != null || busy) }
+    val voiceRestriction = remember(draft.submission, slowmodeTick) { business.mediaPermission("语音") }
+    val hasPickerProvider = LocalAttachmentPicker.current != null || LocalMultiAttachmentPicker.current != null
+    val pickerController = rememberAttachmentPickerController(key, draft, onDraft)
+    LaunchedEffect(confirm != null || busy || sendOptionsOpen) {
+        onSendReviewChange(confirm != null || busy || sendOptionsOpen)
+    }
     DisposableEffect(Unit) { onDispose { onSendReviewChange(false) } }
-    AttachmentActions(key, draft, onDraft)
+    LaunchedEffect(active) {
+        if (!active) {
+            panel = false; confirm = null; copies = null; sendOptionsOpen = false; toolsOpen = false
+        }
+    }
+    LaunchedEffect(emojiPanelOpen, replyKeyboardOpen) {
+        if (emojiPanelOpen || replyKeyboardOpen) toolsOpen = false
+    }
+
+    fun executeDirectSend(targetDraft: LocalChatDraft, chosenOptions: SendOptions) {
+        if (busy) return
+        val native = runCatching {
+            val targetAtts = targetDraft.allAttachments
+            val r = if (targetAtts.isEmpty()) business.permission() else targetAtts.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
+            check(r == null) { r.orEmpty() }
+            business.syncNativeDraft?.invoke(targetDraft.text, targetDraft.replyId)
+            business.readDraft()
+        }.getOrElse {
+            error = it.message
+            return
+        }
+        busy = true
+        error = null
+        scope.launch {
+            runCatching { submitChatDraft(key, native, targetDraft, store, business, onDraft, chosenOptions) }
+                .onSuccess {
+                    error = null
+                    sendOptions = SendOptions()
+                    if (!confirmBeforeSend) {
+                        runCatching { store.nextDraft(key) }.onSuccess(onDraft)
+                    }
+                }
+                .onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    error = it.message
+                    onDraft(store.read(key))
+                }
+            busy = false
+            onRefresh()
+        }
+    }
+
+    LaunchedEffect(externalSendNonce) {
+        if (externalSendNonce > 0) {
+            val targetDraft = externalDraftToSend ?: draft
+            onExternalSendConsumed()
+            if (confirmBeforeSend) {
+                runCatching {
+                    val targetAtts = targetDraft.allAttachments
+                    val r = if (targetAtts.isEmpty()) business.permission() else targetAtts.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
+                    check(r == null) { r.orEmpty() }
+                    business.syncNativeDraft?.invoke(targetDraft.text, targetDraft.replyId)
+                    business.readDraft()
+                }.onSuccess { confirm = it; error = null }.onFailure { error = it.message }
+            } else {
+                executeDirectSend(targetDraft, sendOptions)
+            }
+        }
+    }
+
+    if (sendOptions != SendOptions()) {
+        Surface(
+            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                val summary = buildList {
+                    if (!sendOptions.notify) add("静音发送")
+                    if (sendOptions.scheduleDate > 0) add("定时 · ${formatScheduleLabel(sendOptions.scheduleDate)}")
+                }.joinToString(" · ")
+                Text(summary, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onTertiaryContainer)
+                TextButton(
+                    onClick = { sendOptions = SendOptions() },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) { Text("清除") }
+            }
+        }
+    }
+
+    if (hasPickerProvider) {
+        AttachmentBannerAndPreview(draft, pickerController, onDraft)
+    }
     ChatVoiceRecorderBar(
         key = key,
         enabled = draft.submission.isEmpty(),
-        voiceRestriction = business.mediaPermission("语音"),
-        onVoiceReady = { voiceAtt -> onDraft(draft.withAttachments(listOf(voiceAtt))) }
+        voiceRestriction = voiceRestriction,
+        onVoiceReady = { voiceAtt -> onDraft(draft.withAttachments(listOf(voiceAtt))) },
+        showIdleButton = false,
+        triggerRecordNonce = voiceTriggerNonce
     )
-    LaunchedEffect(active) { if (!active) { panel = false; confirm = null; copies = null } }
-    FlowRow(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextButton(
-                onClick = { runCatching { business.readDraft() }.onSuccess { snapshot = it; panel = true }.onFailure { error = it.message } },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-            ) { Text("原生草稿") }
-            TextButton(
-                onClick = { runCatching { store.submittedCopies(key) }.onSuccess { copies = it }.onFailure { error = it.message } },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-            ) { Text("提交副本") }
-        }
-        Button(
-            enabled = restriction == null && (draft.text.isNotBlank() || attachments.isNotEmpty()) && draft.submission.isEmpty() && !busy,
-            onClick = {
-                runCatching {
-                    check(restriction == null) { restriction.orEmpty() }
-                    business.syncNativeDraft?.invoke(draft.text, draft.replyId)
-                    business.readDraft()
-                }
-                    .onSuccess { confirm = it; error = null }.onFailure { error = it.message }
-            },
-            shape = RoundedCornerShape(18.dp),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-        ) {
-            Icon(ExpressiveIcons.Send, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(
-                when {
-                    attachments.isEmpty() -> "发送文字…"
-                    attachments.size > 1 -> "发送 ${attachments.size} 个附件…"
-                    else -> "发送附件…"
-                }
-            )
-        }
-    }
-    if (draft.submission.isNotEmpty()) {
+
+    if (draft.submission.isNotEmpty() && (confirmBeforeSend || error != null || busy)) {
         Surface(
             color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
             shape = RoundedCornerShape(14.dp),
@@ -452,6 +642,212 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
     error?.let {
         Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
     }
+
+    val hasContentToSend = draft.text.isNotBlank() || attachments.isNotEmpty()
+    val canSendNow = restriction == null && hasContentToSend && draft.submission.isEmpty() && !busy
+    val sendLabel = when {
+        attachments.isEmpty() -> "发送"
+        attachments.size > 1 -> "发送 ${attachments.size} 个附件"
+        else -> "发送附件"
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        IconButton(
+            enabled = draft.submission.isEmpty(),
+            onClick = { toolsOpen = !toolsOpen },
+            modifier = Modifier.size(44.dp)
+        ) {
+            Icon(
+                if (toolsOpen) ExpressiveIcons.Close else ExpressiveIcons.Add,
+                contentDescription = "附件与工具",
+                tint = if (toolsOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+        if (hasStickerProvider) {
+            IconButton(
+                enabled = draft.submission.isEmpty(),
+                onClick = {
+                    if (!emojiPanelOpen) toolsOpen = false
+                    onToggleEmojiPanel()
+                },
+                modifier = Modifier.size(44.dp)
+            ) {
+                Icon(
+                    ExpressiveIcons.Emoji,
+                    contentDescription = if (emojiPanelOpen) "收起表情面板" else "打开表情与贴纸面板",
+                    tint = if (emojiPanelOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+        if (hasReplyKeyboard) {
+            IconButton(
+                enabled = draft.submission.isEmpty(),
+                onClick = {
+                    if (!replyKeyboardOpen) toolsOpen = false
+                    onToggleReplyKeyboard()
+                },
+                modifier = Modifier.size(44.dp)
+            ) {
+                Icon(
+                    ExpressiveIcons.Chat,
+                    contentDescription = if (replyKeyboardOpen) "收起快捷键盘" else "打开快捷键盘",
+                    tint = if (replyKeyboardOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        OutlinedTextField(
+            value = draft.text,
+            onValueChange = {
+                val nextTooLong = it.length > 4096
+                onTooLongChange(nextTooLong)
+                if (!nextTooLong) onDraft(draft.copy(text = it))
+            },
+            modifier = Modifier.weight(1f),
+            placeholder = {
+                Text(
+                    when {
+                        draft.hasAttachments -> "添加媒体说明…"
+                        replyKeyboardPlaceholder.isNotBlank() -> replyKeyboardPlaceholder
+                        else -> "消息"
+                    }
+                )
+            },
+            enabled = draft.submission.isEmpty(),
+            maxLines = 4,
+            shape = RoundedCornerShape(24.dp),
+            isError = tooLong,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = MaterialTheme.colorScheme.surface,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+            )
+        )
+        if (hasContentToSend) {
+            Surface(
+                shape = CircleShape,
+                color = if (canSendNow) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
+                contentColor = if (canSendNow) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .size(44.dp)
+                    .semantics { contentDescription = sendLabel }
+                    .combinedClickable(
+                        enabled = canSendNow,
+                        onClickLabel = sendLabel,
+                        onLongClickLabel = "发送选项",
+                        onClick = {
+                            if (confirmBeforeSend) {
+                                runCatching {
+                                    check(restriction == null) { restriction.orEmpty() }
+                                    business.syncNativeDraft?.invoke(draft.text, draft.replyId)
+                                    business.readDraft()
+                                }.onSuccess { confirm = it; error = null }.onFailure { error = it.message }
+                            } else {
+                                executeDirectSend(draft, sendOptions)
+                            }
+                        },
+                        onLongClick = { sendOptionsOpen = true }
+                    )
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (busy) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                    } else {
+                        Icon(ExpressiveIcons.Send, contentDescription = null, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+        } else {
+            IconButton(
+                enabled = draft.submission.isEmpty() && voiceRestriction == null,
+                onClick = { voiceTriggerNonce++ },
+                modifier = Modifier.size(44.dp)
+            ) {
+                Icon(
+                    ExpressiveIcons.Mic,
+                    contentDescription = "录制语音",
+                    tint = if (draft.submission.isEmpty() && voiceRestriction == null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+    }
+
+    if (toolsOpen) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            tonalElevation = 1.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            FlowRow(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (hasPickerProvider) {
+                    listOf(
+                        "图片" to ExpressiveIcons.Image,
+                        "视频" to ExpressiveIcons.Video,
+                        "文件" to ExpressiveIcons.File
+                    ).forEach { (kind, icon) ->
+                        FilledTonalButton(
+                            enabled = !pickerController.selecting && draft.submission.isEmpty(),
+                            onClick = { pickerController.pick(kind); toolsOpen = false },
+                            shape = RoundedCornerShape(16.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 36.dp)
+                        ) {
+                            Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("选择$kind", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+                FilledTonalButton(
+                    enabled = draft.submission.isEmpty() && voiceRestriction == null,
+                    onClick = { voiceTriggerNonce++; toolsOpen = false },
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 36.dp)
+                ) {
+                    Icon(ExpressiveIcons.Mic, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("录制语音", style = MaterialTheme.typography.labelMedium)
+                }
+                FilledTonalButton(
+                    onClick = { sendOptionsOpen = true },
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 36.dp)
+                ) {
+                    Text(if (sendOptions == SendOptions()) "静音 / 定时发送" else "调整发送选项", style = MaterialTheme.typography.labelMedium)
+                }
+                TextButton(
+                    onClick = { runCatching { business.readDraft() }.onSuccess { snapshot = it; panel = true }.onFailure { error = it.message } },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) { Text("原生草稿") }
+                TextButton(
+                    onClick = { runCatching { store.submittedCopies(key) }.onSuccess { copies = it }.onFailure { error = it.message } },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) { Text("提交副本") }
+            }
+        }
+    }
+
+    if (sendOptionsOpen) {
+        SendOptionsDialog(
+            current = sendOptions,
+            onDismiss = { sendOptionsOpen = false },
+            onApply = { next -> sendOptions = next; sendOptionsOpen = false }
+        )
+    }
+
     copies?.let { saved -> AlertDialog(onDismissRequest = { copies = null }, title = { Text("提交副本") }, text = {
         Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
             Text("${saved.size} 份历史副本，仅供核对；发送结果请以会话消息状态为准。")
@@ -498,6 +894,13 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
         Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
             Text(business.destination())
             Text("账号 ${key.account.slot + 1} · 会话 ${key.dialogId}" + if (key.topicId != 0L) " · 话题 ${key.topicId}" else "")
+            if (sendOptions != SendOptions()) {
+                val extra = buildList {
+                    if (!sendOptions.notify) add("静音发送")
+                    if (sendOptions.scheduleDate > 0) add("定时 · ${formatScheduleLabel(sendOptions.scheduleDate)}")
+                }.joinToString(" · ")
+                Text(extra, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+            }
             if (attachments.size == 1) {
                 CachedMediaContent(attachments.first().media(), audioEnabled = false)
             } else if (attachments.size > 1) {
@@ -509,10 +912,76 @@ internal suspend fun submitChatDraft(key: ChatKey, expected: NativeDraft, draft:
         }
     }, confirmButton = { TextButton(enabled = !busy, onClick = {
         if (!busy) { busy = true; scope.launch {
-            runCatching { submitChatDraft(key, native, draft, store, business, onDraft) }
-                .onSuccess { onDraft(it); error = null }
+            runCatching { submitChatDraft(key, native, draft, store, business, onDraft, sendOptions) }
+                .onSuccess { onDraft(it); error = null; sendOptions = SendOptions() }
                 .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; error = it.message; onDraft(store.read(key)) }
             busy = false; confirm = null; onRefresh()
         } }
     }) { Text("确认发送") } }, dismissButton = { TextButton(enabled = !busy, onClick = { confirm = null }) { Text("取消") } }) }
+}
+
+@Composable
+internal fun SendOptionsDialog(
+    current: SendOptions,
+    onDismiss: () -> Unit,
+    onApply: (SendOptions) -> Unit
+) {
+    var silent by remember(current) { mutableStateOf(!current.notify) }
+    var scheduleDate by remember(current) { mutableIntStateOf(current.scheduleDate) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(24.dp),
+        title = { Text("发送选项") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    Modifier.fillMaxWidth().clickable { silent = !silent }.padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("静音发送", style = MaterialTheme.typography.titleSmall)
+                        Text("接收方收到消息时不响铃或震动提醒", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(checked = silent, onCheckedChange = { silent = it })
+                }
+                HorizontalDivider()
+                Text("定时发送", style = MaterialTheme.typography.titleSmall)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = scheduleDate == 0,
+                        onClick = { scheduleDate = 0 },
+                        label = { Text("立即发送") },
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    SchedulePreset.entries.forEach { preset ->
+                        val computed = remember(preset) { computeScheduleEpochSeconds(preset, System.currentTimeMillis()) }
+                        FilterChip(
+                            selected = scheduleDate != 0 && kotlin.math.abs(scheduleDate - computed) < 120,
+                            onClick = { scheduleDate = computeScheduleEpochSeconds(preset, System.currentTimeMillis()) },
+                            label = { Text(preset.label) },
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                    }
+                }
+                if (scheduleDate > 0) {
+                    Text(
+                        "计划于 ${formatScheduleLabel(scheduleDate)} 发送",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onApply(SendOptions(notify = !silent, scheduleDate = scheduleDate)) }) {
+                Text("确定")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { onApply(SendOptions()) }) {
+                Text("重置")
+            }
+        }
+    )
 }

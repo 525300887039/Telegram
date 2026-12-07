@@ -120,12 +120,19 @@ internal suspend fun prepareGroupedMediaInfo(
 }
 
 /** Builds local TL media only. sendMessage remains the sole native handoff after final identity checks. */
-internal suspend fun attachmentSendParams(context: Context, key: ChatKey, draft: LocalChatDraft,
-    reply: TLRPC.Message?, top: TLRPC.Message?, token: String): SendMessagesHelper.SendMessageParams = withContext(Dispatchers.IO) {
+internal suspend fun attachmentSendParams(
+    context: Context,
+    key: ChatKey,
+    draft: LocalChatDraft,
+    reply: TLRPC.Message?,
+    top: TLRPC.Message?,
+    token: String,
+    options: SendOptions = SendOptions()
+): SendMessagesHelper.SendMessageParams = withContext(Dispatchers.IO) {
     val attachment = checkNotNull(draft.primaryAttachment)
     validateAttachment(context, key, attachment)
     require(draft.text.length <= 1024) { "媒体说明最多 1024 字符，草稿保留。" }
-    val result = withContext(Dispatchers.Main) { textSendParams(key, draft, reply, top, token) }
+    val result = withContext(Dispatchers.Main) { textSendParams(key, draft, reply, top, token, options) }
     result.message = null
     result.caption = draft.text
     result.path = attachment.path
@@ -170,72 +177,90 @@ internal suspend fun attachmentSendParams(context: Context, key: ChatKey, draft:
     result
 }
 
-@Composable internal fun AttachmentActions(key: ChatKey, draft: LocalChatDraft, onDraft: (LocalChatDraft) -> Unit) {
+internal class AttachmentPickerController(
+    val selecting: Boolean,
+    val error: String?,
+    val pick: (String) -> Unit,
+    val previewIndex: Int?,
+    val openPreview: (Int) -> Unit,
+    val closePreview: () -> Unit
+)
+
+@Composable
+internal fun rememberAttachmentPickerController(
+    key: ChatKey,
+    draft: LocalChatDraft,
+    onDraft: (LocalChatDraft) -> Unit
+): AttachmentPickerController {
     val singlePicker = LocalAttachmentPicker.current
     val multiPicker = LocalMultiAttachmentPicker.current
-    if (singlePicker == null && multiPicker == null) return
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val current by rememberUpdatedState(draft)
-    var selecting by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var previewIndex by remember { mutableStateOf<Int?>(null) }
-    FlowRow(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        listOf(
-            "图片" to ExpressiveIcons.Image,
-            "视频" to ExpressiveIcons.Video,
-            "文件" to ExpressiveIcons.File
-        ).forEach { (kind, icon) ->
-            FilledTonalButton(
-                enabled = !selecting && draft.submission.isEmpty(),
-                shape = RoundedCornerShape(16.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.heightIn(min = 36.dp),
-                onClick = {
-                    selecting = true; error = null
-                    scope.launch {
-                        try {
-                            val uris = if (multiPicker != null) multiPicker(kind) else listOfNotNull(singlePicker?.invoke(kind))
-                            if (uris.isNotEmpty()) {
-                                val existing = if (kind == "图片" && current.allAttachments.all { it.kind == "图片" || it.kind == "视频" }) current.allAttachments else emptyList()
-                                if (existing.size + uris.size > MAX_DRAFT_ATTACHMENTS) {
-                                    error("单组相册最多支持 $MAX_DRAFT_ATTACHMENTS 个媒体附件，已拒绝超限选择。")
-                                }
-                                val imported = ArrayList<DraftAttachment>(uris.size)
-                                try {
-                                    for (uri in uris) {
-                                        imported.add(importAttachment(context, key, uri, kind))
-                                    }
-                                } catch (e: Throwable) {
-                                    imported.forEach { File(it.path).delete() }
-                                    throw e
-                                }
-                                if (current.submission.isNotEmpty()) {
-                                    imported.forEach { File(it.path).delete() }
-                                    error("草稿已提交，所选附件未加入。")
-                                }
-                                val nextList = if (kind == "图片" && existing.isNotEmpty()) existing + imported else imported
-                                onDraft(current.withAttachments(nextList))
-                                previewIndex = if (nextList.size == 1) 0 else null
+    var selecting by remember(key) { mutableStateOf(false) }
+    var error by remember(key) { mutableStateOf<String?>(null) }
+    var previewIndex by remember(key) { mutableStateOf<Int?>(null) }
+    val hasPicker = singlePicker != null || multiPicker != null
+    return AttachmentPickerController(
+        selecting = selecting,
+        error = error,
+        pick = { kind ->
+            if (hasPicker && !selecting && current.submission.isEmpty()) {
+                selecting = true
+                error = null
+                scope.launch {
+                    try {
+                        val uris = if (multiPicker != null) multiPicker(kind) else listOfNotNull(singlePicker?.invoke(kind))
+                        if (uris.isNotEmpty()) {
+                            val existing = if (kind == "图片" && current.allAttachments.all { it.kind == "图片" || it.kind == "视频" }) current.allAttachments else emptyList()
+                            if (existing.size + uris.size > MAX_DRAFT_ATTACHMENTS) {
+                                error("单组相册最多支持 $MAX_DRAFT_ATTACHMENTS 个媒体附件，已拒绝超限选择。")
                             }
-                        } catch (cancelled: CancellationException) { throw cancelled }
-                        catch (failure: Exception) { error = failure.message }
-                        finally { selecting = false }
+                            val imported = ArrayList<DraftAttachment>(uris.size)
+                            try {
+                                for (uri in uris) {
+                                    imported.add(importAttachment(context, key, uri, kind))
+                                }
+                            } catch (e: Throwable) {
+                                imported.forEach { File(it.path).delete() }
+                                throw e
+                            }
+                            if (current.submission.isNotEmpty()) {
+                                imported.forEach { File(it.path).delete() }
+                                error("草稿已提交，所选附件未加入。")
+                            }
+                            val nextList = if (kind == "图片" && existing.isNotEmpty()) existing + imported else imported
+                            onDraft(current.withAttachments(nextList))
+                            previewIndex = if (nextList.size == 1) 0 else null
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        error = failure.message
+                    } finally {
+                        selecting = false
                     }
                 }
-            ) {
-                Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("选择$kind", style = MaterialTheme.typography.labelMedium)
             }
-        }
+        },
+        previewIndex = previewIndex,
+        openPreview = { previewIndex = it },
+        closePreview = { previewIndex = null }
+    )
+}
+
+@Composable
+internal fun AttachmentBannerAndPreview(
+    draft: LocalChatDraft,
+    controller: AttachmentPickerController,
+    onDraft: (LocalChatDraft) -> Unit
+) {
+    if (controller.selecting) {
+        Text("正在读取所选文件…", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    if (selecting) Text("正在读取所选文件…", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall) }
+    controller.error?.let {
+        Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
+    }
     val all = draft.allAttachments
     if (all.isNotEmpty()) {
         val totalBytes = all.sumOf { it.bytes }
@@ -256,7 +281,7 @@ internal suspend fun attachmentSendParams(context: Context, key: ChatKey, draft:
                         }
                         Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        TextButton(onClick = { previewIndex = 0 }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
+                        TextButton(onClick = { controller.openPreview(0) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
                             Text("预览：${attachment.name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         TextButton(enabled = draft.submission.isEmpty(), onClick = { onDraft(draft.withAttachments(emptyList())) }) { Text("移除附件") }
@@ -279,7 +304,7 @@ internal suspend fun attachmentSendParams(context: Context, key: ChatKey, draft:
                                 Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text("${idx + 1}. ${att.name}", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
                                     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        TextButton(onClick = { previewIndex = idx }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("预览", style = MaterialTheme.typography.labelSmall) }
+                                        TextButton(onClick = { controller.openPreview(idx) }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("预览", style = MaterialTheme.typography.labelSmall) }
                                         if (idx > 0) {
                                             TextButton(
                                                 enabled = draft.submission.isEmpty(),
@@ -305,11 +330,45 @@ internal suspend fun attachmentSendParams(context: Context, key: ChatKey, draft:
                 }
             }
         }
-        previewIndex?.let { idx ->
+        controller.previewIndex?.let { idx ->
             val selectedAtt = all.getOrNull(idx)
             if (selectedAtt != null) {
-                LocalMediaViewer(listOf(CachedMessage(1, draft.text, 0, true, false, media = selectedAtt.media())), 1) { previewIndex = null }
+                LocalMediaViewer(listOf(CachedMessage(1, draft.text, 0, true, false, media = selectedAtt.media())), 1) { controller.closePreview() }
             }
         }
     }
+}
+
+@Composable internal fun AttachmentActions(
+    key: ChatKey,
+    draft: LocalChatDraft,
+    onDraft: (LocalChatDraft) -> Unit,
+    showPickerRow: Boolean = true
+) {
+    if (LocalAttachmentPicker.current == null && LocalMultiAttachmentPicker.current == null) return
+    val controller = rememberAttachmentPickerController(key, draft, onDraft)
+    if (showPickerRow) FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        listOf(
+            "图片" to ExpressiveIcons.Image,
+            "视频" to ExpressiveIcons.Video,
+            "文件" to ExpressiveIcons.File
+        ).forEach { (kind, icon) ->
+            FilledTonalButton(
+                enabled = !controller.selecting && draft.submission.isEmpty(),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.heightIn(min = 36.dp),
+                onClick = { controller.pick(kind) }
+            ) {
+                Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("选择$kind", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+    AttachmentBannerAndPreview(draft, controller, onDraft)
 }

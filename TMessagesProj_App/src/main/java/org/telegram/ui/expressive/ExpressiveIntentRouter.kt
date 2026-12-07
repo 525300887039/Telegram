@@ -23,6 +23,7 @@ internal sealed interface ExpressiveIncomingAction {
     data class OpenUsername(
         val username: String,
         val anchorMessageId: Int = 0,
+        val botStartParam: String? = null,
         override val token: Long = System.nanoTime()
     ) : ExpressiveIncomingAction
 
@@ -121,6 +122,96 @@ internal fun parseExpressiveIntent(intent: Intent?): ExpressiveIncomingAction? {
     return null
 }
 
+internal fun parseExpressiveTelegramUrl(rawUrl: String?): ExpressiveIncomingAction? {
+    val clean = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val parsed = runCatching { java.net.URI(clean) }.getOrNull() ?: return null
+    val scheme = parsed.scheme?.lowercase().orEmpty()
+    val host = parsed.host?.lowercase().orEmpty()
+    val queryParams = parseQueryParams(parsed.rawQuery)
+
+    if (scheme == "tg") {
+        return when (host) {
+            "resolve" -> {
+                val domain = queryParams["domain"]?.trim()?.removePrefix("@").orEmpty()
+                val post = queryParams["post"]?.toIntOrNull() ?: 0
+                val start = queryParams["start"]?.trim()?.takeIf { it.isNotEmpty() }
+                if (domain.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(domain, post, start) else null
+            }
+            "openmessage" -> {
+                val userId = queryParams["user_id"]?.toLongOrNull() ?: 0L
+                val chatId = queryParams["chat_id"]?.toLongOrNull() ?: 0L
+                val messageId = queryParams["message_id"]?.toIntOrNull() ?: 0
+                val dialogId = when {
+                    userId > 0L -> userId
+                    chatId > 0L -> -chatId
+                    else -> 0L
+                }
+                if (dialogId != 0L) ExpressiveIncomingAction.OpenChatById(0, dialogId, messageId) else null
+            }
+            "join" -> {
+                val invite = queryParams["invite"]?.trim().orEmpty()
+                if (invite.isNotEmpty()) ExpressiveIncomingAction.JoinInviteHash(invite) else null
+            }
+            "settings" -> ExpressiveIncomingAction.OpenSettings(null)
+            "user" -> {
+                val id = queryParams["id"]?.toLongOrNull() ?: 0L
+                if (id > 0L) ExpressiveIncomingAction.OpenChatById(0, id) else null
+            }
+            "privatepost" -> {
+                val channel = queryParams["channel"]?.toLongOrNull() ?: 0L
+                val post = queryParams["post"]?.toIntOrNull() ?: 0
+                if (channel > 0L) ExpressiveIncomingAction.OpenPrivateChannelPost(channel, post) else null
+            }
+            else -> null
+        }
+    }
+
+    if ((scheme == "http" || scheme == "https") && host in TELEGRAM_HOSTS) {
+        val seg = parsed.path?.split('/')?.filter { it.isNotEmpty() }.orEmpty()
+        if (seg.isEmpty()) return null
+        val first = seg[0]
+        val firstLower = first.lowercase()
+        val start = queryParams["start"]?.trim()?.takeIf { it.isNotEmpty() }
+        return when {
+            firstLower == "joinchat" && seg.size >= 2 && seg[1].isNotBlank() ->
+                ExpressiveIncomingAction.JoinInviteHash(seg[1].trim())
+            first.startsWith("+") && first.length > 1 ->
+                ExpressiveIncomingAction.JoinInviteHash(first.substring(1).trim())
+            firstLower == "c" && seg.size >= 2 -> {
+                val cid = seg[1].toLongOrNull() ?: return null
+                val postId = seg.drop(2).lastOrNull()?.toIntOrNull() ?: 0
+                if (cid > 0L) ExpressiveIncomingAction.OpenPrivateChannelPost(cid, postId) else null
+            }
+            firstLower == "s" && seg.size >= 2 -> {
+                val username = seg[1].trim().removePrefix("@")
+                val postId = seg.getOrNull(2)?.toIntOrNull() ?: 0
+                if (username.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(username, postId, start) else null
+            }
+            firstLower !in RESERVED_TME_PATHS && USERNAME_REGEX.matches(first) -> {
+                val postId = seg.getOrNull(1)?.toIntOrNull() ?: 0
+                ExpressiveIncomingAction.OpenUsername(first, postId, start)
+            }
+            else -> null
+        }
+    }
+    return null
+}
+
+private fun parseQueryParams(rawQuery: String?): Map<String, String> {
+    if (rawQuery.isNullOrBlank()) return emptyMap()
+    val result = LinkedHashMap<String, String>()
+    for (pair in rawQuery.split('&')) {
+        if (pair.isEmpty()) continue
+        val idx = pair.indexOf('=')
+        val key = if (idx >= 0) pair.substring(0, idx) else pair
+        val value = if (idx >= 0 && idx + 1 < pair.length) pair.substring(idx + 1) else ""
+        val decodedKey = runCatching { java.net.URLDecoder.decode(key, "UTF-8") }.getOrDefault(key)
+        val decodedValue = runCatching { java.net.URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
+        if (decodedKey.isNotEmpty()) result[decodedKey] = decodedValue
+    }
+    return result
+}
+
 internal fun parseExpressiveUri(uri: Uri?): ExpressiveIncomingAction? {
     if (uri == null) return null
     val scheme = uri.scheme?.lowercase().orEmpty()
@@ -131,7 +222,8 @@ internal fun parseExpressiveUri(uri: Uri?): ExpressiveIncomingAction? {
             "resolve" -> {
                 val domain = uri.getQueryParameter("domain")?.trim()?.removePrefix("@").orEmpty()
                 val post = uri.getQueryParameter("post")?.toIntOrNull() ?: 0
-                if (domain.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(domain, post) else null
+                val start = uri.getQueryParameter("start")?.trim()?.takeIf { it.isNotEmpty() }
+                if (domain.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(domain, post, start) else null
             }
             "openmessage" -> {
                 val userId = uri.getQueryParameter("user_id")?.toLongOrNull() ?: 0L
@@ -185,7 +277,8 @@ internal fun parseExpressiveUri(uri: Uri?): ExpressiveIncomingAction? {
             firstLower == "s" && seg.size >= 2 -> {
                 val username = seg[1].trim().removePrefix("@")
                 val postId = seg.getOrNull(2)?.toIntOrNull() ?: 0
-                if (username.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(username, postId) else null
+                val start = uri.getQueryParameter("start")?.trim()?.takeIf { it.isNotEmpty() }
+                if (username.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(username, postId, start) else null
             }
             firstLower == "share" -> {
                 val url = uri.getQueryParameter("url")?.trim().orEmpty()
@@ -199,7 +292,8 @@ internal fun parseExpressiveUri(uri: Uri?): ExpressiveIncomingAction? {
             }
             firstLower !in RESERVED_TME_PATHS && USERNAME_REGEX.matches(first) -> {
                 val postId = seg.getOrNull(1)?.toIntOrNull() ?: 0
-                ExpressiveIncomingAction.OpenUsername(first, postId)
+                val start = uri.getQueryParameter("start")?.trim()?.takeIf { it.isNotEmpty() }
+                ExpressiveIncomingAction.OpenUsername(first, postId, start)
             }
             else -> null
         }

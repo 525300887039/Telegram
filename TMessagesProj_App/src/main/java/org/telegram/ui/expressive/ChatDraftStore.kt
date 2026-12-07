@@ -14,7 +14,8 @@ internal data class ChatSelection(
     val name: String,
     val kind: PeerKind = PeerKind.User,
     val avatarFile: File? = null,
-    val initialAnchorId: Int = 0
+    val initialAnchorId: Int = 0,
+    val botStartParam: String? = null
 )
 
 internal data class ChatKey(val account: DialogAccount, val dialogId: Long, val topicId: Long = 0) {

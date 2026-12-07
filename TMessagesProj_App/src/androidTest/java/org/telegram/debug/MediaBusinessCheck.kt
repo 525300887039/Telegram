@@ -117,11 +117,13 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
             checkNotNull(composeView(activity.window.decorView)).setContent {
                 MaterialExpressiveTheme {
                     Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
-                        CachedChatBody(key, Result.success(listOf(failed)), store, business = business, onRefresh = {})
+                        CachedChatBody(key, Result.success(listOf(failed)), store, business = business, confirmBeforeSend = true, onRefresh = {})
                     }
                 }
             }
         }
+        await("tools button") { hasDescription("附件与工具") }
+        tapDescription("附件与工具")
         await("native draft entry") { has("原生草稿") }
         progress("open native draft")
         tap("原生草稿"); await("native text preview") { has("原生草稿 👋") }
@@ -132,7 +134,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         await("business keyboard visible") { uiAutomation.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
         settle()
         val keyboard = android.graphics.Rect().also { uiAutomation.windows.first { window -> window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }.getBoundsInScreen(it) }
-        for (node in nodes().filter { it.className == "android.widget.EditText" || it.text?.toString() == "发送文字…" }) {
+        for (node in nodes().filter { it.className == "android.widget.EditText" || it.contentDescription?.toString() == "发送" }) {
             val bounds = android.graphics.Rect().also { node.getBoundsInScreen(it) }
             check(bounds.height() > 0 && bounds.bottom <= keyboard.top) { "Business action hidden by keyboard: $bounds / $keyboard" }
         }
@@ -141,20 +143,24 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         await("business keyboard hidden") { uiAutomation.windows.none { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
         check(store.read(key).text == native.text)
         progress("cancel send review")
-        tap("发送文字…"); await("send review") { has("确认发送") }
+        tapDescription("发送"); await("send review") { has("确认发送") }
         tap("取消"); check(sends == 0)
         progress("reject stale native draft")
-        tap("发送文字…"); await("second review") { has("确认发送") }
+        tapDescription("发送"); await("second review") { has("确认发送") }
         native = native.copy(token = "v2")
         tap("确认发送"); await("stale native draft rejected") { has("原生草稿已变化，请重新核对。") }
         check(sends == 0 && store.read(key).submission.isEmpty())
         progress("submit once")
-        tap("发送文字…"); await("final review") { has("确认发送") }
+        tapDescription("发送"); await("final review") { has("确认发送") }
         capture("send-review")
         tap("确认发送"); await("submission recorded and review closed") { store.read(key).submission.isNotEmpty() && !has("确认发送") && has("保留提交副本，写新草稿") }
         check(sends == 1 && store.read(key).text == native.text)
         capture("submitted")
         tap("保留提交副本，写新草稿"); await("new draft blank") { searchText().isEmpty() }
+        if (!has("提交副本")) {
+            tapDescription("附件与工具")
+            await("submitted copies tool") { has("提交副本") }
+        }
         tap("提交副本"); await("archived copy visible") { has("原生草稿 👋") }
         tap("关闭"); await("archive dialog closed") { !has("关闭") }
         tap("重试原消息"); await("same original retry callback") { retries == 1 }

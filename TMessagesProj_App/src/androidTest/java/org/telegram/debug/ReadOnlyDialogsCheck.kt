@@ -331,7 +331,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         return result
     }
     internal fun has(text: String) = nodes().any { it.text?.toString() == text }
-    private fun hasDescription(text: String) = nodes().any { it.contentDescription?.toString() == text }
+    internal fun hasDescription(text: String) = nodes().any { it.contentDescription?.toString() == text }
     private fun firstAlpha() = nodes().firstOrNull { it.isVisibleToUser && it.text?.startsWith("Alpha ") == true }?.text?.toString()
     internal fun searchText() = nodes().first { it.className == "android.widget.EditText" }.text?.toString().orEmpty()
     private fun unreadSelected(): Boolean {
@@ -347,6 +347,12 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         var node: AccessibilityNodeInfo? = nodes().first { it.text?.toString() == text }
         while (node != null && !node.isClickable) node = node.parent
         check(node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) { "Cannot tap $text" }
+        settle()
+    }
+    internal fun tapDescription(text: String) {
+        var node: AccessibilityNodeInfo? = nodes().first { it.contentDescription?.toString() == text }
+        while (node != null && !node.isClickable) node = node.parent
+        check(node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) { "Cannot tap description $text" }
         settle()
     }
     internal fun search(text: String) {

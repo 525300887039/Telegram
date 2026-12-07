@@ -50,10 +50,11 @@ private val bootstrappedDialogAccounts = HashSet<String>()
     var generation by remember { mutableIntStateOf(0) }
     var avatarEpoch by remember { mutableIntStateOf(0) }
     val pulse = remember { Channel<Int>(Channel.CONFLATED) }
+    val avatarDirty = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     LaunchedEffect(pulse) {
         for (ev in pulse) {
             delay(120)
-            if (ev == NotificationCenter.fileLoaded || ev == NotificationCenter.updateInterfaces) avatarEpoch++
+            if (avatarDirty.getAndSet(false) || ev == NotificationCenter.fileLoaded || ev == NotificationCenter.updateInterfaces) avatarEpoch++
             generation++
         }
     }
@@ -61,6 +62,10 @@ private val bootstrappedDialogAccounts = HashSet<String>()
         val observer = NotificationCenter.NotificationCenterDelegate { id, _, _ ->
             if (id == NotificationCenter.appDidLogout || id == NotificationCenter.onDatabaseReset) {
                 bootstrappedDialogAccounts.clear()
+                ChatAutoDownloadCoordinator.clear()
+            }
+            if (id == NotificationCenter.fileLoaded || id == NotificationCenter.updateInterfaces || id == NotificationCenter.mainUserInfoChanged) {
+                avatarDirty.set(true)
             }
             pulse.trySend(id)
         }
@@ -175,7 +180,14 @@ private val bootstrappedDialogAccounts = HashSet<String>()
                 val preview = latest?.let { formatDialogPreview(it, ignoredRestrictions) }.orEmpty()
                 val time = formatDialogTime(latest?.date ?: d.last_message_date)
                 val muted = runCatching { controller.isDialogMuted(d.id, 0) }.getOrDefault(false)
-                val avatar = if (kind == PeerKind.Self) null else avatarCache.getOrPut(d.id) { localAvatarFile(selected.slot, peer) }
+                val avatar = if (kind == PeerKind.Self) null else {
+                    val cached = avatarCache[d.id]?.takeIf { it.isFile && it.length() > 0 }
+                    val resolved = cached ?: localAvatarFile(selected.slot, peer)?.also { avatarCache[d.id] = it }
+                    if (resolved == null) {
+                        ChatAutoDownloadCoordinator.requestAvatarAutoDownload(selected.slot, peer)
+                    }
+                    resolved
+                }
                 DialogRow(d.id, title, d.unread_count, d.unread_mark, preview, time, d.pinned, muted, kind, avatar, archived = d.folder_id == 1)
             }
         }

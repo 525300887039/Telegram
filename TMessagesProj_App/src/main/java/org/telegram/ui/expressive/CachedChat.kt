@@ -36,6 +36,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -43,6 +44,23 @@ import org.telegram.messenger.*
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+
+internal fun shouldAutoMarkDialogRead(
+    enabled: Boolean,
+    mediaActive: Boolean,
+    hasNewer: Boolean,
+    firstVisibleItemIndex: Int,
+    unreadCount: Int,
+    unreadMark: Boolean,
+    latestMessageId: Int,
+    lastAutoMarkedKey: String
+): Boolean {
+    if (!enabled || !mediaActive || hasNewer) return false
+    if (firstVisibleItemIndex > 1) return false
+    if (unreadCount <= 0 && !unreadMark) return false
+    val markKey = "$latestMessageId:$unreadCount:$unreadMark"
+    return markKey != lastAutoMarkedKey
+}
 
 @Composable internal fun ColumnScope.CachedChat(
     selection: ChatSelection,
@@ -52,6 +70,7 @@ import java.util.Date
     onOpenComments: ((CachedMessage) -> Unit)? = null,
     onOpenUsername: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
+    onOpenUserProfile: ((Long) -> Unit)? = null,
     onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
     onAccountGone: () -> Unit
 ) {
@@ -114,7 +133,12 @@ import java.util.Date
         val history = remember(target) { CachedHistory { query -> loadCachedMessages(target, query) } }
         val scope = rememberCoroutineScope()
         val metadata = remember(target) { PermissionMetadata() }
-        val permissions = remember(target) { ChatPermissions({ permissionIdentityValid(target) }) { loadPermissionMetadata(target, metadata) } }
+        val initialPermReady = remember(target) { isPermissionMetadataCached(target, metadata) }
+        val permissions = remember(target) {
+            ChatPermissions({ permissionIdentityValid(target) }, initialReady = initialPermReady) {
+                loadPermissionMetadata(target, metadata)
+            }
+        }
         val cloudHistory = remember(target) {
             CloudHistoryLoader({ permissionIdentityValid(target) }) { offsetId, limit ->
                 fetchNativeCloudHistory(target, offsetId, limit)
@@ -125,7 +149,21 @@ import java.util.Date
         LaunchedEffect(target, mediaActive) { if (mediaActive && !permissions.ready) permissions.load() }
         DisposableEffect(permissions) { onDispose { permissions.close() } }
         DisposableEffect(cloudHistory) { onDispose { cloudHistory.close() } }
-        PermissionStatus(permissions)
+        var botStartConsumed by rememberSaveable(target) { mutableStateOf(false) }
+        val unjoinedMode = remember(target, generation) { readUnjoinedChannelMode(target) }
+        val isBotPeer = remember(target, generation) {
+            target.dialogId > 0L && MessagesController.getInstance(account.slot).getUser(target.dialogId)?.bot == true
+        }
+        val bottomBarMode = determineChatBottomBarMode(
+            isUnjoinedPublicChannel = unjoinedMode == ChatBottomBarMode.JoinChannel,
+            isUnjoinedPublicGroup = unjoinedMode == ChatBottomBarMode.JoinGroup,
+            isBot = isBotPeer,
+            hasMessages = !history.initialized || history.messages.isNotEmpty(),
+            hasBotStartParam = !selection.botStartParam.isNullOrBlank() && !botStartConsumed
+        )
+        if (bottomBarMode != ChatBottomBarMode.JoinChannel && bottomBarMode != ChatBottomBarMode.JoinGroup) {
+            PermissionStatus(permissions)
+        }
         CloudHistoryStatus(cloudHistory) {
             scope.launch {
                 if (cloudHistory.retry()) history.refresh()
@@ -197,6 +235,30 @@ import java.util.Date
             onOpenReactionRank = if (isBroadcastChannel && onOpenReactionRank != null) ({ onOpenReactionRank(history.messages) }) else null,
             onOpenComments = if (isBroadcastChannel) onOpenComments else null,
             onRegisterBackHandler = onRegisterBackHandler,
+            confirmBeforeSend = readExpressiveConfirmBeforeSend(),
+            autoMarkReadEnabled = readExpressiveAutoMarkRead(),
+            onAutoMarkAsRead = {
+                val newest = history.messages.firstOrNull { it.id > 0 }
+                nativeMarkDialogAsRead(target, newest?.id ?: 0, newest?.date ?: 0)
+                generation++
+            },
+            onTypingActivity = { typing -> sendNativeTypingAction(target, cancel = !typing) },
+            bottomBarMode = bottomBarMode,
+            onJoinChannel = {
+                val notice = nativeJoinPublicChannel(target)
+                permissions.reload()
+                history.refresh()
+                generation++
+                notice
+            },
+            onBotStart = {
+                nativeSendBotStart(target, selection.botStartParam)
+                botStartConsumed = true
+                history.refresh()
+                generation++
+            },
+            onBotCallback = { msg, data -> nativeSendBotCallback(target, msg.id, data) },
+            onOpenUserProfile = onOpenUserProfile,
             onRefresh = { generation++ }
         )
     }
@@ -234,6 +296,15 @@ import java.util.Date
     onOpenReactionRank: (() -> Unit)? = null,
     onOpenComments: ((CachedMessage) -> Unit)? = null,
     onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
+    confirmBeforeSend: Boolean = false,
+    autoMarkReadEnabled: Boolean = false,
+    onAutoMarkAsRead: (() -> Unit)? = null,
+    onTypingActivity: ((Boolean) -> Unit)? = null,
+    bottomBarMode: ChatBottomBarMode = ChatBottomBarMode.Normal,
+    onJoinChannel: (suspend () -> String)? = null,
+    onBotStart: (suspend () -> Unit)? = null,
+    onBotCallback: (suspend (CachedMessage, ByteArray) -> BotCallbackResult)? = null,
+    onOpenUserProfile: ((Long) -> Unit)? = null,
     onRefresh: () -> Unit
 ) {
     val restored = remember(target) { runCatching { store.read(target) } }
@@ -259,7 +330,16 @@ import java.util.Date
     var highlightMessageId by remember(target) { mutableStateOf<Int?>(null) }
     var pendingJumpId by remember(target) { mutableStateOf<Int?>(null) }
     var emojiPanelOpen by remember(target) { mutableStateOf(false) }
+    var replyKeyboardOpen by remember(target) { mutableStateOf(false) }
+    var dismissedReplyKeyboardMsgId by remember(target) { mutableIntStateOf(0) }
     var sendReviewActive by remember(target) { mutableStateOf(false) }
+    var pendingBotCallbackKey by remember(target) { mutableStateOf<String?>(null) }
+    var botCallbackAlert by remember(target) { mutableStateOf<String?>(null) }
+    var specialBarBusy by remember(target) { mutableStateOf(false) }
+    var specialBarNotice by remember(target) { mutableStateOf<String?>(null) }
+    var externalSendNonce by remember(target) { mutableIntStateOf(0) }
+    var externalDraftToSend by remember(target) { mutableStateOf<LocalChatDraft?>(null) }
+    val composeContext = LocalContext.current
     fun save(next: LocalChatDraft) { store.write(target, next); draft = next }
 
     // Debounced native draft sync (1.5s) and flush on dispose (respects non-simple native draft guard).
@@ -281,18 +361,41 @@ import java.util.Date
         }
     }
 
-    // Register back press handler priority: viewer -> emoji panel -> multi-select -> in-chat search
+    // Register back press handler priority: viewer -> emoji/reply panels -> multi-select -> in-chat search
     DisposableEffect(target) {
         onRegisterBackHandler {
             when {
                 viewer != null -> { viewer = null; true }
                 emojiPanelOpen -> { emojiPanelOpen = false; true }
+                replyKeyboardOpen -> { replyKeyboardOpen = false; true }
                 selectedIds.isNotEmpty() -> { selectedIds = emptySet(); true }
                 searchOpen -> { searchOpen = false; searchQuery = ""; true }
                 else -> false
             }
         }
         onDispose { onRegisterBackHandler(null) }
+    }
+
+    val typingCallback by rememberUpdatedState(onTypingActivity)
+    var typingSent by remember(target) { mutableStateOf(false) }
+    LaunchedEffect(target, draft.text, draft.submission, business, bottomBarMode) {
+        if (business == null || bottomBarMode != ChatBottomBarMode.Normal || draft.text.isBlank() || draft.submission.isNotEmpty()) {
+            if (typingSent) {
+                typingSent = false
+                typingCallback?.invoke(false)
+            }
+            return@LaunchedEffect
+        }
+        typingSent = true
+        while (isActive) {
+            typingCallback?.invoke(true)
+            delay(4000)
+        }
+    }
+    DisposableEffect(target) {
+        onDispose {
+            if (typingSent) typingCallback?.invoke(false)
+        }
     }
 
     LaunchedEffect(highlightMessageId) {
@@ -306,6 +409,30 @@ import java.util.Date
     val messages = result?.getOrNull() ?: lastMessages
     SideEffect { if (result?.isSuccess == true) lastMessages = messages }
     val displayItems = remember(messages) { buildChatDisplayItems(messages) }
+    val activeReplyKeyboard = remember(messages) { resolveActiveReplyKeyboard(messages) }
+    LaunchedEffect(activeReplyKeyboard?.messageId) {
+        val kb = activeReplyKeyboard
+        if (kb == null) {
+            replyKeyboardOpen = false
+        } else if (kb.messageId != dismissedReplyKeyboardMsgId && !kb.singleUse) {
+            replyKeyboardOpen = true
+        }
+    }
+
+    val mediaActiveForRead = LocalChatMediaActive.current
+    var lastAutoMarkedKey by remember(target) { mutableStateOf("") }
+    val latestPositiveId = messages.firstOrNull { it.id > 0 }?.id ?: 0
+    val autoMarkCallback by rememberUpdatedState(onAutoMarkAsRead)
+    LaunchedEffect(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestPositiveId) {
+        val trigger = autoMarkCallback ?: return@LaunchedEffect
+        if (shouldAutoMarkDialogRead(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestPositiveId, lastAutoMarkedKey)) {
+            delay(600)
+            if (shouldAutoMarkDialogRead(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestPositiveId, lastAutoMarkedKey)) {
+                lastAutoMarkedKey = "$latestPositiveId:$unreadCount:$unreadMark"
+                runCatching { trigger() }
+            }
+        }
+    }
 
     // Auto-unlock composer once a real submission is confirmed in local/server messages (keeps safety banner on crash/error or mock tests).
     var preSubmissionIds by remember(target) { mutableStateOf<Set<Int>?>(null) }
@@ -470,7 +597,25 @@ import java.util.Date
             if (older && hasOlder) requestOlder() else if (newer && hasNewer) requestNewer()
         }
     }
-    viewer?.let { LocalMediaViewer(messages, it, protectedChat = MessagesController.getInstance(target.account.slot).getChat(-target.dialogId)?.noforwards == true) { viewer = null } }
+    viewer?.let {
+        LocalMediaViewer(
+            messages = messages,
+            selected = it,
+            protectedChat = MessagesController.getInstance(target.account.slot).getChat(-target.dialogId)?.noforwards == true,
+            accountSlot = target.account.slot,
+            canExport = { msg -> messageActions?.canExportMedia?.invoke(msg) ?: true },
+            onOpenExternal = messageActions?.openExternal,
+            onSaveToLocal = messageActions?.saveMedia
+        ) { viewer = null }
+    }
+    botCallbackAlert?.let { alertMsg ->
+        AlertDialog(
+            onDismissRequest = { botCallbackAlert = null },
+            title = { Text("机器人提示") },
+            text = { Text(alertMsg) },
+            confirmButton = { TextButton(onClick = { botCallbackAlert = null }) { Text("确定") } }
+        )
+    }
     if (messageActions != null) {
         MessageActionDialogs(
             selectedMessage = actionTarget,
@@ -730,6 +875,21 @@ import java.util.Date
                 }
             ) { index, item ->
                 val message = item.lead
+                if (item is ChatDisplayItem.Album) {
+                    item.items.forEach { albumItem ->
+                        LaunchedEffect(albumItem.id, albumItem.media?.file, albumItem.media?.image) {
+                            if (albumItem.source != null && albumItem.media != null && albumItem.id > 0) {
+                                ChatAutoDownloadCoordinator.requestMessageMediaAutoDownload(target.account.slot, albumItem)
+                            }
+                        }
+                    }
+                } else {
+                    LaunchedEffect(message.id, message.media?.file, message.media?.image) {
+                        if (message.source != null && message.media != null && message.id > 0) {
+                            ChatAutoDownloadCoordinator.requestMessageMediaAutoDownload(target.account.slot, message)
+                        }
+                    }
+                }
                 val olderMsg = displayItems.getOrNull(index + 1)?.lead
                 val newerMsg = displayItems.getOrNull(index - 1)?.lead
                 val showDateDivider = olderMsg == null || chatDayBucket(olderMsg.date) != chatDayBucket(message.date)
@@ -821,196 +981,311 @@ import java.util.Date
                             }
                         }
                     }
-                    Surface(
-                        shape = bubbleShape,
-                        color = bubbleColor,
-                        contentColor = bubbleInk,
-                        border = bubbleBorder,
-                        modifier = Modifier
-                            .widthIn(max = bubbleMaxWidth)
-                            .focusable()
-                            .semantics(mergeDescendants = false) {
-                                if (bubbleActions.isNotEmpty()) customActions = bubbleActions
-                            }
-                            .then(
-                            if (selectable) Modifier.combinedClickable(
-                                onClick = {
-                                    if (multiSelectMode) toggleSelection()
-                                },
-                                onLongClick = { toggleSelection() }
-                            ) else Modifier
-                        )
+                    val isPureSticker = item !is ChatDisplayItem.Album &&
+                        message.media?.isSticker == true &&
+                        message.source?.message.isNullOrBlank() &&
+                        message.replyPreview.isBlank() &&
+                        message.forwarded.isBlank() &&
+                        !message.media.spoiler &&
+                        message.media.secretTtlSeconds == 0
+                    val timeLabel = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(message.date * 1000L))
+                    Column(
+                        modifier = Modifier.widthIn(max = bubbleMaxWidth),
+                        horizontalAlignment = if (message.mine) Alignment.End else Alignment.Start
                     ) {
-                        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (message.sender.isNotEmpty() && !message.service && !message.mine && !groupedWithAbove) {
-                                Text(message.sender, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-                            }
-                            if (item is ChatDisplayItem.Album) {
-                                if (message.forwarded.isNotBlank()) {
-                                    Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                                }
-                                CachedAlbumGrid(items = item.items, onOpenItem = { openedId -> viewer = openedId })
-                                val caption = message.source?.message
-                                if (!caption.isNullOrBlank()) {
-                                    SpoilerAwareRichText(
-                                        messageId = message.id,
-                                        text = caption,
-                                        entities = message.source.entities.orEmpty(),
-                                        hasTextSpoiler = message.hasTextSpoiler,
-                                        onEntityClick = entityClickHandler
+                        if (isPureSticker) {
+                            Column(
+                                modifier = Modifier
+                                    .focusable()
+                                    .semantics(mergeDescendants = false) {
+                                        if (bubbleActions.isNotEmpty()) customActions = bubbleActions
+                                    },
+                                horizontalAlignment = if (message.mine) Alignment.End else Alignment.Start
+                            ) {
+                                if (message.sender.isNotEmpty() && !message.mine && !groupedWithAbove) {
+                                    Text(
+                                        message.sender,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                                     )
                                 }
-                            } else {
-                                CachedMessageContent(
-                                    message,
-                                    onOpenMedia = { viewer = message.id },
-                                    audioEnabled = viewer == null,
-                                    onClickReply = ::jumpToMessage,
-                                    onEntityClick = entityClickHandler,
-                                    onVotePoll = messageActions?.votePoll?.let { vote ->
-                                        { optionBytes ->
-                                            scope.launch {
-                                                runCatching { vote(message, optionBytes) }
-                                                    .onSuccess {
-                                                        feedback = "已提交投票"
-                                                        actionError = null
-                                                        onRefresh()
-                                                    }
-                                                    .onFailure { actionError = it.message }
-                                            }
-                                        }
-                                    }
+                                FramelessStickerBubbleContainer(
+                                    message = message,
+                                    accountSlot = target.account.slot,
+                                    mine = message.mine,
+                                    timeLabel = timeLabel,
+                                    selected = isSelected,
+                                    onOpenViewer = if (message.media?.file != null || message.media?.image != null) ({ viewer = message.id }) else null,
+                                    onLongPress = { if (selectable) toggleSelection() else if (messageActions != null) actionTarget = message },
+                                    onClickAction = if (multiSelectMode && selectable) ({ toggleSelection() }) else null
                                 )
+                                if (business != null) {
+                                    NativeMessageTransfer(target, message, onRefresh)
+                                }
                             }
-                            if (business != null) {
-                                val transferMsg = if (item is ChatDisplayItem.Album) {
-                                    item.items.firstOrNull { it.media?.file == null } ?: message
-                                } else message
-                                NativeMessageTransfer(target, transferMsg, onRefresh)
-                            }
-                            if (message.reactions.isNotEmpty()) {
-                                FlowRow(
-                                    Modifier.fillMaxWidth().padding(top = 2.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    val canReact = messageActions?.canReact?.invoke(message) == true
-                                    message.reactions.forEach { chip ->
-                                        Surface(
-                                            shape = RoundedCornerShape(14.dp),
-                                            color = if (chip.chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-                                            contentColor = if (chip.chosen) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                                            modifier = if (!canReact) Modifier else Modifier.clickable {
+                        } else {
+                        Surface(
+                            shape = bubbleShape,
+                            color = bubbleColor,
+                            contentColor = bubbleInk,
+                            border = bubbleBorder,
+                            modifier = Modifier
+                                .fillMaxWidth(if (item is ChatDisplayItem.Album || message.media != null) 1f else 0.99f)
+                                .widthIn(max = bubbleMaxWidth)
+                                .focusable()
+                                .semantics(mergeDescendants = false) {
+                                    if (bubbleActions.isNotEmpty()) customActions = bubbleActions
+                                }
+                                .then(
+                                if (selectable) Modifier.combinedClickable(
+                                    onClick = {
+                                        if (multiSelectMode) toggleSelection()
+                                    },
+                                    onLongClick = { toggleSelection() }
+                                ) else Modifier
+                            )
+                        ) {
+                            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (message.sender.isNotEmpty() && !message.service && !message.mine && !groupedWithAbove) {
+                                    Text(message.sender, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                                }
+                                if (item is ChatDisplayItem.Album) {
+                                    if (message.forwarded.isNotBlank()) {
+                                        Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    CachedAlbumGrid(items = item.items, onOpenItem = { openedId -> viewer = openedId })
+                                    val caption = message.source?.message
+                                    if (!caption.isNullOrBlank()) {
+                                        SpoilerAwareRichText(
+                                            messageId = message.id,
+                                            text = caption,
+                                            entities = message.source.entities.orEmpty(),
+                                            hasTextSpoiler = message.hasTextSpoiler,
+                                            onEntityClick = entityClickHandler
+                                        )
+                                    }
+                                } else {
+                                    CachedMessageContent(
+                                        message,
+                                        onOpenMedia = { viewer = message.id },
+                                        audioEnabled = viewer == null,
+                                        onClickReply = ::jumpToMessage,
+                                        onEntityClick = entityClickHandler,
+                                        onVotePoll = messageActions?.votePoll?.let { vote ->
+                                            { optionBytes ->
                                                 scope.launch {
-                                                    runCatching { messageActions.toggleReaction(message, chip.emoji) }
+                                                    runCatching { vote(message, optionBytes) }
                                                         .onSuccess {
-                                                            feedback = if (chip.chosen) "已取消 ${chip.emoji} 反应" else "已添加 ${chip.emoji} 反应"
+                                                            feedback = "已提交投票"
                                                             actionError = null
                                                             onRefresh()
                                                         }
                                                         .onFailure { actionError = it.message }
                                                 }
                                             }
-                                        ) {
+                                        },
+                                        accountSlot = target.account.slot
+                                    )
+                                }
+                                if (business != null) {
+                                    val transferMsg = if (item is ChatDisplayItem.Album) {
+                                        item.items.firstOrNull { it.media?.file == null } ?: message
+                                    } else message
+                                    NativeMessageTransfer(target, transferMsg, onRefresh)
+                                }
+                                if (message.reactions.isNotEmpty()) {
+                                    FlowRow(
+                                        Modifier.fillMaxWidth().padding(top = 2.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        val canReact = messageActions?.canReact?.invoke(message) == true
+                                        message.reactions.forEach { chip ->
+                                            Surface(
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = if (chip.chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                contentColor = if (chip.chosen) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                                modifier = if (!canReact) Modifier else Modifier.clickable {
+                                                    scope.launch {
+                                                        runCatching { messageActions.toggleReaction(message, chip.emoji) }
+                                                            .onSuccess {
+                                                                feedback = if (chip.chosen) "已取消 ${chip.emoji} 反应" else "已添加 ${chip.emoji} 反应"
+                                                                actionError = null
+                                                                onRefresh()
+                                                            }
+                                                            .onFailure { actionError = it.message }
+                                                    }
+                                                }
+                                            ) {
+                                                Text(
+                                                    "${chip.emoji} ${chip.count}",
+                                                    Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                FlowRow(
+                                    Modifier.fillMaxWidth().padding(top = 2.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            timeLabel +
+                                                (if (message.edited) " · 已编辑" else "") +
+                                                (if (message.antiDeleted) " · 已防撤回" else "") +
+                                                (if (message.autoDeleteSeconds > 0) " · 自动删除 ${formatTtlDuration(message.autoDeleteSeconds)}" else "") +
+                                                (if (message.secretMediaTtlSeconds > 0) " · 限时媒体" else ""),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = bubbleInk.copy(alpha = 0.68f),
+                                            maxLines = 1
+                                        )
+                                        if (message.mine) {
                                             Text(
-                                                "${chip.emoji} ${chip.count}",
-                                                Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                when (message.sendState) {
+                                                    MessageObject.MESSAGE_SEND_STATE_SENDING -> "发送中"
+                                                    MessageObject.MESSAGE_SEND_STATE_SEND_ERROR -> "发送失败"
+                                                    else -> if (message.id > 0) "已发送" else "等待发送状态"
+                                                },
                                                 style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Medium
+                                                color = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) MaterialTheme.colorScheme.error else bubbleInk.copy(alpha = 0.72f),
+                                                fontWeight = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) FontWeight.SemiBold else FontWeight.Medium,
+                                                maxLines = 1
                                             )
                                         }
                                     }
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        if (message.replyable) {
+                                            TextButton(
+                                                enabled = draft.submission.isEmpty(),
+                                                onClick = { save(draft.copy(replyId = message.id)) },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                                modifier = Modifier.minimumInteractiveComponentSize().heightIn(min = 36.dp)
+                                            ) {
+                                                Icon(ExpressiveIcons.Reply, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                Spacer(Modifier.width(3.dp))
+                                                Text("回复到草稿", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                                            }
+                                        }
+                                        if (messageActions != null && !message.service) {
+                                            TextButton(
+                                                onClick = { actionTarget = message },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                modifier = Modifier.minimumInteractiveComponentSize().heightIn(min = 36.dp)
+                                            ) {
+                                                Icon(ExpressiveIcons.MoreVert, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                Text("操作", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                            FlowRow(
-                                Modifier.fillMaxWidth().padding(top = 2.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalArrangement = Arrangement.Center
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(message.date * 1000L)) +
-                                            (if (message.edited) " · 已编辑" else "") +
-                                            (if (message.antiDeleted) " · 已防撤回" else "") +
-                                            (if (message.autoDeleteSeconds > 0) " · 自动删除 ${formatTtlDuration(message.autoDeleteSeconds)}" else "") +
-                                            (if (message.secretMediaTtlSeconds > 0) " · 限时媒体" else ""),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = bubbleInk.copy(alpha = 0.68f),
-                                        maxLines = 1
-                                    )
-                                    if (message.mine) {
+                                if (message.hasComments && onOpenComments != null && !message.service) {
+                                    FilledTonalButton(
+                                        onClick = { onOpenComments(message) },
+                                        shape = RoundedCornerShape(14.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier.padding(top = 2.dp)
+                                    ) {
+                                        Icon(ExpressiveIcons.Comment, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(5.dp))
                                         Text(
-                                            when (message.sendState) {
-                                                MessageObject.MESSAGE_SEND_STATE_SENDING -> "发送中"
-                                                MessageObject.MESSAGE_SEND_STATE_SEND_ERROR -> "发送失败"
-                                                else -> if (message.id > 0) "已发送" else "等待发送状态"
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) MaterialTheme.colorScheme.error else bubbleInk.copy(alpha = 0.72f),
-                                            fontWeight = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) FontWeight.SemiBold else FontWeight.Medium,
-                                            maxLines = 1
+                                            if (message.commentsCount > 0) "评论 · ${message.commentsCount}" else "查看评论",
+                                            style = MaterialTheme.typography.labelSmall
                                         )
                                     }
                                 }
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    if (message.replyable) {
-                                        TextButton(
-                                            enabled = draft.submission.isEmpty(),
-                                            onClick = { save(draft.copy(replyId = message.id)) },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                            modifier = Modifier.minimumInteractiveComponentSize().heightIn(min = 36.dp)
-                                        ) {
-                                            Icon(ExpressiveIcons.Reply, contentDescription = null, modifier = Modifier.size(14.dp))
-                                            Spacer(Modifier.width(3.dp))
-                                            Text("回复到草稿", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                                if (business != null && message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR &&
+                                    message.source?.params?.containsKey("expressive_submission") == true) {
+                                    FilledTonalButton(
+                                        enabled = retrying == null,
+                                        onClick = {
+                                            retrying = message.id
+                                            scope.launch {
+                                                runCatching { business.retry(message) }.onFailure { actionError = it.message }
+                                                retrying = null; onRefresh()
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(14.dp),
+                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                    ) { Text("重试原消息") }
+                                }
+                            }
+                        }
+                        }
+                        if (message.inlineKeyboard.isNotEmpty() && !message.service) {
+                            InlineKeyboardGrid(
+                                messageId = message.id,
+                                rows = message.inlineKeyboard,
+                                pendingKey = pendingBotCallbackKey,
+                                onButtonClick = { rowIdx, colIdx, itemBtn ->
+                                    when (val action = itemBtn.action) {
+                                        is InlineButtonAction.Callback -> {
+                                            if (action.requiresPassword) {
+                                                feedback = "该按钮需要两步验证密码确认，当前暂不支持。"
+                                            } else if (onBotCallback != null) {
+                                                val btnKey = "${message.id}:$rowIdx:$colIdx"
+                                                pendingBotCallbackKey = btnKey
+                                                scope.launch {
+                                                    runCatching { onBotCallback(message, action.data) }
+                                                        .onSuccess { res ->
+                                                            if (res.alert && !res.message.isNullOrBlank()) {
+                                                                botCallbackAlert = res.message
+                                                            } else if (!res.message.isNullOrBlank()) {
+                                                                feedback = res.message
+                                                            }
+                                                            res.url?.let { targetUrl ->
+                                                                if (onOpenUrl != null) onOpenUrl(targetUrl)
+                                                                else feedback = "链接：$targetUrl"
+                                                            }
+                                                            onRefresh()
+                                                        }
+                                                        .onFailure { err -> actionError = err.message ?: "回调请求失败" }
+                                                    pendingBotCallbackKey = null
+                                                }
+                                            } else {
+                                                feedback = "当前环境不支持回调按钮"
+                                            }
                                         }
-                                    }
-                                    if (messageActions != null && !message.service) {
-                                        TextButton(
-                                            onClick = { actionTarget = message },
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                            modifier = Modifier.minimumInteractiveComponentSize().heightIn(min = 36.dp)
-                                        ) {
-                                            Icon(ExpressiveIcons.MoreVert, contentDescription = null, modifier = Modifier.size(14.dp))
-                                            Text("操作", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                                        is InlineButtonAction.Url -> {
+                                            if (onOpenUrl != null && action.url.isNotBlank()) onOpenUrl(action.url)
+                                            else feedback = "链接：${action.url}"
+                                        }
+                                        is InlineButtonAction.CopyText -> {
+                                            runCatching { copyTextToClipboard(composeContext, action.copyText) }
+                                                .onSuccess { feedback = "已复制内容" }
+                                                .onFailure { actionError = it.message }
+                                        }
+                                        is InlineButtonAction.SwitchInline -> {
+                                            if (draft.submission.isEmpty()) {
+                                                val botUser = runCatching {
+                                                    val ctrl = MessagesController.getInstance(target.account.slot)
+                                                    val idToLookup = if (message.senderId > 0L) message.senderId else target.dialogId
+                                                    if (idToLookup > 0L) ctrl.getUser(idToLookup)?.username else null
+                                                }.getOrNull()
+                                                val queryText = if (!botUser.isNullOrBlank()) "@$botUser ${action.query}" else action.query
+                                                save(draft.copy(text = queryText.take(4096)))
+                                                feedback = "已填入行内查询内容"
+                                            }
+                                        }
+                                        is InlineButtonAction.UserProfile -> {
+                                            if (onOpenUserProfile != null && action.userId > 0L) onOpenUserProfile(action.userId)
+                                            else feedback = "用户 ID：${action.userId}"
+                                        }
+                                        is InlineButtonAction.Unsupported -> {
+                                            feedback = action.reason
                                         }
                                     }
                                 }
-                            }
-                            if (message.hasComments && onOpenComments != null && !message.service) {
-                                FilledTonalButton(
-                                    onClick = { onOpenComments(message) },
-                                    shape = RoundedCornerShape(14.dp),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                    modifier = Modifier.padding(top = 2.dp)
-                                ) {
-                                    Icon(ExpressiveIcons.Comment, contentDescription = null, modifier = Modifier.size(14.dp))
-                                    Spacer(Modifier.width(5.dp))
-                                    Text(
-                                        if (message.commentsCount > 0) "评论 · ${message.commentsCount}" else "查看评论",
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                }
-                            }
-                            if (business != null && message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR &&
-                                message.source?.params?.containsKey("expressive_submission") == true) {
-                                FilledTonalButton(
-                                    enabled = retrying == null,
-                                    onClick = {
-                                        retrying = message.id
-                                        scope.launch {
-                                            runCatching { business.retry(message) }.onFailure { actionError = it.message }
-                                            retrying = null; onRefresh()
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = ButtonDefaults.filledTonalButtonColors(
-                                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                                        contentColor = MaterialTheme.colorScheme.onErrorContainer
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                                ) { Text("重试原消息") }
-                            }
+                            )
                         }
                     }
                 }
@@ -1132,6 +1407,38 @@ import java.util.Date
                 }
             }
         }
+    } else if (bottomBarMode != ChatBottomBarMode.Normal) {
+        ChatSpecialBottomBar(
+            mode = bottomBarMode,
+            busy = specialBarBusy,
+            notice = specialBarNotice,
+            onJoinChannel = {
+                val joinFn = onJoinChannel
+                if (!specialBarBusy && joinFn != null) {
+                    specialBarBusy = true
+                    specialBarNotice = null
+                    scope.launch {
+                        runCatching { joinFn() }
+                            .onSuccess { msg -> specialBarNotice = msg; feedback = msg; actionError = null }
+                            .onFailure { err -> specialBarNotice = err.message ?: "加入失败"; actionError = err.message }
+                        specialBarBusy = false
+                    }
+                }
+            },
+            onBotStart = {
+                val startFn = onBotStart
+                if (!specialBarBusy && startFn != null) {
+                    specialBarBusy = true
+                    specialBarNotice = null
+                    scope.launch {
+                        runCatching { startFn() }
+                            .onSuccess { specialBarNotice = null; actionError = null }
+                            .onFailure { err -> specialBarNotice = err.message ?: "启动失败"; actionError = err.message }
+                        specialBarBusy = false
+                    }
+                }
+            }
+        )
     } else {
     val isReadOnlyChannel = remember(target.account.slot, target.dialogId, business) {
         if (business == null || target.dialogId >= 0) false
@@ -1178,6 +1485,7 @@ import java.util.Date
                             keyEvent.key == Key.Escape -> {
                                 when {
                                     emojiPanelOpen -> { emojiPanelOpen = false; true }
+                                    replyKeyboardOpen -> { replyKeyboardOpen = false; true }
                                     searchOpen -> { searchOpen = false; searchQuery = ""; true }
                                     selectedIds.isNotEmpty() -> { selectedIds = emptySet(); true }
                                     else -> false
@@ -1185,7 +1493,8 @@ import java.util.Date
                             }
                             keyEvent.key == Key.Enter && keyEvent.isCtrlPressed -> {
                                 if (business != null && draft.submission.isEmpty() && (draft.text.isNotBlank() || draft.hasAttachments)) {
-                                    feedback = "快捷键已就绪，请点击「发送」完成确认"
+                                    externalDraftToSend = draft
+                                    externalSendNonce++
                                     true
                                 } else false
                             }
@@ -1219,38 +1528,68 @@ import java.util.Date
             if (store.writeFailed) TextButton(onClick = { store.flush() }, modifier = Modifier.padding(horizontal = 12.dp)) { Text("草稿保存失败，点此重试") }
             if (tooLong) Text("草稿最多 4096 字符，原内容已保留", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             actionError?.let { Text(it, Modifier.padding(horizontal = 12.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-            if (business != null) NativeChatActions(target, draft, store, business, ::save, onRefresh, onSendReviewChange = { sendReviewActive = it })
-            else Text("本机草稿 · 不发送或同步", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            OutlinedTextField(
-                value = draft.text,
-                onValueChange = { tooLong = it.length > 4096; if (!tooLong) save(draft.copy(text = it)) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                placeholder = { Text(if (draft.hasAttachments) "添加媒体说明…" else "写点什么…") },
-                enabled = draft.submission.isEmpty(),
-                maxLines = 3,
-                shape = RoundedCornerShape(26.dp),
-                isError = tooLong,
-                leadingIcon = if (stickerProvider != null) ({
-                    IconButton(
-                        enabled = draft.submission.isEmpty(),
-                        onClick = { emojiPanelOpen = !emojiPanelOpen }
-                    ) {
-                        Icon(
-                            ExpressiveIcons.Emoji,
-                            contentDescription = if (emojiPanelOpen) "收起表情面板" else "打开表情与贴纸面板",
-                            tint = if (emojiPanelOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }) else null,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+            if (business != null) {
+                NativeChatActions(
+                    key = target,
+                    draft = draft,
+                    store = store,
+                    business = business,
+                    confirmBeforeSend = confirmBeforeSend,
+                    tooLong = tooLong,
+                    onTooLongChange = { tooLong = it },
+                    onDraft = ::save,
+                    onRefresh = onRefresh,
+                    onSendReviewChange = { sendReviewActive = it },
+                    hasStickerProvider = stickerProvider != null,
+                    emojiPanelOpen = emojiPanelOpen,
+                    onToggleEmojiPanel = {
+                        emojiPanelOpen = !emojiPanelOpen
+                        if (emojiPanelOpen) replyKeyboardOpen = false
+                    },
+                    replyKeyboardPlaceholder = activeReplyKeyboard?.placeholder.orEmpty(),
+                    hasReplyKeyboard = activeReplyKeyboard != null,
+                    replyKeyboardOpen = replyKeyboardOpen,
+                    onToggleReplyKeyboard = {
+                        replyKeyboardOpen = !replyKeyboardOpen
+                        if (replyKeyboardOpen) emojiPanelOpen = false
+                    },
+                    externalSendNonce = externalSendNonce,
+                    externalDraftToSend = externalDraftToSend,
+                    onExternalSendConsumed = { externalDraftToSend = null }
                 )
-            )
+            } else {
+                Text("本机草稿 · 不发送或同步", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedTextField(
+                    value = draft.text,
+                    onValueChange = { tooLong = it.length > 4096; if (!tooLong) save(draft.copy(text = it)) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    placeholder = { Text(if (draft.hasAttachments) "添加媒体说明…" else "写点什么…") },
+                    enabled = draft.submission.isEmpty(),
+                    maxLines = 3,
+                    shape = RoundedCornerShape(26.dp),
+                    isError = tooLong,
+                    leadingIcon = if (stickerProvider != null) ({
+                        IconButton(
+                            enabled = draft.submission.isEmpty(),
+                            onClick = { emojiPanelOpen = !emojiPanelOpen }
+                        ) {
+                            Icon(
+                                ExpressiveIcons.Emoji,
+                                contentDescription = if (emojiPanelOpen) "收起表情面板" else "打开表情与贴纸面板",
+                                tint = if (emojiPanelOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }) else null,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surface,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    )
+                )
+            }
             if (emojiPanelOpen && stickerProvider != null) {
                 ChatEmojiStickerPanel(
                     provider = stickerProvider,
@@ -1261,6 +1600,33 @@ import java.util.Date
                     },
                     onStickerSent = { msg -> feedback = msg; onRefresh() },
                     onClose = { emojiPanelOpen = false }
+                )
+            } else if (replyKeyboardOpen && activeReplyKeyboard != null) {
+                ReplyKeyboardPanel(
+                    keyboard = activeReplyKeyboard,
+                    enabled = draft.submission.isEmpty(),
+                    onButtonTap = { btn ->
+                        if (!btn.isSupported) {
+                            feedback = btn.unsupportedHint ?: "暂不支持该快捷键盘按钮"
+                        } else {
+                            if (activeReplyKeyboard.singleUse) {
+                                dismissedReplyKeyboardMsgId = activeReplyKeyboard.messageId
+                                replyKeyboardOpen = false
+                            }
+                            if (business != null && draft.submission.isEmpty()) {
+                                val nextDraft = draft.copy(text = btn.text.take(4096))
+                                save(nextDraft)
+                                externalDraftToSend = nextDraft
+                                externalSendNonce++
+                            } else if (draft.submission.isEmpty()) {
+                                save(draft.copy(text = btn.text.take(4096)))
+                            }
+                        }
+                    },
+                    onDismiss = {
+                        dismissedReplyKeyboardMsgId = activeReplyKeyboard.messageId
+                        replyKeyboardOpen = false
+                    }
                 )
             }
         }

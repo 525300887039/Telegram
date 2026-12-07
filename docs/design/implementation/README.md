@@ -15,6 +15,7 @@
 | **5** | [05-standalone-legacy-ui-removal.md](05-standalone-legacy-ui-removal.md)<br>彻底清理旧版 Java UI 与冗余资源 | 分 Phase A–F 物理清除 `org.telegram.ui` 1,474 个旧 Java 类与 4,736 个孤立资源，ExpressiveActivity 成为唯一宿主入口 | `release/v2.0.0-standalone` | 阶段 4 |
 | **6** | [06-standalone-hardening-slim-and-polish.md](06-standalone-hardening-slim-and-polish.md)<br>工程加固、深度瘦身与体验收口 | 修复 GitHub CI、`arm64` 专属分包（35.58 MB）、裁剪无用 SDK 与语种、补全 VoIP 通话页、GIF 面板、大文件拆分与 JVM 单测 | `release/v2.1.0-standalone` | 阶段 5 |
 | **7** | [07-expressive-legacy-fallback-and-message-parity.md](07-expressive-legacy-fallback-and-message-parity.md)<br>彻底清除“请在原会话”与 11 类消息/交互平替 | 区分自动删除与阅后即焚、剧透点击揭开、全量媒体/投票卡片/服务消息/特殊引用、慢速模式倒计时、草稿纯文本导入与清空、话题转发、快捷解除屏蔽与 4 GiB 上限 | `fix(expressive): parity` | 阶段 6 + `aa7ae535b` |
+| **8** | [08-expressive-daily-driver-and-channel-polish.md](08-expressive-daily-driver-and-channel-polish.md)<br>日常主力可用性闭环与频道/社交体验精修（Phase 8 & 9） | 体验开关持久化、Bot 内联/回复键盘、按需自动下载、贴纸/GIF 解码渲染、单行输入与一键直发、外部打开/保存本地、频道订阅/Bot `/start`、自动已读与静音/定时/输入状态 | `feat(expressive): phase8-9` | `29aaea1e7` |
 
 ---
 

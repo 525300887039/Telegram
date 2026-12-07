@@ -122,24 +122,29 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
             checkNotNull(composeView(activity.window.decorView)).setContent {
                 CompositionLocalProvider(androidx.compose.ui.platform.LocalContext provides fixtureContext, LocalAttachmentPicker provides { kind -> if (cancelPick) null else uri(if (kind == "图片") image else if (kind == "视频") video else file) }) {
                     MaterialExpressiveTheme { Column(Modifier.fillMaxSize().systemBarsPadding()) {
-                        CachedChatBody(key, Result.success(rows), store, business = business, onRefresh = {})
+                        CachedChatBody(key, Result.success(rows), store, business = business, confirmBeforeSend = true, onRefresh = {})
                     } }
                 }
             }
         }
+        await("tools button") { hasDescription("附件与工具") }
+        tapDescription("附件与工具")
         await("picker actions") { has("选择图片") }
         tap("选择图片"); await("selected image preview") { has("关闭查看器") && nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
         capture("preview"); check(sends == 0)
-        tap("关闭查看器"); await("selected attachment") { has("发送附件…") }
+        tap("关闭查看器"); await("selected attachment") { hasDescription("发送附件") }
         check(store.read(key).attachment?.kind == "图片")
         tap("移除附件"); await("removed attachment") { store.read(key).attachment == null }
-        cancelPick = true; tap("选择文件"); await("picker cancel finished") { !has("正在读取所选文件…") }; check(store.read(key).attachment == null && sends == 0)
+        cancelPick = true
+        tapDescription("附件与工具"); await("file option") { has("选择文件") }
+        tap("选择文件"); await("picker cancel finished") { !has("正在读取所选文件…") }; check(store.read(key).attachment == null && sends == 0)
         cancelPick = false
+        tapDescription("附件与工具"); await("file option 2") { has("选择文件") }
         tap("选择文件"); await("file preview") { has("关闭查看器") && has("此文件暂不支持内置预览。") }
-        tap("关闭查看器"); await("file send action") { has("发送附件…") }
-        tap("发送附件…"); await("file review") { has("确认发送") }; capture("confirm")
+        tap("关闭查看器"); await("file send action") { hasDescription("发送附件") }
+        tapDescription("发送附件"); await("file review") { has("确认发送") }; capture("confirm")
         tap("取消"); await("confirmation canceled") { !has("确认发送") }; check(sends == 0)
-        tap("发送附件…"); await("confirm again") { has("确认发送") }; tap("确认发送")
+        tapDescription("发送附件"); await("confirm again") { has("确认发送") }; tap("确认发送")
         await("media submission recorded") { sends == 1 && !has("确认发送") && store.read(key).submission.isNotEmpty() }
         check(store.read(key).attachment?.name == "sample.txt")
         runOnMainSync {

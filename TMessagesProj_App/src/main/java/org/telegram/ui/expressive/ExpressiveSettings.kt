@@ -45,7 +45,10 @@ internal data class ExpressiveSettingsState(
     val protectedContentCopySaveEnabled: Boolean = false,
     val protectedContentSendCopyEnabled: Boolean = false,
     val disableFlagSecureEnabled: Boolean = false,
-    val localArchiveRetentionDays: Int = 30
+    val localArchiveRetentionDays: Int = 30,
+    val confirmBeforeSend: Boolean = EXPRESSIVE_DEFAULT_CONFIRM_BEFORE_SEND,
+    val autoDownloadMedia: Boolean = EXPRESSIVE_DEFAULT_AUTO_DOWNLOAD,
+    val autoMarkRead: Boolean = EXPRESSIVE_DEFAULT_AUTO_MARK_READ
 )
 
 internal class ExpressiveSettingsCallbacks(
@@ -62,6 +65,9 @@ internal class ExpressiveSettingsCallbacks(
     val onSetProtectedSendCopy: (Boolean) -> Unit = {},
     val onSetDisableFlagSecure: (Boolean) -> Unit = {},
     val onSetArchiveRetentionDays: (Int) -> Unit = {},
+    val onSetConfirmBeforeSend: (Boolean) -> Unit = {},
+    val onSetAutoDownloadMedia: (Boolean) -> Unit = {},
+    val onSetAutoMarkRead: (Boolean) -> Unit = {},
     val onOpenNativeSetting: (String) -> Unit = {}
 )
 
@@ -101,7 +107,10 @@ internal fun readNativeSettingsState(themeMode: ExpressiveThemeMode, dynamicColo
         protectedContentCopySaveEnabled = SharedConfig.protectedContentCopySaveEnabled,
         protectedContentSendCopyEnabled = SharedConfig.protectedContentSendCopyEnabled,
         disableFlagSecureEnabled = SharedConfig.disableFlagSecureEnabled,
-        localArchiveRetentionDays = SharedConfig.localArchiveRetentionDays
+        localArchiveRetentionDays = SharedConfig.localArchiveRetentionDays,
+        confirmBeforeSend = readExpressiveConfirmBeforeSend(),
+        autoDownloadMedia = readExpressiveAutoDownload(),
+        autoMarkRead = readExpressiveAutoMarkRead()
     )
 
 @Composable
@@ -196,6 +205,32 @@ internal fun ExpressiveSettingsScreen(
                         onCheckedChange = callbacks.onSetDynamicColor
                     )
                 }
+            }
+        }
+
+        // 2b. Expressive daily chat & media experience card
+        item("settings-chat-media-ux") {
+            SettingsCard("聊天与媒体体验") {
+                SettingsSwitchRow(
+                    title = "发送前二次确认",
+                    subtitle = "关闭时点击发送立即发出，开启时弹出确认核对框",
+                    checked = state.confirmBeforeSend,
+                    onCheckedChange = callbacks.onSetConfirmBeforeSend
+                )
+                HorizontalDivider()
+                SettingsSwitchRow(
+                    title = "自动下载可见媒体与头像",
+                    subtitle = "按需缓存当前可见的图片、头像、贴纸与 GIF",
+                    checked = state.autoDownloadMedia,
+                    onCheckedChange = callbacks.onSetAutoDownloadMedia
+                )
+                HorizontalDivider()
+                SettingsSwitchRow(
+                    title = "滚到底部自动标为已读",
+                    subtitle = "浏览至最新消息底部时自动同步已读状态",
+                    checked = state.autoMarkRead,
+                    onCheckedChange = callbacks.onSetAutoMarkRead
+                )
             }
         }
 

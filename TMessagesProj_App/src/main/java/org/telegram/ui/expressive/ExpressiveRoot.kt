@@ -223,7 +223,7 @@ internal fun ExpressiveRootScreen(
                         onInChatChanged(false)
                         realDialogs = true
                         nav.homeTab = HomeTab.Chats
-                        nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
+                        nav.popToChatOrOpen(sel.copy(botStartParam = action.botStartParam), initialAnchorId = action.anchorMessageId)
                     }
                     .onFailure { err ->
                         Toast.makeText(context, formatExpressiveRpcError(err, "无法打开该用户名"), Toast.LENGTH_SHORT).show()
@@ -273,6 +273,19 @@ internal fun ExpressiveRootScreen(
                 .onFailure { err ->
                     Toast.makeText(context, formatExpressiveRpcError(err, "无法打开该用户名"), Toast.LENGTH_SHORT).show()
                 }
+        }
+    }
+
+    fun openUserProfileById(userId: Long) {
+        val acc = activeAccount ?: return
+        scope.launch {
+            val sel = resolveDialogSelectionById(acc, userId)
+            if (sel != null) {
+                hideKeyboardNow()
+                nav.push(ExpressiveDestination.Profile(sel))
+            } else {
+                Toast.makeText(context, "未在本地缓存找到该用户资料", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -731,6 +744,18 @@ internal fun ExpressiveRootScreen(
                                             org.telegram.messenger.SharedConfig.setLocalArchiveRetentionDays(days)
                                             settingsRevision++
                                         },
+                                        onSetConfirmBeforeSend = { enabled ->
+                                            writeExpressiveConfirmBeforeSend(enabled)
+                                            settingsRevision++
+                                        },
+                                        onSetAutoDownloadMedia = { enabled ->
+                                            writeExpressiveAutoDownload(enabled)
+                                            settingsRevision++
+                                        },
+                                        onSetAutoMarkRead = { enabled ->
+                                            writeExpressiveAutoMarkRead(enabled)
+                                            settingsRevision++
+                                        },
                                         onOpenNativeSetting = { targetKey ->
                                             SettingsSubSection.fromKey(targetKey)?.let { section ->
                                                 hideKeyboardNow()
@@ -856,6 +881,7 @@ internal fun ExpressiveRootScreen(
                                             },
                                             onOpenUsername = { username -> openUsernameTarget(username) },
                                             onOpenUrl = callbacks.onOpenUrl,
+                                            onOpenUserProfile = { userId -> openUserProfileById(userId) },
                                             onRegisterBackHandler = onRegisterChatBackHandler,
                                             onAccountGone = {
                                                 hideKeyboardNow()

@@ -93,14 +93,22 @@ internal data class CachedMessage(val id: Int, val text: String, val date: Int, 
     val autoDeleteSeconds: Int = 0,
     val secretMediaTtlSeconds: Int = 0,
     val hasTextSpoiler: Boolean = false,
-    val hasMediaSpoiler: Boolean = false)
+    val hasMediaSpoiler: Boolean = false,
+    val inlineKeyboard: List<List<InlineKeyboardButtonItem>> = emptyList())
 @Immutable
 internal data class CachedMedia(val kind: String, val title: String, val detail: String = "", val file: File? = null, val image: File? = null,
     val imageStamp: Long = image?.lastModified() ?: 0, val waveform: ByteArray? = null,
     val spoiler: Boolean = false,
     val secretTtlSeconds: Int = 0,
     val poll: CachedPoll? = null,
-    val extraLines: List<String> = emptyList())
+    val extraLines: List<String> = emptyList(),
+    val isSticker: Boolean = false,
+    val isAnimatedSticker: Boolean = false,
+    val isVideoSticker: Boolean = false,
+    val isGif: Boolean = false,
+    val stickerEmoji: String = "",
+    val width: Int = 0,
+    val height: Int = 0)
 
 internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip> =
     message.reactions?.results.orEmpty().mapNotNull { rc ->
@@ -183,6 +191,68 @@ internal fun maskSpoilerText(text: String, entities: List<TLRPC.MessageEntity>?)
     return out.toString()
 }
 
+internal data class DocumentMediaMetadata(
+    val kind: String,
+    val isSticker: Boolean,
+    val isAnimatedSticker: Boolean,
+    val isVideoSticker: Boolean,
+    val isGif: Boolean,
+    val isVoice: Boolean,
+    val isVideo: Boolean,
+    val stickerEmoji: String,
+    val durationSeconds: Int,
+    val width: Int,
+    val height: Int,
+    val rawFileName: String
+)
+
+internal fun inspectDocumentMedia(document: TLRPC.Document): DocumentMediaMetadata {
+    val attrs = document.attributes.orEmpty()
+    val mime = document.mime_type.orEmpty().lowercase(Locale.ROOT)
+    val stickerAttr = attrs.filterIsInstance<TLRPC.TL_documentAttributeSticker>().firstOrNull()
+    val animatedAttr = attrs.any { it is TLRPC.TL_documentAttributeAnimated }
+    val audioAttr = attrs.filterIsInstance<TLRPC.TL_documentAttributeAudio>().firstOrNull()
+    val videoAttr = attrs.filterIsInstance<TLRPC.TL_documentAttributeVideo>().firstOrNull()
+    val imageAttr = attrs.filterIsInstance<TLRPC.TL_documentAttributeImageSize>().firstOrNull()
+    val fileAttr = attrs.filterIsInstance<TLRPC.TL_documentAttributeFilename>().firstOrNull()
+
+    val isSticker = stickerAttr != null || mime == "application/x-tgsticker"
+    val isAnimatedSticker = isSticker && mime == "application/x-tgsticker"
+    val isVideoSticker = isSticker && mime == "video/webm"
+    val isGif = !isSticker && animatedAttr && (mime.startsWith("video/") || mime == "image/gif" || mime.isEmpty())
+    val isVoice = !isSticker && !isGif && audioAttr?.voice == true
+    val isVideo = !isSticker && !isGif && videoAttr != null
+    val kind = when {
+        isSticker -> "贴纸"
+        isGif -> "GIF"
+        isVoice -> "语音"
+        isVideo -> "视频"
+        audioAttr != null -> "音频"
+        else -> "文件"
+    }
+    val duration = when {
+        audioAttr != null -> audioAttr.duration.toInt()
+        videoAttr != null -> videoAttr.duration.toInt()
+        else -> 0
+    }.coerceAtLeast(0)
+    val width = videoAttr?.w ?: imageAttr?.w ?: 0
+    val height = videoAttr?.h ?: imageAttr?.h ?: 0
+    return DocumentMediaMetadata(
+        kind = kind,
+        isSticker = isSticker,
+        isAnimatedSticker = isAnimatedSticker,
+        isVideoSticker = isVideoSticker,
+        isGif = isGif,
+        isVoice = isVoice,
+        isVideo = isVideo,
+        stickerEmoji = stickerAttr?.alt.orEmpty(),
+        durationSeconds = duration,
+        width = width,
+        height = height,
+        rawFileName = fileAttr?.file_name.orEmpty()
+    )
+}
+
 internal fun describeMediaFallback(media: TLRPC.MessageMedia?): String {
     if (media == null || media is TLRPC.TL_messageMediaEmpty) return ""
     val ttlSec = media.ttl_seconds
@@ -196,10 +266,16 @@ internal fun describeMediaFallback(media: TLRPC.MessageMedia?): String {
         is TLRPC.TL_messageMediaDocument -> if (isExpiredSecretMedia(media)) {
             "限时媒体已过期"
         } else {
+            val doc = media.document
+            val meta = doc?.let(::inspectDocumentMedia)
             val base = when {
-                MessageObject.isVoiceDocument(media.document) -> "语音"
-                MessageObject.isVideoDocument(media.document) -> "视频"
-                else -> FileLoader.getDocumentFileName(media.document).orEmpty().ifBlank { "文件" }
+                meta?.isSticker == true -> if (meta.stickerEmoji.isNotBlank()) "贴纸 ${meta.stickerEmoji}" else "贴纸"
+                meta?.isGif == true -> "GIF 动图"
+                meta?.isVoice == true -> "语音"
+                meta?.isVideo == true -> "视频"
+                else -> runCatching { FileLoader.getDocumentFileName(doc) }.getOrNull().orEmpty()
+                    .ifBlank { meta?.rawFileName.orEmpty() }
+                    .ifBlank { "文件" }
             }
             when {
                 ttlSec == Int.MAX_VALUE -> "阅后即焚$base"
@@ -317,7 +393,8 @@ internal fun cachedMessage(
         autoDeleteSeconds = autoDelete,
         secretMediaTtlSeconds = secretTtl,
         hasTextSpoiler = hasTextSpoiler,
-        hasMediaSpoiler = hasMediaSpoiler
+        hasMediaSpoiler = hasMediaSpoiler,
+        inlineKeyboard = if (!service) extractInlineKeyboard(message.reply_markup) else emptyList()
     )
 }
 
@@ -378,7 +455,9 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
     val secretTtl = media.ttl_seconds.coerceAtLeast(0)
     return when (media) {
         is TLRPC.TL_messageMediaPhoto -> {
-            val image = photo(media.photo?.sizes.orEmpty())
+            val sizes = media.photo?.sizes.orEmpty()
+            val bestSize = sizes.maxByOrNull { maxOf(it.w, it.h) }
+            val image = photo(sizes)
             val title = when {
                 secretTtl == Int.MAX_VALUE -> "阅后即焚图片"
                 secretTtl > 0 -> "限时图片 (${formatTtlDuration(secretTtl)})"
@@ -391,30 +470,59 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 file = image,
                 image = image,
                 spoiler = media.spoiler,
-                secretTtlSeconds = secretTtl
+                secretTtlSeconds = secretTtl,
+                width = bestSize?.w ?: 0,
+                height = bestSize?.h ?: 0
             )
         }
         is TLRPC.TL_messageMediaDocument -> {
             val document = media.document ?: return CachedMedia("文件", "文件信息不可用")
-            val voice = MessageObject.isVoiceDocument(document)
-            val video = MessageObject.isVideoDocument(document)
+            val meta = inspectDocumentMedia(document)
             val audio = document.attributes.firstOrNull { it is TLRPC.TL_documentAttributeAudio } as? TLRPC.TL_documentAttributeAudio
-            val duration = document.attributes.firstOrNull { it is TLRPC.TL_documentAttributeAudio || it is TLRPC.TL_documentAttributeVideo }?.duration?.toInt() ?: 0
-            val kind = if (voice) "语音" else if (video) "视频" else if (audio != null) "音频" else "文件"
-            val file = localAttachment(account, document, if (voice) FileLoader.MEDIA_DIR_AUDIO else if (video) FileLoader.MEDIA_DIR_VIDEO else FileLoader.MEDIA_DIR_DOCUMENT)
+            val fileDir = when {
+                meta.isVoice -> FileLoader.MEDIA_DIR_AUDIO
+                meta.isVideo -> FileLoader.MEDIA_DIR_VIDEO
+                else -> FileLoader.MEDIA_DIR_DOCUMENT
+            }
+            val file = localAttachment(account, document, fileDir)
                 ?: message.attachPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile && it.length() > 0 }
-            val title = FileLoader.getDocumentFileName(document).ifBlank { kind }
-            val detail = listOfNotNull(if (duration > 0) String.format(Locale.ROOT, "%d:%02d", duration / 60, duration % 60) else null,
-                AndroidUtilities.formatFileSize(document.size), document.mime_type).joinToString(" · ")
+            val docName = FileLoader.getDocumentFileName(document).ifBlank { meta.rawFileName }
+            val title = when {
+                meta.isSticker -> if (meta.stickerEmoji.isNotBlank()) "贴纸 ${meta.stickerEmoji}" else "贴纸"
+                meta.isGif -> "GIF 动图"
+                else -> docName.ifBlank { meta.kind }
+            }
+            val detail = when {
+                meta.isSticker -> listOfNotNull(AndroidUtilities.formatFileSize(document.size)).joinToString(" · ")
+                meta.isGif -> listOfNotNull(AndroidUtilities.formatFileSize(document.size), "GIF").joinToString(" · ")
+                else -> listOfNotNull(
+                    if (meta.durationSeconds > 0) String.format(Locale.ROOT, "%d:%02d", meta.durationSeconds / 60, meta.durationSeconds % 60) else null,
+                    AndroidUtilities.formatFileSize(document.size),
+                    document.mime_type
+                ).joinToString(" · ")
+            }
+            val thumbFile = photo(document.thumbs)
+            val previewImage = when {
+                meta.isSticker -> if (!meta.isAnimatedSticker && !meta.isVideoSticker) (file ?: thumbFile) else thumbFile
+                document.mime_type?.startsWith("image/") == true -> (file ?: thumbFile)
+                else -> thumbFile
+            }
             CachedMedia(
-                kind = kind,
+                kind = meta.kind,
                 title = title,
                 detail = detail,
                 file = file,
-                image = if (document.mime_type?.startsWith("image/") == true) file else photo(document.thumbs),
+                image = previewImage,
                 waveform = audio?.waveform,
                 spoiler = media.spoiler,
-                secretTtlSeconds = secretTtl
+                secretTtlSeconds = secretTtl,
+                isSticker = meta.isSticker,
+                isAnimatedSticker = meta.isAnimatedSticker,
+                isVideoSticker = meta.isVideoSticker,
+                isGif = meta.isGif,
+                stickerEmoji = meta.stickerEmoji,
+                width = meta.width,
+                height = meta.height
             )
         }
         is TLRPC.TL_messageMediaContact -> CachedMedia("联系人", listOfNotNull(media.first_name, media.last_name).joinToString(" "), media.phone_number.orEmpty())
@@ -617,7 +725,8 @@ internal fun cachedRichText(
     audioEnabled: Boolean = true,
     onClickReply: ((Int) -> Unit)? = null,
     onEntityClick: ((MessageEntityClick) -> Unit)? = null,
-    onVotePoll: ((ByteArray) -> Unit)? = null
+    onVotePoll: ((ByteArray) -> Unit)? = null,
+    accountSlot: Int = 0
 ) {
     if (message.forwarded.isNotBlank()) {
         Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
@@ -639,7 +748,7 @@ internal fun cachedRichText(
             }
         }
     }
-    message.media?.let { CachedMediaContent(it, onOpenMedia, audioEnabled, onVotePoll) }
+    message.media?.let { CachedMediaContent(it, onOpenMedia, audioEnabled, onVotePoll, accountSlot) }
     if (message.media == null || !message.source?.message.isNullOrBlank()) {
         SpoilerAwareRichText(
             messageId = message.id,
@@ -673,8 +782,30 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
     media: CachedMedia,
     onOpen: (() -> Unit)? = null,
     audioEnabled: Boolean = true,
-    onVotePoll: ((ByteArray) -> Unit)? = null
+    onVotePoll: ((ByteArray) -> Unit)? = null,
+    accountSlot: Int = 0
 ) {
+    if (media.isSticker && media.secretTtlSeconds == 0 && !media.spoiler) {
+        StickerBubbleView(media, accountSlot, onOpen)
+        return
+    }
+    if (media.isGif && media.secretTtlSeconds == 0) {
+        var spoilerRevealed by remember(media.file, media.image, media.title) { mutableStateOf(false) }
+        if (media.spoiler && !spoilerRevealed) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.fillMaxWidth().clickable { spoilerRevealed = true }
+            ) {
+                Box(Modifier.fillMaxWidth().padding(vertical = 26.dp), contentAlignment = Alignment.Center) {
+                    Text("剧透 GIF · 点击揭开预览", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                }
+            }
+        } else {
+            GifBubbleView(media, accountSlot, onOpen)
+        }
+        return
+    }
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),

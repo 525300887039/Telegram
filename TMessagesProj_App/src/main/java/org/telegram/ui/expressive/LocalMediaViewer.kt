@@ -45,6 +45,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.SharedConfig
 import java.io.File
@@ -58,16 +59,28 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
     val row = messages.firstOrNull { it.id == selected } ?: return emptyList()
     val group = row.source?.grouped_id ?: 0
     return (if (group == 0L) listOf(row) else messages.filter { it.source?.grouped_id == group })
-        .filter { it.media?.kind in listOf("图片", "视频", "语音", "音频", "文件") }
+        .filter { it.media?.kind in listOf("图片", "视频", "语音", "音频", "文件", "GIF", "贴纸") }
         .sortedWith(compareBy<CachedMessage> { it.date }.thenBy { it.id })
 }
 
-@Composable internal fun LocalMediaViewer(messages: List<CachedMessage>, selected: Int, protectedChat: Boolean = false, onClose: () -> Unit) {
+@Composable internal fun LocalMediaViewer(
+    messages: List<CachedMessage>,
+    selected: Int,
+    protectedChat: Boolean = false,
+    accountSlot: Int = 0,
+    canExport: (CachedMessage) -> Boolean = { true },
+    onOpenExternal: ((CachedMessage) -> Unit)? = null,
+    onSaveToLocal: (suspend (CachedMessage) -> Result<String>)? = null,
+    onClose: () -> Unit
+) {
     val items = viewerItems(messages, selected)
     val active = LocalChatMediaActive.current
     LaunchedEffect(active) { if (!active) onClose() }
+    val scope = rememberCoroutineScope()
     var current by rememberSaveable(selected) { mutableIntStateOf(selected) }
     var dismissFraction by remember { mutableFloatStateOf(0f) }
+    var exportFeedback by remember(current) { mutableStateOf<String?>(null) }
+    var saving by remember(current) { mutableStateOf(false) }
     val index = items.indexOfFirst { it.id == current }
     val row = items.getOrNull(index)
     val forceSecure = !SharedConfig.disableFlagSecureEnabled &&
@@ -80,8 +93,30 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
         ) {
             Column(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("本机媒体", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                        val rowExportable = row != null && row.media?.file != null && canExport(row)
+                        if (rowExportable && onOpenExternal != null) {
+                            TextButton(
+                                onClick = { row?.let(onOpenExternal) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) { Text("外部打开") }
+                        }
+                        if (rowExportable && onSaveToLocal != null) {
+                            TextButton(
+                                enabled = !saving,
+                                onClick = {
+                                    val target = row ?: return@TextButton
+                                    saving = true
+                                    scope.launch {
+                                        val res = onSaveToLocal(target)
+                                        saving = false
+                                        exportFeedback = res.getOrElse { it.message ?: "保存失败" }
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) { Text(if (saving) "保存中…" else "保存") }
+                        }
                         FilledTonalButton(onClick = onClose, shape = RoundedCornerShape(16.dp), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
                             Icon(ExpressiveIcons.Close, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
@@ -89,8 +124,14 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                         }
                     }
                 }
+                exportFeedback?.let { msg ->
+                    Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                        Text(msg, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                    }
+                }
                 if (row == null) Text("消息已移除，请返回聊天。") else key(row.id) {
                     val media = checkNotNull(row.media)
+                    val rowExportable = media.file != null && canExport(row)
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (row.secretMediaTtlSeconds > 0) {
                             Surface(
@@ -114,8 +155,68 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                             }
                         }
                         Text(media.title, style = MaterialTheme.typography.titleMedium)
-                        val image = if (media.kind == "图片") media.file else if (media.kind == "文件") media.image else null
-                        if (image != null) ZoomableLocalImage(
+                        val image = when {
+                            media.kind == "图片" -> media.file
+                            media.kind == "文件" -> media.image
+                            media.isSticker && !media.isAnimatedSticker && !media.isVideoSticker -> media.file ?: media.image
+                            else -> null
+                        }
+                        if (media.isSticker && media.file != null && (media.isAnimatedSticker || media.isVideoSticker)) {
+                            Box(
+                                Modifier.fillMaxWidth().heightIn(min = 240.dp, max = 360.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (media.isAnimatedSticker) {
+                                    AnimatedLottieStickerView(
+                                        file = media.file,
+                                        active = active,
+                                        sizePx = 420,
+                                        fallbackImage = media.image,
+                                        fallbackEmoji = media.stickerEmoji,
+                                        modifier = Modifier.size(280.dp)
+                                    )
+                                } else {
+                                    AnimatedVideoFrameView(
+                                        file = media.file,
+                                        account = accountSlot,
+                                        active = active,
+                                        preserveNativeSize = true,
+                                        fallbackImage = media.image,
+                                        contentDescription = media.title,
+                                        modifier = Modifier.size(280.dp)
+                                    )
+                                }
+                            }
+                        } else if (media.isGif && media.file != null) {
+                            var gifPaused by remember(row.id) { mutableStateOf(false) }
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                    onClick = { gifPaused = !gifPaused },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    val ratio = if (media.width > 0 && media.height > 0) {
+                                        (media.width.toFloat() / media.height.toFloat()).coerceIn(0.45f, 2.5f)
+                                    } else 1.4f
+                                    AnimatedVideoFrameView(
+                                        file = media.file,
+                                        account = accountSlot,
+                                        active = active && !gifPaused,
+                                        preserveNativeSize = false,
+                                        maxSidePx = 640,
+                                        fallbackImage = media.image,
+                                        contentDescription = media.title,
+                                        modifier = Modifier.fillMaxWidth().aspectRatio(ratio)
+                                    )
+                                }
+                                Text(
+                                    if (gifPaused) "GIF 已暂停 · 点击画面恢复循环" else "GIF 循环播放中 · 点击画面暂停",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else if (image != null) ZoomableLocalImage(
                             file = image,
                             onDismiss = onClose,
                             onDismissFractionChange = { dismissFraction = it }
@@ -131,7 +232,32 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                             Text("文件未在本机缓存，请返回聊天下载后重试。", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         else Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
-                            Text("此文件暂不支持内置预览。", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("此文件暂不支持内置预览。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (rowExportable && (onOpenExternal != null || onSaveToLocal != null)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (onOpenExternal != null) {
+                                            FilledTonalButton(onClick = { onOpenExternal(row) }, shape = RoundedCornerShape(14.dp)) {
+                                                Text("用系统应用打开")
+                                            }
+                                        }
+                                        if (onSaveToLocal != null) {
+                                            OutlinedButton(
+                                                enabled = !saving,
+                                                onClick = {
+                                                    saving = true
+                                                    scope.launch {
+                                                        val res = onSaveToLocal(row)
+                                                        saving = false
+                                                        exportFeedback = res.getOrElse { it.message ?: "保存失败" }
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(14.dp)
+                                            ) { Text(if (saving) "保存中…" else "保存到本地") }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if (media.detail.isNotBlank()) Text(media.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (!row.source?.message.isNullOrBlank()) Text(row.text, style = MaterialTheme.typography.bodyLarge)

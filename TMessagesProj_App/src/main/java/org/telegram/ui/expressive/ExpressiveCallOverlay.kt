@@ -38,7 +38,7 @@ import org.telegram.messenger.voip.VideoCapturerDevice
 import org.telegram.messenger.voip.VoIPPreNotificationService
 import org.telegram.messenger.voip.VoIPService
 import org.webrtc.RendererCommon
-import org.webrtc.TextureViewRenderer
+import org.telegram.messenger.voip.render.TextureViewRenderer
 import java.util.Locale
 
 internal enum class ExpressiveCallPhase {

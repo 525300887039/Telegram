@@ -31,20 +31,16 @@ internal fun applyActiveProxyPrefs(info: SharedConfig.ProxyInfo?, enabled: Boole
     val editor = prefs.edit()
     if (info != null) {
         SharedConfig.currentProxy = info
-        editor.putString("proxy_ip", info.address.orEmpty())
-        editor.putInt("proxy_port", info.port)
-        editor.putString("proxy_user", info.username.orEmpty())
-        editor.putString("proxy_pass", info.password.orEmpty())
-        editor.putString("proxy_secret", info.secret.orEmpty())
+        info.settings.toSharedPreferences(editor)
     }
     val allowCalls = callsEnabled && (info?.secret.isNullOrEmpty())
     editor.putBoolean("proxy_enabled", enabled && info != null)
     editor.putBoolean("proxy_enabled_calls", allowCalls)
     editor.apply()
     if (enabled && info != null) {
-        ConnectionsManager.setProxySettings(true, info.address, info.port, info.username, info.password, info.secret)
+        ConnectionsManager.setProxySettings(true, info.settings)
     } else {
-        ConnectionsManager.setProxySettings(false, "", 0, "", "", "")
+        ConnectionsManager.setProxySettings(false, org.telegram.utils.proxy.ProxySettings.EMPTY)
     }
     NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
 }
@@ -73,13 +69,7 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
         if (info.address.isNullOrBlank()) return
         info.checking = true
         revision++
-        info.proxyCheckPingId = ConnectionsManager.getInstance(accountSlot).checkProxy(
-            info.address,
-            info.port,
-            info.username.orEmpty(),
-            info.password.orEmpty(),
-            info.secret.orEmpty()
-        ) { time ->
+        info.proxyCheckPingId = ConnectionsManager.getInstance(accountSlot).checkProxy(info.settings) { time ->
             AndroidUtilities.runOnUIThread {
                 info.checking = false
                 info.proxyCheckPingId = 0L
@@ -288,11 +278,7 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
             onDismiss = { editingTarget = null },
             onSave = { host, port, username, password, secret, activate ->
                 if (existing != null && !isNew) {
-                    existing.address = host
-                    existing.port = port
-                    existing.username = username
-                    existing.password = password
-                    existing.secret = secret
+                    existing.settings = buildProxySettings(host, port, username, password, secret)
                     existing.availableCheckTime = 0L
                     SharedConfig.saveProxyList()
                     if (activate || (SharedConfig.currentProxy === existing && SharedConfig.isProxyEnabled())) {
@@ -300,7 +286,7 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
                     }
                     pingOne(existing)
                 } else {
-                    val created = SharedConfig.addProxy(SharedConfig.ProxyInfo(host, port, username, password, secret))
+                    val created = SharedConfig.addProxy(newProxyInfo(host, port, username, password, secret))
                     if (activate) {
                         applyActiveProxyPrefs(created, true, callsEnabled)
                     }

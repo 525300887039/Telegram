@@ -561,5 +561,5 @@ internal fun parseExpressiveProxyUri(uri: Uri): SharedConfig.ProxyInfo? {
     if (port !in 1..65535) return null
     val user = uri.getQueryParameter("user")?.trim().orEmpty()
     val pass = uri.getQueryParameter("pass")?.trim().orEmpty()
-    return SharedConfig.ProxyInfo(server, port, user, pass, secret)
+    return newProxyInfo(server, port, user, pass, secret)
 }

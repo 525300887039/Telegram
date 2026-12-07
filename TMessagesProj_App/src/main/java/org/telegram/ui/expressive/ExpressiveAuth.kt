@@ -747,7 +747,7 @@ private fun ExpressiveQuickProxyDialog(
                 val p = port.toIntOrNull()?.coerceIn(1, 65535) ?: 7890
                 val cleanHost = host.trim()
                 if (cleanHost.isNotEmpty()) {
-                    val info = SharedConfig.addProxy(SharedConfig.ProxyInfo(cleanHost, p, username, password, ""))
+                    val info = SharedConfig.addProxy(newProxyInfo(cleanHost, p, username, password, ""))
                     SharedConfig.currentProxy = info
                     SharedConfig.saveProxyList()
                     val prefs = MessagesController.getGlobalMainSettings()
@@ -759,7 +759,7 @@ private fun ExpressiveQuickProxyDialog(
                         .putString("proxy_pass", info.password)
                         .putString("proxy_secret", "")
                         .apply()
-                    ConnectionsManager.setProxySettings(true, info.address, info.port, info.username, info.password, "")
+                    ConnectionsManager.setProxySettings(true, info.settings)
                     onApplied(true)
                 }
             }) { Text("启用代理") }
@@ -769,7 +769,7 @@ private fun ExpressiveQuickProxyDialog(
                 if (SharedConfig.isProxyEnabled()) {
                     TextButton(onClick = {
                         MessagesController.getGlobalMainSettings().edit().putBoolean("proxy_enabled", false).apply()
-                        ConnectionsManager.setProxySettings(false, "", 0, "", "", "")
+                        ConnectionsManager.setProxySettings(false, org.telegram.utils.proxy.ProxySettings.EMPTY)
                         onApplied(false)
                     }) { Text("关闭代理") }
                 }

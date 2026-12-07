@@ -15,10 +15,22 @@ internal data class ChatSelection(
     val kind: PeerKind = PeerKind.User,
     val avatarFile: File? = null,
     val initialAnchorId: Int = 0,
-    val botStartParam: String? = null
+    val botStartParam: String? = null,
+    /** Forum topic to open first (from a notification or a t.me/c/<id>/<topic>/<msg> link). */
+    val initialTopicId: Long = 0L
 )
 
-internal data class ChatKey(val account: DialogAccount, val dialogId: Long, val topicId: Long = 0) {
+/** Live chat/topic shown on screen; drives notification suppression and the header typing state. */
+internal object ExpressiveActiveChatState {
+    var dialogId by androidx.compose.runtime.mutableLongStateOf(0L)
+    var topicId by androidx.compose.runtime.mutableLongStateOf(0L)
+}
+
+/**
+ * [isCommentThread]: [topicId] is a channel post's discussion root message id (comment thread) rather
+ * than a forum topic id; forum-only checks must be skipped for it.
+ */
+internal data class ChatKey(val account: DialogAccount, val dialogId: Long, val topicId: Long = 0, val isCommentThread: Boolean = false) {
     val storageKey: String get() = "${account.key}:$dialogId:$topicId"
 }
 
@@ -32,7 +44,11 @@ internal data class LocalChatDraft(
     val submission: String = "",
     val attachment: DraftAttachment? = null,
     val attachments: List<DraftAttachment> = listOfNotNull(attachment),
-    val entitySpans: List<ComposerEntitySpan> = emptyList()
+    val entitySpans: List<ComposerEntitySpan> = emptyList(),
+    /** P2-B5: quote-reply range; only valid while [quoteReplyId] == [replyId]. */
+    val quoteReplyId: Int = 0,
+    val quoteStart: Int = 0,
+    val quoteEnd: Int = 0
 ) {
     val allAttachments: List<DraftAttachment>
         get() = if (attachments.isNotEmpty()) attachments else listOfNotNull(attachment)
@@ -42,6 +58,22 @@ internal data class LocalChatDraft(
         get() = allAttachments.isNotEmpty()
     fun withAttachments(list: List<DraftAttachment>): LocalChatDraft =
         copy(attachment = list.firstOrNull(), attachments = list)
+}
+
+internal const val ATTACHMENT_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L
+
+/** P2-A4: pure selection of attachment files to delete (unreferenced and older than [maxAgeMs]). */
+internal fun selectPrunableAttachments(
+    files: List<Pair<String, Long>>,
+    referenced: Set<String>,
+    nowMs: Long,
+    maxAgeMs: Long
+): List<String> = files.filter { (path, modified) -> path !in referenced && nowMs - modified >= maxAgeMs }.map { it.first }
+
+/** P2-A4: files the user removed from an unsent draft are deleted right away (off the main thread). */
+internal fun releaseDraftAttachmentFiles(removed: List<DraftAttachment>) {
+    if (removed.isEmpty()) return
+    org.telegram.messenger.Utilities.globalQueue.postRunnable { removed.forEach { runCatching { File(it.path).delete() } } }
 }
 
 /** Editing remains local; submission is a separate explicit action, persisted before handoff. */
@@ -71,7 +103,10 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             submission = json.optString("submission"),
             attachment = merged.firstOrNull(),
             attachments = merged,
-            entitySpans = entitySpans
+            entitySpans = entitySpans,
+            quoteReplyId = json.optInt("quote_reply"),
+            quoteStart = json.optInt("quote_start"),
+            quoteEnd = json.optInt("quote_end")
         )
     }
 
@@ -84,6 +119,9 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             JSONObject()
                 .put("text", draft.text)
                 .put("reply", draft.replyId)
+                .put("quote_reply", draft.quoteReplyId)
+                .put("quote_start", draft.quoteStart)
+                .put("quote_end", draft.quoteEnd)
                 .put("anchor", draft.anchor)
                 .put("offset", draft.offset)
                 .put("submission", draft.submission)
@@ -123,6 +161,31 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                 json.optString("text") + if (names.isNotEmpty()) "\n附件：${names.joinToString("、")}" else ""
             }
         }
+
+    /**
+     * P2-A4: deletes attachment copies that no live draft references and that are older than [maxAgeMs].
+     * Submitted copies (":sent:") are records only; their files may be pruned once old.
+     * Must be called off the main thread.
+     */
+    fun pruneUnreferencedAttachments(nowMs: Long = System.currentTimeMillis(), maxAgeMs: Long = ATTACHMENT_MAX_AGE_MS): Int {
+        val root = attachments ?: return 0
+        val referenced = HashSet<String>()
+        prefs.all.forEach { (key, value) ->
+            if (key.contains(":sent:") || value !is String) return@forEach
+            runCatching {
+                val json = JSONObject(value)
+                json.optJSONArray("attachments")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.optString("path")?.takeIf { it.isNotBlank() }?.let(referenced::add)
+                }
+                json.optJSONObject("attachment")?.optString("path")?.takeIf { it.isNotBlank() }?.let(referenced::add)
+            }
+        }
+        val files = root.walkTopDown().filter { it.isFile }.map { it.absolutePath to it.lastModified() }.toList()
+        val victims = selectPrunableAttachments(files, referenced, nowMs, maxAgeMs)
+        victims.forEach { runCatching { File(it).delete() } }
+        root.listFiles()?.filter { it.isDirectory && it.listFiles().isNullOrEmpty() }?.forEach { runCatching { it.delete() } }
+        return victims.size
+    }
 
     fun retainAccounts(accounts: List<DialogAccount>) {
         val prefixes = accounts.map { "${it.key}:" }

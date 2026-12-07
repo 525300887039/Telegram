@@ -4,6 +4,7 @@ import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -31,20 +32,50 @@ internal object ExpressiveBitmapCache {
         return cache.get(keyFor(file, maxPx))
     }
 
-    suspend fun getOrDecode(file: File, maxPx: Int, bypassCache: Boolean = false): ImageBitmap? {
+    /** P2-A3: concurrent requests for the same key share one decode. */
+    private val inFlight = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<ImageBitmap?>>()
+    private val decodeScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+
+    suspend fun getOrDecode(
+        file: File,
+        maxPx: Int,
+        bypassCache: Boolean = false,
+        decoder: (File, Int) -> android.graphics.Bitmap? = ::decodeCachedImage
+    ): ImageBitmap? {
         val key = keyFor(file, maxPx)
         if (!bypassCache) {
             cache.get(key)?.let { return it }
         }
+        val job = if (bypassCache) null else inFlight.computeIfAbsent(key) {
+            decodeScope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                try {
+                    runCatching { decoder(file, maxPx)?.asImageBitmap() }.getOrNull()?.also { cache.put(key, it) }
+                } finally {
+                    inFlight.remove(key)
+                }
+            }
+        }
+        if (job != null) return job.await()
         val decoded = withContext(Dispatchers.IO) {
-            runCatching { decodeCachedImage(file, maxPx)?.asImageBitmap() }.getOrNull()
+            runCatching { decoder(file, maxPx)?.asImageBitmap() }.getOrNull()
         }
         if (decoded != null) {
             cache.put(key, decoded)
-        } else if (bypassCache) {
+        } else {
             cache.remove(key)
         }
         return decoded
+    }
+
+    /** P2-A3: ComponentCallbacks2 levels → shrink or drop the cache. */
+    fun trim(level: Int) {
+        when {
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE ||
+                level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> cache.evictAll()
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> cache.trimToSize(maxBytes / 4)
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> cache.trimToSize(maxBytes / 2)
+        }
     }
 
     fun putForTest(key: String, bitmap: ImageBitmap) {

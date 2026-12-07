@@ -79,7 +79,9 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         check(runCatching { mergeNativeDraft(LocalChatDraft(), native.copy(simple = false)) }.isFailure)
         check(nativeSendRestriction(key) != null) { "Signed-out identity was allowed to send" }
         val plain = textSendParams(key, LocalChatDraft("text"), null, null, "probe")
-        check(plain.peer == -77L && plain.message == "text" && plain.notify && !plain.searchLinks && plain.replyToMsg == null && plain.scheduleDate == 0)
+        // P1-2: link previews are on by default and can be disabled per send.
+        check(plain.peer == -77L && plain.message == "text" && plain.notify && plain.searchLinks && plain.replyToMsg == null && plain.scheduleDate == 0)
+        check(!textSendParams(key, LocalChatDraft("text"), null, null, "probe-np", SendOptions(linkPreview = false)).searchLinks)
         check(plain.params["expressive_submission"] == "probe")
         val top = TLRPC.TL_messageService().apply { id = 10; action = TLRPC.TL_messageActionTopicCreate().apply { title = "话题" }; peer_id = TLRPC.TL_peerChannel().apply { channel_id = 77 } }
         val reply = TLRPC.TL_message().apply { id = 11; message = "reply"; peer_id = top.peer_id }
@@ -131,16 +133,21 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         check(native.token == "v1")
         uiAutomation.serviceInfo = uiAutomation.serviceInfo.apply { flags = flags or android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS }
         check(nodes().first { it.className == "android.widget.EditText" }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-        await("business keyboard visible") { uiAutomation.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
-        settle()
-        val keyboard = android.graphics.Rect().also { uiAutomation.windows.first { window -> window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }.getBoundsInScreen(it) }
-        for (node in nodes().filter { it.className == "android.widget.EditText" || it.contentDescription?.toString() == "发送" }) {
-            val bounds = android.graphics.Rect().also { node.getBoundsInScreen(it) }
-            check(bounds.height() > 0 && bounds.bottom <= keyboard.top) { "Business action hidden by keyboard: $bounds / $keyboard" }
+        if (skipImeForEmulator) {
+            progress("keyboard geometry SKIPPED (ime=known-mumu-no-keyboard-window)")
+            settle()
+        } else {
+            await("business keyboard visible") { uiAutomation.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
+            settle()
+            val keyboard = android.graphics.Rect().also { uiAutomation.windows.first { window -> window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }.getBoundsInScreen(it) }
+            for (node in nodes().filter { it.className == "android.widget.EditText" || it.contentDescription?.toString() == "发送" }) {
+                val bounds = android.graphics.Rect().also { node.getBoundsInScreen(it) }
+                check(bounds.height() > 0 && bounds.bottom <= keyboard.top) { "Business action hidden by keyboard: $bounds / $keyboard" }
+            }
+            capture("keyboard")
+            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            await("business keyboard hidden") { uiAutomation.windows.none { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
         }
-        capture("keyboard")
-        sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
-        await("business keyboard hidden") { uiAutomation.windows.none { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
         check(store.read(key).text == native.text)
         progress("cancel send review")
         tapDescription("发送"); await("send review") { has("确认发送") }
@@ -172,8 +179,9 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
             CachedMessage(2, "相册说明", 2, false, true, source = source, media = CachedMedia("视频", "本机视频 2", file = video)),
             CachedMessage(3, "other", 3, false, true, media = CachedMedia("图片", "other", file = image, image = image))
         )
-        check(viewerItems(rows, 1).map { it.id } == listOf(1, 2))
-        check(viewerItems(rows, 3).size == 1 && viewerItems(rows, 99).isEmpty())
+        // P2-B3: photos / videos page through every loaded visual item of the chat, not only the album.
+        check(viewerItems(rows, 1).map { it.id } == listOf(1, 2, 3))
+        check(viewerItems(rows, 3).map { it.id } == listOf(1, 2, 3) && viewerItems(rows, 99).isEmpty())
         var opened by mutableStateOf(true)
         var hostActive by mutableStateOf(true)
         runOnMainSync {
@@ -194,9 +202,10 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         tap("放大"); await("zoom button") { has("2×") }
         tap("适合屏幕"); await("zoom reset") { has("1×") }
         capture("image")
-        tap("下一项"); await("local video") { has("播放本机视频") }
+        // Real (server-backed) video rows play through ExpressiveExoVideo since P2-B3.
+        tap("下一项"); await("local video") { has("播放视频") }
         if (!skipVideoForEmulator) {
-        tap("播放本机视频"); await("video starts") { has("暂停播放") }
+        tap("播放视频"); await("video starts") { has("暂停播放") }
         tap("暂停播放"); await("video pauses") { has("继续播放") }
         val slider = nodes().first { it.contentDescription?.toString() == "播放进度" }
         val beforeSeek = slider.rangeInfo.current
@@ -228,7 +237,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         await("host fragment pause closes viewer") { !has("关闭查看器") && has("查看器已返回，草稿仍在") }
         check(UserConfig.selectedAccount == originalAccount)
         store.retainAccounts(emptyList()); check(prefs.all.isEmpty())
-        progress("PASS: ${if (skipVideoForEmulator) "image viewer (video BLOCKED)" else "file-only viewer"} and isolated business callbacks; real server sending NOT executed")
+        progress("PASS: ${if (skipVideoForEmulator) "image viewer (video BLOCKED)" else "file-only viewer"}${if (skipImeForEmulator) ", keyboard geometry SKIPPED" else ""} and isolated business callbacks; real server sending NOT executed")
     } catch (error: Exception) {
         capture("failure")
         throw error

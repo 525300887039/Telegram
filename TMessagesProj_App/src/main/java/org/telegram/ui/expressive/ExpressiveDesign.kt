@@ -137,7 +137,9 @@ internal fun ExpressiveTheme(dark: Boolean, dynamicColor: Boolean = true, conten
         dark -> ExpressiveDarkColors
         else -> ExpressiveLightColors
     }
-    MaterialExpressiveTheme(colorScheme = scheme, shapes = ExpressiveShapes, typography = ExpressiveTypography, content = content)
+    MaterialExpressiveTheme(colorScheme = scheme, shapes = ExpressiveShapes, typography = ExpressiveTypography) {
+        ExpressiveFontScaleProvider(content)
+    }
 }
 
 internal fun localAvatarFile(account: Int, peer: TLObject?): File? {
@@ -150,17 +152,37 @@ internal fun localAvatarFile(account: Int, peer: TLObject?): File? {
     return runCatching { loader.getPathToAttach(small, true) }.getOrNull()?.takeIf { it.isFile && it.length() > 0 }
 }
 
+/** P2-A2: formatters are reused per thread instead of being created for every row / bubble. */
+private val dialogTimeFormats = ThreadLocal<HashMap<String, SimpleDateFormat>>()
+
+internal fun cachedDateFormat(pattern: String): SimpleDateFormat {
+    val map = dialogTimeFormats.get() ?: HashMap<String, SimpleDateFormat>().also { dialogTimeFormats.set(it) }
+    val locale = Locale.getDefault()
+    val key = "$pattern|$locale"
+    return map.getOrPut(key) { SimpleDateFormat(pattern, locale) }
+}
+
+private val bubbleDateTimeFormat = ThreadLocal<Pair<Locale, java.text.DateFormat>>()
+
+internal fun formatBubbleDateTime(epochSeconds: Int): String {
+    val locale = Locale.getDefault()
+    val cached = bubbleDateTimeFormat.get()?.takeIf { it.first == locale }?.second
+        ?: java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT, locale)
+            .also { bubbleDateTimeFormat.set(locale to it) }
+    return cached.format(Date(epochSeconds * 1000L))
+}
+
 internal fun formatDialogTime(epochSeconds: Int): String {
     if (epochSeconds <= 0) return ""
     val target = Calendar.getInstance().apply { timeInMillis = epochSeconds * 1000L }
     val now = Calendar.getInstance()
     val sameYear = target.get(Calendar.YEAR) == now.get(Calendar.YEAR)
     val sameDay = sameYear && target.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR)
-    if (sameDay) return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(epochSeconds * 1000L))
+    if (sameDay) return cachedDateFormat("HH:mm").format(Date(epochSeconds * 1000L))
     val yesterday = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
     if (target.get(Calendar.YEAR) == yesterday.get(Calendar.YEAR) &&
-        target.get(Calendar.DAY_OF_YEAR) == yesterday.get(Calendar.DAY_OF_YEAR)) return "昨天"
-    return SimpleDateFormat(if (sameYear) "M月d日" else "yyyy/M/d", Locale.getDefault()).format(Date(epochSeconds * 1000L))
+        target.get(Calendar.DAY_OF_YEAR) == yesterday.get(Calendar.DAY_OF_YEAR)) return Ex.yesterday
+    return cachedDateFormat(if (sameYear) Ex.dateMonthDay else Ex.dateFull).format(Date(epochSeconds * 1000L))
 }
 
 @Composable

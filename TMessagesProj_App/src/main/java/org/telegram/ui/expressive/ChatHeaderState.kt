@@ -87,6 +87,24 @@ internal fun rememberChatHeaderSubtitle(selection: ChatSelection, topicId: Long 
     }
 }
 
+/** Latest pinned message id from chat_pinned_v2 (kept current by didLoadPinnedMessages / updates). */
+internal suspend fun loadNativePinnedMessageId(key: ChatKey, metadata: PermissionMetadata? = null): Int {
+    val fallback = readNativePinnedMessageId(key, metadata)
+    if (!key.account.isCurrent()) return fallback
+    val stored = kotlinx.coroutines.suspendCancellableCoroutine<Int?> { cont ->
+        val storage = MessagesStorage.getInstance(key.account.slot)
+        storage.storageQueue.postRunnable {
+            val result = runCatching {
+                val c = storage.database.queryFinalized("SELECT mid FROM chat_pinned_v2 WHERE uid = ? ORDER BY mid DESC LIMIT 1", key.dialogId)
+                try { if (c.next()) c.intValue(0) else 0 } finally { c.dispose() }
+            }.getOrNull()
+            AndroidUtilities.runOnUIThread { if (cont.isActive) cont.resumeWith(Result.success(result)) }
+        }
+    }
+    // chat_pinned_v2 may be empty when pins were never synced locally; fall back to ChatFull then.
+    return stored?.takeIf { it > 0 } ?: fallback
+}
+
 internal fun readNativePinnedMessageId(key: ChatKey, metadata: PermissionMetadata? = null): Int {
     if (!key.account.isCurrent()) return 0
     val controller = MessagesController.getInstance(key.account.slot)

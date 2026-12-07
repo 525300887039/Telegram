@@ -43,11 +43,34 @@ internal fun performExpressiveLogout(
         return
     }
     val controller = MessagesController.getInstance(slot)
+    // P2-A6: an active call on this account must end before its session is destroyed.
+    runCatching {
+        org.telegram.messenger.voip.VoIPService.getSharedInstance()?.takeIf { it.account == slot }?.hangUp()
+    }
     controller.performLogout(1)
     val remainingAccounts = (0 until UserConfig.MAX_ACCOUNT_COUNT).mapNotNull { s ->
         UserConfig.getInstance(s).let { cfg -> cfg.currentUser?.let { DialogAccount(s, it.id, cfg.loginTime) } }
     }
     chatDrafts.retainAccounts(remainingAccounts)
+    if (remainingAccounts.isEmpty()) {
+        // Last account gone: the local passcode would otherwise lock an empty app.
+        SharedConfig.passcodeHash = ""
+        SharedConfig.passcodeSalt = byteArrayOf()
+        SharedConfig.appLocked = false
+        SharedConfig.isWaitingForPasscodeEnter = false
+        SharedConfig.badPasscodeTries = 0
+        SharedConfig.passcodeRetryInMs = 0
+        SharedConfig.saveConfig()
+    } else {
+        val next = remainingAccounts.firstOrNull { it.slot == UserConfig.selectedAccount } ?: remainingAccounts.first()
+        if (UserConfig.selectedAccount != next.slot) {
+            UserConfig.selectedAccount = next.slot
+            UserConfig.getInstance(0).saveConfig(false)
+        }
+        if (!ApplicationLoader.mainInterfacePaused) {
+            runCatching { org.telegram.tgnet.ConnectionsManager.getInstance(next.slot).setAppPaused(false, false) }
+        }
+    }
     ExpressiveBitmapCache.evictAll()
     NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.activeAccountChanged, UserConfig.selectedAccount)
     onCompleted()
@@ -75,6 +98,9 @@ internal fun ExpressiveEditProfileScreen(
     var firstName by remember(accountSlot) { mutableStateOf(initialUser?.first_name.orEmpty()) }
     var lastName by remember(accountSlot) { mutableStateOf(initialUser?.last_name.orEmpty()) }
     var bio by remember(accountSlot) { mutableStateOf(initialFull?.about.orEmpty()) }
+    // P0-11: only send "about" once the real bio is known or the user edited it; never wipe an unloaded bio.
+    var bioLoaded by remember(accountSlot) { mutableStateOf(initialFull != null) }
+    var bioModified by remember(accountSlot) { mutableStateOf(false) }
     var username by remember(accountSlot) { mutableStateOf(initialUser?.username.orEmpty()) }
 
     var avatarFile by remember(accountSlot, avatarRefreshToken) {
@@ -99,9 +125,11 @@ internal fun ExpressiveEditProfileScreen(
                 avatarRefreshToken++
                 userConfig.currentUser?.let { u ->
                     avatarFile = localAvatarFile(accountSlot, u)
-                    if (bio.isEmpty()) {
-                        controller.getUserFull(u.id)?.about?.takeIf { it.isNotEmpty() }?.let { bio = it }
+                    val full = controller.getUserFull(u.id)
+                    if (full != null && !bioModified && !bioLoaded) {
+                        bio = full.about.orEmpty()
                     }
+                    if (full != null) bioLoaded = true
                 }
             }
         }
@@ -163,12 +191,18 @@ internal fun ExpressiveEditProfileScreen(
                                             context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
                                             val sample = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / 1024)
                                             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                                            val decoded = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                                            val raw = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
                                                 ?: error("无法解码所选图片。")
+                                            // P0-11: honour EXIF rotation / mirroring before scaling.
+                                            val orientation = runCatching {
+                                                context.contentResolver.openInputStream(uri)?.use { AndroidUtilities.getImageOrientation(it) }
+                                            }.getOrNull()
+                                            val decoded = applyExifOrientation(raw, orientation?.first ?: 0, orientation?.second ?: 0)
                                             try {
                                                 ImageLoader.scaleAndSaveImage(decoded, 800f, 800f, 80, false, 320, 320)
                                                     ?: error("头像缩放保存失败。")
                                             } finally {
+                                                if (decoded !== raw) raw.recycle()
                                                 decoded.recycle()
                                             }
                                         }
@@ -214,7 +248,7 @@ internal fun ExpressiveEditProfileScreen(
             )
             OutlinedTextField(
                 value = bio,
-                onValueChange = { bio = it.take(bioLimit) },
+                onValueChange = { bio = it.take(bioLimit); bioModified = true },
                 label = { Text("个人简介（${bio.length}/$bioLimit）") },
                 maxLines = 3,
                 enabled = !busyProfile,
@@ -235,19 +269,22 @@ internal fun ExpressiveEditProfileScreen(
                     scope.launch {
                         runCatching {
                             check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
+                            val includeBio = shouldIncludeBioInProfileUpdate(bioLoaded, bioModified)
                             val req = TL_account.updateProfile().apply {
-                                flags = 1 or 2 or 4
+                                flags = 1 or 2 or (if (includeBio) 4 else 0)
                                 first_name = cleanFirst
                                 last_name = lastName.trim()
-                                about = bio.trim()
+                                if (includeBio) about = bio.trim()
                             }
-                            sendExpressiveRpc(accountSlot, req) as TLRPC.User
-                        }.onSuccess { updatedUser ->
+                            (sendExpressiveRpc(accountSlot, req) as TLRPC.User) to includeBio
+                        }.onSuccess { (updatedUser, includedBio) ->
                             controller.putUser(updatedUser, false)
                             userConfig.setCurrentUser(updatedUser)
                             userConfig.saveConfig(true)
-                            controller.getUserFull(updatedUser.id)?.let { full ->
-                                full.about = bio.trim()
+                            if (includedBio) {
+                                controller.getUserFull(updatedUser.id)?.let { full ->
+                                    full.about = bio.trim()
+                                }
                             }
                             NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.mainUserInfoChanged)
                             NotificationCenter.getInstance(accountSlot).postNotificationName(NotificationCenter.mainUserInfoChanged)

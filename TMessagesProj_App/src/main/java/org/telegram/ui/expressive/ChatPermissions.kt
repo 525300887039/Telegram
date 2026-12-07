@@ -55,11 +55,13 @@ internal class PermissionMetadata {
 }
 
 internal fun permissionIdentityValid(key: ChatKey) = key.account.isCurrent() &&
-    !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter && !AndroidUtilities.needShowPasscode(true)
+    !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter && !AndroidUtilities.needShowPasscode(false)
 
 internal fun isPermissionMetadataCached(key: ChatKey, metadata: PermissionMetadata): Boolean {
     if (!permissionIdentityValid(key)) return false
     val controller = MessagesController.getInstance(key.account.slot)
+    // P2-B6: secret chats need only the local encrypted-chat record.
+    if (isSecretDialog(key.dialogId)) return secretChatOf(key.account.slot, key.dialogId) != null
     if (key.dialogId > 0L) {
         if (key.dialogId == key.account.userId) return true
         controller.getUser(key.dialogId) ?: return false
@@ -71,7 +73,7 @@ internal fun isPermissionMetadataCached(key: ChatKey, metadata: PermissionMetada
     if (chat is TLRPC.TL_community) return false
     if (ChatObject.isChannel(chat) && chat.left && !chat.kicked && !chat.deactivated) return true
     controller.getChatFull(chat.id) ?: return false
-    if (ChatObject.isForum(chat) && !ChatObject.isMonoForum(chat)) {
+    if (ChatObject.isForum(chat) && !ChatObject.isMonoForum(chat) && !key.isCommentThread) {
         val topics = controller.topicsController
         return if (key.topicId != 0L) topics.findTopic(chat.id, key.topicId) != null
         else !topics.getTopics(chat.id).isNullOrEmpty()
@@ -107,6 +109,16 @@ internal suspend fun loadPermissionMetadata(key: ChatKey, metadata: PermissionMe
         controller.putChats(ArrayList(chats.filter { it !is TLRPC.TL_community }), false)
     }
     checkCurrent()
+    if (isSecretDialog(key.dialogId)) {
+        if (secretChatOf(key.account.slot, key.dialogId) == null) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                controller.getEncryptedChatDB(DialogObject.getEncryptedChatId(key.dialogId), true)
+            }
+            checkCurrent()
+        }
+        checkNotNull(secretChatOf(key.account.slot, key.dialogId)) { "私密聊天资料尚未加载。" }
+        return
+    }
     if (key.dialogId > 0) {
         if (key.dialogId != key.account.userId && controller.getUserFull(key.dialogId) == null) {
             val user = controller.getUser(key.dialogId) ?: error("会话地址尚未就绪，请返回列表后重试。")
@@ -115,6 +127,11 @@ internal suspend fun loadPermissionMetadata(key: ChatKey, metadata: PermissionMe
             check(response.full_user.id == key.dialogId) { "权限资料与会话不匹配。" }
             putPeers(response.users, response.chats)
             metadata.userFull = response.full_user
+            // P1-6: publish the UserFull so bot command lists (loadBotCommandCandidates) are non-empty in 1v1 bot chats.
+            runCatching {
+                MessagesStorage.getInstance(key.account.slot).updateUserInfo(response.full_user, false)
+                controller.processUserInfo(user, response.full_user, false, false, 0, null, null, 0, false)
+            }
         }
     } else {
         val chat = controller.getChat(-key.dialogId) ?: error("会话地址尚未就绪，请返回列表后重试。")
@@ -129,7 +146,7 @@ internal suspend fun loadPermissionMetadata(key: ChatKey, metadata: PermissionMe
             NotificationCenter.getInstance(key.account.slot).postNotificationName(NotificationCenter.chatInfoDidLoad, response.full_chat, 0, false, false)
         }
         val currentChat = controller.getChat(chat.id)
-        if (ChatObject.isForum(currentChat) && !ChatObject.isMonoForum(currentChat)) {
+        if (ChatObject.isForum(currentChat) && !ChatObject.isMonoForum(currentChat) && !key.isCommentThread) {
             val topics = controller.topicsController
             if (key.topicId != 0L || topics.getTopics(chat.id).isNullOrEmpty()) {
                 val query = if (key.topicId != 0L) TL_forum.TL_messages_getForumTopicsByID().apply {

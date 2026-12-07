@@ -62,10 +62,29 @@ internal fun ExpressiveQrAuthPanel(
     var statusText by remember(accountSlot) { mutableStateOf("正在生成登录二维码…") }
     var errorText by remember(accountSlot) { mutableStateOf<String?>(null) }
     var refreshNonce by remember(accountSlot) { mutableIntStateOf(0) }
+    var pollingStopped by remember(accountSlot) { mutableStateOf(false) }
+    var slowConnection by remember(accountSlot) { mutableStateOf(false) }
+
+    // Without a route to Telegram the export request just hangs (MTProto retries silently), so the
+    // spinner would never end. After a while, tell the user what is likely wrong.
+    LaunchedEffect(accountSlot, refreshNonce) {
+        slowConnection = false
+        delay(QR_SLOW_CONNECTION_HINT_MS)
+        if (qrImage == null && errorText == null && !pollingStopped) slowConnection = true
+    }
+    LaunchedEffect(qrImage, errorText) { if (qrImage != null || errorText != null) slowConnection = false }
 
     LaunchedEffect(accountSlot, refreshNonce) {
+        if (isAuthSlotOccupied(accountSlot)) {
+            errorText = "该账号槽位已登录，已停止二维码登录以保护现有会话。"
+            return@LaunchedEffect
+        }
         ConnectionsManager.getInstance(accountSlot).cleanup(false)
         errorText = null
+        pollingStopped = false
+        var consecutiveErrors = 0
+        var tokenExpires = 0
+        var floodWaitSec = 0
         val exceptIds = ArrayList<Long>()
         for (slot in 0 until UserConfig.MAX_ACCOUNT_COUNT) {
             if (slot != accountSlot) {
@@ -82,6 +101,7 @@ internal fun ExpressiveQrAuthPanel(
                 val res = sendAuthRpc(accountSlot, req)
                 when (res) {
                     is TLRPC.TL_auth_loginToken -> {
+                        tokenExpires = res.expires
                         val tokenBytes = res.token ?: ByteArray(0)
                         if (tokenBytes.isNotEmpty() && !tokenBytes.contentEquals(lastToken)) {
                             lastToken = tokenBytes
@@ -113,6 +133,8 @@ internal fun ExpressiveQrAuthPanel(
                         }
                     }
                 }
+                consecutiveErrors = 0
+                floodWaitSec = 0
             } catch (c: CancellationException) {
                 throw c
             } catch (err: Exception) {
@@ -123,12 +145,30 @@ internal fun ExpressiveQrAuthPanel(
                     }.getOrNull()
                     if (pwd != null) {
                         onRequire2faPassword(pwd)
-                        return@LaunchedEffect
+                    } else {
+                        // P1-10: never spin on exportLoginToken after the scan was accepted; ask for an explicit retry.
+                        errorText = "已扫码，但获取两步验证信息失败，请点击下方按钮重试。"
+                        pollingStopped = true
                     }
+                    return@LaunchedEffect
                 }
+                consecutiveErrors++
+                floodWaitSec = if (raw.startsWith("FLOOD_WAIT_")) raw.removePrefix("FLOOD_WAIT_").toIntOrNull() ?: 30 else 0
                 errorText = formatAuthError(err)
+                if (consecutiveErrors >= QR_MAX_CONSECUTIVE_ERRORS) {
+                    errorText = "${formatAuthError(err)}（已暂停自动刷新）"
+                    pollingStopped = true
+                    return@LaunchedEffect
+                }
             }
-            delay(2500L)
+            delay(
+                computeQrPollDelayMs(
+                    expiresUnix = tokenExpires,
+                    nowUnix = ConnectionsManager.getInstance(accountSlot).currentTime,
+                    consecutiveErrors = consecutiveErrors,
+                    floodWaitSec = floodWaitSec
+                )
+            )
         }
     }
 
@@ -164,6 +204,14 @@ internal fun ExpressiveQrAuthPanel(
         errorText?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center)
         }
+        if (slowConnection) {
+            Text(
+                QR_SLOW_CONNECTION_HINT,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                textAlign = TextAlign.Center
+            )
+        }
         FilledTonalButton(
             onClick = {
                 lastToken = null
@@ -171,6 +219,32 @@ internal fun ExpressiveQrAuthPanel(
                 refreshNonce++
             },
             shape = RoundedCornerShape(16.dp)
-        ) { Text("刷新二维码") }
+        ) { Text(if (pollingStopped) "重试" else "刷新二维码") }
     }
+}
+
+internal const val QR_MAX_CONSECUTIVE_ERRORS = 6
+internal const val QR_SLOW_CONNECTION_HINT_MS = 15_000L
+internal const val QR_SLOW_CONNECTION_HINT =
+    "连接 Telegram 服务器超时。请检查网络；国内网络通常需要开启 VPN，或点击上方「配置代理」。"
+private const val QR_BASE_POLL_MS = 3_000L
+private const val QR_MAX_BACKOFF_MS = 60_000L
+
+/**
+ * P1-10: QR login polling cadence.
+ * - FLOOD_WAIT_X is honoured exactly;
+ * - errors back off exponentially (3s, 6s, 12s … ≤ 60s);
+ * - otherwise poll every 3s, but re-export right when the token expires.
+ */
+internal fun computeQrPollDelayMs(expiresUnix: Int, nowUnix: Int, consecutiveErrors: Int, floodWaitSec: Int): Long {
+    if (floodWaitSec > 0) return floodWaitSec * 1000L
+    if (consecutiveErrors > 0) {
+        val shift = (consecutiveErrors - 1).coerceIn(0, 10)
+        return (QR_BASE_POLL_MS shl shift).coerceAtMost(QR_MAX_BACKOFF_MS)
+    }
+    if (expiresUnix > 0 && nowUnix > 0) {
+        val untilExpiry = (expiresUnix - nowUnix) * 1000L
+        return untilExpiry.coerceIn(1_000L, QR_BASE_POLL_MS)
+    }
+    return QR_BASE_POLL_MS
 }

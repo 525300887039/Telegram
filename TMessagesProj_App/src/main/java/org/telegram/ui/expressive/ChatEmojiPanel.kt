@@ -14,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
@@ -67,13 +68,74 @@ internal class StickerPanelProvider(
     val recentEmojis: () -> List<String> = { DEFAULT_RECENT_EMOJIS },
     val stickers: () -> List<StickerChoice> = { emptyList() },
     val stickerPacks: () -> List<StickerPackChoice> = { emptyList() },
-    val sendSticker: suspend (StickerChoice) -> Unit = { error("当前不支持发送贴纸。") },
+    /** Second argument: draft reply id (0 = none). */
+    val sendSticker: suspend (StickerChoice, Int) -> Unit = { _, _ -> error("当前不支持发送贴纸。") },
     val canSendGifs: () -> Boolean = { false },
     val gifs: () -> List<GifChoice> = { emptyList() },
-    val sendGif: suspend (GifChoice) -> Unit = { error("当前不支持发送 GIF。") },
+    val sendGif: suspend (GifChoice, Int) -> Unit = { _, _ -> error("当前不支持发送 GIF。") },
     val searchOnlineGifs: (suspend (String) -> List<GifChoice>)? = null,
-    val prefetchThumb: (TLRPC.Document?) -> Unit = {}
+    val prefetchThumb: (TLRPC.Document?) -> Unit = {},
+    /** P1-7: recompute local thumbnail paths of an (online) GIF after fileLoaded. */
+    val refreshGif: (GifChoice) -> GifChoice = { it }
 )
+
+internal enum class PanelPreviewKind { Image, Video, Lottie }
+
+/** P1-7: never hand an .mp4 / .webm / .tgs to BitmapFactory; classify by magic bytes, then extension. */
+internal fun classifyPanelPreview(fileName: String, header: ByteArray): PanelPreviewKind {
+    if (header.size >= 2 && header[0] == 0x1f.toByte() && header[1] == 0x8b.toByte()) return PanelPreviewKind.Lottie
+    if (header.size >= 4 && header[0] == 0x1A.toByte() && header[1] == 0x45.toByte() && header[2] == 0xDF.toByte() && header[3] == 0xA3.toByte()) {
+        return PanelPreviewKind.Video
+    }
+    if (header.size >= 8 && String(header, 4, 4, Charsets.ISO_8859_1) == "ftyp") return PanelPreviewKind.Video
+    val lower = fileName.lowercase()
+    return when {
+        lower.endsWith(".tgs") -> PanelPreviewKind.Lottie
+        lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mov") -> PanelPreviewKind.Video
+        else -> PanelPreviewKind.Image
+    }
+}
+
+internal fun decodePanelPreview(file: File, maxPx: Int): android.graphics.Bitmap? {
+    if (!file.isFile || file.length() <= 0L) return null
+    val header = runCatching { file.inputStream().use { s -> ByteArray(12).also { b -> s.read(b) } } }.getOrDefault(ByteArray(0))
+    return when (classifyPanelPreview(file.name, header)) {
+        PanelPreviewKind.Image -> decodeCachedImage(file, maxPx)
+        PanelPreviewKind.Video -> {
+            val reader = android.media.MediaMetadataRetriever()
+            try {
+                reader.setDataSource(file.absolutePath)
+                val frame = reader.getFrameAtTime(0L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: return null
+                scalePanelBitmap(frame, maxPx)
+            } catch (_: Exception) {
+                null
+            } finally {
+                runCatching { reader.release() }
+            }
+        }
+        PanelPreviewKind.Lottie -> {
+            val size = maxPx.coerceIn(64, 256)
+            val lottie = runCatching { RLottieNative.createFromFile(file.absolutePath, null, size, size, false, null, true, 0) }.getOrNull()
+                ?: return null
+            try {
+                if (lottie.frameCount <= 0) return null
+                val bmp = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+                if (lottie.getFrame(0, bmp, true) < 0) { bmp.recycle(); null } else bmp
+            } finally {
+                lottie.recycle()
+            }
+        }
+    }
+}
+
+private fun scalePanelBitmap(src: android.graphics.Bitmap, maxPx: Int): android.graphics.Bitmap {
+    val longest = maxOf(src.width, src.height)
+    if (longest <= maxPx || longest <= 0) return src
+    val ratio = maxPx.toFloat() / longest
+    val scaled = android.graphics.Bitmap.createScaledBitmap(src, (src.width * ratio).toInt().coerceAtLeast(1), (src.height * ratio).toInt().coerceAtLeast(1), true)
+    if (scaled !== src) src.recycle()
+    return scaled
+}
 
 internal val DEFAULT_RECENT_EMOJIS = listOf(
     "👍", "❤️", "😂", "🔥", "🎉", "👏", "😊", "🙏", "😍", "🤔", "😭", "👌"
@@ -94,12 +156,8 @@ private fun resolveStickerThumbFile(slot: Int, doc: TLRPC.Document): File? {
         if (size is TLRPC.TL_photoStrippedSize || size is TLRPC.TL_photoPathSize) null
         else localAttachment(slot, size, FileLoader.MEDIA_DIR_CACHE)
     }?.let { return it }
-    val localDoc = localAttachment(slot, doc, FileLoader.MEDIA_DIR_DOCUMENT)
-    return if (localDoc != null && !MessageObject.isAnimatedStickerDocument(doc, true) && !MessageObject.isVideoStickerDocument(doc)) {
-        localDoc
-    } else {
-        null
-    }
+    // P1-7: .tgs / .webm stickers without a static PhotoSize decode their first frame (decodePanelPreview).
+    return localAttachment(slot, doc, FileLoader.MEDIA_DIR_DOCUMENT)
 }
 
 private fun docToStickerChoice(slot: Int, doc: TLRPC.Document): StickerChoice {
@@ -133,18 +191,64 @@ private fun docToGifChoice(slot: Int, doc: TLRPC.Document, titleOverride: String
     )
 }
 
+/**
+ * P0-2: picks a FileRefController-compatible parent for a sticker / GIF panel document so an expired
+ * file_reference can be refreshed (sticker set, InputStickerSet, "gif" or "recent").
+ */
+internal fun fileRefParentForPanelDocument(slot: Int, doc: TLRPC.Document): Any {
+    val inputSet = doc.attributes.orEmpty().firstNotNullOfOrNull { (it as? TLRPC.TL_documentAttributeSticker)?.stickerset }
+    if (inputSet != null && inputSet !is TLRPC.TL_inputStickerSetEmpty) {
+        val loaded = runCatching {
+            MediaDataController.getInstance(slot).let { md -> md.getStickerSetById(inputSet.id) ?: md.getStickerSet(inputSet, true) }
+        }.getOrNull()
+        return loaded ?: inputSet
+    }
+    return if (MessageObject.isGifDocument(doc) || MessageObject.isVideoDocument(doc)) "gif" else "recent"
+}
+
 internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
     val controller = MessagesController.getInstance(key.account.slot)
     val mediaData = MediaDataController.getInstance(key.account.slot)
 
-    fun resolveTopMsg(): MessageObject? = if (key.topicId != 0L) {
-        controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage?.let {
+    fun resolveTopMsg(): MessageObject? = when {
+        key.topicId == 0L -> null
+        key.isCommentThread -> MessageObject(
+            key.account.slot,
+            buildCommentThreadRootPlaceholder(key.dialogId, key.topicId.toInt(), controller.getPeer(key.dialogId)),
+            false, false
+        )
+        else -> controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage?.let {
             MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = true }
         }
-    } else null
+    }
+
+    suspend fun resolveReplyObject(replyId: Int): MessageObject? {
+        if (replyId <= 0) return null
+        val cached = runCatching {
+            loadCachedMessages(key, CacheQuery(anchorId = replyId, limit = 1)).firstOrNull { it.id == replyId }?.source
+        }.getOrNull()
+        val msg = cached ?: TLRPC.TL_message().apply {
+            id = replyId
+            peer_id = controller.getPeer(key.dialogId)
+            dialog_id = key.dialogId
+        }
+        return MessageObject(key.account.slot, msg, false, false)
+    }
+
+    fun inlineSendAs(): TLRPC.InputPeer? {
+        if (key.dialogId >= 0L) return null
+        val full = controller.getChatFull(-key.dialogId) ?: return null
+        val peer = full.default_send_as ?: return null
+        return controller.getInputPeer(peer)
+    }
 
     return StickerPanelProvider(
         accountSlot = key.account.slot,
+        refreshGif = { choice ->
+            val doc = choice.document
+            if (doc == null || !key.account.isCurrent()) choice
+            else docToGifChoice(key.account.slot, doc, choice.title, choice.inlineQueryId, choice.inlineResultId)
+        },
         canSendStickers = {
             if (!permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) false
             else if (key.dialogId > 0) true
@@ -203,7 +307,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                     }
             }
         },
-        sendSticker = { choice ->
+        sendSticker = { choice, replyId ->
             check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
             check(UserConfig.selectedAccount == key.account.slot) { "请先在 Telegram 主界面切换到此账号，再发送贴纸。" }
             if (key.dialogId < 0) {
@@ -212,8 +316,9 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
             }
             val doc = choice.document ?: error("贴纸文件不可用。")
             val top = resolveTopMsg()
+            val reply = resolveReplyObject(replyId) ?: top
             SendMessagesHelper.getInstance(key.account.slot).sendSticker(
-                doc, null, key.dialogId, top, top, null, null, null, true, 0, 0, true, null, null, 0L, 0L, null
+                doc, null, key.dialogId, reply, top, null, null, null, true, 0, 0, true, null, null, 0L, 0L, null
             )
         },
         canSendGifs = {
@@ -232,7 +337,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                     .map { doc -> docToGifChoice(key.account.slot, doc) }
             }
         },
-        sendGif = { choice ->
+        sendGif = { choice, replyId ->
             check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
             check(UserConfig.selectedAccount == key.account.slot) { "请先在 Telegram 主界面切换到此账号，再发送 GIF。" }
             if (key.dialogId < 0) {
@@ -246,13 +351,14 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                     random_id = Utilities.random.nextLong()
                     query_id = choice.inlineQueryId
                     id = choice.inlineResultId
-                    top?.let { t ->
+                    // P1-7: honour draft reply + topic; General topic (1) gets no reply_to.
+                    buildAssistReplyTo(replyId, key.topicId, key.isCommentThread)?.let {
                         flags = flags or 1
-                        reply_to = TLRPC.TL_inputReplyToMessage().apply {
-                            flags = flags or 1
-                            reply_to_msg_id = t.id
-                            top_msg_id = t.id
-                        }
+                        reply_to = it
+                    }
+                    inlineSendAs()?.let {
+                        flags = flags or 8192
+                        send_as = it
                     }
                 }
                 val updates = sendExpressiveRpc(key.account.slot, req) as? TLRPC.Updates
@@ -261,8 +367,9 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                 }
             } else {
                 val doc = choice.document ?: error("GIF 文件不可用。")
+                val reply = resolveReplyObject(replyId) ?: top
                 SendMessagesHelper.getInstance(key.account.slot).sendSticker(
-                    doc, null, key.dialogId, top, top, null, null, null, true, 0, 0, true, null, null, 0L, 0L, null
+                    doc, null, key.dialogId, reply, top, null, null, null, true, 0, 0, true, null, null, 0L, 0L, null
                 )
             }
         },
@@ -311,14 +418,14 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                     val fileName = FileLoader.getAttachFileName(thumb)
                     if (already == null && !fileName.isNullOrBlank() && !loader.isLoadingFile(fileName)) {
                         ImageLocation.getForDocument(thumb, doc)?.let { loc ->
-                            loader.loadFile(loc, doc, null, FileLoader.PRIORITY_NORMAL, 1)
+                            loader.loadFile(loc, fileRefParentForPanelDocument(key.account.slot, doc), null, FileLoader.PRIORITY_NORMAL, 1)
                         }
                     }
                 } else if (doc.size in 1..(512L * 1024L)) {
                     val already = localAttachment(key.account.slot, doc, FileLoader.MEDIA_DIR_DOCUMENT)
                     val fileName = FileLoader.getAttachFileName(doc)
                     if (already == null && !fileName.isNullOrBlank() && !loader.isLoadingFile(fileName)) {
-                        loader.loadFile(doc, doc, FileLoader.PRIORITY_NORMAL, 1)
+                        loader.loadFile(doc, fileRefParentForPanelDocument(key.account.slot, doc), FileLoader.PRIORITY_NORMAL, 1)
                     }
                 }
             }
@@ -332,7 +439,8 @@ internal fun ChatEmojiStickerPanel(
     onInsertEmoji: (String) -> Unit,
     onStickerSent: (String) -> Unit,
     onClose: () -> Unit,
-    confirmBeforeSend: Boolean = false
+    confirmBeforeSend: Boolean = false,
+    replyToId: Int = 0
 ) {
     var tab by remember { mutableIntStateOf(0) } // 0 = Emoji, 1 = Stickers, 2 = GIF
     var categoryIndex by remember { mutableIntStateOf(0) }
@@ -409,6 +517,12 @@ internal fun ChatEmojiStickerPanel(
         }
     }
 
+    LaunchedEffect(mediaRevision) {
+        if (mediaRevision > 0 && onlineGifs.isNotEmpty()) {
+            onlineGifs = withContext(Dispatchers.IO) { onlineGifs.map(provider.refreshGif) }
+        }
+    }
+
     val recent = remember(provider, mediaRevision) { provider.recentEmojis() }
     val packs = remember(provider, tab, mediaRevision) {
         if (tab == 1) provider.stickerPacks() else emptyList()
@@ -440,7 +554,7 @@ internal fun ChatEmojiStickerPanel(
             error = null
             scope.launch {
                 try {
-                    provider.sendSticker(chosen)
+                    provider.sendSticker(chosen, replyToId)
                     onStickerSent("已发送贴纸 ${chosen.emoji}")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -461,7 +575,7 @@ internal fun ChatEmojiStickerPanel(
             error = null
             scope.launch {
                 try {
-                    provider.sendGif(chosen)
+                    provider.sendGif(chosen, replyToId)
                     onStickerSent("已发送 GIF 动图")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -592,7 +706,7 @@ internal fun ChatEmojiStickerPanel(
                             }
                             val bitmap by produceState<android.graphics.Bitmap?>(null, sticker.thumbFile) {
                                 value = sticker.thumbFile?.let { file ->
-                                    withContext(Dispatchers.IO) { runCatching { decodeCachedImage(file, 160) }.getOrNull() }
+                                    runCatching { ExpressiveBitmapCache.getOrDecode(file, 160, decoder = ::decodePanelPreview)?.asAndroidBitmap() }.getOrNull()
                                 }
                             }
                             Surface(
@@ -669,7 +783,7 @@ internal fun ChatEmojiStickerPanel(
                             }
                             val bitmap by produceState<android.graphics.Bitmap?>(null, gif.thumbFile) {
                                 value = gif.thumbFile?.let { file ->
-                                    withContext(Dispatchers.IO) { runCatching { decodeCachedImage(file, 220) }.getOrNull() }
+                                    runCatching { ExpressiveBitmapCache.getOrDecode(file, 220, decoder = ::decodePanelPreview)?.asAndroidBitmap() }.getOrNull()
                                 }
                             }
                             Surface(
@@ -734,7 +848,7 @@ internal fun ChatEmojiStickerPanel(
                         sending = true; error = null
                         scope.launch {
                             try {
-                                provider.sendSticker(chosen)
+                                provider.sendSticker(chosen, replyToId)
                                 sending = false
                                 previewSticker = null
                                 onStickerSent("已发送贴纸 ${chosen.emoji}")
@@ -750,7 +864,7 @@ internal fun ChatEmojiStickerPanel(
                 ) { Text(if (sending) "发送中…" else "确认发送") }
             },
             dismissButton = {
-                TextButton(enabled = !sending, onClick = { previewSticker = null }) { Text("取消") }
+                TextButton(enabled = !sending, onClick = { previewSticker = null }) { Text(Ex.cancel) }
             }
         )
     }
@@ -774,7 +888,7 @@ internal fun ChatEmojiStickerPanel(
                         sending = true; error = null
                         scope.launch {
                             try {
-                                provider.sendGif(chosen)
+                                provider.sendGif(chosen, replyToId)
                                 sending = false
                                 previewGif = null
                                 onStickerSent("已发送 GIF 动图")
@@ -790,7 +904,7 @@ internal fun ChatEmojiStickerPanel(
                 ) { Text(if (sending) "发送中…" else "确认发送") }
             },
             dismissButton = {
-                TextButton(enabled = !sending, onClick = { previewGif = null }) { Text("取消") }
+                TextButton(enabled = !sending, onClick = { previewGif = null }) { Text(Ex.cancel) }
             }
         )
     }

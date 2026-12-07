@@ -40,10 +40,13 @@ class ReadOnlyDialogsCheck : Instrumentation() {
     private var layoutCheck: String? = null
     private var chatCheck: String? = null
     internal var skipVideoForEmulator = false
+    /** MuMu's bundled IME never creates a TYPE_INPUT_METHOD window; opt-in skip of keyboard-geometry checks only. */
+    internal var skipImeForEmulator = false
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         layoutCheck = arguments?.getString("layout"); chatCheck = arguments?.getString("chat")
         skipVideoForEmulator = arguments?.getString("video") == "known-api21-gldma-blocker"
+        skipImeForEmulator = arguments?.getString("ime") == "known-mumu-no-keyboard-window"
         check(!skipVideoForEmulator || android.os.Build.VERSION.SDK_INT == 21)
         start()
     }
@@ -320,6 +323,30 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         if (view is ViewGroup) for (i in 0 until view.childCount) composeView(view.getChildAt(i))?.let { return it }
         return null
     }
+    private var interactiveWindowsEnabled = false
+
+    /**
+     * Root of the app's top-most window. Some emulators (MuMu) never make a Compose AlertDialog the
+     * accessibility "active window", so rootInActiveWindow alone would keep returning the screen below it.
+     */
+    private fun topAppRoot(): AccessibilityNodeInfo? {
+        if (!interactiveWindowsEnabled) {
+            interactiveWindowsEnabled = true
+            runCatching {
+                uiAutomation.serviceInfo = uiAutomation.serviceInfo.apply {
+                    flags = flags or android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                }
+            }
+        }
+        val top = runCatching {
+            uiAutomation.windows
+                .filter { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+                .sortedByDescending { it.layer }
+                .firstNotNullOfOrNull { w -> w.root?.takeIf { it.packageName?.toString() == targetContext.packageName } }
+        }.getOrNull()
+        return top ?: uiAutomation.rootInActiveWindow
+    }
+
     internal fun nodes(): List<AccessibilityNodeInfo> {
         val result = mutableListOf<AccessibilityNodeInfo>()
         fun visit(node: AccessibilityNodeInfo) {
@@ -327,7 +354,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
             result.add(node)
             for (i in 0 until node.childCount) node.getChild(i)?.let { visit(it) }
         }
-        uiAutomation.rootInActiveWindow?.let { visit(it) }
+        topAppRoot()?.let { visit(it) }
         return result
     }
     internal fun has(text: String) = nodes().any { it.text?.toString() == text }
@@ -383,7 +410,18 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         }
         await("search text applied (want='$text', got='${searchText()}', enabled=${node.isEnabled}, focused=${node.isFocused})") { searchText() == text }
     }
-    internal fun settle() { runOnMainSync {}; uiAutomation.waitForIdle(500, 5000) }
+    internal fun settle() {
+        runOnMainSync {}
+        // Let Compose apply pending state changes before the next interaction: wait for two frames,
+        // otherwise a tap issued right after a state write can hit the previous composition (seen on MuMu).
+        repeat(2) {
+            val frame = java.util.concurrent.CountDownLatch(1)
+            runOnMainSync { android.view.Choreographer.getInstance().postFrameCallback { frame.countDown() } }
+            frame.await(2, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        runOnMainSync {}
+        uiAutomation.waitForIdle(500, 5000)
+    }
     internal fun await(label: String, condition: () -> Boolean) {
         if (layoutCheck != null) sendStatus(0, Bundle().apply { putString("stream", "Layout: $label\n") })
         val deadline = SystemClock.uptimeMillis() + 8000

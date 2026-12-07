@@ -130,7 +130,8 @@ class ExpressivePhase8And9Test {
         val cb = grid[0][0].action as InlineButtonAction.Callback
         assertArrayEquals("cb_1".toByteArray(), cb.data)
         assertEquals("https://example.com", (grid[0][1].action as InlineButtonAction.Url).url)
-        assertEquals("https://auth.example.com", (grid[0][2].action as InlineButtonAction.Url).url)
+        // P1-6: login-URL buttons go through messages.requestUrlAuth instead of opening the raw URL.
+        assertEquals("https://auth.example.com", (grid[0][2].action as InlineButtonAction.UrlAuth).url)
         assertEquals("https://app.example.com", (grid[1][0].action as InlineButtonAction.Url).url)
         val sw = grid[1][1].action as InlineButtonAction.SwitchInline
         assertEquals("hello", sw.query)

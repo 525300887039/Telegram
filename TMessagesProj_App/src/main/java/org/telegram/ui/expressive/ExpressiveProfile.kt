@@ -5,6 +5,8 @@ import android.os.Looper
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -57,8 +59,96 @@ internal class ProfileActions(
     val openReactionRank: () -> Unit = {},
     val openLinkedChat: (Long, String) -> Unit = { _, _ -> },
     val jumpToMessage: (Int) -> Unit = {},
-    val openUrl: (String) -> Unit = {}
+    val openUrl: (String) -> Unit = {},
+    /** P1-12: common groups with a user (messages.getCommonChats). */
+    val loadCommonChats: suspend () -> List<Pair<Long, String>> = { emptyList() },
+    val openChat: (Long, String) -> Unit = { _, _ -> },
+    /** P1-12: read-only member list for regular members. */
+    val openMembers: (() -> Unit)? = null
 )
+
+internal data class ProfileLinkSpan(val start: Int, val end: Int, val target: String)
+
+private val PROFILE_URL_REGEX = Regex("""(?i)\b(?:https?://|tg://)[^\s<>"]+|\b(?:t\.me|telegram\.me)/[A-Za-z0-9_+/?=&%-]+""")
+private val PROFILE_MENTION_REGEX = Regex("""(?<![A-Za-z0-9_@])@([A-Za-z][A-Za-z0-9_]{3,31})""")
+
+/** P1-12: clickable spans in a profile bio — URLs, t.me links and @mentions (→ https://t.me/name). */
+internal fun extractProfileLinks(text: String): List<ProfileLinkSpan> {
+    val spans = ArrayList<ProfileLinkSpan>()
+    PROFILE_URL_REGEX.findAll(text).forEach { m ->
+        val raw = m.value.trimEnd('.', ',', ')', '!', '?', '，', '。')
+        val target = if (raw.startsWith("http", true) || raw.startsWith("tg://", true)) raw else "https://$raw"
+        spans.add(ProfileLinkSpan(m.range.first, m.range.first + raw.length, target))
+    }
+    PROFILE_MENTION_REGEX.findAll(text).forEach { m ->
+        if (spans.none { m.range.first < it.end && m.range.last >= it.start }) {
+            spans.add(ProfileLinkSpan(m.range.first, m.range.last + 1, "https://t.me/${m.groupValues[1]}"))
+        }
+    }
+    return spans.sortedBy { it.start }
+}
+
+/** P1-12: loads full user / chat info + big avatar on entry and refreshes when native data arrives. */
+@Composable
+internal fun ProfileLiveEffect(selection: ChatSelection, onChanged: () -> Unit) {
+    val latest = rememberUpdatedState(onChanged)
+    DisposableEffect(selection) {
+        val slot = selection.account.slot
+        if (!selection.account.isCurrent()) return@DisposableEffect onDispose {}
+        val controller = MessagesController.getInstance(slot)
+        val classGuid = org.telegram.tgnet.ConnectionsManager.generateClassGuid()
+        runCatching {
+            if (selection.dialogId > 0) {
+                controller.getUser(selection.dialogId)?.let { user ->
+                    controller.loadUserInfo(user, true, classGuid)
+                    user.photo?.photo_big?.let { FileLoader.getInstance(slot).loadFile(ImageLocation.getForUser(user, ImageLocation.TYPE_BIG), user, null, FileLoader.PRIORITY_NORMAL, 1) }
+                }
+            } else {
+                val chatId = -selection.dialogId
+                controller.loadFullChat(chatId, classGuid, true)
+                controller.getChat(chatId)?.let { chat ->
+                    chat.photo?.photo_big?.let { FileLoader.getInstance(slot).loadFile(ImageLocation.getForChat(chat, ImageLocation.TYPE_BIG), chat, null, FileLoader.PRIORITY_NORMAL, 1) }
+                }
+            }
+        }
+        val events = intArrayOf(
+            NotificationCenter.userInfoDidLoad,
+            NotificationCenter.chatInfoDidLoad,
+            NotificationCenter.fileLoaded,
+            NotificationCenter.blockedUsersDidLoad,
+            NotificationCenter.updateInterfaces
+        )
+        val center = NotificationCenter.getInstance(slot)
+        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> latest.value() }
+        events.forEach { center.addObserver(obs, it) }
+        onDispose { events.forEach { center.removeObserver(obs, it) } }
+    }
+}
+
+@Composable
+private fun ProfileAboutRow(about: String, onOpenUrl: (String) -> Unit) {
+    val spans = remember(about) { extractProfileLinks(about) }
+    val linkColor = MaterialTheme.colorScheme.primary
+    val annotated = remember(about, spans, linkColor) {
+        androidx.compose.ui.text.buildAnnotatedString {
+            append(about)
+            spans.forEach { span ->
+                addLink(
+                    androidx.compose.ui.text.LinkAnnotation.Clickable(
+                        "profile:${span.start}",
+                        androidx.compose.ui.text.TextLinkStyles(androidx.compose.ui.text.SpanStyle(color = linkColor))
+                    ) { onOpenUrl(span.target) },
+                    span.start,
+                    span.end
+                )
+            }
+        }
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text("简介", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(annotated, style = MaterialTheme.typography.bodyMedium)
+    }
+}
 
 internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapshot {
     if (!selection.account.isCurrent()) return ProfileSnapshot(selection, statusText = "会话")
@@ -157,7 +247,9 @@ internal fun nativeProfileActions(
     onReactionRank: () -> Unit,
     onOpenLinked: (Long, String) -> Unit,
     onJumpToMessage: (Int) -> Unit,
-    onOpenUrl: (String) -> Unit
+    onOpenUrl: (String) -> Unit,
+    onOpenChat: (Long, String) -> Unit = onOpenLinked,
+    onOpenMembers: (() -> Unit)? = null
 ): ProfileActions {
     val slot = selection.account.slot
     val controller = MessagesController.getInstance(slot)
@@ -191,7 +283,21 @@ internal fun nativeProfileActions(
         openReactionRank = onReactionRank,
         openLinkedChat = onOpenLinked,
         jumpToMessage = onJumpToMessage,
-        openUrl = onOpenUrl
+        openUrl = onOpenUrl,
+        openChat = onOpenChat,
+        openMembers = onOpenMembers,
+        loadCommonChats = {
+            checkActive()
+            val user = controller.getUser(selection.dialogId) ?: error("用户资料尚未加载。")
+            val res = sendExpressiveRpc(slot, TLRPC.TL_messages_getCommonChats().apply {
+                user_id = controller.getInputUser(user)
+                max_id = 0
+                limit = 100
+            }) as? TLRPC.messages_Chats ?: error("共同群组格式异常。")
+            controller.putChats(res.chats, false)
+            res.chats.filter { it !is TLRPC.TL_chatForbidden && it !is TLRPC.TL_channelForbidden }
+                .map { -it.id to it.title.orEmpty().ifBlank { "群组" } }
+        }
     )
 }
 
@@ -212,6 +318,38 @@ internal fun ExpressiveProfileScreen(
     var avatarPreviewOpen by remember(snapshot.selection) { mutableStateOf(false) }
     var dangerConfirm by remember(snapshot.selection) { mutableStateOf<String?>(null) }
     var viewerItem by remember(snapshot.selection) { mutableStateOf<SharedMediaItem?>(null) }
+    var commonChats by remember(snapshot.selection) { mutableStateOf<List<Pair<Long, String>>?>(null) }
+    var commonChatsOpen by remember(snapshot.selection) { mutableStateOf(false) }
+    if (commonChatsOpen) {
+        LaunchedEffect(snapshot.selection) {
+            if (commonChats == null) {
+                commonChats = runCatching { actions.loadCommonChats() }
+                    .onFailure { error = it.message ?: "共同群组加载失败" }
+                    .getOrDefault(emptyList())
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { commonChatsOpen = false },
+            title = { Text("共同群组") },
+            text = {
+                val list = commonChats
+                when {
+                    list == null -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    list.isEmpty() -> Text("暂无可显示的共同群组")
+                    else -> Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                        list.forEach { (id, title) ->
+                            Text(
+                                title,
+                                Modifier.fillMaxWidth().clickable { commonChatsOpen = false; actions.openChat(id, title) }.padding(vertical = 10.dp),
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { commonChatsOpen = false }) { Text(Ex.close) } }
+        )
+    }
 
     // Shared media state
     var activeTab by remember(snapshot.selection) { mutableStateOf(SharedMediaTab.Media) }
@@ -221,6 +359,7 @@ internal fun ExpressiveProfileScreen(
     var reachedEnd by remember(snapshot.selection, activeTab) { mutableStateOf(true) }
     var mediaLoading by remember(snapshot.selection, activeTab) { mutableStateOf(false) }
     var mediaError by remember(snapshot.selection, activeTab) { mutableStateOf<String?>(null) }
+    var loadingMore by remember(snapshot.selection, activeTab) { mutableStateOf(false) }
     var mediaReloadEpoch by remember(snapshot.selection) { mutableIntStateOf(0) }
 
     LaunchedEffect(snapshot.selection, sharedMedia) {
@@ -312,7 +451,7 @@ internal fun ExpressiveProfileScreen(
                     }
                 ) { Text(if (isLeave) "确认退出" else if (mode == "block") "确认屏蔽" else "确认解除") }
             },
-            dismissButton = { TextButton(enabled = !busy, onClick = { dangerConfirm = null }) { Text("取消") } }
+            dismissButton = { TextButton(enabled = !busy, onClick = { dangerConfirm = null }) { Text(Ex.cancel) } }
         )
     }
 
@@ -426,6 +565,25 @@ internal fun ExpressiveProfileScreen(
                                 Text("视频通话")
                             }
                         }
+                        val profileSel = snapshot.selection
+                        val secretEligible = remember(profileSel) {
+                            profileSel.dialogId > 0 && profileSel.dialogId != profileSel.account.userId && !isSecretDialog(profileSel.dialogId) &&
+                                runCatching { MessagesController.getInstance(profileSel.account.slot).getUser(profileSel.dialogId) }.getOrNull()
+                                    ?.let { !it.bot && !it.deleted && !it.self } == true
+                        }
+                        if (secretEligible) {
+                            val profileContext = androidx.compose.ui.platform.LocalContext.current
+                            val startSecret = rememberSecretChatStarter(profileSel.account.slot) { encDialogId ->
+                                actions.openChat(encDialogId, secretChatTitle(profileSel.account.slot, encDialogId))
+                            }
+                            FilledTonalButton(
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(18.dp),
+                                onClick = { startSecret(profileContext, profileSel.dialogId) }
+                            ) {
+                                Text("🔒 私密聊天")
+                            }
+                        }
                         if (snapshot.canManageGroup) {
                             FilledTonalButton(
                                 modifier = Modifier.heightIn(min = 48.dp),
@@ -464,7 +622,7 @@ internal fun ExpressiveProfileScreen(
                 ) {
                     Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(error ?: feedback.orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                        TextButton(onClick = { feedback = null; error = null }) { Text("关闭") }
+                        TextButton(onClick = { feedback = null; error = null }) { Text(Ex.close) }
                     }
                 }
             }
@@ -491,7 +649,7 @@ internal fun ExpressiveProfileScreen(
                         })
                     }
                     if (snapshot.about.isNotBlank()) {
-                        ProfileInfoRow("简介", snapshot.about)
+                        ProfileAboutRow(snapshot.about, actions.openUrl)
                     }
                     if (snapshot.inviteLink.isNotBlank()) {
                         ProfileInfoRow("链接", snapshot.inviteLink, onClick = {
@@ -500,7 +658,12 @@ internal fun ExpressiveProfileScreen(
                         })
                     }
                     if (snapshot.commonChatsCount > 0) {
-                        ProfileInfoRow("共同群组", "${snapshot.commonChatsCount} 个")
+                        ProfileInfoRow("共同群组", "${snapshot.commonChatsCount} 个 · 点击查看", onClick = { commonChatsOpen = true })
+                    }
+                    if (!snapshot.canManageGroup && !snapshot.isBroadcastChannel && snapshot.selection.dialogId < 0) {
+                        actions.openMembers?.let { open ->
+                            ProfileInfoRow("成员", "查看成员列表（只读）", onClick = open)
+                        }
                     }
                     if (snapshot.linkedChatId != 0L) {
                         FilledTonalButton(
@@ -603,7 +766,7 @@ internal fun ExpressiveProfileScreen(
                 ) {
                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(mediaError.orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                        TextButton(onClick = { mediaReloadEpoch++ }) { Text("重试") }
+                        TextButton(onClick = { mediaReloadEpoch++ }) { Text(Ex.retry) }
                     }
                 }
             }
@@ -654,6 +817,8 @@ internal fun ExpressiveProfileScreen(
                                         SharedMediaTab.Files -> ExpressiveIcons.File
                                         SharedMediaTab.Links -> ExpressiveIcons.Search
                                         SharedMediaTab.Voice -> ExpressiveIcons.Mic
+                                        SharedMediaTab.Music -> ExpressiveIcons.Mic
+                                        SharedMediaTab.Gif -> ExpressiveIcons.Video
                                     }
                                     Icon(icon, null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(20.dp))
                                 }
@@ -669,11 +834,18 @@ internal fun ExpressiveProfileScreen(
                             }
                         }
                         if (item.cachedFile != null && item.cachedMessage != null) {
-                            TextButton(onClick = { viewerItem = item }) { Text("查看") }
+                            TextButton(onClick = { viewerItem = item }) { Text(Ex.view) }
+                        } else if (item.tab != SharedMediaTab.Links && item.cachedMessage != null) {
+                            // P2-B7: download straight from the list.
+                            var requested by remember(item.messageId) { mutableStateOf(false) }
+                            TextButton(enabled = !requested, onClick = {
+                                requested = true
+                                runCatching { startViewerDownload(snapshot.selection.account.slot, item.cachedMessage) }
+                            }) { Text(if (requested) "下载中" else "下载") }
                         } else if (item.tab == SharedMediaTab.Links && item.url.isNotBlank()) {
-                            TextButton(onClick = { actions.openUrl(item.url) }) { Text("打开") }
+                            TextButton(onClick = { actions.openUrl(item.url) }) { Text(Ex.open) }
                         }
-                        TextButton(onClick = { actions.jumpToMessage(item.messageId) }) { Text("定位") }
+                        TextButton(onClick = { actions.jumpToMessage(item.messageId) }) { Text(Ex.locate) }
                     }
                 }
             }
@@ -681,19 +853,27 @@ internal fun ExpressiveProfileScreen(
                 item("media-more") {
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                         FilledTonalButton(
+                            enabled = !loadingMore,
                             onClick = {
+                                if (loadingMore) return@FilledTonalButton
+                                loadingMore = true
+                                val tabAtStart = activeTab
                                 scope.launch {
                                     try {
-                                        val page = sharedMedia.loadPage(activeTab, nextOffsetId, 30)
-                                        mediaItems = (mediaItems + page.items).distinctBy { it.messageId }
-                                        nextOffsetId = page.nextOffsetId
-                                        reachedEnd = page.reachedEnd
+                                        val page = sharedMedia.loadPage(tabAtStart, nextOffsetId, 30)
+                                        val merged = withContext(Dispatchers.Default) { (mediaItems + page.items).distinctBy { it.messageId } }
+                                        if (tabAtStart == activeTab) {
+                                            mediaItems = merged
+                                            nextOffsetId = page.nextOffsetId
+                                            reachedEnd = page.reachedEnd
+                                        }
                                     } catch (c: CancellationException) { throw c }
                                     catch (e: Exception) { mediaError = e.message }
+                                    finally { loadingMore = false }
                                 }
                             },
                             shape = RoundedCornerShape(16.dp)
-                        ) { Text("加载更多${activeTab.label}") }
+                        ) { Text(if (loadingMore) "加载中…" else "加载更多${activeTab.label}") }
                     }
                 }
             }

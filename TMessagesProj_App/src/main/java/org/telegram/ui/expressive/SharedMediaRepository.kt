@@ -19,7 +19,10 @@ internal enum class SharedMediaTab(val label: String) {
     Media("图片与视频"),
     Files("文件"),
     Links("链接"),
-    Voice("语音")
+    Voice("语音"),
+    /** P2-B7 */
+    Music("音乐"),
+    Gif("GIF")
 }
 
 internal data class SharedMediaItem(
@@ -50,6 +53,8 @@ private fun filterForTab(tab: SharedMediaTab): TLRPC.MessagesFilter = when (tab)
     SharedMediaTab.Files -> TLRPC.TL_inputMessagesFilterDocument()
     SharedMediaTab.Links -> TLRPC.TL_inputMessagesFilterUrl()
     SharedMediaTab.Voice -> TLRPC.TL_inputMessagesFilterVoice()
+    SharedMediaTab.Music -> TLRPC.TL_inputMessagesFilterMusic()
+    SharedMediaTab.Gif -> TLRPC.TL_inputMessagesFilterGif()
 }
 
 private suspend fun sendSharedMediaRequest(key: ChatKey, request: TLObject, timeoutMillis: Long = 20_000): TLObject {

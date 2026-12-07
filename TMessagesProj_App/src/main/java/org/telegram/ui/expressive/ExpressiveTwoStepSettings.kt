@@ -24,7 +24,9 @@ private enum class TwoStepDialogMode {
     Enable,
     Change,
     Disable,
-    ConfirmEmail
+    ConfirmEmail,
+    /** P2-B7: add or change the recovery email of an existing password. */
+    Email
 }
 
 internal fun validateTwoStepPasswordInput(
@@ -85,6 +87,7 @@ internal fun TwoStepPasswordCard(accountSlot: Int) {
     var emailInput by remember { mutableStateOf("") }
     var emailCodeInput by remember { mutableStateOf("") }
     var dialogError by remember { mutableStateOf<String?>(null) }
+    var recoveryOpen by remember { mutableStateOf(false) }
 
     fun resetDialogInputs() {
         oldPwdInput = ""
@@ -126,7 +129,7 @@ internal fun TwoStepPasswordCard(accountSlot: Int) {
             }
             info == null -> {
                 error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-                FilledTonalButton(onClick = { reloadInfo() }, shape = RoundedCornerShape(14.dp)) { Text("重试") }
+                FilledTonalButton(onClick = { reloadInfo() }, shape = RoundedCornerShape(14.dp)) { Text(Ex.retry) }
             }
             else -> {
                 Text(
@@ -176,6 +179,14 @@ internal fun TwoStepPasswordCard(accountSlot: Int) {
                             modifier = Modifier.weight(1f).heightIn(min = 42.dp)
                         ) { Text("关闭密码", color = MaterialTheme.colorScheme.error) }
                     }
+                    FilledTonalButton(
+                        onClick = { resetDialogInputs(); modalMode = TwoStepDialogMode.Email },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp)
+                    ) { Text(if (info.has_recovery) "修改恢复邮箱" else "绑定恢复邮箱") }
+                    if (info.has_recovery) {
+                        TextButton(onClick = { recoveryOpen = true }) { Text("忘记密码？通过恢复邮箱重置") }
+                    }
                 }
             }
         }
@@ -193,6 +204,7 @@ internal fun TwoStepPasswordCard(accountSlot: Int) {
                         TwoStepDialogMode.Change -> "修改两步验证密码"
                         TwoStepDialogMode.Disable -> "关闭两步验证密码"
                         TwoStepDialogMode.ConfirmEmail -> "确认恢复邮箱"
+                        TwoStepDialogMode.Email -> "设置恢复邮箱"
                     },
                     fontWeight = FontWeight.SemiBold
                 )
@@ -215,7 +227,7 @@ internal fun TwoStepPasswordCard(accountSlot: Int) {
                             modifier = Modifier.fillMaxWidth()
                         )
                     } else {
-                        if (activeMode == TwoStepDialogMode.Change || activeMode == TwoStepDialogMode.Disable) {
+                        if (activeMode == TwoStepDialogMode.Change || activeMode == TwoStepDialogMode.Disable || activeMode == TwoStepDialogMode.Email) {
                             OutlinedTextField(
                                 value = oldPwdInput,
                                 onValueChange = { oldPwdInput = it },
@@ -264,6 +276,16 @@ internal fun TwoStepPasswordCard(accountSlot: Int) {
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             }
+                        } else if (activeMode == TwoStepDialogMode.Email) {
+                            OutlinedTextField(
+                                value = emailInput,
+                                onValueChange = { emailInput = it.trim() },
+                                label = { Text("恢复邮箱") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         } else {
                             Text(
                                 "关闭后，新设备仅通过验证码即可登录当前账号，请确认安全性。",
@@ -304,7 +326,11 @@ internal fun TwoStepPasswordCard(accountSlot: Int) {
                             return@TextButton
                         }
 
-                        if ((activeMode == TwoStepDialogMode.Change || activeMode == TwoStepDialogMode.Disable) && oldPwdInput.isEmpty()) {
+                        if (activeMode == TwoStepDialogMode.Email && !android.util.Patterns.EMAIL_ADDRESS.matcher(emailInput).matches()) {
+                            dialogError = "请输入有效的邮箱地址。"
+                            return@TextButton
+                        }
+                        if ((activeMode == TwoStepDialogMode.Change || activeMode == TwoStepDialogMode.Disable || activeMode == TwoStepDialogMode.Email) && oldPwdInput.isEmpty()) {
                             dialogError = "请输入当前两步验证密码。"
                             return@TextButton
                         }
@@ -321,7 +347,10 @@ internal fun TwoStepPasswordCard(accountSlot: Int) {
                                 check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
                                 val checkPwd = computeCurrentPasswordCheck(currentInfo, oldPwdInput)
                                 val settings = TL_account.passwordInputSettings().apply {
-                                    if (activeMode == TwoStepDialogMode.Disable) {
+                                    if (activeMode == TwoStepDialogMode.Email) {
+                                        flags = 2
+                                        email = emailInput.trim()
+                                    } else if (activeMode == TwoStepDialogMode.Disable) {
                                         flags = 1
                                         new_algo = TLRPC.TL_passwordKdfAlgoUnknown()
                                         new_password_hash = ByteArray(0)
@@ -370,6 +399,7 @@ internal fun TwoStepPasswordCard(accountSlot: Int) {
                                     TwoStepDialogMode.Change -> "两步验证密码已修改。"
                                     TwoStepDialogMode.Disable -> "两步验证密码已关闭。"
                                     TwoStepDialogMode.ConfirmEmail -> "恢复邮箱已确认。"
+                                    TwoStepDialogMode.Email -> "恢复邮箱已更新。"
                                 }
                                 modalMode = null
                                 reloadInfo()
@@ -393,8 +423,20 @@ internal fun TwoStepPasswordCard(accountSlot: Int) {
                 ) { Text(if (busy) "提交中…" else "确认") }
             },
             dismissButton = {
-                TextButton(enabled = !busy, onClick = { modalMode = null }) { Text("取消") }
+                TextButton(enabled = !busy, onClick = { modalMode = null }) { Text(Ex.cancel) }
             }
+        )
+    }
+    if (recoveryOpen) {
+        PasswordRecoveryDialog(
+            rpc = { req -> sendExpressiveRpc(accountSlot, req) },
+            rpcErrorText = { (it as? ExpressiveRpcException)?.rpcText ?: it.message.orEmpty() },
+            onRecovered = {
+                recoveryOpen = false
+                feedback = "已通过恢复邮箱重置，两步验证密码已移除。"
+                reloadInfo()
+            },
+            onDismiss = { recoveryOpen = false }
         )
     }
 }

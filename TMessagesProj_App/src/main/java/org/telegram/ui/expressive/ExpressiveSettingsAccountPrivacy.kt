@@ -41,7 +41,22 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
     val prefs = remember(accountSlot, revision) { MessagesController.getNotificationsSettings(accountSlot) }
     val globalNotifyPrefs = remember(revision) { MessagesController.getGlobalNotificationsSettings() }
 
+    // P1-9: re-read system permission / battery state whenever the user returns from system settings.
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) revision++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val notificationsAllowed = remember(revision) { hasPostNotificationsPermission(context) }
+    val fullScreenIntentAllowed = remember(revision) {
+        if (Build.VERSION.SDK_INT < 34) true
+        else runCatching {
+            context.getSystemService(android.app.NotificationManager::class.java)?.canUseFullScreenIntent() ?: true
+        }.getOrDefault(true)
+    }
     val hasGooglePlayPush = remember(revision) {
         runCatching { ApplicationLoader.getPushProvider().hasServices() }.getOrDefault(false)
     }
@@ -151,12 +166,33 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                     subtitle = "在无 GMS 或严格后台环境下保持消息及时送达",
                     checked = keepAliveOn,
                     onCheckedChange = { want ->
-                        globalNotifyPrefs.edit().putBoolean("pushService", want).apply()
-                        MessagesController.getMainSettings(accountSlot).edit().putBoolean("keepAliveService", want).apply()
+                        // commit() so startPushService() reads the new value and stops NotificationsService when off.
+                        globalNotifyPrefs.edit().putBoolean("pushService", want).commit()
+                        MessagesController.getMainSettings(accountSlot).edit().putBoolean("keepAliveService", want).commit()
                         runCatching { ApplicationLoader.startPushService() }
                         revision++
                     }
                 )
+                if (!fullScreenIntentAllowed) {
+                    HorizontalDivider()
+                    Text(
+                        "Android 14+ 已限制全屏来电通知：锁屏时来电可能只显示为普通通知。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT").apply {
+                                    data = Uri.parse("package:${context.packageName}")
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                })
+                            }
+                            revision++
+                        },
+                        shape = RoundedCornerShape(14.dp)
+                    ) { Text("允许全屏来电通知") }
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     HorizontalDivider()
                     Row(
@@ -365,7 +401,7 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                 }) { Text("重置", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmResetOpen = false }) { Text("取消") }
+                TextButton(onClick = { confirmResetOpen = false }) { Text(Ex.cancel) }
             }
         )
     }
@@ -381,6 +417,8 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
     var error by remember(accountSlot) { mutableStateOf<String?>(null) }
     var confirmSingle by remember { mutableStateOf<TLRPC.TL_authorization?>(null) }
     var confirmTerminateAll by remember { mutableStateOf(false) }
+    var scannerOpen by remember { mutableStateOf(false) }
+    var scannedToken by remember { mutableStateOf<ByteArray?>(null) }
 
     fun loadSessions() {
         loading = true
@@ -402,6 +440,24 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
         loadSessions()
     }
 
+    // P2-B1: scan a desktop / web login QR and authorize it (auth.acceptLoginToken).
+    if (scannerOpen) {
+        QrScannerDialog(
+            onResult = { text ->
+                scannerOpen = false
+                val token = parseLoginTokenFromQr(text)
+                if (token != null) scannedToken = token else error = "这不是 Telegram 登录二维码。"
+            },
+            onDismiss = { scannerOpen = false }
+        )
+    }
+    scannedToken?.let { token ->
+        LoginTokenConfirmDialog(accountSlot, token) {
+            scannedToken = null
+            loadSessions()
+        }
+    }
+
     val currentSession = remember(sessions) {
         sessions.firstOrNull { (it.flags and 1) != 0 || it.hash == 0L }
     }
@@ -414,6 +470,13 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item("sessions-link-desktop") {
+            Button(
+                onClick = { scannerOpen = true },
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+            ) { Text("关联桌面端 / 网页端（扫描二维码）") }
+        }
         item("sessions-header") {
             SettingsCard("在线设备与登录会话") {
                 Row(
@@ -516,7 +579,7 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
                 }) { Text("终止", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmSingle = null }) { Text("取消") }
+                TextButton(onClick = { confirmSingle = null }) { Text(Ex.cancel) }
             }
         )
     }
@@ -545,7 +608,7 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
                 }) { Text("全部终止", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmTerminateAll = false }) { Text("取消") }
+                TextButton(onClick = { confirmTerminateAll = false }) { Text(Ex.cancel) }
             }
         )
     }
@@ -644,8 +707,10 @@ private val CORE_PRIVACY_ITEMS = listOf(
     PrivacySettingItem(ContactsController.PRIVACY_RULES_TYPE_INVITE, "拉入群组与频道") { TLRPC.TL_inputPrivacyKeyChatInvite() }
 )
 
-private fun parsePrivacyLevel(rules: List<TLRPC.PrivacyRule>?): PrivacyLevel {
-    rules.orEmpty().forEach { rule ->
+/** P0-11: null while the rules are not loaded yet (never render "Nobody" for unknown rules). */
+private fun parsePrivacyLevel(rules: List<TLRPC.PrivacyRule>?): PrivacyLevel? {
+    if (rules == null) return null
+    rules.forEach { rule ->
         when (rule) {
             is TLRPC.TL_privacyValueAllowAll -> return PrivacyLevel.Everybody
             is TLRPC.TL_privacyValueAllowContacts -> return PrivacyLevel.Contacts
@@ -653,6 +718,44 @@ private fun parsePrivacyLevel(rules: List<TLRPC.PrivacyRule>?): PrivacyLevel {
         }
     }
     return PrivacyLevel.Nobody
+}
+
+/** User ids of allow/deny exception rules that the [isKnown] resolver cannot map to a TLRPC.User. */
+internal fun findUnresolvedPrivacyUserIds(rules: List<TLRPC.PrivacyRule>?, isKnown: (Long) -> Boolean): List<Long> =
+    rules.orEmpty().flatMap { rule ->
+        when (rule) {
+            is TLRPC.TL_privacyValueAllowUsers -> rule.users
+            is TLRPC.TL_privacyValueDisallowUsers -> rule.users
+            else -> emptyList()
+        }
+    }.distinct().filterNot(isKnown)
+
+/**
+ * P0-11: resolves exception users missing from memory via the local database before building the rule
+ * set; aborts instead of silently dropping "always allow / never allow" users.
+ */
+private suspend fun buildPrivacyInputRulesSafely(
+    accountSlot: Int,
+    existingRules: List<TLRPC.PrivacyRule>?,
+    target: PrivacyLevel,
+    controller: MessagesController
+): ArrayList<TLRPC.InputPrivacyRule> {
+    val missing = findUnresolvedPrivacyUserIds(existingRules) { uid ->
+        controller.getUser(uid)?.let { controller.getInputUser(it) !is TLRPC.TL_inputUserEmpty } == true
+    }
+    if (missing.isNotEmpty()) {
+        val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { MessagesStorage.getInstance(accountSlot).getUsers(ArrayList(missing)) }.getOrDefault(arrayListOf())
+        }
+        loaded.forEach { controller.putUser(it, true) }
+        val stillMissing = findUnresolvedPrivacyUserIds(existingRules) { uid ->
+            controller.getUser(uid)?.let { controller.getInputUser(it) !is TLRPC.TL_inputUserEmpty } == true
+        }
+        check(stillMissing.isEmpty()) {
+            "有 ${stillMissing.size} 个例外用户资料尚未加载，已取消提交以免清空「总是允许 / 从不允许」名单，请刷新后重试。"
+        }
+    }
+    return buildPrivacyInputRules(existingRules, target, controller)
 }
 
 private fun buildPrivacyInputRules(
@@ -860,6 +963,10 @@ internal fun ExpressivePrivacySettingsScreen(
             TwoStepPasswordCard(accountSlot)
         }
 
+        item("privacy-extras") {
+            PrivacyExtrasCard(accountSlot)
+        }
+
         item("privacy-rules") {
             SettingsCard("隐私可见性") {
                 error?.let {
@@ -869,7 +976,7 @@ internal fun ExpressivePrivacySettingsScreen(
                     if (idx > 0) HorizontalDivider()
                     val existingRules = contactsController.getPrivacyRules(item.rulesType)
                     val level = parsePrivacyLevel(existingRules)
-                    val savingThis = savingRuleType == item.rulesType
+                    val savingThis = savingRuleType == item.rulesType || level == null
                     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
                             Modifier.fillMaxWidth(),
@@ -883,7 +990,7 @@ internal fun ExpressivePrivacySettingsScreen(
                             PrivacyLevel.entries.forEach { option ->
                                 FilterChip(
                                     selected = level == option,
-                                    enabled = savingRuleType == null,
+                                    enabled = savingRuleType == null && level != null,
                                     onClick = {
                                         if (level == option) return@FilterChip
                                         savingRuleType = item.rulesType
@@ -892,7 +999,7 @@ internal fun ExpressivePrivacySettingsScreen(
                                             runCatching {
                                                 val req = TL_account.setPrivacy().apply {
                                                     key = item.keyFactory()
-                                                    rules = buildPrivacyInputRules(existingRules, option, messagesController)
+                                                    rules = buildPrivacyInputRulesSafely(accountSlot, existingRules, option, messagesController)
                                                 }
                                                 val res = sendExpressiveRpc(accountSlot, req) as TL_account.privacyRules
                                                 messagesController.putUsers(res.users, false)
@@ -1064,11 +1171,20 @@ private fun PasscodeConfigDialog(
         },
         confirmButton = {
             TextButton(onClick = {
+                // P2-A6: verification shares the lock screen's brute-force limiter.
+                val retrySec = currentPasscodeRetrySeconds()
+                if ((modal == PasscodeModal.VerifyChange || modal == PasscodeModal.VerifyDisable) && retrySec > 0) {
+                    error = "尝试次数过多，请在 $retrySec 秒后重试。"
+                    return@TextButton
+                }
                 when (modal) {
                     PasscodeModal.VerifyChange -> {
                         if (SharedConfig.checkPasscode(firstInput)) {
+                            SharedConfig.badPasscodeTries = 0
+                            SharedConfig.saveConfig()
                             onNext(PasscodeModal.SetNewAfterVerify)
                         } else {
+                            SharedConfig.increaseBadPasscodeTries()
                             error = "当前密码错误，请重试。"
                         }
                     }
@@ -1085,6 +1201,7 @@ private fun PasscodeConfigDialog(
                             NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.didSetPasscode)
                             onNext(null)
                         } else {
+                            SharedConfig.increaseBadPasscodeTries()
                             error = "当前密码错误，请重试。"
                         }
                     }
@@ -1108,7 +1225,7 @@ private fun PasscodeConfigDialog(
             }) { Text(if (modal == PasscodeModal.VerifyDisable) "关闭密码锁" else if (isVerify) "下一步" else "保存") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss) { Text(Ex.cancel) }
         }
     )
 }

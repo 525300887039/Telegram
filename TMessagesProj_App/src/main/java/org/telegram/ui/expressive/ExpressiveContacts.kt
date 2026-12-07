@@ -1,6 +1,8 @@
 package org.telegram.ui.expressive
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,6 +16,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import org.telegram.messenger.*
 import java.io.File
 
@@ -35,14 +38,26 @@ internal data class ContactRow(
 internal class ContactsQuickActions(
     val onNewGroup: () -> Unit = {},
     val onNewChannel: () -> Unit = {},
-    val onAddContact: () -> Unit = {}
+    val onAddContact: () -> Unit = {},
+    /** P2-B7: READ_CONTACTS + import of the device address book. */
+    val onSyncContacts: (() -> Unit)? = null
 )
+
+/** P2-B7: split an edited display name into Telegram first / last name. */
+internal fun splitContactName(first: String, last: String): Pair<String, String>? {
+    val f = first.trim().take(64)
+    val l = last.trim().take(64)
+    if (f.isEmpty() && l.isEmpty()) return null
+    return if (f.isEmpty()) l to "" else f to l
+}
 
 @Composable
 internal fun ExpressiveContactsTab(
     account: DialogAccount?,
     quickActions: ContactsQuickActions,
-    onOpenContact: (DialogAccount, ContactRow) -> Unit
+    onOpenContact: (DialogAccount, ContactRow) -> Unit,
+    /** P2-B6: open a dialog by id (used for a newly created secret chat). */
+    onOpenDialog: ((DialogAccount, Long, String, File?) -> Unit)? = null
 ) {
     if (account == null) {
         Column(
@@ -98,18 +113,113 @@ internal fun ExpressiveContactsTab(
             }
         }
     }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val requestPermissions = LocalPermissionsRequester.current
+    val scope = rememberCoroutineScope()
+    var menuTarget by remember(account) { mutableStateOf<ContactRow?>(null) }
+    var editTarget by remember(account) { mutableStateOf<ContactRow?>(null) }
+    var deleteTarget by remember(account) { mutableStateOf<ContactRow?>(null) }
+    var note by remember(account) { mutableStateOf<String?>(null) }
+    val startSecretChat = rememberSecretChatStarter(account.slot) { dialogId ->
+        val row = menuTarget
+        onOpenDialog?.invoke(account, dialogId, secretChatTitle(account.slot, dialogId), row?.avatarFile)
+    }
+    val syncAction: () -> Unit = {
+        scope.launch {
+            val granted = requestPermissions?.invoke(arrayOf(android.Manifest.permission.READ_CONTACTS)) ?: false
+            if (!granted) {
+                note = "未授予通讯录权限，无法同步。"
+            } else {
+                val cc = ContactsController.getInstance(account.slot)
+                runCatching { cc.forceImportContacts() }
+                note = "正在同步手机通讯录，完成后列表将自动刷新。"
+            }
+        }
+    }
+    note?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
     ExpressiveContactsBody(
         contacts = contacts,
-        quickActions = quickActions,
-        onOpenContact = { row -> onOpenContact(account, row) }
+        quickActions = ContactsQuickActions(quickActions.onNewGroup, quickActions.onNewChannel, quickActions.onAddContact, quickActions.onSyncContacts ?: syncAction),
+        onOpenContact = { row -> onOpenContact(account, row) },
+        onLongPressContact = { row -> menuTarget = row }
     )
+    menuTarget?.let { row ->
+        AlertDialog(
+            onDismissRequest = { menuTarget = null },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text(row.name) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (onOpenDialog != null) {
+                        FilledTonalButton(modifier = Modifier.fillMaxWidth(), onClick = { startSecretChat(context, row.userId) }) { Text("🔒 发起私密加密聊天") }
+                    }
+                    FilledTonalButton(modifier = Modifier.fillMaxWidth(), onClick = { editTarget = row; menuTarget = null }) { Text("编辑联系人姓名") }
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        onClick = { deleteTarget = row; menuTarget = null }
+                    ) { Text("删除联系人") }
+                }
+            },
+            confirmButton = { TextButton(onClick = { menuTarget = null }) { Text(Ex.close) } }
+        )
+    }
+    editTarget?.let { row ->
+        val user = remember(row) { MessagesController.getInstance(account.slot).getUser(row.userId) }
+        var first by remember(row) { mutableStateOf(user?.first_name.orEmpty()) }
+        var last by remember(row) { mutableStateOf(user?.last_name.orEmpty()) }
+        AlertDialog(
+            onDismissRequest = { editTarget = null },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("编辑联系人") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(first, { first = it }, label = { Text("名") }, singleLine = true)
+                    OutlinedTextField(last, { last = it }, label = { Text("姓（可选）") }, singleLine = true)
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = user != null && splitContactName(first, last) != null, onClick = {
+                    val (f, l) = splitContactName(first, last) ?: return@TextButton
+                    val u = user ?: return@TextButton
+                    u.first_name = f
+                    u.last_name = l
+                    ContactsController.getInstance(account.slot).addContact(u, false)
+                    NotificationCenter.getInstance(account.slot).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_NAME)
+                    note = "已更新联系人「$f $l」".replace("  ", " ")
+                    editTarget = null
+                    generation++
+                }) { Text(Ex.save) }
+            },
+            dismissButton = { TextButton(onClick = { editTarget = null }) { Text(Ex.cancel) } }
+        )
+    }
+    deleteTarget?.let { row ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("删除联系人？") },
+            text = { Text("将从 Telegram 联系人中移除「${row.name}」，聊天记录不受影响。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val user = MessagesController.getInstance(account.slot).getUser(row.userId)
+                    if (user != null) ContactsController.getInstance(account.slot).deleteContact(arrayListOf(user), false)
+                    note = "已删除联系人 ${row.name}"
+                    deleteTarget = null
+                    generation++
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text(Ex.cancel) } }
+        )
+    }
 }
 
 @Composable
 internal fun ExpressiveContactsBody(
     contacts: List<ContactRow>,
     quickActions: ContactsQuickActions = ContactsQuickActions(),
-    onOpenContact: (ContactRow) -> Unit = {}
+    onOpenContact: (ContactRow) -> Unit = {},
+    onLongPressContact: ((ContactRow) -> Unit)? = null
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var sort by rememberSaveable { mutableStateOf(ContactSort.LastSeen) }
@@ -127,6 +237,7 @@ internal fun ExpressiveContactsBody(
         }
     }
 
+    val contactsFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
     Column(Modifier.fillMaxSize()) {
         OutlinedTextField(
             value = query,
@@ -136,7 +247,7 @@ internal fun ExpressiveContactsBody(
             shape = RoundedCornerShape(28.dp),
             leadingIcon = { Icon(ExpressiveIcons.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
             trailingIcon = if (query.isNotEmpty()) ({
-                IconButton(onClick = { query = "" }) {
+                IconButton(onClick = { query = ""; contactsFocusManager.clearFocus() }) {
                     Icon(ExpressiveIcons.Close, contentDescription = "清除搜索", modifier = Modifier.size(18.dp))
                 }
             }) else null,
@@ -184,6 +295,11 @@ internal fun ExpressiveContactsBody(
                 Spacer(Modifier.width(4.dp))
                 Text("添加联系人")
             }
+            quickActions.onSyncContacts?.let { sync ->
+                FilledTonalButton(onClick = sync, shape = RoundedCornerShape(16.dp), modifier = Modifier.heightIn(min = 42.dp)) {
+                    Text("同步通讯录")
+                }
+            }
         }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -215,7 +331,12 @@ internal fun ExpressiveContactsBody(
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth().clickable { onOpenContact(contact) }
+                    modifier = Modifier.fillMaxWidth().then(
+                        if (onLongPressContact != null) {
+                            @OptIn(ExperimentalFoundationApi::class)
+                            Modifier.combinedClickable(onLongClickLabel = "联系人操作", onLongClick = { onLongPressContact(contact) }) { onOpenContact(contact) }
+                        } else Modifier.clickable { onOpenContact(contact) }
+                    )
                 ) {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),

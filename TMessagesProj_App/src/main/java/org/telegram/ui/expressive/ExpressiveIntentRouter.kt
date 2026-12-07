@@ -24,12 +24,37 @@ internal sealed interface ExpressiveIncomingAction {
         val username: String,
         val anchorMessageId: Int = 0,
         val botStartParam: String? = null,
-        override val token: Long = System.nanoTime()
+        override val token: Long = System.nanoTime(),
+        /** Forum topic from t.me/<group>/<topic>/<msg> or ?thread=. */
+        val topicId: Long = 0L,
+        /** ?comment=<id>: open the post's comment thread. */
+        val commentId: Int = 0
     ) : ExpressiveIncomingAction
 
     data class OpenPrivateChannelPost(
         val channelId: Long,
         val anchorMessageId: Int = 0,
+        override val token: Long = System.nanoTime(),
+        val topicId: Long = 0L,
+        val commentId: Int = 0
+    ) : ExpressiveIncomingAction
+
+    /** t.me/+<digits>: resolve a phone number to a user (not an invite hash). */
+    data class ResolvePhone(
+        val phone: String,
+        override val token: Long = System.nanoTime()
+    ) : ExpressiveIncomingAction
+
+    /** t.me/addstickers/<name>, t.me/addemoji/<name>, tg://addstickers?set=<name>. */
+    data class OpenStickerSet(
+        val shortName: String,
+        val emoji: Boolean = false,
+        override val token: Long = System.nanoTime()
+    ) : ExpressiveIncomingAction
+
+    /** tg://login?token=<base64url>: authorize a desktop / web session. */
+    class AcceptLoginToken(
+        val loginToken: ByteArray,
         override val token: Long = System.nanoTime()
     ) : ExpressiveIncomingAction
 
@@ -55,6 +80,12 @@ internal sealed interface ExpressiveIncomingAction {
 
     data class VoipCall(
         val autoAnswer: Boolean,
+        override val token: Long = System.nanoTime()
+    ) : ExpressiveIncomingAction
+
+    /** Aggregated multi-chat notification: carries only the target account. */
+    data class SwitchAccount(
+        val accountSlot: Int,
         override val token: Long = System.nanoTime()
     ) : ExpressiveIncomingAction
 
@@ -112,13 +143,18 @@ internal fun parseExpressiveIntent(intent: Intent?): ExpressiveIncomingAction? {
         val topicId = intent.getLongExtra("topicId", 0L)
         val messageId = intent.getIntExtra("messageId", intent.getIntExtra("message_id", 0))
         if (encId != 0) {
-            return ExpressiveIncomingAction.UnsupportedNotice("当前独立版暂不支持加密私密对话")
+            // P2-B6: secret chat notifications open the encrypted dialog.
+            return ExpressiveIncomingAction.OpenChatById(slot, DialogObject.makeEncryptedDialogId(encId.toLong()), messageId, 0L)
         }
         if (userId != 0L) {
             return ExpressiveIncomingAction.OpenChatById(slot, userId, messageId, topicId)
         }
         if (chatId != 0L) {
             return ExpressiveIncomingAction.OpenChatById(slot, -abs(chatId), messageId, topicId)
+        }
+        // P1-9: grouped notifications only carry currentAccount — open that account's chat list.
+        if (intent.hasExtra("currentAccount") && UserConfig.isValidAccount(rawSlot)) {
+            return ExpressiveIncomingAction.SwitchAccount(rawSlot)
         }
         return null
     }
@@ -140,6 +176,7 @@ internal fun parseExpressiveTelegramUrl(rawUrl: String?): ExpressiveIncomingActi
     val queryParams = parseQueryParams(parsed.rawQuery)
 
     if (scheme == "tg") {
+        parseTgSchemeExtras(host, queryParams)?.let { return it }
         return when (host) {
             "resolve" -> {
                 val domain = queryParams["domain"]?.trim()?.removePrefix("@").orEmpty()
@@ -178,33 +215,92 @@ internal fun parseExpressiveTelegramUrl(rawUrl: String?): ExpressiveIncomingActi
 
     if ((scheme == "http" || scheme == "https") && host in TELEGRAM_HOSTS) {
         val seg = parsed.path?.split('/')?.filter { it.isNotEmpty() }.orEmpty()
-        if (seg.isEmpty()) return null
-        val first = seg[0]
-        val firstLower = first.lowercase()
-        val start = queryParams["start"]?.trim()?.takeIf { it.isNotEmpty() }
-        return when {
-            firstLower == "joinchat" && seg.size >= 2 && seg[1].isNotBlank() ->
-                ExpressiveIncomingAction.JoinInviteHash(seg[1].trim())
-            first.startsWith("+") && first.length > 1 ->
-                ExpressiveIncomingAction.JoinInviteHash(first.substring(1).trim())
-            firstLower == "c" && seg.size >= 2 -> {
-                val cid = seg[1].toLongOrNull() ?: return null
-                val postId = seg.drop(2).lastOrNull()?.toIntOrNull() ?: 0
-                if (cid > 0L) ExpressiveIncomingAction.OpenPrivateChannelPost(cid, postId) else null
-            }
-            firstLower == "s" && seg.size >= 2 -> {
-                val username = seg[1].trim().removePrefix("@")
-                val postId = seg.getOrNull(2)?.toIntOrNull() ?: 0
-                if (username.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(username, postId, start) else null
-            }
-            firstLower !in RESERVED_TME_PATHS && USERNAME_REGEX.matches(first) -> {
-                val postId = seg.getOrNull(1)?.toIntOrNull() ?: 0
-                ExpressiveIncomingAction.OpenUsername(first, postId, start)
-            }
-            else -> null
-        }
+        return parseTelegramPathSegments(seg, queryParams)
     }
     return null
+}
+
+/** URL-safe Base64 (RFC 4648 §5) decoder that tolerates missing padding; null for malformed input. */
+internal fun decodeBase64Url(raw: String): ByteArray? {
+    val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    val clean = raw.trim().trimEnd('=').replace('+', '-').replace('/', '_')
+    if (clean.isEmpty() || clean.length % 4 == 1) return null
+    val out = java.io.ByteArrayOutputStream(clean.length * 3 / 4)
+    var buffer = 0
+    var bits = 0
+    for (ch in clean) {
+        val value = alphabet.indexOf(ch)
+        if (value < 0) return null
+        buffer = (buffer shl 6) or value
+        bits += 6
+        if (bits >= 8) {
+            bits -= 8
+            out.write((buffer shr bits) and 0xFF)
+        }
+    }
+    return out.toByteArray()
+}
+
+private val PHONE_LINK_REGEX = Regex("^\\+?\\d{5,20}$")
+
+/**
+ * P1-5: shared parser for t.me / telegram.me path segments (used by both the String and Uri entry points):
+ * phone links, forum post links (t.me/<g>/<topic>/<msg>, t.me/c/<id>/<topic>/<msg>), ?comment= / ?thread=,
+ * sticker / emoji set links.
+ */
+internal fun parseTelegramPathSegments(seg: List<String>, query: Map<String, String>): ExpressiveIncomingAction? {
+    if (seg.isEmpty()) return null
+    val first = seg[0]
+    val firstLower = first.lowercase()
+    val start = query["start"]?.trim()?.takeIf { it.isNotEmpty() }
+    val commentId = query["comment"]?.toIntOrNull() ?: 0
+    val threadId = query["thread"]?.toLongOrNull() ?: query["topic"]?.toLongOrNull() ?: 0L
+    fun postAndTopic(rest: List<String>): Pair<Int, Long> {
+        val numbers = rest.mapNotNull { it.toLongOrNull() }
+        return when {
+            numbers.size >= 2 -> numbers[1].toInt() to numbers[0]
+            numbers.size == 1 -> numbers[0].toInt() to threadId
+            else -> 0 to threadId
+        }
+    }
+    return when {
+        firstLower == "joinchat" && seg.size >= 2 && seg[1].isNotBlank() ->
+            ExpressiveIncomingAction.JoinInviteHash(seg[1].trim())
+        first.startsWith("+") && first.length > 1 && PHONE_LINK_REGEX.matches(first) ->
+            ExpressiveIncomingAction.ResolvePhone(first.substring(1))
+        first.startsWith("+") && first.length > 1 ->
+            ExpressiveIncomingAction.JoinInviteHash(first.substring(1).trim())
+        (firstLower == "addstickers" || firstLower == "addemoji") && seg.size >= 2 && seg[1].isNotBlank() ->
+            ExpressiveIncomingAction.OpenStickerSet(seg[1].trim(), emoji = firstLower == "addemoji")
+        firstLower == "c" && seg.size >= 2 -> {
+            val cid = seg[1].toLongOrNull() ?: return null
+            val (postId, topicId) = postAndTopic(seg.drop(2))
+            if (cid > 0L) ExpressiveIncomingAction.OpenPrivateChannelPost(cid, postId, topicId = topicId, commentId = commentId) else null
+        }
+        firstLower == "s" && seg.size >= 2 -> {
+            val username = seg[1].trim().removePrefix("@")
+            val postId = seg.getOrNull(2)?.toIntOrNull() ?: 0
+            if (username.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(username, postId, start) else null
+        }
+        firstLower !in RESERVED_TME_PATHS && USERNAME_REGEX.matches(first) -> {
+            val (postId, topicId) = postAndTopic(seg.drop(1))
+            ExpressiveIncomingAction.OpenUsername(first, postId, start, topicId = topicId, commentId = commentId)
+        }
+        else -> null
+    }
+}
+
+/** tg:// hosts that need no Uri object (shared by both entry points). */
+private fun parseTgSchemeExtras(host: String, query: Map<String, String>): ExpressiveIncomingAction? = when (host) {
+    "addstickers", "addemoji" -> query["set"]?.trim()?.takeIf { it.isNotEmpty() }
+        ?.let { ExpressiveIncomingAction.OpenStickerSet(it, emoji = host == "addemoji") }
+    "login" -> query["token"]?.let(::decodeBase64Url)?.takeIf { it.isNotEmpty() }
+        ?.let { ExpressiveIncomingAction.AcceptLoginToken(it) }
+    "resolve" -> {
+        val phone = query["phone"]?.trim()?.removePrefix("+").orEmpty()
+        if (phone.isNotEmpty() && query["domain"].isNullOrBlank() && phone.all(Char::isDigit)) ExpressiveIncomingAction.ResolvePhone(phone) else null
+    }
+    else -> null
 }
 
 private fun parseQueryParams(rawQuery: String?): Map<String, String> {
@@ -228,6 +324,8 @@ internal fun parseExpressiveUri(uri: Uri?): ExpressiveIncomingAction? {
     val host = uri.host?.lowercase().orEmpty()
 
     if (scheme == "tg") {
+        val tgQuery = runCatching { uri.queryParameterNames.associateWith { uri.getQueryParameter(it).orEmpty() } }.getOrDefault(emptyMap())
+        parseTgSchemeExtras(host, tgQuery)?.let { return it }
         return when (host) {
             "resolve" -> {
                 val domain = uri.getQueryParameter("domain")?.trim()?.removePrefix("@").orEmpty()
@@ -275,21 +373,6 @@ internal fun parseExpressiveUri(uri: Uri?): ExpressiveIncomingAction? {
         return when {
             firstLower == "proxy" || firstLower == "socks" ->
                 ExpressiveIncomingAction.OpenSettings(SettingsSubSection.Proxy, uri)
-            firstLower == "joinchat" && seg.size >= 2 && seg[1].isNotBlank() ->
-                ExpressiveIncomingAction.JoinInviteHash(seg[1].trim())
-            first.startsWith("+") && first.length > 1 ->
-                ExpressiveIncomingAction.JoinInviteHash(first.substring(1).trim())
-            firstLower == "c" && seg.size >= 2 -> {
-                val cid = seg[1].toLongOrNull() ?: return null
-                val postId = seg.drop(2).lastOrNull()?.toIntOrNull() ?: 0
-                if (cid > 0L) ExpressiveIncomingAction.OpenPrivateChannelPost(cid, postId) else null
-            }
-            firstLower == "s" && seg.size >= 2 -> {
-                val username = seg[1].trim().removePrefix("@")
-                val postId = seg.getOrNull(2)?.toIntOrNull() ?: 0
-                val start = uri.getQueryParameter("start")?.trim()?.takeIf { it.isNotEmpty() }
-                if (username.isNotEmpty()) ExpressiveIncomingAction.OpenUsername(username, postId, start) else null
-            }
             firstLower == "share" -> {
                 val url = uri.getQueryParameter("url")?.trim().orEmpty()
                 val text = uri.getQueryParameter("text")?.trim().orEmpty()
@@ -300,16 +383,27 @@ internal fun parseExpressiveUri(uri: Uri?): ExpressiveIncomingAction? {
                     )
                 } else null
             }
-            firstLower !in RESERVED_TME_PATHS && USERNAME_REGEX.matches(first) -> {
-                val postId = seg.getOrNull(1)?.toIntOrNull() ?: 0
-                val start = uri.getQueryParameter("start")?.trim()?.takeIf { it.isNotEmpty() }
-                ExpressiveIncomingAction.OpenUsername(first, postId, start)
-            }
-            else -> null
+            else -> parseTelegramPathSegments(
+                seg,
+                runCatching { uri.queryParameterNames.associateWith { uri.getQueryParameter(it).orEmpty() } }.getOrDefault(emptyMap())
+            )
         }
     }
 
     return null
+}
+
+/** P1-5: resolves t.me/+<phone> links through contacts.resolvePhone. */
+internal suspend fun resolvePhoneSelection(account: DialogAccount, phone: String): ChatSelection {
+    check(account.isCurrent()) { "当前账号状态已切换，请重试。" }
+    val res = sendExpressiveRpc(account.slot, TLRPC.TL_contacts_resolvePhone().apply { this.phone = phone }) as? TLRPC.TL_contacts_resolvedPeer
+        ?: error("未找到该手机号对应的 Telegram 用户。")
+    val controller = MessagesController.getInstance(account.slot)
+    controller.putUsers(res.users, false)
+    controller.putChats(res.chats, false)
+    val userId = (res.peer as? TLRPC.TL_peerUser)?.user_id ?: error("未找到该手机号对应的 Telegram 用户。")
+    val user = controller.getUser(userId)
+    return buildSelectionFromPeer(account, userId, user, "用户 $userId")
 }
 
 private fun buildSelectionFromPeer(
@@ -338,6 +432,32 @@ private fun buildSelectionFromPeer(
 internal suspend fun resolveDialogSelectionById(
     account: DialogAccount,
     dialogId: Long,
+    anchorMessageId: Int = 0,
+    topicId: Long = 0L
+): ChatSelection? =
+    resolveDialogSelectionByIdInternal(account, dialogId, anchorMessageId)?.copy(initialTopicId = topicId.coerceAtLeast(0L))
+
+private suspend fun fetchMissingPeer(account: DialogAccount, dialogId: Long): TLObject? = runCatching {
+    // Push-delivered chats may not be in the local database yet: ask the server (access_hash may be 0 for min peers).
+    val controller = MessagesController.getInstance(account.slot)
+    if (dialogId > 0L) {
+        val input = controller.getInputUser(dialogId)?.takeIf { it !is TLRPC.TL_inputUserEmpty }
+            ?: TLRPC.TL_inputUser().apply { user_id = dialogId; access_hash = 0L }
+        val res = sendExpressiveRpc(account.slot, TLRPC.TL_users_getUsers().apply { id.add(input) })
+        (res as? org.telegram.tgnet.Vector<*>)?.objects?.filterIsInstance<TLRPC.User>()?.firstOrNull { it.id == dialogId }
+            ?.also { controller.putUser(it, false) }
+    } else {
+        val chatId = -dialogId
+        val input = controller.getInputChannel(chatId)?.takeIf { it !is TLRPC.TL_inputChannelEmpty }
+            ?: TLRPC.TL_inputChannel().apply { channel_id = chatId; access_hash = 0L }
+        val res = sendExpressiveRpc(account.slot, TLRPC.TL_channels_getChannels().apply { id.add(input) }) as? TLRPC.messages_Chats
+        res?.chats?.firstOrNull { it.id == chatId }?.also { controller.putChat(it, false) }
+    }
+}.getOrNull()
+
+private suspend fun resolveDialogSelectionByIdInternal(
+    account: DialogAccount,
+    dialogId: Long,
     anchorMessageId: Int = 0
 ): ChatSelection? {
     if (dialogId == 0L || !account.isCurrent()) return null
@@ -345,6 +465,14 @@ internal suspend fun resolveDialogSelectionById(
         return ChatSelection(account, account.userId, "收藏消息", PeerKind.Self, null, initialAnchorId = anchorMessageId)
     }
     val controller = MessagesController.getInstance(account.slot)
+    if (isSecretDialog(dialogId)) {
+        if (secretChatOf(account.slot, dialogId) == null) {
+            withContext(Dispatchers.IO) { controller.getEncryptedChatDB(DialogObject.getEncryptedChatId(dialogId), true) }
+        }
+        val secretUser = secretChatUser(account.slot, dialogId) ?: return null
+        return ChatSelection(account, dialogId, secretChatTitle(account.slot, dialogId), PeerKind.User,
+            localAvatarFile(account.slot, secretUser), initialAnchorId = anchorMessageId)
+    }
     var peer: TLObject? = if (dialogId > 0L) controller.getUser(dialogId) else controller.getChat(-dialogId)
     if (peer == null) {
         val loaded = withContext(Dispatchers.IO) {
@@ -359,6 +487,7 @@ internal suspend fun resolveDialogSelectionById(
             peer = loaded
         }
     }
+    if (peer == null) peer = fetchMissingPeer(account, dialogId)
     if (peer == null) return null
     val fallback = if (dialogId > 0L) "用户 $dialogId" else "会话 ${-dialogId}"
     return buildSelectionFromPeer(account, dialogId, peer, fallback, anchorMessageId)

@@ -35,6 +35,38 @@ internal sealed interface MessageEntityClick {
     data class Username(val username: String) : MessageEntityClick
     data class Hashtag(val tag: String) : MessageEntityClick
     data class BotCommand(val command: String) : MessageEntityClick
+    data class Email(val address: String) : MessageEntityClick
+    data class Phone(val number: String) : MessageEntityClick
+    data class MentionUser(val userId: Long) : MessageEntityClick
+    data class CopyCode(val code: String) : MessageEntityClick
+}
+
+private val ALLOWED_LINK_SCHEMES = setOf("http", "https", "tg", "tonsite")
+
+/**
+ * P1-5: normalises a URL entity — adds https:// to bare links, accepts tg://, percent-encodes spaces and
+ * non-ASCII characters (Chinese paths) — and returns null for anything that is not a safe link.
+ */
+internal fun normalizeEntityUrl(raw: String): String? {
+    var url = raw.trim()
+    if (url.isEmpty()) return null
+    val schemeEnd = url.indexOf("://")
+    val hasScheme = schemeEnd > 0 && url.substring(0, schemeEnd).all { it.isLetterOrDigit() || it == '+' || it == '-' || it == '.' }
+    if (!hasScheme && !url.startsWith("tg:", ignoreCase = true)) url = "https://$url"
+    val encoded = buildString {
+        for (ch in url) {
+            when {
+                ch == ' ' -> append("%20")
+                ch.code > 127 -> ch.toString().toByteArray(Charsets.UTF_8).forEach { b -> append('%').append(String.format(Locale.ROOT, "%02X", b.toInt() and 0xFF)) }
+                else -> append(ch)
+            }
+        }
+    }
+    val uri = runCatching { URI(encoded) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+    if (scheme !in ALLOWED_LINK_SCHEMES) return null
+    if ((scheme == "http" || scheme == "https") && uri.host.isNullOrBlank()) return null
+    return encoded
 }
 
 @Immutable
@@ -75,7 +107,50 @@ internal data class CachedPoll(
     val totalVoters: Int,
     val options: List<CachedPollOption>,
     val solution: String = ""
+) {
+    val hasVoted: Boolean get() = options.any { it.chosen }
+}
+
+/** P1-6: pure poll interaction state machine (unit-tested). */
+internal data class PollInteraction(
+    /** Options can be tapped / toggled. */
+    val canSelect: Boolean,
+    /** Multiple-choice: options toggle locally and a "submit" button sends them together. */
+    val needsSubmit: Boolean,
+    /** "撤回投票" button visible (sends empty options). */
+    val canRetract: Boolean,
+    /** Percentages, correct answers and solution are visible. */
+    val showResults: Boolean
 )
+
+internal fun pollInteraction(poll: CachedPoll, canAct: Boolean): PollInteraction {
+    val voted = poll.hasVoted
+    val showResults = voted || poll.closed
+    val canSelect = canAct && !poll.closed && !voted
+    val canRetract = canAct && !poll.closed && voted && !poll.isQuiz && !poll.revotingDisabled
+    return PollInteraction(
+        canSelect = canSelect,
+        needsSubmit = canSelect && poll.multipleChoice && !poll.isQuiz,
+        canRetract = canRetract,
+        showResults = showResults
+    )
+}
+
+/** Validates the option set about to be sent; empty = retract. Returns an error message or null. */
+internal fun validatePollVote(poll: CachedPoll, selected: List<ByteArray>): String? {
+    if (poll.closed) return "该投票已截止。"
+    if (selected.isEmpty()) {
+        return when {
+            !poll.hasVoted -> "尚未投票，无需撤回。"
+            poll.isQuiz -> "测验投票提交后不可撤回。"
+            poll.revotingDisabled -> "该投票不允许修改选择。"
+            else -> null
+        }
+    }
+    if (poll.hasVoted && (poll.isQuiz || poll.revotingDisabled)) return "你已经投过票。"
+    if (selected.size > 1 && (!poll.multipleChoice || poll.isQuiz)) return "该投票只能选择一个选项。"
+    return null
+}
 
 @Immutable
 internal data class MessageReactionChip(val emoji: String, val count: Int, val chosen: Boolean = false)
@@ -94,7 +169,23 @@ internal data class CachedMessage(val id: Int, val text: String, val date: Int, 
     val secretMediaTtlSeconds: Int = 0,
     val hasTextSpoiler: Boolean = false,
     val hasMediaSpoiler: Boolean = false,
-    val inlineKeyboard: List<List<InlineKeyboardButtonItem>> = emptyList())
+    val inlineKeyboard: List<List<InlineKeyboardButtonItem>> = emptyList(),
+    /** P1-1: own sent message not yet read by the peer (✓ delivered vs ✓✓ read). */
+    val unread: Boolean = false)
+
+/** P1-1: an outgoing message is read when its read_state bit 1 is set or it is at/below read_outbox_max_id. */
+internal fun isOutgoingMessageRead(id: Int, readState: Int, outboxMaxId: Int): Boolean =
+    id > 0 && ((readState and 1) != 0 || (outboxMaxId > 0 && id <= outboxMaxId))
+
+internal fun formatOutgoingStatus(sendState: Int, id: Int, unread: Boolean): String = when (sendState) {
+    org.telegram.messenger.MessageObject.MESSAGE_SEND_STATE_SENDING -> "发送中"
+    org.telegram.messenger.MessageObject.MESSAGE_SEND_STATE_SEND_ERROR -> "发送失败"
+    else -> when {
+        id <= 0 -> "等待发送状态"
+        unread -> "已送达 ✓"
+        else -> "已读 ✓✓"
+    }
+}
 @Immutable
 internal data class CachedMedia(val kind: String, val title: String, val detail: String = "", val file: File? = null, val image: File? = null,
     val imageStamp: Long = image?.lastModified() ?: 0, val waveform: ByteArray? = null,
@@ -108,7 +199,9 @@ internal data class CachedMedia(val kind: String, val title: String, val detail:
     val isGif: Boolean = false,
     val stickerEmoji: String = "",
     val width: Int = 0,
-    val height: Int = 0)
+    val height: Int = 0,
+    val isRound: Boolean = false,
+    val durationSeconds: Int = 0)
 
 internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip> =
     message.reactions?.results.orEmpty().mapNotNull { rc ->
@@ -199,6 +292,7 @@ internal data class DocumentMediaMetadata(
     val isGif: Boolean,
     val isVoice: Boolean,
     val isVideo: Boolean,
+    val isRound: Boolean = false,
     val stickerEmoji: String,
     val durationSeconds: Int,
     val width: Int,
@@ -245,6 +339,7 @@ internal fun inspectDocumentMedia(document: TLRPC.Document): DocumentMediaMetada
         isGif = isGif,
         isVoice = isVoice,
         isVideo = isVideo,
+        isRound = isVideo && videoAttr?.round_message == true,
         stickerEmoji = stickerAttr?.alt.orEmpty(),
         durationSeconds = duration,
         width = width,
@@ -490,6 +585,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             val title = when {
                 meta.isSticker -> if (meta.stickerEmoji.isNotBlank()) "贴纸 ${meta.stickerEmoji}" else "贴纸"
                 meta.isGif -> "GIF 动图"
+                meta.isRound -> "圆形视频"
                 else -> docName.ifBlank { meta.kind }
             }
             val detail = when {
@@ -522,7 +618,9 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 isGif = meta.isGif,
                 stickerEmoji = meta.stickerEmoji,
                 width = meta.width,
-                height = meta.height
+                height = meta.height,
+                isRound = meta.isRound,
+                durationSeconds = meta.durationSeconds
             )
         }
         is TLRPC.TL_messageMediaContact -> CachedMedia("联系人", listOfNotNull(media.first_name, media.last_name).joinToString(" "), media.phone_number.orEmpty())
@@ -661,15 +759,34 @@ internal fun cachedRichText(
         if (style != null) addStyle(style, start, stop)
         when (entity) {
             is TLRPC.TL_messageEntityUrl, is TLRPC.TL_messageEntityTextUrl -> {
-                val url = if (entity is TLRPC.TL_messageEntityTextUrl) entity.url else text.substring(start, stop)
-                val uri = runCatching { URI(url) }.getOrNull()
-                if (uri?.scheme?.lowercase(Locale.ROOT) in listOf("http", "https") && !uri?.host.isNullOrBlank()) {
+                val raw = if (entity is TLRPC.TL_messageEntityTextUrl) entity.url.orEmpty() else text.substring(start, stop)
+                val url = normalizeEntityUrl(raw)
+                if (url != null) {
                     if (onEntityClick != null) {
                         addLink(LinkAnnotation.Clickable("url:$url") { onEntityClick(MessageEntityClick.Url(url)) }, start, stop)
-                    } else {
+                    } else if (!url.startsWith("tg:", ignoreCase = true)) {
                         addLink(LinkAnnotation.Url(url), start, stop)
                     }
                 }
+            }
+            is TLRPC.TL_messageEntityEmail -> if (onEntityClick != null) {
+                val address = text.substring(start, stop).trim()
+                if (address.isNotEmpty()) addLink(LinkAnnotation.Clickable("email:$address") { onEntityClick(MessageEntityClick.Email(address)) }, start, stop)
+            }
+            is TLRPC.TL_messageEntityPhone -> if (onEntityClick != null) {
+                val number = text.substring(start, stop).trim()
+                if (number.isNotEmpty()) addLink(LinkAnnotation.Clickable("phone:$number") { onEntityClick(MessageEntityClick.Phone(number)) }, start, stop)
+            }
+            is TLRPC.TL_messageEntityMentionName -> if (onEntityClick != null && entity.user_id > 0L) {
+                addLink(LinkAnnotation.Clickable("mentionname:${entity.user_id}") { onEntityClick(MessageEntityClick.MentionUser(entity.user_id)) }, start, stop)
+            }
+            is TLRPC.TL_inputMessageEntityMentionName -> if (onEntityClick != null) {
+                val uid = (entity.user_id as? TLRPC.TL_inputUser)?.user_id ?: 0L
+                if (uid > 0L) addLink(LinkAnnotation.Clickable("mentionname:$uid") { onEntityClick(MessageEntityClick.MentionUser(uid)) }, start, stop)
+            }
+            is TLRPC.TL_messageEntityCode, is TLRPC.TL_messageEntityPre -> if (onEntityClick != null) {
+                val code = text.substring(start, stop)
+                if (code.isNotBlank()) addLink(LinkAnnotation.Clickable("code:$start") { onEntityClick(MessageEntityClick.CopyCode(code)) }, start, stop)
             }
             is TLRPC.TL_messageEntityMention -> if (onEntityClick != null) {
                 val username = text.substring(start, stop).removePrefix("@").trim()
@@ -725,7 +842,7 @@ internal fun cachedRichText(
     audioEnabled: Boolean = true,
     onClickReply: ((Int) -> Unit)? = null,
     onEntityClick: ((MessageEntityClick) -> Unit)? = null,
-    onVotePoll: ((ByteArray) -> Unit)? = null,
+    onVotePoll: ((List<ByteArray>) -> Unit)? = null,
     accountSlot: Int = 0
 ) {
     if (message.forwarded.isNotBlank()) {
@@ -748,7 +865,17 @@ internal fun cachedRichText(
             }
         }
     }
-    message.media?.let { CachedMediaContent(it, onOpenMedia, audioEnabled, onVotePoll, accountSlot) }
+    val webUrl = ((message.source?.media as? TLRPC.TL_messageMediaWebPage)?.webpage?.url)?.let(::normalizeEntityUrl)
+    message.media?.let { media ->
+        if (media.kind == "网页" && webUrl != null && onEntityClick != null) {
+            // P1-5: tapping a link-preview card opens its URL.
+            Box(Modifier.fillMaxWidth().clickable(onClickLabel = "打开网页") { onEntityClick(MessageEntityClick.Url(webUrl)) }) {
+                CachedMediaContent(media, null, audioEnabled, onVotePoll, accountSlot)
+            }
+        } else {
+            CachedMediaContent(media, onOpenMedia, audioEnabled, onVotePoll, accountSlot, sourceForPlayback = message.source)
+        }
+    }
     if (message.media == null || !message.source?.message.isNullOrBlank()) {
         SpoilerAwareRichText(
             messageId = message.id,
@@ -757,6 +884,39 @@ internal fun cachedRichText(
             hasTextSpoiler = message.hasTextSpoiler && !message.service,
             onEntityClick = onEntityClick
         )
+    }
+}
+
+/** P1-8: round video message — circular preview with duration badge. */
+@Composable
+private fun RoundVideoBubble(media: CachedMedia, onOpen: (() -> Unit)?) {
+    val cover = media.image ?: media.file
+    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, cover, media.imageStamp) {
+        value = cover?.let { f -> runCatching { ExpressiveBitmapCache.getOrDecode(f, 360, decoder = ::decodePanelPreview) }.getOrNull() }
+    }
+    Box(
+        Modifier.size(200.dp).clip(androidx.compose.foundation.shape.CircleShape)
+            .then(if (onOpen != null) Modifier.clickable(onClick = onOpen) else Modifier),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerHighest) {}
+        bitmap?.let { img ->
+            Image(img, contentDescription = "圆形视频", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        }
+        Icon(ExpressiveIcons.Video, contentDescription = null, tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f), modifier = Modifier.size(32.dp))
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.55f),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp)
+        ) {
+            val d = media.durationSeconds
+            Text(
+                (if (media.file == null) "↓ " else "") + String.format(Locale.ROOT, "%d:%02d", d / 60, d % 60),
+                Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = androidx.compose.ui.graphics.Color.White
+            )
+        }
     }
 }
 
@@ -782,11 +942,16 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
     media: CachedMedia,
     onOpen: (() -> Unit)? = null,
     audioEnabled: Boolean = true,
-    onVotePoll: ((ByteArray) -> Unit)? = null,
-    accountSlot: Int = 0
+    onVotePoll: ((List<ByteArray>) -> Unit)? = null,
+    accountSlot: Int = 0,
+    sourceForPlayback: TLRPC.Message? = null
 ) {
     if (media.isSticker && media.secretTtlSeconds == 0 && !media.spoiler) {
         StickerBubbleView(media, accountSlot, onOpen)
+        return
+    }
+    if (media.isRound && media.secretTtlSeconds == 0 && !media.spoiler) {
+        RoundVideoBubble(media, onOpen)
         return
     }
     if (media.isGif && media.secretTtlSeconds == 0) {
@@ -832,16 +997,31 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
             }
             if (media.poll != null) {
                 val poll = media.poll
-                val canVote = !poll.closed && onVotePoll != null
+                val interaction = pollInteraction(poll, onVotePoll != null)
+                var pendingChoices by remember(poll) { mutableStateOf<Set<Int>>(emptySet()) }
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    poll.options.forEach { opt ->
+                    poll.options.forEachIndexed { index, opt ->
                         val pct = if (poll.totalVoters > 0) ((opt.voters * 100f) / poll.totalVoters).toInt() else 0
+                        val pending = index in pendingChoices
+                        val quizWrong = poll.isQuiz && interaction.showResults && opt.chosen && !opt.correct
+                        val quizRight = poll.isQuiz && interaction.showResults && opt.correct
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = if (opt.chosen) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLowest,
+                            color = when {
+                                quizWrong -> MaterialTheme.colorScheme.errorContainer
+                                quizRight -> MaterialTheme.colorScheme.tertiaryContainer
+                                opt.chosen || pending -> MaterialTheme.colorScheme.primaryContainer
+                                else -> MaterialTheme.colorScheme.surfaceContainerLowest
+                            },
                             modifier = Modifier.fillMaxWidth().then(
-                                if (canVote && opt.optionBytes.isNotEmpty()) {
-                                    Modifier.clickable { onVotePoll?.invoke(opt.optionBytes) }
+                                if (interaction.canSelect && opt.optionBytes.isNotEmpty()) {
+                                    Modifier.clickable {
+                                        if (interaction.needsSubmit) {
+                                            pendingChoices = if (pending) pendingChoices - index else pendingChoices + index
+                                        } else {
+                                            onVotePoll?.invoke(listOf(opt.optionBytes))
+                                        }
+                                    }
                                 } else Modifier
                             )
                         ) {
@@ -850,13 +1030,20 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
+                                val prefix = when {
+                                    quizRight -> "✔ "
+                                    quizWrong -> "✗ "
+                                    opt.chosen -> "✓ "
+                                    interaction.needsSubmit -> if (pending) "☑ " else "☐ "
+                                    else -> ""
+                                }
                                 Text(
-                                    (if (opt.chosen) "✓ " else "") + opt.text,
+                                    prefix + opt.text,
                                     Modifier.weight(1f),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = if (opt.chosen) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
                                 )
-                                if (poll.totalVoters > 0) {
+                                if (interaction.showResults && poll.totalVoters > 0) {
                                     Spacer(Modifier.width(8.dp))
                                     Text(
                                         "$pct% (${opt.voters})",
@@ -867,7 +1054,27 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
                             }
                         }
                     }
-                    if (poll.solution.isNotBlank()) {
+                    if (interaction.needsSubmit || interaction.canRetract) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (interaction.needsSubmit) {
+                                FilledTonalButton(
+                                    enabled = pendingChoices.isNotEmpty(),
+                                    onClick = {
+                                        val chosen = pendingChoices.sorted().mapNotNull { poll.options.getOrNull(it)?.optionBytes }
+                                        pendingChoices = emptySet()
+                                        onVotePoll?.invoke(chosen)
+                                    }
+                                ) { Text(if (pendingChoices.isEmpty()) "选择选项" else "提交投票（${pendingChoices.size}）") }
+                            }
+                            if (interaction.canRetract) {
+                                TextButton(onClick = { onVotePoll?.invoke(emptyList()) }) { Text("撤回投票") }
+                            }
+                        }
+                    }
+                    if (poll.isQuiz && poll.hasVoted && !poll.closed) {
+                        Text("测验已作答，答案已锁定。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (interaction.showResults && poll.solution.isNotBlank()) {
                         Text("解析：${poll.solution}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     }
                 }
@@ -907,7 +1114,8 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
                     }
                 } else {
                     var attempt by remember(media.image) { mutableIntStateOf(0) }
-                    val fileLen = media.image.length()
+                    // P2-A2: no stat() during composition; imageStamp was captured off the main thread.
+                    val fileLen = media.imageStamp
                     val cached = remember(media.image, media.imageStamp, fileLen, attempt) {
                         if (attempt == 0) ExpressiveBitmapCache.get(media.image, 1024) else null
                     }
@@ -955,7 +1163,13 @@ internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphic
                 }
             }
             if (audioEnabled && media.secretTtlSeconds == 0 && (media.kind == "语音" || media.kind == "音频")) {
-                media.file?.let { LocalPlayback(it, waveform = media.waveform, isVoice = media.kind == "语音") }
+                val src = sourceForPlayback
+                if (src != null && src.id > 0 && media.file != null) {
+                    // P2-B2: real messages play through MediaController so playback survives navigation.
+                    NativeMessageAudioPlayer(accountSlot, src, isVoice = media.kind == "语音")
+                } else {
+                    media.file?.let { LocalPlayback(it, waveform = media.waveform, isVoice = media.kind == "语音") }
+                }
             }
         }
     }

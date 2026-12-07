@@ -20,9 +20,40 @@ import kotlinx.coroutines.delay
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.SharedConfig
 
-internal fun isExpressivePasscodeLocked(): Boolean =
+/**
+ * P0-4: read-only by default. AndroidUtilities.needShowPasscode(true) consumes ForegroundDetector's
+ * wasInBackground flag, so only the host activity's latch (evaluateAndLatchPasscodeLock) may pass reset=true.
+ */
+internal fun isExpressivePasscodeLocked(reset: Boolean = false): Boolean =
     SharedConfig.passcodeHash.isNotEmpty() &&
-        (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter || AndroidUtilities.needShowPasscode(true))
+        (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter || AndroidUtilities.needShowPasscode(reset))
+
+/**
+ * P0-4: remaining lockout seconds after too many bad passcodes. After a reboot elapsedRealtime restarts
+ * below the stored base; the result is always clamped to [0, retryInMs] so it can never overflow.
+ */
+internal fun computePasscodeRetrySeconds(retryInMs: Long, lastUptimeMs: Long, nowUptimeMs: Long): Int {
+    if (retryInMs <= 0L) return 0
+    val left = if (nowUptimeMs < lastUptimeMs) retryInMs
+    else (retryInMs - (nowUptimeMs - lastUptimeMs)).coerceIn(0L, retryInMs)
+    return ((left + 999L) / 1000L).toInt()
+}
+
+/** Bumped whenever a FLAG_SECURE related preference changes so the host re-applies window flags. */
+internal object ExpressiveSecureState {
+    var revision by mutableIntStateOf(0)
+    fun bump() { revision++ }
+}
+
+internal fun currentPasscodeRetrySeconds(): Int {
+    val now = SystemClock.elapsedRealtime()
+    if (SharedConfig.passcodeRetryInMs > 0 && now < SharedConfig.lastUptimeMillis) {
+        // Device rebooted: restart the window from now instead of an overflowing negative delta.
+        SharedConfig.lastUptimeMillis = now
+        SharedConfig.saveConfig()
+    }
+    return computePasscodeRetrySeconds(SharedConfig.passcodeRetryInMs, SharedConfig.lastUptimeMillis, now)
+}
 
 @Composable
 internal fun ExpressivePasscodeGate(
@@ -37,8 +68,7 @@ internal fun ExpressivePasscodeGate(
     LaunchedEffect(retryRemainSec) {
         if (retryRemainSec > 0) {
             delay(1000)
-            val left = ((SharedConfig.passcodeRetryInMs - (SystemClock.elapsedRealtime() - SharedConfig.lastUptimeMillis)).coerceAtLeast(0L) / 1000L).toInt()
-            retryRemainSec = left
+            retryRemainSec = currentPasscodeRetrySeconds()
         }
     }
 
@@ -80,8 +110,7 @@ internal fun ExpressivePasscodeGate(
 
     LaunchedEffect(Unit) {
         if (SharedConfig.passcodeRetryInMs > 0) {
-            val elapsed = SystemClock.elapsedRealtime() - SharedConfig.lastUptimeMillis
-            retryRemainSec = ((SharedConfig.passcodeRetryInMs - elapsed).coerceAtLeast(0L) / 1000L).toInt()
+            retryRemainSec = currentPasscodeRetrySeconds()
         }
         if (retryRemainSec == 0) {
             triggerBiometric(context)
@@ -144,7 +173,7 @@ internal fun ExpressivePasscodeGate(
                                 input = ""
                                 SharedConfig.increaseBadPasscodeTries()
                                 if (SharedConfig.passcodeRetryInMs > 0) {
-                                    retryRemainSec = (SharedConfig.passcodeRetryInMs / 1000L).toInt().coerceAtLeast(1)
+                                    retryRemainSec = currentPasscodeRetrySeconds().coerceAtLeast(1)
                                 }
                                 error = "密码错误，请重试"
                             }

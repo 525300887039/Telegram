@@ -54,7 +54,7 @@ internal fun ExpressiveRootScreen(
     val context = LocalContext.current
     val view = LocalView.current
     val keyboardController = LocalSoftwareKeyboardController.current
-    val prefs = remember(context) { context.getSharedPreferences("expressive_debug_study", Context.MODE_PRIVATE) }
+    val prefs = remember(context) { context.getSharedPreferences(EXPRESSIVE_UI_PREFS_NAME, Context.MODE_PRIVATE) }
 
     fun hideKeyboardNow() {
         keyboardController?.hide()
@@ -94,6 +94,8 @@ internal fun ExpressiveRootScreen(
     }
 
     var settingsRevision by remember { mutableIntStateOf(0) }
+    // Lives above the tab/sub-page branches: returning from e.g. 设备与登录会话 keeps the settings scroll position.
+    val settingsListState = rememberLazyListState()
     var draft by rememberSaveable { mutableStateOf(prefs.getString("draft", "") ?: "") }
     var reply by rememberSaveable { mutableStateOf(prefs.getBoolean("reply", false)) }
     var sent by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
@@ -125,9 +127,19 @@ internal fun ExpressiveRootScreen(
     var pendingInvitePreview by remember { mutableStateOf<ExpressiveInvitePreview?>(null) }
     var joiningInvite by remember { mutableStateOf(false) }
     var pendingProxyPreview by remember { mutableStateOf<SharedConfig.ProxyInfo?>(null) }
+    var pendingStickerSet by remember { mutableStateOf<ExpressiveIncomingAction.OpenStickerSet?>(null) }
+    var pendingLoginToken by remember { mutableStateOf<ByteArray?>(null) }
     var lastHandledActionToken by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(pendingIncomingAction, passcodeLocked, activeAccount) {
+        val pendingAction = pendingIncomingAction
+        // P0-9: calls may be answered while the passcode lock is shown (chat content stays behind the gate).
+        if (pendingAction is ExpressiveIncomingAction.VoipCall && pendingAction.token != lastHandledActionToken) {
+            lastHandledActionToken = pendingAction.token
+            onConsumeIncomingAction()
+            if (pendingAction.autoAnswer) callbacks.onAnswerIncomingCall()
+            return@LaunchedEffect
+        }
         if (passcodeLocked) return@LaunchedEffect
         val action = pendingIncomingAction ?: return@LaunchedEffect
         if (action.token == lastHandledActionToken) return@LaunchedEffect
@@ -174,9 +186,26 @@ internal fun ExpressiveRootScreen(
             return@LaunchedEffect
         }
 
+        if (action is ExpressiveIncomingAction.SwitchAccount) {
+            lastHandledActionToken = action.token
+            onConsumeIncomingAction()
+            if (action.accountSlot != acc.slot && UserConfig.isValidAccount(action.accountSlot) &&
+                UserConfig.getInstance(action.accountSlot).isClientActivated) {
+                callbacks.onSwitchAccount(action.accountSlot)
+                nav.clearForAccountChange()
+            }
+            hideKeyboardNow()
+            onInChatChanged(false)
+            realDialogs = true
+            nav.homeTab = HomeTab.Chats
+            return@LaunchedEffect
+        }
+
         if (action is ExpressiveIncomingAction.OpenChatById && action.accountSlot != acc.slot) {
             if (UserConfig.isValidAccount(action.accountSlot) && UserConfig.getInstance(action.accountSlot).isClientActivated) {
                 callbacks.onSwitchAccount(action.accountSlot)
+                // P0-10: never keep the previous account's back stack after a notification-driven switch.
+                nav.clearForAccountChange()
                 return@LaunchedEffect
             } else {
                 lastHandledActionToken = action.token
@@ -214,7 +243,7 @@ internal fun ExpressiveRootScreen(
                 nav.resetToHome(HomeTab.Contacts)
             }
             is ExpressiveIncomingAction.OpenChatById -> scope.launch {
-                val sel = resolveDialogSelectionById(acc, action.dialogId, action.anchorMessageId)
+                val sel = resolveDialogSelectionById(acc, action.dialogId, action.anchorMessageId, action.topicId)
                 if (sel != null) {
                     hideKeyboardNow()
                     onInChatChanged(false)
@@ -232,20 +261,31 @@ internal fun ExpressiveRootScreen(
                         onInChatChanged(false)
                         realDialogs = true
                         nav.homeTab = HomeTab.Chats
-                        nav.popToChatOrOpen(sel.copy(botStartParam = action.botStartParam), initialAnchorId = action.anchorMessageId)
+                        if (action.commentId > 0 && action.anchorMessageId > 0 && sel.kind == PeerKind.Channel) {
+                            nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
+                            nav.push(ExpressiveDestination.ChannelComments(sel, action.anchorMessageId, 0L))
+                        } else {
+                            nav.popToChatOrOpen(
+                                sel.copy(botStartParam = action.botStartParam, initialTopicId = action.topicId),
+                                initialAnchorId = action.anchorMessageId
+                            )
+                        }
                     }
                     .onFailure { err ->
                         Toast.makeText(context, formatExpressiveRpcError(err, "无法打开该用户名"), Toast.LENGTH_SHORT).show()
                     }
             }
             is ExpressiveIncomingAction.OpenPrivateChannelPost -> scope.launch {
-                val sel = resolveDialogSelectionById(acc, -action.channelId, action.anchorMessageId)
+                val sel = resolveDialogSelectionById(acc, -action.channelId, action.anchorMessageId, action.topicId)
                 if (sel != null) {
                     hideKeyboardNow()
                     onInChatChanged(false)
                     realDialogs = true
                     nav.homeTab = HomeTab.Chats
                     nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
+                    if (action.commentId > 0 && action.anchorMessageId > 0 && sel.kind == PeerKind.Channel) {
+                        nav.push(ExpressiveDestination.ChannelComments(sel, action.anchorMessageId, 0L))
+                    }
                 } else {
                     Toast.makeText(context, "尚未加入该私有频道或群组", Toast.LENGTH_SHORT).show()
                 }
@@ -267,7 +307,21 @@ internal fun ExpressiveRootScreen(
                         Toast.makeText(context, formatExpressiveRpcError(err, "邀请链接无效或已过期"), Toast.LENGTH_SHORT).show()
                     }
             }
+            is ExpressiveIncomingAction.ResolvePhone -> scope.launch {
+                runCatching { resolvePhoneSelection(acc, action.phone) }
+                    .onSuccess { sel ->
+                        hideKeyboardNow()
+                        onInChatChanged(false)
+                        realDialogs = true
+                        nav.homeTab = HomeTab.Chats
+                        nav.popToChatOrOpen(sel)
+                    }
+                    .onFailure { err -> Toast.makeText(context, formatExpressiveRpcError(err, "无法解析该手机号链接"), Toast.LENGTH_SHORT).show() }
+            }
+            is ExpressiveIncomingAction.OpenStickerSet -> pendingStickerSet = action
+            is ExpressiveIncomingAction.AcceptLoginToken -> pendingLoginToken = action.loginToken
             is ExpressiveIncomingAction.VoipCall -> Unit
+            is ExpressiveIncomingAction.SwitchAccount -> Unit
             is ExpressiveIncomingAction.UnsupportedNotice -> Unit
         }
     }
@@ -334,7 +388,7 @@ internal fun ExpressiveRootScreen(
                     ) { Text("添加并连接") }
                 },
                 dismissButton = {
-                    TextButton(onClick = { pendingProxyPreview = null }) { Text("取消") }
+                    TextButton(onClick = { pendingProxyPreview = null }) { Text(Ex.cancel) }
                 }
             )
         }
@@ -408,9 +462,15 @@ internal fun ExpressiveRootScreen(
                     TextButton(
                         enabled = !joiningInvite,
                         onClick = { pendingInvitePreview = null }
-                    ) { Text("取消") }
+                    ) { Text(Ex.cancel) }
                 }
             )
+        }
+        pendingStickerSet?.let { req ->
+            activeAccount?.let { acc -> StickerSetLinkDialog(acc.slot, req.shortName, req.emoji, onDismiss = { pendingStickerSet = null }) }
+        }
+        pendingLoginToken?.let { tokenBytes ->
+            activeAccount?.let { acc -> LoginTokenConfirmDialog(acc.slot, tokenBytes) { pendingLoginToken = null } }
         }
         val currentAuthSlot = addAccountSlot ?: if (activeAccount == null && !debugDemoAllowed) findAvailableAuthSlot() else null
         if (currentAuthSlot != null) {
@@ -450,7 +510,9 @@ internal fun ExpressiveRootScreen(
                                 ExpressiveAvatar(sel.name, sel.dialogId, sel.kind, sel.avatarFile, size = 34.dp)
                                 Column {
                                     Text(sel.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    val liveHeader = rememberChatHeaderSubtitle(sel)
+                                    // P1-1: typing state of the forum topic currently opened inside this chat.
+                                    val headerTopicId = if (ExpressiveActiveChatState.dialogId == sel.dialogId) ExpressiveActiveChatState.topicId else 0L
+                                    val liveHeader = rememberChatHeaderSubtitle(sel, headerTopicId)
                                     Text(
                                         liveHeader.text,
                                         style = MaterialTheme.typography.labelSmall,
@@ -664,6 +726,12 @@ internal fun ExpressiveRootScreen(
                                 onOpenWithAnchor = { account, row, anchorId ->
                                     hideKeyboardNow()
                                     nav.openChat(ChatSelection(account, row.id, row.name, row.kind, row.avatarFile), initialAnchorId = anchorId)
+                                },
+                                activeAccountSlot = activeAccount?.slot ?: UserConfig.selectedAccount,
+                                onSwitchAccount = { slot ->
+                                    hideKeyboardNow()
+                                    callbacks.onSwitchAccount(slot)
+                                    nav.clearForAccountChange()
                                 }
                             ) { account, row ->
                                 hideKeyboardNow()
@@ -695,6 +763,11 @@ internal fun ExpressiveRootScreen(
                                     onOpenContact = { account, contact ->
                                         hideKeyboardNow()
                                         nav.openChat(ChatSelection(account, contact.userId, contact.name, PeerKind.User, contact.avatarFile))
+                                    },
+                                    onOpenDialog = { account, dialogId, title, avatar ->
+                                        hideKeyboardNow()
+                                        realDialogs = true
+                                        nav.openChat(ChatSelection(account, dialogId, title, PeerKind.User, avatar))
                                     }
                                 )
                             } else if (!inChat && nav.homeTab == HomeTab.Settings) {
@@ -703,13 +776,14 @@ internal fun ExpressiveRootScreen(
                                 }
                                 ExpressiveSettingsScreen(
                                     state = settingsState,
+                                    listState = settingsListState,
                                     callbacks = ExpressiveSettingsCallbacks(
                                         onSwitchAccount = { slot ->
                                             callbacks.onSwitchAccount(slot)
                                             nav.clearForAccountChange()
                                             settingsRevision++
                                         },
-                                        onAddAccount = { onAddAccountSlotChanged(findAvailableAuthSlot()) },
+                                        onAddAccount = { findAvailableAuthSlot()?.let { onAddAccountSlotChanged(it) } },
                                         onSetThemeMode = { mode ->
                                             themeMode = mode
                                             prefs.edit().putString("theme_mode", mode.name).apply()
@@ -748,6 +822,7 @@ internal fun ExpressiveRootScreen(
                                         },
                                         onSetDisableFlagSecure = { enabled ->
                                             org.telegram.messenger.SharedConfig.setDisableFlagSecureEnabled(enabled)
+                                            ExpressiveSecureState.bump()
                                             settingsRevision++
                                         },
                                         onSetArchiveRetentionDays = { days ->
@@ -905,6 +980,22 @@ internal fun ExpressiveRootScreen(
                                             onOpenUsername = { username -> openUsernameTarget(username) },
                                             onOpenUrl = callbacks.onOpenUrl,
                                             onOpenUserProfile = { userId -> openUserProfileById(userId) },
+                                            onOpenDialogWithDraft = { dialogId, topicId, text ->
+                                                scope.launch {
+                                                    val sel = resolveDialogSelectionById(reading.account, dialogId, 0, topicId)
+                                                    if (sel == null) {
+                                                        Toast.makeText(context, "目标会话不可用", Toast.LENGTH_SHORT).show()
+                                                        return@launch
+                                                    }
+                                                    val draftKey = ChatKey(sel.account, sel.dialogId, topicId)
+                                                    val existing = runCatching { chatDrafts.read(draftKey) }.getOrNull()
+                                                    if (existing != null && existing.submission.isEmpty()) {
+                                                        runCatching { chatDrafts.write(draftKey, existing.copy(text = text, entitySpans = emptyList())) }
+                                                    }
+                                                    hideKeyboardNow()
+                                                    nav.openChat(sel.copy(initialTopicId = topicId))
+                                                }
+                                            },
                                             onRegisterBackHandler = onRegisterChatBackHandler,
                                             onAccountGone = {
                                                 hideKeyboardNow()
@@ -916,6 +1007,7 @@ internal fun ExpressiveRootScreen(
                                 is ExpressiveDestination.Profile -> {
                                     val sel = destination.selection
                                     var profileGen by remember(sel) { mutableIntStateOf(0) }
+                                    ProfileLiveEffect(sel) { profileGen++ }
                                     val snapshot = remember(sel, profileGen) { readNativeProfileSnapshot(sel) }
                                     val sharedRepo = remember(sel) { nativeSharedMediaRepository(sel.account, sel.dialogId) }
                                     val profileActions = remember(sel) {
@@ -937,7 +1029,19 @@ internal fun ExpressiveRootScreen(
                                             onJumpToMessage = { msgId ->
                                                 nav.popToChatOrOpen(sel, initialAnchorId = msgId)
                                             },
-                                            onOpenUrl = callbacks.onOpenUrl
+                                            onOpenUrl = callbacks.onOpenUrl,
+                                            onOpenChat = { chatDialogId, _ ->
+                                                scope.launch {
+                                                    val target = resolveDialogSelectionById(sel.account, chatDialogId)
+                                                    if (target != null) {
+                                                        hideKeyboardNow()
+                                                        nav.openChat(target)
+                                                    } else {
+                                                        Toast.makeText(context, "该会话暂不可用", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                }
+                                            },
+                                            onOpenMembers = { nav.push(ExpressiveDestination.GroupManagement(sel)) }
                                         )
                                     }
                                     ExpressiveProfileScreen(
@@ -954,7 +1058,8 @@ internal fun ExpressiveRootScreen(
                                     GroupManagementScreen(
                                         selection = sel,
                                         provider = provider,
-                                        initialSection = destination.initialSection
+                                        initialSection = destination.initialSection,
+                                        onChatDeleted = { nav.resetToHome(HomeTab.Chats) }
                                     )
                                 }
                                 is ExpressiveDestination.ChannelComments -> {
@@ -1005,6 +1110,7 @@ internal fun ExpressiveRootScreen(
                                             accountSlot = slot,
                                             onPasscodeChanged = {
                                                 onPasscodeLockedChanged(isExpressivePasscodeLocked())
+                                                ExpressiveSecureState.bump()
                                                 settingsRevision++
                                             }
                                         )
@@ -1036,7 +1142,7 @@ internal fun ExpressiveRootScreen(
                                     if (shareAcc == null) {
                                         Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                             Text("尚未登录账号，无法发送分享内容。", style = MaterialTheme.typography.bodyLarge)
-                                            Button(onClick = { nav.pop() }) { Text("返回") }
+                                            Button(onClick = { nav.pop() }) { Text(Ex.back) }
                                         }
                                     } else {
                                         ExpressiveShareSheetScreen(
@@ -1078,7 +1184,7 @@ internal fun ExpressiveRootScreen(
                                                         Text("回复林晓", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
                                                         Text("这个版本，我们一起试试？", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                                                     }
-                                                    TextButton(onClick = { reply = false; prefs.edit().putBoolean("reply", false).apply() }) { Text("取消") }
+                                                    TextButton(onClick = { reply = false; prefs.edit().putBoolean("reply", false).apply() }) { Text(Ex.cancel) }
                                                 }
                                             }
                                             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1108,7 +1214,7 @@ internal fun ExpressiveRootScreen(
                                                     enabled = draft.isNotBlank() && sent.size < 100,
                                                     shape = RoundedCornerShape(20.dp),
                                                     modifier = Modifier.heightIn(min = 52.dp)
-                                                ) { Text("发送") }
+                                                ) { Text(Ex.send) }
                                             }
                                             if (sent.size >= 100) Text("本地样例已达 100 条，请重启样例", Modifier.padding(12.dp))
                                         }

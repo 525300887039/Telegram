@@ -5223,7 +5223,18 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	private boolean gotMediaProjection;
 
 	private int getCurrentForegroundType() {
-		return getCurrentForegroundType(this, gotMediaProjection);
+		int type = getCurrentForegroundType(this, gotMediaProjection);
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+			// Only claim the camera type for video calls or when a camera capturer is actually running.
+			boolean wantsCamera = videoCall || groupCall != null || captureDevice[CAPTURE_DEVICE_CAMERA] != 0;
+			if (!wantsCamera) {
+				type &= ~ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+			}
+			if (Build.VERSION.SDK_INT >= 34 && checkSelfPermission(Manifest.permission.MANAGE_OWN_CALLS) == PackageManager.PERMISSION_GRANTED) {
+				type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL;
+			}
+		}
+		return type;
 	}
 	private static int getCurrentForegroundType(ContextWrapper context, boolean gotMediaProjection) {
 		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {

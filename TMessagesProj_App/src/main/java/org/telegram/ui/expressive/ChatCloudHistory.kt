@@ -73,8 +73,23 @@ internal class CloudHistoryLoader(
     }
 }
 
-internal suspend fun fetchNativeCloudHistory(key: ChatKey, offsetId: Int = 0, limit: Int = 30): CloudFetchPage {
+/**
+ * P1-2: makes sure [msgId] is in the local cache, fetching the page around it from the server when needed.
+ * Returns false when the message no longer exists (deleted / inaccessible).
+ */
+internal suspend fun ensureMessageCached(key: ChatKey, msgId: Int): Boolean {
+    if (msgId <= 0) return false
+    suspend fun cached() = loadCachedMessages(key, CacheQuery(anchorId = msgId, limit = 1)).any { it.id == msgId }
+    if (cached()) return true
+    if (!permissionIdentityValid(key)) return false
+    runCatching { fetchNativeCloudHistory(key, msgId + 1, 30, addOffset = -15) }
+    return runCatching { cached() }.getOrDefault(false)
+}
+
+internal suspend fun fetchNativeCloudHistory(key: ChatKey, offsetId: Int = 0, limit: Int = 30, addOffset: Int = 0): CloudFetchPage {
     require(limit in 1..100)
+    // P2-B6: secret chat history only exists on the devices; there is no cloud copy to fetch.
+    if (isSecretDialog(key.dialogId)) return CloudFetchPage(0, true)
     fun checkCurrent() { check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" } }
     checkCurrent()
     val controller = MessagesController.getInstance(key.account.slot)
@@ -87,12 +102,14 @@ internal suspend fun fetchNativeCloudHistory(key: ChatKey, offsetId: Int = 0, li
             this.peer = peer
             this.msg_id = key.topicId.toInt()
             this.offset_id = offsetId
+            this.add_offset = addOffset
             this.limit = limit
         }
     } else {
         TLRPC.TL_messages_getHistory().apply {
             this.peer = peer
             this.offset_id = offsetId
+            this.add_offset = addOffset
             this.limit = limit
         }
     }
@@ -123,8 +140,9 @@ internal suspend fun fetchNativeCloudHistory(key: ChatKey, offsetId: Int = 0, li
     controller.putUsers(response.users, false)
     controller.putChats(ArrayList(response.chats.filter { it !is TLRPC.TL_community }), false)
     val storage = MessagesStorage.getInstance(key.account.slot)
-    val maxId = if (offsetId > 0) offsetId else Integer.MAX_VALUE
-    storage.putMessages(response, key.dialogId, MessagesController.LOAD_BACKWARD, maxId, false, CHAT_MODE_DEFAULT, key.topicId)
+    val around = addOffset != 0 && offsetId > 0
+    val maxId = if (around) offsetId - 1 else if (offsetId > 0) offsetId else Integer.MAX_VALUE
+    storage.putMessages(response, key.dialogId, if (around) MessagesController.LOAD_AROUND_MESSAGE else MessagesController.LOAD_BACKWARD, maxId, false, CHAT_MODE_DEFAULT, key.topicId)
     // Wait on storageQueue barrier so SQLite writes finish before CachedHistory refreshes.
     suspendCancellableCoroutine<Unit> { continuation ->
         storage.storageQueue.postRunnable {
@@ -136,7 +154,7 @@ internal suspend fun fetchNativeCloudHistory(key: ChatKey, offsetId: Int = 0, li
     currentCoroutineContext().ensureActive()
     checkCurrent()
     val fetched = response.messages.size
-    val reachedEnd = fetched < limit || response is TLRPC.TL_messages_messages
+    val reachedEnd = !around && (fetched < limit || response is TLRPC.TL_messages_messages)
     return CloudFetchPage(fetched, reachedEnd)
 }
 

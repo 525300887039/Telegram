@@ -1,0 +1,126 @@
+package org.telegram.ui.expressive
+
+import androidx.compose.runtime.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import org.telegram.messenger.MessagesController
+import org.telegram.messenger.NotificationCenter
+import org.telegram.messenger.support.LongSparseIntArray
+import org.telegram.tgnet.TLRPC
+
+/** Event classes a chat screen reacts to. */
+internal enum class ChatEventKind { Ignore, Reload, Media }
+
+/** updateInterfaces masks that can change something rendered inside a chat (typing/online live in the header). */
+internal val CHAT_RELEVANT_UPDATE_MASK: Int
+    get() = MessagesController.UPDATE_MASK_NAME or MessagesController.UPDATE_MASK_AVATAR or
+        MessagesController.UPDATE_MASK_CHAT or MessagesController.UPDATE_MASK_CHAT_NAME or
+        MessagesController.UPDATE_MASK_CHAT_AVATAR or MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE or
+        MessagesController.UPDATE_MASK_MESSAGE_TEXT or MessagesController.UPDATE_MASK_SEND_STATE or
+        MessagesController.UPDATE_MASK_NEW_MESSAGE or MessagesController.UPDATE_MASK_REACTIONS_READ
+
+/** Pure classification used by the chat observer (P2-A1: no unbounded "else -> true" reloads). */
+internal fun classifyChatEvent(id: Int, args: Array<out Any?>, dialogId: Long): ChatEventKind {
+    fun reloadIf(condition: Boolean) = if (condition) ChatEventKind.Reload else ChatEventKind.Ignore
+    return when (id) {
+        NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed -> ChatEventKind.Media
+        NotificationCenter.didReceiveNewMessages,
+        NotificationCenter.replaceMessagesObjects,
+        NotificationCenter.didUpdateReactions,
+        NotificationCenter.pinnedInfoDidLoad,
+        NotificationCenter.didLoadPinnedMessages -> reloadIf((args.getOrNull(0) as? Long) == dialogId)
+        NotificationCenter.threadMessagesRead -> reloadIf((args.getOrNull(0) as? Long) == dialogId)
+        NotificationCenter.messagesDeleted -> {
+            val channelId = args.getOrNull(1) as? Long ?: 0L
+            reloadIf(channelId == 0L || channelId == -dialogId)
+        }
+        NotificationCenter.messagesRead -> {
+            val inbox = args.getOrNull(0) as? LongSparseIntArray
+            val outbox = args.getOrNull(1) as? LongSparseIntArray
+            reloadIf((inbox?.indexOfKey(dialogId) ?: -1) >= 0 || (outbox?.indexOfKey(dialogId) ?: -1) >= 0)
+        }
+        NotificationCenter.messageReceivedByServer, NotificationCenter.messageSendError -> {
+            // args: oldId, newId, newMsgObj, did, … ; older call sites may omit the dialog id.
+            val did = args.getOrNull(3) as? Long
+            reloadIf(did == null || did == dialogId)
+        }
+        NotificationCenter.chatInfoDidLoad -> {
+            val full = args.getOrNull(0) as? TLRPC.ChatFull
+            reloadIf(full == null || full.id == -dialogId)
+        }
+        NotificationCenter.userInfoDidLoad -> {
+            val uid = args.getOrNull(0) as? Long
+            reloadIf(uid == null || uid == dialogId)
+        }
+        NotificationCenter.updateInterfaces -> {
+            val mask = args.getOrNull(0) as? Int ?: 0
+            reloadIf(mask and CHAT_RELEVANT_UPDATE_MASK != 0)
+        }
+        NotificationCenter.updateMessageMedia -> {
+            val msg = args.getOrNull(0) as? TLRPC.Message
+            reloadIf(msg == null || msg.dialog_id == 0L || msg.dialog_id == dialogId)
+        }
+        NotificationCenter.didUpdatePollResults,
+        NotificationCenter.dialogsNeedReload, NotificationCenter.appDidLogout, NotificationCenter.topicsDidLoaded,
+        NotificationCenter.blockedUsersDidLoad, NotificationCenter.channelRightsUpdated,
+        NotificationCenter.contentSettingsLoaded -> ChatEventKind.Reload
+        else -> ChatEventKind.Ignore
+    }
+}
+
+internal val CHAT_OBSERVED_EVENTS: IntArray get() = intArrayOf(
+    NotificationCenter.dialogsNeedReload, NotificationCenter.didReceiveNewMessages,
+    NotificationCenter.replaceMessagesObjects, NotificationCenter.messagesDeleted, NotificationCenter.appDidLogout,
+    NotificationCenter.topicsDidLoaded, NotificationCenter.updateInterfaces, NotificationCenter.updateMessageMedia,
+    NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed, NotificationCenter.messageReceivedByServer,
+    NotificationCenter.messageSendError, NotificationCenter.chatInfoDidLoad, NotificationCenter.userInfoDidLoad,
+    NotificationCenter.blockedUsersDidLoad, NotificationCenter.channelRightsUpdated,
+    NotificationCenter.contentSettingsLoaded,
+    // P1-1: read receipts, reactions, polls and pins.
+    NotificationCenter.messagesRead, NotificationCenter.threadMessagesRead, NotificationCenter.didUpdateReactions,
+    NotificationCenter.didUpdatePollResults, NotificationCenter.didLoadPinnedMessages, NotificationCenter.pinnedInfoDidLoad
+)
+
+/**
+ * P0-6: shared NotificationCenter observer for normal chats and channel comment threads. Returns the
+ * generation counter (callers may also bump it); media-only events go to [onMediaChanged] instead of
+ * triggering a full SQLite reload.
+ */
+@Composable
+internal fun rememberChatNotificationGeneration(
+    account: DialogAccount,
+    dialogId: Long,
+    onMediaChanged: (() -> Unit)? = null
+): MutableIntState {
+    val generation = remember(account, dialogId) { mutableIntStateOf(0) }
+    val pulse = remember(account, dialogId) { Channel<Unit>(Channel.CONFLATED) }
+    val mediaPulse = remember(account, dialogId) { Channel<Unit>(Channel.CONFLATED) }
+    val latestMedia by rememberUpdatedState(onMediaChanged)
+    LaunchedEffect(pulse) {
+        for (ignored in pulse) {
+            delay(120)
+            generation.intValue++
+        }
+    }
+    LaunchedEffect(mediaPulse) {
+        for (ignored in mediaPulse) {
+            delay(250)
+            val handler = latestMedia
+            if (handler != null) handler() else generation.intValue++
+        }
+    }
+    DisposableEffect(account, dialogId) {
+        val center = NotificationCenter.getInstance(account.slot)
+        val events = CHAT_OBSERVED_EVENTS
+        val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
+            when (classifyChatEvent(id, args, dialogId)) {
+                ChatEventKind.Reload -> pulse.trySend(Unit)
+                ChatEventKind.Media -> mediaPulse.trySend(Unit)
+                ChatEventKind.Ignore -> Unit
+            }
+        }
+        events.forEach { center.addObserver(observer, it) }
+        onDispose { events.forEach { center.removeObserver(observer, it) } }
+    }
+    return generation
+}

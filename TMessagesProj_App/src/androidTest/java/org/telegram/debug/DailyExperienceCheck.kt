@@ -213,8 +213,9 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
     tap("批量转发")
     await("batch forward picker") { has("收藏消息") }
     tap("收藏消息")
-    await("batch forward confirm") { has("确认批量转发") }
-    tap("确认批量转发")
+    // P2-B5: the advanced forward dialog selects targets with checkboxes and sends with one button.
+    await("batch forward confirm") { has("转发（1）") }
+    tap("转发（1）")
     await("batch forward done") { forwardedCount == 1 }
 
     tap("操作")

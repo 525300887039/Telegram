@@ -129,6 +129,45 @@ internal data class ComposerEntitySpan(
     }
 }
 
+private fun cloneMessageEntity(entity: TLRPC.MessageEntity): TLRPC.MessageEntity? = runCatching {
+    val out = org.telegram.tgnet.SerializedData()
+    entity.serializeToStream(out)
+    val input = org.telegram.tgnet.SerializedData(out.toByteArray())
+    TLRPC.MessageEntity.TLdeserialize(input, input.readInt32(false), false)
+}.getOrNull()
+
+/**
+ * P1-2: maps message entities from [oldText] onto [newText] using the common prefix / suffix of both
+ * strings. Entities fully before the edit keep their offsets, entities after it shift, entities that
+ * overlap the edited region are stretched or clipped; entities that collapse to nothing are dropped.
+ */
+internal fun adjustMessageEntitiesForEdit(oldText: String, newText: String, entities: List<TLRPC.MessageEntity>): List<TLRPC.MessageEntity> {
+    if (entities.isEmpty()) return emptyList()
+    var prefix = 0
+    val minLen = minOf(oldText.length, newText.length)
+    while (prefix < minLen && oldText[prefix] == newText[prefix]) prefix++
+    var suffix = 0
+    while (suffix < minLen - prefix && oldText[oldText.length - 1 - suffix] == newText[newText.length - 1 - suffix]) suffix++
+    val oldEditEnd = oldText.length - suffix
+    val delta = newText.length - oldText.length
+    // Text inserted exactly at an entity boundary never inherits that entity's formatting.
+    fun map(pos: Int, isEnd: Boolean): Int = when {
+        pos < prefix -> pos
+        pos == prefix && isEnd -> pos
+        pos == prefix && oldEditEnd > prefix -> pos
+        pos >= oldEditEnd -> pos + delta
+        else -> if (isEnd) oldEditEnd + delta else prefix
+    }
+    return entities.mapNotNull { entity ->
+        val start = entity.offset
+        val end = entity.offset + entity.length
+        val newStart = map(start, false).coerceIn(0, newText.length)
+        val newEnd = map(end, true).coerceIn(0, newText.length)
+        if (newEnd <= newStart) return@mapNotNull null
+        cloneMessageEntity(entity)?.apply { offset = newStart; length = newEnd - newStart }
+    }
+}
+
 internal fun adjustEntitySpansForTextEdit(
     oldText: String,
     newText: String,
@@ -347,6 +386,35 @@ internal fun loadBotCommandCandidates(key: ChatKey, query: String): List<BotComm
     }.take(20)
 }
 
+/**
+ * P1-6: `@word ` only queries inline results when the user is (or turns out to be) a bot.
+ * Returns the debounce before querying, or null when the local cache says it is not a bot.
+ */
+internal fun inlineBotQueryDelayMs(localIsBot: Boolean?): Long? = when (localIsBot) {
+    true -> 350L
+    null -> 600L
+    false -> null
+}
+
+internal fun localInlineBotState(key: ChatKey, botUsername: String): Boolean? {
+    if (!key.account.isCurrent()) return false
+    val user = runCatching { MessagesController.getInstance(key.account.slot).getUser(botUsername) }.getOrNull() ?: return null
+    return user.bot
+}
+
+/** P1-6 / P1-7: reply_to for inline results honours forum topics and comment threads; General (1) gets none. */
+internal fun buildAssistReplyTo(replyToId: Int, topicId: Long, isCommentThread: Boolean): TLRPC.TL_inputReplyToMessage? {
+    val top = if (topicId > 1L || (isCommentThread && topicId > 0L)) topicId.toInt() else 0
+    if (replyToId <= 0 && top <= 0) return null
+    return TLRPC.TL_inputReplyToMessage().apply {
+        reply_to_msg_id = if (replyToId > 0) replyToId else top
+        if (top > 0 && !isCommentThread) {
+            top_msg_id = top
+            flags = flags or 1
+        }
+    }
+}
+
 internal suspend fun loadInlineBotResults(
     key: ChatKey,
     botUsername: String,
@@ -403,9 +471,9 @@ internal suspend fun sendInlineAssistResult(
         random_id = Utilities.random.nextLong()
         query_id = item.queryId
         id = item.id
-        if (replyToId > 0) {
+        buildAssistReplyTo(replyToId, key.topicId, key.isCommentThread)?.let {
             flags = flags or 1
-            reply_to = TLRPC.TL_inputReplyToMessage().apply { reply_to_msg_id = replyToId }
+            reply_to = it
         }
     }
     val updates = sendExpressiveRpc(key.account.slot, req) as? TLRPC.Updates
@@ -431,6 +499,7 @@ internal fun ChatInputAssistStrip(
     var commands by remember { mutableStateOf<List<BotCommandCandidate>>(emptyList()) }
     var inlineResults by remember { mutableStateOf<List<InlineAssistResultItem>>(emptyList()) }
     var inlineBusy by remember { mutableStateOf(false) }
+    var inlineSending by remember { mutableStateOf(false) }
 
     LaunchedEffect(trigger, key) {
         mentions = emptyList()
@@ -445,7 +514,19 @@ internal fun ChatInputAssistStrip(
                 commands = loadBotCommandCandidates(key, trigger.query)
             }
             is InputAssistTrigger.InlineBot -> {
-                delay(350)
+                val wait = inlineBotQueryDelayMs(localInlineBotState(key, trigger.botUsername)) ?: return@LaunchedEffect
+                delay(wait)
+                // Resolve silently first so a plain "@friend " never flashes the inline spinner.
+                if (localInlineBotState(key, trigger.botUsername) != true) {
+                    val resolved = runCatching {
+                        sendExpressiveRpc(key.account.slot, TLRPC.TL_contacts_resolveUsername().apply { username = trigger.botUsername })
+                            as? TLRPC.TL_contacts_resolvedPeer
+                    }.getOrNull() ?: return@LaunchedEffect
+                    if (!key.account.isCurrent()) return@LaunchedEffect
+                    MessagesController.getInstance(key.account.slot).putUsers(resolved.users, false)
+                    MessagesController.getInstance(key.account.slot).putChats(resolved.chats, false)
+                    if (resolved.users.orEmpty().none { it.bot && it.username.equals(trigger.botUsername, ignoreCase = true) }) return@LaunchedEffect
+                }
                 inlineBusy = true
                 try {
                     inlineResults = loadInlineBotResults(key, trigger.botUsername, trigger.query)
@@ -510,7 +591,8 @@ internal fun ChatInputAssistStrip(
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.surface,
-                            modifier = Modifier.widthIn(min = 120.dp, max = 220.dp).clickable {
+                            modifier = Modifier.widthIn(min = 120.dp, max = 220.dp).clickable(enabled = !inlineSending) {
+                                inlineSending = true
                                 scope.launch {
                                     try {
                                         sendInlineAssistResult(key, res, replyToId)
@@ -519,6 +601,8 @@ internal fun ChatInputAssistStrip(
                                         throw c
                                     } catch (err: Exception) {
                                         onError(err.message ?: "发送行内结果失败")
+                                    } finally {
+                                        inlineSending = false
                                     }
                                 }
                             }
@@ -618,10 +702,10 @@ internal fun ComposerFormatBar(
                         onToggleStyle(ComposerFormatStyle.Link, linkUrl)
                         linkDialogOpen = false
                     }
-                ) { Text("确定") }
+                ) { Text(Ex.ok) }
             },
             dismissButton = {
-                TextButton(onClick = { linkDialogOpen = false }) { Text("取消") }
+                TextButton(onClick = { linkDialogOpen = false }) { Text(Ex.cancel) }
             }
         )
     }

@@ -50,6 +50,8 @@ internal class ChatMessageActions(
     val canDelete: (CachedMessage) -> Boolean = { false },
     val canDeleteForAll: (CachedMessage) -> Boolean = { false },
     val canForward: (CachedMessage) -> Boolean = { false },
+    /** P1-3: protected chat + "send copy" enabled → forward as a copy without the forward header. */
+    val forwardAsCopy: (CachedMessage) -> Boolean = { false },
     val canReact: (CachedMessage) -> Boolean = { false },
     val quickReactions: () -> List<String> = { DEFAULT_QUICK_REACTIONS },
     val toggleReaction: suspend (CachedMessage, String) -> Unit = { _, _ -> error("不支持表情反应") },
@@ -61,7 +63,9 @@ internal class ChatMessageActions(
     val canCopy: (CachedMessage) -> Boolean = { true },
     val privacyCopyAllowed: (CachedMessage) -> Boolean = { false },
     val canPin: (CachedMessage) -> Boolean = { false },
-    val pinMessage: suspend (CachedMessage, Boolean, Boolean) -> Unit = { _, _, _ -> error("不支持置顶") },
+    /** (message, unpin, oneSide, notify) */
+    val pinMessage: suspend (CachedMessage, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> error("不支持置顶") },
+    val pinScope: () -> PinScope = { PinScope.Group },
     val copyBatch: (List<CachedMessage>) -> Unit = { list ->
         val first = list.firstOrNull() ?: error("没有可复制的消息。")
         copyText(first)
@@ -69,12 +73,22 @@ internal class ChatMessageActions(
     val forwardBatch: suspend (List<CachedMessage>, ForwardTarget) -> Unit = { list, target ->
         list.forEach { forwardMessage(it, target) }
     },
+    /** P2-B5: archived chats and contacts beyond [forwardTargets]; argument = dialog ids already listed. */
+    val extraForwardTargets: (Set<Long>) -> List<ForwardTarget> = { emptyList() },
+    val forwardWithOptions: suspend (List<CachedMessage>, ForwardTarget, ForwardOptions) -> Unit = { list, target, _ ->
+        forwardBatch(list, target)
+    },
+    /** P2-B5: full reaction list, per-user limit and "set the complete reaction set". */
+    val availableReactions: (CachedMessage) -> List<ReactionOption> = { emptyList() },
+    val maxReactions: () -> Int = { 1 },
+    val setReactions: (suspend (CachedMessage, List<ReactionOption>) -> Unit)? = null,
     val deleteBatch: suspend (List<CachedMessage>, Boolean) -> Unit = { list, forAll ->
         list.forEach { deleteMessage(it, forAll) }
     },
-    val votePoll: (suspend (CachedMessage, ByteArray) -> Unit)? = null,
+    /** Empty option list = retract vote. */
+    val votePoll: (suspend (CachedMessage, List<ByteArray>) -> Unit)? = null,
     val canExportMedia: (CachedMessage) -> Boolean = { false },
-    val openExternal: ((CachedMessage) -> Unit)? = null,
+    val openExternal: (suspend (CachedMessage) -> Unit)? = null,
     val saveMedia: (suspend (CachedMessage) -> Result<String>)? = null
 )
 
@@ -157,6 +171,61 @@ private suspend fun sendMessageUpdateRequest(
     controller.processUpdates(updates, false)
 }
 
+/** P1-3: PrivacyControls SEND_COPY switch for a protected (noforwards) message. */
+internal fun canSendProtectedCopy(slot: Int, source: TLRPC.Message, chat: TLRPC.Chat?): Boolean {
+    if (source.id <= 0 || source is TLRPC.TL_messageService) return false
+    return runCatching {
+        PrivacyControls.canIgnoreNoForwards(PrivacyControls.ProtectedContentAction.SEND_COPY, MessageObject(slot, source, false, false))
+    }.getOrDefault(false)
+}
+
+/**
+ * P1-3: sends a header-less copy instead of messages.forwardMessages (which the server rejects with
+ * CHAT_FORWARDS_RESTRICTED): text + entities as a new message, downloaded media re-uploaded from disk.
+ */
+internal fun sendProtectedCopy(slot: Int, source: TLRPC.Message, targetDialogId: Long, replyTop: MessageObject?) {
+    val text = source.message.orEmpty()
+    val media = source.media
+    val helper = SendMessagesHelper.getInstance(slot)
+    val hasRealMedia = media != null && media !is TLRPC.TL_messageMediaEmpty && media !is TLRPC.TL_messageMediaWebPage
+    if (!hasRealMedia) {
+        check(text.isNotBlank()) { "此消息没有可复制的内容。" }
+        val params = SendMessagesHelper.SendMessageParams.of(text, targetDialogId).apply {
+            if (!source.entities.isNullOrEmpty()) entities = ArrayList(source.entities)
+            replyToTopMsg = replyTop
+            replyToMsg = replyTop
+        }
+        helper.sendMessage(params)
+        return
+    }
+    val local = listOfNotNull(
+        source.attachPath?.takeIf { it.isNotBlank() }?.let { java.io.File(it) },
+        runCatching { FileLoader.getInstance(slot).getPathToMessage(source) }.getOrNull()
+    ).firstOrNull { it.isFile && it.length() > 0L } ?: error("受保护的媒体需先下载到本机后才能以副本转发。")
+    val caption = text.takeIf { it.isNotBlank() }
+    val isPhoto = media is TLRPC.TL_messageMediaPhoto
+    val isVideo = !isPhoto && MessageObject.isVideoMessage(source)
+    if (isPhoto || isVideo) {
+        val info = SendMessagesHelper.SendingMediaInfo().apply {
+            path = local.absolutePath
+            this.isVideo = isVideo
+            forceImage = isPhoto
+            this.caption = caption
+            if (!source.entities.isNullOrEmpty()) entities = ArrayList(source.entities)
+        }
+        SendMessagesHelper.prepareSendingMedia(
+            AccountInstance.getInstance(slot), arrayListOf(info), targetDialogId, replyTop, replyTop, null, null,
+            false, false, null, true, 0, 0, CHAT_MODE_DEFAULT, false, null, null, 0L, false, 0L, 0L, null
+        )
+    } else {
+        val paths = arrayListOf(local.absolutePath)
+        SendMessagesHelper.prepareSendingDocuments(
+            AccountInstance.getInstance(slot), paths, paths, null, caption, media.document?.mime_type,
+            targetDialogId, replyTop, replyTop, null, null, null, true, 0, null, null, 0L, false, 0L
+        )
+    }
+}
+
 private fun resolveForwardTopMessage(
     controller: MessagesController,
     slot: Int,
@@ -207,9 +276,16 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         canForward = { message ->
             val source = message.source
             val chat = currentChat()
-            message.id > 0 && !message.service && source != null &&
-                chat?.noforwards != true &&
-                runCatching { MessageObject(key.account.slot, source, false, false).canForwardMessage() }.getOrDefault(false)
+            message.id > 0 && !message.service && source != null && (
+                (chat?.noforwards != true && !source.noforwards &&
+                    runCatching { MessageObject(key.account.slot, source, false, false).canForwardMessage() }.getOrDefault(false)) ||
+                    canSendProtectedCopy(key.account.slot, source, chat)
+                )
+        },
+        forwardAsCopy = { message ->
+            val source = message.source
+            val chat = currentChat()
+            source != null && (chat?.noforwards == true || source.noforwards) && canSendProtectedCopy(key.account.slot, source, chat)
         },
         canReact = { message ->
             val chat = currentChat()
@@ -279,19 +355,26 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             val chat = currentChat()
             check(MessageObject(key.account.slot, source, false, false).canEditMessage(chat)) { "当前消息已超过编辑权限或时限。" }
             val hasMedia = source.media != null && source.media !is TLRPC.TL_messageMediaEmpty && source.media !is TLRPC.TL_messageMediaWebPage
-            val maxLen = if (hasMedia) 1024 else 4096
+            val maxLen = if (hasMedia) runCatching { controller.captionMaxLengthLimit }.getOrDefault(1024).coerceIn(1, 4096) else 4096
             val trimmed = newText.trim()
             check(hasMedia || trimmed.isNotEmpty()) { "文字消息不能为空。" }
             check(trimmed.length <= maxLen) { "内容最多 $maxLen 字符。" }
             check(trimmed != source.message.orEmpty().trim()) { "内容未发生变化。" }
             val peer = controller.getInputPeer(key.dialogId)
             check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
+            // P1-2: keep bold/links/spoilers etc. by re-mapping the original entities onto the edited text.
+            val keptEntities = adjustMessageEntitiesForEdit(source.message.orEmpty(), trimmed, source.entities.orEmpty())
             val req = TLRPC.TL_messages_editMessage().apply {
                 this.peer = peer
                 this.id = source.id
                 this.message = trimmed
                 this.flags = this.flags or TLObject.FLAG_11
-                if (source.media is TLRPC.TL_messageMediaEmpty) this.no_webpage = true
+                if (keptEntities.isNotEmpty() || source.entities.orEmpty().isNotEmpty()) {
+                    // Send the (possibly empty) list explicitly so removed formatting is also applied.
+                    this.entities.addAll(keptEntities)
+                    this.flags = this.flags or TLObject.FLAG_3
+                }
+                // Link previews are regenerated by the server; never force-disable them for text messages.
             }
             val updates = suspendCancellableCoroutine<TLRPC.Updates> { continuation ->
                 if (!permissionIdentityValid(key)) { continuation.cancel(); return@suspendCancellableCoroutine }
@@ -369,9 +452,13 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             checkActiveAccount()
             val source = fresh?.source ?: error("原消息已不可用，请刷新。")
             val chat = currentChat()
+            val replyTop = resolveForwardTopMessage(controller, key.account.slot, target)
+            if ((chat?.noforwards == true || source.noforwards) && canSendProtectedCopy(key.account.slot, source, chat)) {
+                sendProtectedCopy(key.account.slot, source, target.dialogId, replyTop)
+                return@ChatMessageActions
+            }
             check(chat?.noforwards != true && MessageObject(key.account.slot, source, false, false).canForwardMessage()) { "此消息不允许转发。" }
             val messageObject = MessageObject(key.account.slot, source, false, false)
-            val replyTop = resolveForwardTopMessage(controller, key.account.slot, target)
             SendMessagesHelper.getInstance(key.account.slot).sendMessage(arrayListOf(messageObject), target.dialogId, false, false, true, 0, replyTop, -1, 0L)
         },
         privacyCopyAllowed = { message ->
@@ -407,12 +494,56 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                     ))
                 )
         },
-        pinMessage = { message, unpin, oneSide ->
+        pinMessage = { message, unpin, oneSide, notify ->
             checkActiveAccount()
             val chat = currentChat()
             val user = if (key.dialogId > 0) controller.getUser(key.dialogId) else null
             check(chat != null || user != null) { "会话资料尚未加载。" }
-            controller.pinMessage(chat, user, message.id, unpin, oneSide, true)
+            controller.pinMessage(chat, user, message.id, unpin, oneSide, notify)
+        },
+        pinScope = { nativePinScope(key) },
+        extraForwardTargets = { existing -> nativeExtraForwardTargets(key, existing) },
+        forwardWithOptions = { messages, target, options ->
+            checkActiveAccount()
+            val restriction = nativeForwardRestriction(key.account, target.dialogId, target.topicId)
+            check(restriction == null) { restriction.orEmpty() }
+            val chat = currentChat()
+            val sorted = messages.sortedWith(compareBy<CachedMessage> { it.date }.thenBy { it.id })
+            val sources = ArrayList<TLRPC.Message>(sorted.size)
+            for (msg in sorted) {
+                val fresh = loadCachedMessages(key, CacheQuery(anchorId = msg.id, limit = 1)).firstOrNull { it.id == msg.id }
+                checkActiveAccount()
+                sources += fresh?.source ?: error("部分消息已不可用，请刷新后重试。")
+            }
+            check(sources.isNotEmpty()) { "没有可转发的消息。" }
+            val protectedCopies = chat?.noforwards == true || sources.any { it.noforwards }
+            if (protectedCopies) {
+                check(sources.all { canSendProtectedCopy(key.account.slot, it, chat) }) { "当前会话受转发保护限制。" }
+            } else {
+                check(sources.all { MessageObject(key.account.slot, it, false, false).canForwardMessage() }) { "部分所选消息不允许转发。" }
+            }
+            val replyTop = resolveForwardTopMessage(controller, key.account.slot, target)
+            val helper = SendMessagesHelper.getInstance(key.account.slot)
+            val comment = options.comment.trim()
+            if (comment.isNotEmpty()) {
+                helper.sendMessage(SendMessagesHelper.SendMessageParams.of(comment, target.dialogId).apply {
+                    replyToTopMsg = replyTop
+                    replyToMsg = replyTop
+                    notify = !options.silent
+                })
+            }
+            if (protectedCopies) {
+                sources.forEach { sendProtectedCopy(key.account.slot, it, target.dialogId, replyTop) }
+            } else {
+                val objs = ArrayList(sources.map { MessageObject(key.account.slot, it, false, false) })
+                helper.sendMessage(objs, target.dialogId, options.hideSender || options.hideCaptions, options.hideCaptions, !options.silent, 0, replyTop, -1, 0L)
+            }
+        },
+        availableReactions = { nativeAvailableReactions(key) },
+        maxReactions = { nativeMaxReactions(key.account.slot) },
+        setReactions = { message, reactions ->
+            checkActiveAccount()
+            nativeSetReactions(key, message.id, reactions)
         },
         copyBatch = { messages ->
             val chat = currentChat()
@@ -439,8 +570,22 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             val restriction = nativeForwardRestriction(key.account, target.dialogId, target.topicId)
             check(restriction == null) { restriction.orEmpty() }
             val chat = currentChat()
-            check(chat?.noforwards != true) { "当前会话受转发保护限制。" }
             val sorted = messages.sortedWith(compareBy<CachedMessage> { it.date }.thenBy { it.id })
+            if (chat?.noforwards == true) {
+                // P1-3: protected chat — only possible as copies when "send copy" is enabled.
+                val replyTopCopy = resolveForwardTopMessage(controller, key.account.slot, target)
+                var sent = 0
+                for (msg in sorted) {
+                    val fresh = loadCachedMessages(key, CacheQuery(anchorId = msg.id, limit = 1)).firstOrNull { it.id == msg.id }
+                    checkActiveAccount()
+                    val source = fresh?.source ?: continue
+                    check(canSendProtectedCopy(key.account.slot, source, chat)) { "当前会话受转发保护限制。" }
+                    sendProtectedCopy(key.account.slot, source, target.dialogId, replyTopCopy)
+                    sent++
+                }
+                check(sent > 0) { "没有可转发的消息。" }
+                return@ChatMessageActions
+            }
             val objs = ArrayList<MessageObject>(sorted.size)
             for (msg in sorted) {
                 val fresh = loadCachedMessages(key, CacheQuery(anchorId = msg.id, limit = 1)).firstOrNull { it.id == msg.id }
@@ -475,14 +620,15 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             checkActiveAccount()
             val source = fresh?.source ?: error("原投票消息已不可用，请刷新。")
             val media = source.media as? TLRPC.TL_messageMediaPoll ?: error("该消息不是投票。")
-            val poll = media.poll ?: error("投票内容不可用。")
-            check(!poll.closed) { "该投票已截止。" }
+            media.poll ?: error("投票内容不可用。")
+            val cachedPoll = fresh.media?.poll ?: error("投票内容不可用。")
+            validatePollVote(cachedPoll, optionBytes)?.let { error(it) }
             val peer = controller.getInputPeer(key.dialogId)
             check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
             val req = TLRPC.TL_messages_sendVote().apply {
                 this.peer = peer
                 this.msg_id = source.id
-                this.options.add(optionBytes)
+                this.options.addAll(optionBytes)
             }
             sendMessageUpdateRequest(key, req, "投票失败", ::checkActiveAccount)
         },
@@ -511,8 +657,10 @@ private sealed interface MessageActionModal {
     data class Menu(val message: CachedMessage) : MessageActionModal
     data class Edit(val message: CachedMessage) : MessageActionModal
     data class Delete(val message: CachedMessage) : MessageActionModal
-    data class ForwardPick(val message: CachedMessage) : MessageActionModal
-    data class ForwardConfirm(val message: CachedMessage, val target: ForwardTarget) : MessageActionModal
+    data class Forward(val message: CachedMessage) : MessageActionModal
+    data class Quote(val message: CachedMessage) : MessageActionModal
+    data class PinOptions(val message: CachedMessage) : MessageActionModal
+    data class Reactions(val message: CachedMessage) : MessageActionModal
 }
 
 @Composable
@@ -525,7 +673,9 @@ internal fun MessageActionDialogs(
     onRefresh: () -> Unit,
     onDismiss: () -> Unit,
     pinnedMessageId: Int = 0,
-    onEnterMultiSelect: ((CachedMessage) -> Unit)? = null
+    onEnterMultiSelect: ((CachedMessage) -> Unit)? = null,
+    /** P2-B5: quote-reply with (start, end) offsets into the message text. */
+    onQuoteReply: ((CachedMessage, Int, Int) -> Unit)? = null
 ) {
     var modal by remember(selectedMessage) {
         mutableStateOf<MessageActionModal?>(selectedMessage?.let { MessageActionModal.Menu(it) })
@@ -610,6 +760,18 @@ internal fun MessageActionDialogs(
                                         )
                                     }
                                 }
+                                if (actions.setReactions != null) {
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier.clickable(enabled = !busy, onClickLabel = "更多回应") {
+                                            dialogError = null
+                                            modal = MessageActionModal.Reactions(msg)
+                                        }
+                                    ) {
+                                        Text("＋", Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = MaterialTheme.typography.titleMedium)
+                                    }
+                                }
                             }
                         }
                         if (hasCopyableText && actions.canCopy(msg)) {
@@ -638,10 +800,15 @@ internal fun MessageActionDialogs(
                                 if (isPinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin,
                                 if (isPinned) "取消置顶" else "置顶消息"
                             ) {
+                                if (!isPinned) {
+                                    dialogError = null
+                                    modal = MessageActionModal.PinOptions(msg)
+                                    return@ActionSheetItem
+                                }
                                 busy = true; dialogError = null
                                 scope.launch {
                                     try {
-                                        actions.pinMessage(msg, isPinned, false)
+                                        actions.pinMessage(msg, true, false, false)
                                         onFeedback(if (isPinned) "已取消置顶" else "已置顶消息")
                                         busy = false
                                         modal = null
@@ -662,13 +829,21 @@ internal fun MessageActionDialogs(
                                 onReply(msg)
                                 closeAll()
                             }
+                            if (onQuoteReply != null && !msg.source?.message.isNullOrBlank()) {
+                                ActionSheetItem(ExpressiveIcons.Reply, "引用部分文字回复") {
+                                    dialogError = null
+                                    modal = MessageActionModal.Quote(msg)
+                                }
+                            }
                         }
                         if (msg.media?.file != null && actions.canExportMedia(msg)) {
                             actions.openExternal?.let { opener ->
                                 ActionSheetItem(ExpressiveIcons.File, "用系统应用打开") {
-                                    runCatching { opener(msg) }
-                                        .onSuccess { closeAll() }
-                                        .onFailure { dialogError = it.message ?: "无法使用系统应用打开" }
+                                    scope.launch {
+                                        runCatching { opener(msg) }
+                                            .onSuccess { closeAll() }
+                                            .onFailure { dialogError = it.message ?: "无法使用系统应用打开" }
+                                    }
                                 }
                             }
                             actions.saveMedia?.let { saver ->
@@ -695,9 +870,9 @@ internal fun MessageActionDialogs(
                             }
                         }
                         if (forwardable) {
-                            ActionSheetItem(ExpressiveIcons.Forward, "转发消息") {
+                            ActionSheetItem(ExpressiveIcons.Forward, if (actions.forwardAsCopy(msg)) "以无来源副本转发" else "转发消息") {
                                 dialogError = null
-                                modal = MessageActionModal.ForwardPick(msg)
+                                modal = MessageActionModal.Forward(msg)
                             }
                         }
                         if (deletable) {
@@ -709,13 +884,14 @@ internal fun MessageActionDialogs(
                         dialogError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                     }
                 },
-                confirmButton = { TextButton(onClick = ::closeAll) { Text("取消") } }
+                confirmButton = { TextButton(onClick = ::closeAll) { Text(Ex.cancel) } }
             )
         }
         is MessageActionModal.Edit -> {
             val msg = current.message
             val initial = remember(msg) { msg.source?.message ?: msg.text }
-            val hasMedia = msg.media != null
+            // Web page previews are not media: they keep the 4096 text limit and the "edit text" title.
+            val hasMedia = msg.media != null && msg.media.kind != "网页"
             val maxLen = if (hasMedia) 1024 else 4096
             var text by remember(msg) { mutableStateOf(initial) }
             val trimmed = text.trim()
@@ -769,7 +945,7 @@ internal fun MessageActionDialogs(
                         }
                     ) { Text(if (busy) "保存中…" else "确认保存编辑") }
                 },
-                dismissButton = { TextButton(enabled = !busy, onClick = ::closeAll) { Text("取消") } }
+                dismissButton = { TextButton(enabled = !busy, onClick = ::closeAll) { Text(Ex.cancel) } }
             )
         }
         is MessageActionModal.Delete -> {
@@ -829,113 +1005,76 @@ internal fun MessageActionDialogs(
                         }
                     ) { Text(if (busy) "删除中…" else "确认删除") }
                 },
-                dismissButton = { TextButton(enabled = !busy, onClick = ::closeAll) { Text("取消") } }
+                dismissButton = { TextButton(enabled = !busy, onClick = ::closeAll) { Text(Ex.cancel) } }
             )
         }
-        is MessageActionModal.ForwardPick -> {
+        is MessageActionModal.Forward -> {
+            AdvancedForwardDialog(
+                messages = listOf(current.message),
+                actions = actions,
+                onFeedback = onFeedback,
+                onDone = { modal = null; onDismiss(); onRefresh() },
+                onDismiss = ::closeAll
+            )
+        }
+        is MessageActionModal.Quote -> {
             val msg = current.message
-            val targets = remember(msg) { actions.forwardTargets() }
-            var query by remember(msg) { mutableStateOf("") }
-            val filtered = targets.filter { query.isBlank() || it.name.contains(query.trim(), ignoreCase = true) }
-            AlertDialog(
-                onDismissRequest = ::closeAll,
-                shape = RoundedCornerShape(28.dp),
-                title = { Text("转发到…", style = MaterialTheme.typography.titleLarge) },
-                text = {
-                    Column(Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = query,
-                            onValueChange = { query = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            shape = RoundedCornerShape(24.dp),
-                            leadingIcon = { Icon(ExpressiveIcons.Search, null, Modifier.size(18.dp)) },
-                            placeholder = { Text("搜索转发目标") }
-                        )
-                        if (filtered.isEmpty()) {
-                            Text("没有可用的目标会话", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else {
-                            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                items(filtered, key = { "${it.dialogId}:${it.topicId}" }) { target ->
-                                    Surface(
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                        modifier = Modifier.fillMaxWidth().clickable {
-                                            dialogError = null
-                                            modal = MessageActionModal.ForwardConfirm(msg, target)
-                                        }
-                                    ) {
-                                        Row(
-                                            Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                        ) {
-                                            ExpressiveAvatar(target.name, target.dialogId, target.kind, target.avatarFile, size = 34.dp)
-                                            Text(target.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        }
-                                    }
-                                }
-                            }
+            val text = msg.source?.message.orEmpty()
+            QuoteSelectDialog(
+                text = text,
+                onConfirm = { start, end ->
+                    onQuoteReply?.invoke(msg, start, end)
+                    closeAll()
+                },
+                onDismiss = ::closeAll
+            )
+        }
+        is MessageActionModal.PinOptions -> {
+            val msg = current.message
+            val pinScope = remember(msg) { actions.pinScope() }
+            PinOptionsDialog(
+                scope = pinScope,
+                onConfirm = { oneSide, notify ->
+                    busy = true
+                    scope.launch {
+                        try {
+                            actions.pinMessage(msg, false, oneSide, notify)
+                            onFeedback(if (oneSide) "已仅为自己置顶" else if (!notify && pinScope != PinScope.Self && pinScope != PinScope.Private) "已静默置顶" else "已置顶消息")
+                            busy = false
+                            modal = null
+                            onDismiss()
+                            onRefresh()
+                        } catch (cancelled: CancellationException) {
+                            busy = false
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            busy = false
+                            dialogError = failure.message ?: "置顶操作失败，请重试。"
+                            modal = MessageActionModal.Menu(msg)
                         }
                     }
                 },
-                confirmButton = { TextButton(onClick = ::closeAll) { Text("取消") } }
+                onDismiss = ::closeAll
             )
         }
-        is MessageActionModal.ForwardConfirm -> {
+        is MessageActionModal.Reactions -> {
             val msg = current.message
-            val target = current.target
-            AlertDialog(
-                onDismissRequest = ::closeAll,
-                shape = RoundedCornerShape(28.dp),
-                title = { Text("转发消息确认", style = MaterialTheme.typography.titleLarge) },
-                text = {
-                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("目标会话：${target.name}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                msg.text.replace('\n', ' ').take(160).ifBlank { "媒体消息" },
-                                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                        Text("确认后将通过 Telegram 转发该消息。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        dialogError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                    }
-                },
-                confirmButton = {
-                    Button(
-                        enabled = !busy,
-                        shape = RoundedCornerShape(18.dp),
-                        onClick = {
-                            busy = true; dialogError = null
-                            scope.launch {
-                                try {
-                                    actions.forwardMessage(msg, target)
-                                    onFeedback("已转发到 ${target.name}")
-                                    busy = false
-                                    modal = null
-                                    onDismiss()
-                                    onRefresh()
-                                } catch (cancelled: CancellationException) {
-                                    busy = false
-                                    throw cancelled
-                                } catch (failure: Exception) {
-                                    busy = false
-                                    dialogError = failure.message ?: "转发失败，请重试。"
-                                }
-                            }
-                        }
-                    ) { Text(if (busy) "转发中…" else "确认转发") }
-                },
-                dismissButton = {
-                    TextButton(enabled = !busy, onClick = { dialogError = null; modal = MessageActionModal.ForwardPick(msg) }) { Text("返回重选") }
-                }
-            )
+            val setter = actions.setReactions
+            val options = remember(msg) { actions.availableReactions(msg) }
+            val initial = remember(msg) { nativeChosenReactions(msg) }
+            val limit = remember(msg) { actions.maxReactions() }
+            if (setter == null) {
+                LaunchedEffect(msg) { modal = MessageActionModal.Menu(msg) }
+            } else {
+                FullReactionPickerDialog(
+                    options = options,
+                    initial = initial,
+                    maxReactions = limit,
+                    onApply = { picked -> setter(msg, picked) },
+                    onDone = { note -> onFeedback(note); modal = null; onDismiss(); onRefresh() },
+                    onDismiss = ::closeAll
+                )
+            }
         }
     }
 }
@@ -960,104 +1099,6 @@ private fun ActionSheetItem(
             Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
             Text(label, style = MaterialTheme.typography.bodyLarge, color = tint, fontWeight = FontWeight.Medium)
         }
-    }
-}
-
-@Composable
-internal fun BatchForwardDialog(
-    messages: List<CachedMessage>,
-    actions: ChatMessageActions,
-    onFeedback: (String) -> Unit,
-    onDone: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val targets = remember(messages) { actions.forwardTargets() }
-    var query by remember(messages) { mutableStateOf("") }
-    var picked by remember(messages) { mutableStateOf<ForwardTarget?>(null) }
-    var busy by remember(messages) { mutableStateOf(false) }
-    var dialogError by remember(messages) { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-    val target = picked
-    if (target == null) {
-        val filtered = targets.filter { query.isBlank() || it.name.contains(query.trim(), ignoreCase = true) }
-        AlertDialog(
-            onDismissRequest = { if (!busy) onDismiss() },
-            shape = RoundedCornerShape(28.dp),
-            title = { Text("批量转发 ${messages.size} 条消息到…", style = MaterialTheme.typography.titleLarge) },
-            text = {
-                Column(Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        shape = RoundedCornerShape(24.dp),
-                        leadingIcon = { Icon(ExpressiveIcons.Search, null, Modifier.size(18.dp)) },
-                        placeholder = { Text("搜索转发目标") }
-                    )
-                    if (filtered.isEmpty()) {
-                        Text("没有可用的目标会话", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else {
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(filtered, key = { "${it.dialogId}:${it.topicId}" }) { item ->
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                    modifier = Modifier.fillMaxWidth().clickable { dialogError = null; picked = item }
-                                ) {
-                                    Row(
-                                        Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        ExpressiveAvatar(item.name, item.dialogId, item.kind, item.avatarFile, size = 34.dp)
-                                        Text(item.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = onDismiss) { Text("取消") } }
-        )
-    } else {
-        AlertDialog(
-            onDismissRequest = { if (!busy) onDismiss() },
-            shape = RoundedCornerShape(28.dp),
-            title = { Text("批量转发确认", style = MaterialTheme.typography.titleLarge) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("目标会话：${target.name}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Text("将按时间顺序转发已选中的 ${messages.size} 条消息。", style = MaterialTheme.typography.bodyMedium)
-                    dialogError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                }
-            },
-            confirmButton = {
-                Button(
-                    enabled = !busy,
-                    shape = RoundedCornerShape(18.dp),
-                    onClick = {
-                        busy = true; dialogError = null
-                        scope.launch {
-                            try {
-                                actions.forwardBatch(messages, target)
-                                onFeedback("已批量转发 ${messages.size} 条消息到 ${target.name}")
-                                busy = false
-                                onDone()
-                            } catch (cancelled: CancellationException) {
-                                busy = false; throw cancelled
-                            } catch (failure: Exception) {
-                                busy = false; dialogError = failure.message ?: "批量转发失败，请重试。"
-                            }
-                        }
-                    }
-                ) { Text(if (busy) "转发中…" else "确认批量转发") }
-            },
-            dismissButton = {
-                TextButton(enabled = !busy, onClick = { picked = null; dialogError = null }) { Text("返回重选") }
-            }
-        )
     }
 }
 
@@ -1119,6 +1160,6 @@ internal fun BatchDeleteDialog(
                 }
             ) { Text(if (busy) "删除中…" else "确认批量删除") }
         },
-        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") } }
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(Ex.cancel) } }
     )
 }

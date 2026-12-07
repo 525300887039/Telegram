@@ -17,6 +17,7 @@
 | **7** | [07-expressive-legacy-fallback-and-message-parity.md](07-expressive-legacy-fallback-and-message-parity.md)<br>彻底清除“请在原会话”与 11 类消息/交互平替 | 区分自动删除与阅后即焚、剧透点击揭开、全量媒体/投票卡片/服务消息/特殊引用、慢速模式倒计时、草稿纯文本导入与清空、话题转发、快捷解除屏蔽与 4 GiB 上限 | `fix(expressive): parity` | 阶段 6 + `aa7ae535b` |
 | **8** | [08-expressive-daily-driver-and-channel-polish.md](08-expressive-daily-driver-and-channel-polish.md)<br>日常主力可用性闭环与频道/社交体验精修（Phase 8 & 9） | 体验开关持久化、Bot 内联/回复键盘、按需自动下载、贴纸/GIF 解码渲染、单行输入与一键直发、外部打开/保存本地、频道订阅/Bot `/start`、自动已读与静音/定时/输入状态 | `feat(expressive): phase8-9` | `29aaea1e7` |
 | **9** | [09-daily-driver-completeness-p0-p1-p2.md](09-daily-driver-completeness-p0-p1-p2.md)<br>日常主力体验完整度补齐（P0 / P1 / P2） | Android 13+ 通知权限与保活引导、对话无限分页、登出/资料编辑/2FA管理、原生 Opus `.ogg` + 波形语音、WebRTC 视频通话与一键接听、贴纸/GIF 面板升级、定时队列、拍照录像、输入补全/格式工具、文件夹管理与扫码登录、文案彻底收口 | `milestone/expressive-p0-p1-p2` | `ffe462d97` |
+| **10** | [10-daily-driver-audit-fixes-and-completeness.md](10-daily-driver-audit-fixes-and-completeness.md)<br>全量审计修复与主力体验完整度实现（P0 / P1 / P2） | 全量源码审计 P0（11 项阻断/安全/输入法/Opus/锁屏/分享/VoIP 止血）、P1（12 项交互修复与假开关真接线）、P2-A（6 项性能与稳定性加固）及 P2-B（8 项主力功能补齐：扫码授权 PC、全局播放器、ExoPlayer、全群管、私密聊天、i18n） | `release/v2.2.0-standalone` | `802cf0ec4`（阶段 9） |
 
 ---
 

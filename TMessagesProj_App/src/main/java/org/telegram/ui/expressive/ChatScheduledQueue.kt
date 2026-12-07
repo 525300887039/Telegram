@@ -259,7 +259,7 @@ internal fun ChatScheduledQueueDialog(
             }
         },
         confirmButton = {
-            TextButton(enabled = busyId == null, onClick = onDismiss) { Text("关闭") }
+            TextButton(enabled = busyId == null, onClick = onDismiss) { Text(Ex.close) }
         }
     )
 }

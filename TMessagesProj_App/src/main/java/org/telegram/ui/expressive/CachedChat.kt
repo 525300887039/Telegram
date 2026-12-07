@@ -36,6 +36,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -44,6 +45,14 @@ import org.telegram.messenger.*
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+
+internal const val TYPING_SEND_INTERVAL_MS = 4_000L
+
+/** P2-A5: 0 = send the typing action now; otherwise wait this long first. */
+internal fun typingDelayBeforeNextSend(nowMs: Long, lastSentMs: Long, intervalMs: Long = TYPING_SEND_INTERVAL_MS): Long {
+    if (lastSentMs <= 0L || nowMs < lastSentMs) return 0L
+    return (intervalMs - (nowMs - lastSentMs)).coerceAtLeast(0L)
+}
 
 internal fun shouldAutoMarkDialogRead(
     enabled: Boolean,
@@ -71,50 +80,25 @@ internal fun shouldAutoMarkDialogRead(
     onOpenUsername: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
     onOpenUserProfile: ((Long) -> Unit)? = null,
+    onOpenDialogWithDraft: ((Long, Long, String) -> Unit)? = null,
     onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
     onAccountGone: () -> Unit
 ) {
     val account = selection.account
-    var generation by remember { mutableIntStateOf(0) }
-    var topicId by rememberSaveable(selection) { mutableLongStateOf(0) }
-    val pulse = remember(selection) { Channel<Unit>(Channel.CONFLATED) }
-    LaunchedEffect(pulse) {
-        for (ignored in pulse) {
-            delay(120)
-            generation++
-        }
+    var mediaRevision by remember(selection) { mutableIntStateOf(0) }
+    var generation by rememberChatNotificationGeneration(account, selection.dialogId) { mediaRevision++ }
+    var topicId by rememberSaveable(selection) { mutableLongStateOf(selection.initialTopicId) }
+    SideEffect {
+        ExpressiveActiveChatState.dialogId = selection.dialogId
+        ExpressiveActiveChatState.topicId = topicId
     }
-    DisposableEffect(account, selection.dialogId) {
-        val center = NotificationCenter.getInstance(account.slot)
-        val events = intArrayOf(NotificationCenter.dialogsNeedReload, NotificationCenter.didReceiveNewMessages,
-            NotificationCenter.replaceMessagesObjects, NotificationCenter.messagesDeleted, NotificationCenter.appDidLogout,
-            NotificationCenter.topicsDidLoaded, NotificationCenter.updateInterfaces, NotificationCenter.updateMessageMedia,
-            NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed, NotificationCenter.messageReceivedByServer,
-            NotificationCenter.messageSendError, NotificationCenter.chatInfoDidLoad, NotificationCenter.userInfoDidLoad,
-            NotificationCenter.blockedUsersDidLoad, NotificationCenter.channelRightsUpdated,
-            NotificationCenter.contentSettingsLoaded)
-        val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
-            val relevant = when (id) {
-                NotificationCenter.didReceiveNewMessages,
-                NotificationCenter.replaceMessagesObjects -> (args.getOrNull(0) as? Long) == selection.dialogId
-                NotificationCenter.messagesDeleted -> {
-                    val channelId = args.getOrNull(1) as? Long ?: 0L
-                    channelId == 0L || channelId == -selection.dialogId
-                }
-                NotificationCenter.chatInfoDidLoad -> {
-                    val full = args.getOrNull(0) as? org.telegram.tgnet.TLRPC.ChatFull
-                    full == null || full.id == -selection.dialogId
-                }
-                NotificationCenter.userInfoDidLoad -> {
-                    val uid = args.getOrNull(0) as? Long
-                    uid == null || uid == selection.dialogId
-                }
-                else -> true
+    DisposableEffect(selection) {
+        onDispose {
+            if (ExpressiveActiveChatState.dialogId == selection.dialogId) {
+                ExpressiveActiveChatState.dialogId = 0L
+                ExpressiveActiveChatState.topicId = 0L
             }
-            if (relevant) pulse.trySend(Unit)
         }
-        events.forEach { center.addObserver(observer, it) }
-        onDispose { events.forEach { center.removeObserver(observer, it) } }
     }
     val active = remember(generation, account) { account.isCurrent() }
     if (!active) { LaunchedEffect(Unit) { onAccountGone() }; return }
@@ -169,12 +153,17 @@ internal fun shouldAutoMarkDialogRead(
                 if (cloudHistory.retry()) history.refresh()
             }
         }
+        LaunchedEffect(mediaRevision) {
+            // P2-A1: downloads only re-resolve local media paths, never re-query SQLite.
+            if (mediaRevision > 0 && history.initialized) history.remapMedia(account.slot)
+        }
         LaunchedEffect(generation) {
             if (history.initialized) {
                 history.refresh()
             } else {
                 val initialAnchor = if (selection.initialAnchorId > 0) selection.initialAnchorId
                 else runCatching { store.read(target).anchor }.getOrDefault(0)
+                if (selection.initialAnchorId > 0) ensureMessageCached(target, selection.initialAnchorId)
                 history.open(initialAnchor)
             }
         }
@@ -186,7 +175,10 @@ internal fun shouldAutoMarkDialogRead(
             }
         }
         val (unreadCount, unreadMark) = remember(target, generation) { nativeDialogUnreadState(target) }
-        val pinnedMessageId = remember(target, generation, permissions.ready) { readNativePinnedMessageId(target, metadata) }
+        // P1-1: pinned banner follows local pin storage (own pin/unpin and remote updates) with ChatFull fallback.
+        val pinnedMessageId by produceState(readNativePinnedMessageId(target, metadata), target, generation, permissions.ready) {
+            value = loadNativePinnedMessageId(target, metadata)
+        }
         val stickerProvider = remember(target) { nativeStickerPanelProvider(target) }
         val scheduledProvider = remember(target) { nativeScheduledMessagesProvider(target) }
         val livePrefs = rememberExpressivePreferences()
@@ -230,7 +222,13 @@ internal fun shouldAutoMarkDialogRead(
             messageActions = messageActions,
             pinnedMessageId = pinnedMessageId,
             autoOpenSearch = autoOpenSearch,
-            onJumpToMessage = { msgId -> scope.launch { history.open(msgId) } },
+            onJumpToMessage = { msgId ->
+                scope.launch {
+                    // P1-2: fetch the page around an uncached anchor from the server before opening it.
+                    if (ensureMessageCached(target, msgId)) history.open(msgId)
+                }
+            },
+            initialAnchorId = selection.initialAnchorId,
             onOpenUsername = onOpenUsername,
             onOpenUrl = onOpenUrl,
             stickerProvider = stickerProvider,
@@ -262,6 +260,7 @@ internal fun shouldAutoMarkDialogRead(
             },
             onBotCallback = { msg, data -> nativeSendBotCallback(target, msg.id, data) },
             onOpenUserProfile = onOpenUserProfile,
+            onOpenDialogWithDraft = onOpenDialogWithDraft,
             onRefresh = { generation++ }
         )
     }
@@ -293,6 +292,7 @@ internal fun shouldAutoMarkDialogRead(
     pinnedMessagePreview: String = "",
     autoOpenSearch: Boolean = false,
     onJumpToMessage: ((Int) -> Unit)? = null,
+    initialAnchorId: Int = 0,
     onOpenUsername: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
     stickerProvider: StickerPanelProvider? = null,
@@ -309,6 +309,7 @@ internal fun shouldAutoMarkDialogRead(
     onBotStart: (suspend () -> Unit)? = null,
     onBotCallback: (suspend (CachedMessage, ByteArray) -> BotCallbackResult)? = null,
     onOpenUserProfile: ((Long) -> Unit)? = null,
+    onOpenDialogWithDraft: ((Long, Long, String) -> Unit)? = null,
     onRefresh: () -> Unit
 ) {
     val restored = remember(target) { runCatching { store.read(target) } }
@@ -330,6 +331,14 @@ internal fun shouldAutoMarkDialogRead(
     var matchCursor by remember(target, searchQuery) { mutableIntStateOf(0) }
     var selectedIds by remember(target) { mutableStateOf<Set<Int>>(emptySet()) }
     var batchForwardOpen by remember(target) { mutableStateOf(false) }
+    // P2-B5: cloud search, pinned list and sticker-set preview.
+    var cloudHits by remember(target) { mutableStateOf<List<CloudSearchHit>>(emptyList()) }
+    var cloudCursor by remember(target) { mutableIntStateOf(0) }
+    var cloudSearching by remember(target) { mutableStateOf(false) }
+    var cloudQuery by remember(target) { mutableStateOf("") }
+    var pinnedListOpen by remember(target) { mutableStateOf(false) }
+    var secretInfoOpen by remember(target) { mutableStateOf(false) }
+    var stickerSetInput by remember(target) { mutableStateOf<org.telegram.tgnet.TLRPC.InputStickerSet?>(null) }
     var batchDeleteOpen by remember(target) { mutableStateOf(false) }
     var highlightMessageId by remember(target) { mutableStateOf<Int?>(null) }
     var pendingJumpId by remember(target) { mutableStateOf<Int?>(null) }
@@ -342,12 +351,15 @@ internal fun shouldAutoMarkDialogRead(
     var scheduledRefreshNonce by remember(target) { mutableIntStateOf(0) }
     var pendingBotCallbackKey by remember(target) { mutableStateOf<String?>(null) }
     var botCallbackAlert by remember(target) { mutableStateOf<String?>(null) }
+    var urlAuthPrompt by remember(target) { mutableStateOf<Pair<Int, UrlAuthOutcome.Ask>?>(null) }
+    var switchInlinePick by remember(target) { mutableStateOf<String?>(null) }
     var specialBarBusy by remember(target) { mutableStateOf(false) }
     var specialBarNotice by remember(target) { mutableStateOf<String?>(null) }
     var externalSendNonce by remember(target) { mutableIntStateOf(0) }
     var externalDraftToSend by remember(target) { mutableStateOf<LocalChatDraft?>(null) }
     val composeContext = LocalContext.current
     fun save(next: LocalChatDraft) { store.write(target, next); draft = next }
+    val composerCursor = remember(target) { ComposerCursorState() }
 
     // Debounced native draft sync (1.5s) and flush on dispose (respects non-simple native draft guard).
     val latestDraft by rememberUpdatedState(draft)
@@ -385,18 +397,26 @@ internal fun shouldAutoMarkDialogRead(
 
     val typingCallback by rememberUpdatedState(onTypingActivity)
     var typingSent by remember(target) { mutableStateOf(false) }
+    // P2-A5: keystrokes restart this effect; the timestamp survives restarts so the RPC goes out ≤ once / 4s.
+    val lastTypingSentMs = remember(target) { longArrayOf(0L) }
     LaunchedEffect(target, draft.text, draft.submission, business, bottomBarMode) {
         if (business == null || bottomBarMode != ChatBottomBarMode.Normal || draft.text.isBlank() || draft.submission.isNotEmpty()) {
             if (typingSent) {
                 typingSent = false
+                lastTypingSentMs[0] = 0L
                 typingCallback?.invoke(false)
             }
             return@LaunchedEffect
         }
         typingSent = true
         while (isActive) {
+            val wait = typingDelayBeforeNextSend(android.os.SystemClock.elapsedRealtime(), lastTypingSentMs[0])
+            if (wait > 0L) {
+                delay(wait)
+                continue
+            }
             typingCallback?.invoke(true)
-            delay(4000)
+            lastTypingSentMs[0] = android.os.SystemClock.elapsedRealtime()
         }
     }
     DisposableEffect(target) {
@@ -480,14 +500,24 @@ internal fun shouldAutoMarkDialogRead(
     LaunchedEffect(messages.firstOrNull()?.id) {
         val top = messages.firstOrNull()
         val topId = top?.id ?: 0
+        // P2-A6: even our own new message only scrolls when the user is already near the bottom.
         if (prevTopId != 0 && topId != 0 && topId != prevTopId && !hasNewer &&
-            (position.firstVisibleItemIndex <= 1 || top?.mine == true)
+            (position.firstVisibleItemIndex <= 1 || (top?.mine == true && position.firstVisibleItemIndex <= 2))
         ) {
             position.animateScrollToItem(0)
         }
         prevTopId = topId
     }
 
+    // A jump target that never shows up (deleted / inaccessible) must not stay pending forever.
+    LaunchedEffect(pendingJumpId) {
+        val waiting = pendingJumpId ?: return@LaunchedEffect
+        delay(12_000)
+        if (pendingJumpId == waiting) {
+            pendingJumpId = null
+            feedback = "目标消息已被删除或无法访问。"
+        }
+    }
     // Complete pending jump after history.open(msgId) reloads messages
     LaunchedEffect(displayItems, pendingJumpId) {
         val jumpId = pendingJumpId ?: return@LaunchedEffect
@@ -534,6 +564,22 @@ internal fun shouldAutoMarkDialogRead(
                 if (onOpenUrl != null) onOpenUrl(click.url)
                 else feedback = "链接：${click.url}"
             }
+            is MessageEntityClick.Email -> runCatching {
+                composeContext.startActivity(android.content.Intent(android.content.Intent.ACTION_SENDTO, android.net.Uri.parse("mailto:${click.address}"))
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.onFailure { feedback = "没有可处理邮件的应用：${click.address}" }
+            is MessageEntityClick.Phone -> runCatching {
+                composeContext.startActivity(android.content.Intent(android.content.Intent.ACTION_DIAL, android.net.Uri.parse("tel:${click.number.filter { it.isDigit() || it == '+' }}"))
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.onFailure { feedback = "无法打开拨号：${click.number}" }
+            is MessageEntityClick.MentionUser -> {
+                if (onOpenUserProfile != null) onOpenUserProfile(click.userId)
+                else feedback = "用户 ${click.userId}"
+            }
+            is MessageEntityClick.CopyCode -> {
+                runCatching { copyTextToClipboard(composeContext, click.code) }
+                feedback = "已复制代码块"
+            }
         }
     }
 
@@ -571,8 +617,12 @@ internal fun shouldAutoMarkDialogRead(
     var positionRestored by remember(target) { mutableStateOf(false) }
     LaunchedEffect(result) {
         if (!positionRestored && result?.isSuccess == true && displayItems.isNotEmpty()) {
-            val index = displayItems.indexOfFirst { draft.anchor in it.allIds }
-            position.scrollToItem(index.coerceAtLeast(0) + if (hasNewer) 1 else 0, if (index < 0) 0 else draft.offset)
+            // P1-2: an explicit anchor (reply link / notification / search) wins over the saved scroll anchor.
+            val explicit = initialAnchorId > 0 && displayItems.any { initialAnchorId in it.allIds }
+            val anchorId = if (explicit) initialAnchorId else draft.anchor
+            val index = displayItems.indexOfFirst { anchorId in it.allIds }
+            position.scrollToItem(index.coerceAtLeast(0) + if (hasNewer) 1 else 0, if (index < 0 || explicit) 0 else draft.offset)
+            if (explicit) highlightMessageId = initialAnchorId
             positionRestored = true
         }
     }
@@ -595,8 +645,18 @@ internal fun shouldAutoMarkDialogRead(
             } else {
                 first?.key to scrollOffset
             }
-        }.collect { (id, offset) -> if (id is Int) save(draft.copy(anchor = id, offset = offset)) }
+        }.collectLatest { (id, offset) ->
+            // P2-A2: scroll position is persisted at most once per 300ms of stillness, not every frame.
+            delay(300)
+            // Patch only the position onto the *stored* draft: the in-memory copy may be stale if the draft
+            // changed underneath (native draft sync, another pane), and must not clobber that text.
+            if (id is Int) {
+                val current = runCatching { store.read(target) }.getOrDefault(draft)
+                if (current.anchor != id || current.offset != offset) save(current.copy(anchor = id, offset = offset))
+            }
+        }
     }
+    DisposableEffect(target) { onDispose { store.flush() } }
     val requestOlder by rememberUpdatedState(onOlder)
     val requestNewer by rememberUpdatedState(onNewer)
     LaunchedEffect(position, messages.size, hasOlder, hasNewer, loading, result?.isFailure) {
@@ -620,12 +680,83 @@ internal fun shouldAutoMarkDialogRead(
             onSaveToLocal = messageActions?.saveMedia
         ) { viewer = null }
     }
+    urlAuthPrompt?.let { (authMsgId, ask) ->
+        var allowWrite by remember(ask) { mutableStateOf(ask.requestWrite) }
+        var authBusy by remember(ask) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!authBusy) urlAuthPrompt = null },
+            title = { Text("登录 ${ask.domain}？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${ask.botName.ifBlank { "该机器人" }} 请求使用你的 Telegram 账号登录 ${ask.domain}。对方将获得你的名字、用户名和头像。")
+                    if (ask.requestWrite) {
+                        Row(
+                            Modifier.fillMaxWidth().clickable { allowWrite = !allowWrite },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(checked = allowWrite, onCheckedChange = { allowWrite = it })
+                            Text("允许 ${ask.botName.ifBlank { "机器人" }} 给我发消息", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !authBusy, onClick = {
+                    authBusy = true
+                    scope.launch {
+                        val finalUrl = runCatching { nativeAcceptUrlAuth(target, authMsgId, ask, allowWrite) }
+                            .onFailure { actionError = formatExpressiveRpcError(it, "授权登录失败") }
+                            .getOrNull()
+                        authBusy = false
+                        urlAuthPrompt = null
+                        if (finalUrl != null) onOpenUrl?.invoke(finalUrl)
+                    }
+                }) { Text(if (authBusy) "登录中…" else "登录并打开") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(enabled = !authBusy, onClick = { urlAuthPrompt = null; onOpenUrl?.invoke(ask.url) }) { Text("仅打开链接") }
+                    TextButton(enabled = !authBusy, onClick = { urlAuthPrompt = null }) { Text(Ex.cancel) }
+                }
+            }
+        )
+    }
+    switchInlinePick?.let { queryText ->
+        val pickTargets = remember(queryText) { messageActions?.forwardTargets?.invoke().orEmpty() }
+        var pickFilter by remember(queryText) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { switchInlinePick = null },
+            title = { Text("选择要发送行内查询的会话") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(pickFilter, { pickFilter = it }, singleLine = true, label = { Text("搜索会话") }, modifier = Modifier.fillMaxWidth())
+                    val shown = pickTargets.filter { pickFilter.isBlank() || it.name.contains(pickFilter.trim(), ignoreCase = true) }.take(60)
+                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+                        items(shown.size) { idx ->
+                            val t = shown[idx]
+                            Text(
+                                t.name,
+                                Modifier.fillMaxWidth().clickable {
+                                    switchInlinePick = null
+                                    onOpenDialogWithDraft?.invoke(t.dialogId, t.topicId, queryText)
+                                }.padding(vertical = 10.dp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (pickTargets.isEmpty()) Text("暂无可选会话", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = { switchInlinePick = null }) { Text(Ex.cancel) } }
+        )
+    }
     botCallbackAlert?.let { alertMsg ->
         AlertDialog(
             onDismissRequest = { botCallbackAlert = null },
             title = { Text("机器人提示") },
             text = { Text(alertMsg) },
-            confirmButton = { TextButton(onClick = { botCallbackAlert = null }) { Text("确定") } }
+            confirmButton = { TextButton(onClick = { botCallbackAlert = null }) { Text(Ex.ok) } }
         )
     }
     if (scheduledQueueOpen && scheduledProvider != null) {
@@ -635,6 +766,21 @@ internal fun shouldAutoMarkDialogRead(
             onChanged = { scheduledItems = it },
             onFeedback = { feedback = it; actionError = null },
             onDismiss = { scheduledQueueOpen = false }
+        )
+    }
+    if (secretInfoOpen) {
+        SecretChatInfoDialog(target.account.slot, target.dialogId, onFeedback = { feedback = it }, onDismiss = { secretInfoOpen = false })
+    }
+    if (pinnedListOpen) {
+        PinnedMessagesDialog(key = target, onJump = { id -> jumpToMessage(id) }, onDismiss = { pinnedListOpen = false })
+    }
+    stickerSetInput?.let { input ->
+        StickerSetLinkDialog(
+            accountSlot = target.account.slot,
+            shortName = (input as? org.telegram.tgnet.TLRPC.TL_inputStickerSetShortName)?.short_name.orEmpty(),
+            emoji = false,
+            onDismiss = { stickerSetInput = null },
+            inputOverride = input
         )
     }
     if (messageActions != null) {
@@ -647,10 +793,13 @@ internal fun shouldAutoMarkDialogRead(
             onRefresh = onRefresh,
             onDismiss = { actionTarget = null },
             pinnedMessageId = pinnedMessageId,
-            onEnterMultiSelect = { msg -> selectedIds = setOf(msg.id) }
+            onEnterMultiSelect = { msg -> selectedIds = setOf(msg.id) },
+            onQuoteReply = { msg, start, end ->
+                save(draft.copy(replyId = msg.id, quoteReplyId = msg.id, quoteStart = start, quoteEnd = end))
+            }
         )
         if (batchForwardOpen && selectedMessages.isNotEmpty()) {
-            BatchForwardDialog(
+            AdvancedForwardDialog(
                 messages = selectedMessages,
                 actions = messageActions,
                 onFeedback = { feedback = it; actionError = null },
@@ -703,6 +852,11 @@ internal fun shouldAutoMarkDialogRead(
                         enabled = !loading,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) { Text("最新消息") }
+                }
+                if (isSecretDialog(target.dialogId)) {
+                    TextButton(onClick = { secretInfoOpen = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text("🔒 加密信息")
+                    }
                 }
                 if (onLoadCloudLatest != null || messageActions != null) {
                     TextButton(
@@ -780,6 +934,9 @@ internal fun shouldAutoMarkDialogRead(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (onJumpToMessage != null) {
+                    TextButton(onClick = { pinnedListOpen = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("全部") }
+                }
             }
         }
     }
@@ -821,6 +978,55 @@ internal fun shouldAutoMarkDialogRead(
                             ) { Text("较新一条") }
                         }
                     }
+                    if (onJumpToMessage != null) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            val showingCloud = cloudQuery == searchQuery.trim() && cloudQuery.isNotEmpty()
+                            Text(
+                                when {
+                                    cloudSearching -> "正在搜索云端历史…"
+                                    showingCloud && cloudHits.isEmpty() -> "云端无匹配"
+                                    showingCloud -> "云端 ${cloudCursor + 1} / ${cloudHits.size}：${cloudHits.getOrNull(cloudCursor)?.preview.orEmpty()}"
+                                    else -> "未加载的历史可搜索云端"
+                                },
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (showingCloud && cloudHits.size > 1) {
+                                TextButton(
+                                    enabled = cloudCursor < cloudHits.lastIndex,
+                                    onClick = { cloudCursor = stepCloudCursor(cloudCursor, cloudHits.size, older = true); jumpToMessage(cloudHits[cloudCursor].id) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) { Text("上一条") }
+                                TextButton(
+                                    enabled = cloudCursor > 0,
+                                    onClick = { cloudCursor = stepCloudCursor(cloudCursor, cloudHits.size, older = false); jumpToMessage(cloudHits[cloudCursor].id) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) { Text("下一条") }
+                            } else {
+                                TextButton(
+                                    enabled = !cloudSearching,
+                                    onClick = {
+                                        val q = searchQuery.trim()
+                                        cloudSearching = true
+                                        scope.launch {
+                                            try {
+                                                cloudHits = nativeCloudSearch(target, q)
+                                                cloudQuery = q
+                                                cloudCursor = 0
+                                                cloudHits.firstOrNull()?.let { jumpToMessage(it.id) }
+                                            } catch (c: kotlinx.coroutines.CancellationException) { throw c }
+                                            catch (e: Exception) { feedback = formatExpressiveRpcError(e, "云端搜索失败") }
+                                            finally { cloudSearching = false }
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) { Text("云端搜索") }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -834,7 +1040,7 @@ internal fun shouldAutoMarkDialogRead(
         ) {
             Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(note, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { feedback = null }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("知道了") }
+                TextButton(onClick = { feedback = null }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text(Ex.gotIt) }
             }
         }
     }
@@ -853,7 +1059,7 @@ internal fun shouldAutoMarkDialogRead(
         }
     }
     Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
-        Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().expressiveChatBackground(MaterialTheme.colorScheme.surfaceContainer)) {
         LazyColumn(
             Modifier.fillMaxSize(),
             state = position,
@@ -975,7 +1181,7 @@ internal fun shouldAutoMarkDialogRead(
                     val bubbleShape = groupedBubbleShape(message.mine, message.service, groupedWithAbove, groupedWithBelow)
                     val bubbleColor = when {
                         message.service -> MaterialTheme.colorScheme.surfaceContainerHigh
-                        message.mine -> MaterialTheme.colorScheme.primaryContainer
+                        message.mine -> ownBubbleColor(MaterialTheme.colorScheme.primaryContainer)
                         else -> MaterialTheme.colorScheme.surface
                     }
                     val bubbleInk = when {
@@ -1017,7 +1223,7 @@ internal fun shouldAutoMarkDialogRead(
                         message.forwarded.isBlank() &&
                         !message.media.spoiler &&
                         message.media.secretTtlSeconds == 0
-                    val timeLabel = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(message.date * 1000L))
+                    val timeLabel = remember(message.date) { formatBubbleDateTime(message.date) }
                     Column(
                         modifier = Modifier.widthIn(max = bubbleMaxWidth),
                         horizontalAlignment = if (message.mine) Alignment.End else Alignment.Start
@@ -1098,7 +1304,10 @@ internal fun shouldAutoMarkDialogRead(
                                 } else {
                                     CachedMessageContent(
                                         message,
-                                        onOpenMedia = { viewer = message.id },
+                                        onOpenMedia = {
+                                            val set = message.takeIf { it.media?.isSticker == true }?.let { stickerSetOfMessage(it.source) }
+                                            if (set != null) stickerSetInput = set else viewer = message.id
+                                        },
                                         audioEnabled = viewer == null,
                                         onClickReply = ::jumpToMessage,
                                         onEntityClick = entityClickHandler,
@@ -1107,7 +1316,7 @@ internal fun shouldAutoMarkDialogRead(
                                                 scope.launch {
                                                     runCatching { vote(message, optionBytes) }
                                                         .onSuccess {
-                                                            feedback = "已提交投票"
+                                                            feedback = if (optionBytes.isEmpty()) "已撤回投票" else "已提交投票"
                                                             actionError = null
                                                             onRefresh()
                                                         }
@@ -1176,11 +1385,7 @@ internal fun shouldAutoMarkDialogRead(
                                         )
                                         if (message.mine) {
                                             Text(
-                                                when (message.sendState) {
-                                                    MessageObject.MESSAGE_SEND_STATE_SENDING -> "发送中"
-                                                    MessageObject.MESSAGE_SEND_STATE_SEND_ERROR -> "发送失败"
-                                                    else -> if (message.id > 0) "已发送" else "等待发送状态"
-                                                },
+                                                formatOutgoingStatus(message.sendState, message.id, message.unread),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) MaterialTheme.colorScheme.error else bubbleInk.copy(alpha = 0.72f),
                                                 fontWeight = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) FontWeight.SemiBold else FontWeight.Medium,
@@ -1288,20 +1493,39 @@ internal fun shouldAutoMarkDialogRead(
                                             if (onOpenUrl != null && action.url.isNotBlank()) onOpenUrl(action.url)
                                             else feedback = "链接：${action.url}"
                                         }
+                                        is InlineButtonAction.UrlAuth -> {
+                                            val btnKey = "${message.id}:$rowIdx:$colIdx"
+                                            pendingBotCallbackKey = btnKey
+                                            scope.launch {
+                                                when (val outcome = runCatching { nativeRequestUrlAuth(target, message.id, action.buttonId, action.url) }
+                                                    .getOrElse { UrlAuthOutcome.Open(action.url) }) {
+                                                    is UrlAuthOutcome.Open -> onOpenUrl?.invoke(outcome.url) ?: run { feedback = "链接：${outcome.url}" }
+                                                    is UrlAuthOutcome.Ask -> urlAuthPrompt = message.id to outcome
+                                                }
+                                                pendingBotCallbackKey = null
+                                            }
+                                        }
                                         is InlineButtonAction.CopyText -> {
                                             runCatching { copyTextToClipboard(composeContext, action.copyText) }
                                                 .onSuccess { feedback = "已复制内容" }
                                                 .onFailure { actionError = it.message }
                                         }
                                         is InlineButtonAction.SwitchInline -> {
-                                            if (draft.submission.isEmpty()) {
-                                                val botUser = runCatching {
-                                                    val ctrl = MessagesController.getInstance(target.account.slot)
-                                                    val idToLookup = if (message.senderId > 0L) message.senderId else target.dialogId
-                                                    if (idToLookup > 0L) ctrl.getUser(idToLookup)?.username else null
-                                                }.getOrNull()
-                                                val queryText = if (!botUser.isNullOrBlank()) "@$botUser ${action.query}" else action.query
-                                                save(draft.copy(text = queryText.take(4096)))
+                                            val botUser = runCatching {
+                                                val ctrl = MessagesController.getInstance(target.account.slot)
+                                                val viaBot = message.source?.via_bot_id ?: 0L
+                                                val idToLookup = when {
+                                                    viaBot > 0L -> viaBot
+                                                    message.senderId > 0L -> message.senderId
+                                                    else -> target.dialogId
+                                                }
+                                                if (idToLookup > 0L) ctrl.getUser(idToLookup)?.username else null
+                                            }.getOrNull()
+                                            val queryText = buildSwitchInlineQuery(botUser, action.query).take(4096)
+                                            if (!action.samePeer && onOpenDialogWithDraft != null) {
+                                                switchInlinePick = queryText
+                                            } else if (draft.submission.isEmpty()) {
+                                                save(draft.copy(text = queryText, attachment = null, attachments = emptyList(), entitySpans = emptyList()))
                                                 feedback = "已填入行内查询内容"
                                             }
                                         }
@@ -1542,8 +1766,10 @@ internal fun shouldAutoMarkDialogRead(
                         Box(Modifier.width(3.dp).height(26.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.primary))
                         Spacer(Modifier.width(8.dp))
                         val source = messages.firstOrNull { it.id == draft.replyId }
+                        val quote = draftQuoteText(draft, source?.source?.message)
                         Text(
-                            if (source == null || !source.replyable) "回复源不在当前缓存" else "回复：${source.text}",
+                            if (source == null || !source.replyable) "回复源不在当前缓存"
+                            else if (quote != null) "引用：「$quote」" else "回复：${source.text}",
                             Modifier.weight(1f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -1585,7 +1811,8 @@ internal fun shouldAutoMarkDialogRead(
                     externalSendNonce = externalSendNonce,
                     externalDraftToSend = externalDraftToSend,
                     onExternalSendConsumed = { externalDraftToSend = null },
-                    onScheduledSubmitted = { scheduledRefreshNonce++ }
+                    onScheduledSubmitted = { scheduledRefreshNonce++ },
+                    cursorState = composerCursor
                 )
             } else {
                 Text("本机草稿 · 不发送或同步", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1625,12 +1852,23 @@ internal fun shouldAutoMarkDialogRead(
                     provider = stickerProvider,
                     onInsertEmoji = { emoji ->
                         if (draft.submission.isEmpty() && draft.text.length + emoji.length <= 4096) {
-                            save(draft.copy(text = draft.text + emoji))
+                            if (business != null) {
+                                val (nextText, nextSel) = insertAtSelection(draft.text, composerCursor.selection, emoji)
+                                composerCursor.pendingSelection = nextSel
+                                save(draft.copy(text = nextText, entitySpans = adjustEntitySpansForTextEdit(draft.text, nextText, draft.entitySpans)))
+                            } else {
+                                save(draft.copy(text = draft.text + emoji))
+                            }
                         }
                     },
-                    onStickerSent = { msg -> feedback = msg; onRefresh() },
+                    onStickerSent = { msg ->
+                        feedback = msg
+                        if (draft.replyId != 0 && draft.submission.isEmpty()) save(draft.copy(replyId = 0))
+                        onRefresh()
+                    },
                     onClose = { emojiPanelOpen = false },
-                    confirmBeforeSend = confirmBeforeSend
+                    confirmBeforeSend = confirmBeforeSend,
+                    replyToId = if (draft.submission.isEmpty()) draft.replyId else 0
                 )
             } else if (replyKeyboardOpen && activeReplyKeyboard != null) {
                 ReplyKeyboardPanel(
@@ -1644,13 +1882,15 @@ internal fun shouldAutoMarkDialogRead(
                                 dismissedReplyKeyboardMsgId = activeReplyKeyboard.messageId
                                 replyKeyboardOpen = false
                             }
+                            // P1-6: reply-keyboard taps send exactly the button text; never attach the
+                            // pending media / formatting of the composer.
                             if (business != null && draft.submission.isEmpty()) {
-                                val nextDraft = draft.copy(text = btn.text.take(4096))
+                                val nextDraft = LocalChatDraft(text = btn.text.take(4096), replyId = draft.replyId)
                                 save(nextDraft)
                                 externalDraftToSend = nextDraft
                                 externalSendNonce++
                             } else if (draft.submission.isEmpty()) {
-                                save(draft.copy(text = btn.text.take(4096)))
+                                save(draft.copy(text = btn.text.take(4096), entitySpans = emptyList()))
                             }
                         }
                     },

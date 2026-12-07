@@ -24,6 +24,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.AnimatedFileNative
 import org.telegram.messenger.RLottieNative
@@ -47,6 +49,25 @@ internal fun computeScaledFrameDimensions(
     return w to h
 }
 
+internal object ExpressiveAnimationDecoders {
+    const val MAX_CONCURRENT = 3
+    val permits = Semaphore(MAX_CONCURRENT)
+}
+
+/**
+ * P2-A3: scale for a bitmap laid out with ContentScale.Fit in a box and then rotated by [rotation].
+ * 0°/180° need no correction; for 90°/270° the rotated content must fit the box with swapped sides.
+ */
+internal fun rotatedFitScale(bitmapW: Int, bitmapH: Int, rotation: Float, boxW: Float, boxH: Float): Float {
+    val quarter = ((rotation.toInt() % 360) + 360) % 360
+    if (quarter != 90 && quarter != 270) return 1f
+    if (bitmapW <= 0 || bitmapH <= 0 || boxW <= 0f || boxH <= 0f || !boxW.isFinite() || !boxH.isFinite()) return 1f
+    val fit = minOf(boxW / bitmapW, boxH / bitmapH)
+    val fittedW = bitmapW * fit
+    val fittedH = bitmapH * fit
+    return minOf(boxW / fittedH, boxH / fittedW)
+}
+
 @Composable
 internal fun StaticBitmapImage(
     file: File?,
@@ -55,8 +76,8 @@ internal fun StaticBitmapImage(
     contentScale: ContentScale = ContentScale.Fit,
     modifier: Modifier = Modifier
 ) {
-    val stamp = file?.lastModified() ?: 0L
-    val len = file?.length() ?: 0L
+    // P2-A2: one stat per file instance instead of two on every recomposition.
+    val (stamp, len) = remember(file) { (file?.lastModified() ?: 0L) to (file?.length() ?: 0L) }
     val cached = remember(file, stamp, len, maxPx) { ExpressiveBitmapCache.get(file, maxPx) }
     val imageBitmap by produceState(cached, file, stamp, len, maxPx) {
         value = if (file == null) null
@@ -82,7 +103,7 @@ internal fun AnimatedLottieStickerView(
     modifier: Modifier = Modifier
 ) {
     val hostActive = LocalChatMediaActive.current
-    val stamp = file.lastModified()
+    val stamp = remember(file) { file.lastModified() }
     var frameBitmap by remember(file, stamp) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(file, stamp) { mutableStateOf(false) }
 
@@ -97,6 +118,8 @@ internal fun AnimatedLottieStickerView(
             return@LaunchedEffect
         }
         val shouldAnimate = active && hostActive && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter
+        // P2-A3: at most 3 native animation decoders run at once; others keep their static fallback.
+        ExpressiveAnimationDecoders.permits.withPermit {
         withContext(Dispatchers.Default) {
             val lottie = runCatching {
                 RLottieNative.createFromFile(file.absolutePath, null, sizePx, sizePx, false, null, true, 0)
@@ -140,8 +163,10 @@ internal fun AnimatedLottieStickerView(
                     }
                 }
                 lottie.recycle()
-                ring.forEach { if (!it.isRecycled) it.recycle() }
+                // P2-A3: never recycle() ring bitmaps here — RenderThread may still draw the last frame.
+                // They are released by GC once the composition no longer references them.
             }
+        }
         }
     }
 
@@ -177,7 +202,7 @@ internal fun AnimatedVideoFrameView(
     modifier: Modifier = Modifier
 ) {
     val hostActive = LocalChatMediaActive.current
-    val stamp = file.lastModified()
+    val stamp = remember(file) { file.lastModified() }
     var frameBitmap by remember(file, stamp) { mutableStateOf<ImageBitmap?>(null) }
     var frameRotation by remember(file, stamp) { mutableFloatStateOf(0f) }
     var failed by remember(file, stamp) { mutableStateOf(false) }
@@ -193,6 +218,7 @@ internal fun AnimatedVideoFrameView(
             return@LaunchedEffect
         }
         val shouldAnimate = active && hostActive && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter
+        ExpressiveAnimationDecoders.permits.withPermit {
         withContext(Dispatchers.Default) {
             val params = IntArray(AnimatedFileNative.PARAM_NUM_COUNT)
             val decoder = runCatching {
@@ -251,19 +277,30 @@ internal fun AnimatedVideoFrameView(
                     }
                 }
                 decoder.recycle()
-                ring.forEach { if (!it.isRecycled) it.recycle() }
+                // P2-A3: ring bitmaps are left to GC (see AnimatedLottieStickerView).
             }
+        }
         }
     }
 
     val current = frameBitmap
     if (current != null) {
-        Image(
-            bitmap = current,
-            contentDescription = contentDescription,
-            contentScale = ContentScale.Fit,
-            modifier = modifier.graphicsLayer { rotationZ = frameRotation }
-        )
+        // P2-A3: a 90°/270° rotated frame is scaled so the rotated content still fits the slot.
+        BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
+            val boxW = constraints.maxWidth.toFloat()
+            val boxH = constraints.maxHeight.toFloat()
+            val fit = rotatedFitScale(current.width, current.height, frameRotation, boxW, boxH)
+            Image(
+                bitmap = current,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().graphicsLayer {
+                    rotationZ = frameRotation
+                    scaleX = fit
+                    scaleY = fit
+                }
+            )
+        }
     } else if (fallbackImage != null) {
         StaticBitmapImage(fallbackImage, contentDescription, modifier = modifier)
     } else {

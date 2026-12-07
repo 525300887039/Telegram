@@ -16,6 +16,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -40,6 +43,73 @@ internal val LocalAudioPermissionRequester = staticCompositionLocalOf<(suspend (
 internal fun hasRecordAudioPermission(context: Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+/**
+ * P0-5: audio.c keeps the Opus encoder / Ogg stream in process-wide statics. Only one native session may
+ * exist at a time: a new recording waits for the previous worker to finish cleanupRecorder(), stale sessions
+ * never touch the encoder, and getWaveform() shares the same mutex.
+ */
+internal object ExpressiveOpusCoordinator {
+    private val nativeLock = Any()
+    private val sessionToken = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var lastWorker: Thread? = null
+    private var focusRequest: Any? = null
+
+    /** Returns false when the previous native session did not finish in time (caller must not start). */
+    fun awaitPreviousSession(timeoutMs: Long = 3000L): Boolean {
+        val previous = lastWorker ?: return true
+        if (previous.isAlive) runCatching { previous.join(timeoutMs) }
+        return !previous.isAlive
+    }
+
+    fun newSession(): Long = sessionToken.incrementAndGet()
+    fun isCurrent(token: Long): Boolean = sessionToken.get() == token
+    fun registerWorker(worker: Thread) { lastWorker = worker }
+
+    fun <T> withNative(block: () -> T): T = synchronized(nativeLock) { block() }
+
+    fun waveform(path: String): ByteArray? = withNative {
+        runCatching { MediaController.getWaveform(path) }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun requestFocus(context: Context) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+        runCatching {
+            val mc = MediaController.getInstance()
+            mc.playingMessageObject?.let { if (!mc.isMessagePaused) mc.pauseMessage(it) }
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(
+                        android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    ).build()
+                am.requestAudioFocus(req)
+                focusRequest = req
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(null, android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                focusRequest = Unit
+            }
+        }
+    }
+
+    fun abandonFocus(context: Context) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+        val req = focusRequest ?: return
+        focusRequest = null
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && req is android.media.AudioFocusRequest) am.abandonAudioFocusRequest(req)
+            else @Suppress("DEPRECATION") am.abandonAudioFocus(null)
+        }
+    }
+}
+
+/** P0-5: the Ogg EOS packet must always be written for a kept recording, even when the tail is empty. */
+internal fun shouldWriteOpusTail(discarded: Boolean): Boolean = !discarded
 
 private sealed interface VoiceRecorderEngine {
     val file: File
@@ -67,7 +137,7 @@ private class NativeOpusRecorderEngine(
         runCatching { audioRecord.stop() }
         runCatching { worker.join(2500L) }
         return if (keepFile && file.isFile && file.length() > 0L) {
-            runCatching { MediaController.getWaveform(file.absolutePath) }.getOrNull()?.takeIf { it.isNotEmpty() }
+            ExpressiveOpusCoordinator.waveform(file.absolutePath)
         } else {
             null
         }
@@ -107,8 +177,10 @@ private class AacFallbackRecorderEngine(
     }
 }
 
+/** Must be called off the main thread (JNI init + waiting for the previous session). */
 @SuppressLint("MissingPermission")
 private fun startNativeOpusEngine(output: File): VoiceRecorderEngine? {
+    if (!ExpressiveOpusCoordinator.awaitPreviousSession()) return null
     return runCatching {
         NativeLoader.initNativeLibs(ApplicationLoader.applicationContext)
         val sampleRate = 48_000
@@ -131,7 +203,8 @@ private fun startNativeOpusEngine(output: File): VoiceRecorderEngine? {
             return null
         }
         val mc = MediaController.getInstance()
-        if (mc.startOpusRecord(output.absolutePath, sampleRate) == 0) {
+        val token = ExpressiveOpusCoordinator.newSession()
+        if (ExpressiveOpusCoordinator.withNative { mc.startOpusRecord(output.absolutePath, sampleRate) } == 0) {
             audioRecord.release()
             return null
         }
@@ -166,25 +239,32 @@ private fun startNativeOpusEngine(output: File): VoiceRecorderEngine? {
                         pos += copyLen
                         if (!frameBuffer.hasRemaining()) {
                             frameBuffer.rewind()
-                            mc.writeOpusFrame(frameBuffer, 1920)
+                            if (ExpressiveOpusCoordinator.isCurrent(token)) {
+                                ExpressiveOpusCoordinator.withNative { mc.writeOpusFrame(frameBuffer, 1920) }
+                            }
                             frameBuffer.clear()
                         }
                     }
                 }
-                if (!deleteOnDiscard.get() && frameBuffer.position() > 0) {
+                if (shouldWriteOpusTail(deleteOnDiscard.get()) && ExpressiveOpusCoordinator.isCurrent(token)) {
+                    // len/2 < frame_size marks the final packet: audio.c writes e_o_s=1 with the exact granulepos
+                    // and flushes the Ogg page, even when tailLen == 0.
                     val tailLen = frameBuffer.position()
                     frameBuffer.rewind()
-                    mc.writeOpusFrame(frameBuffer, tailLen)
+                    ExpressiveOpusCoordinator.withNative { mc.writeOpusFrame(frameBuffer, tailLen) }
                 }
             } catch (_: Throwable) {
             } finally {
-                runCatching { mc.stopOpusRecord() }
+                if (ExpressiveOpusCoordinator.isCurrent(token)) {
+                    runCatching { ExpressiveOpusCoordinator.withNative { mc.stopOpusRecord() } }
+                }
                 runCatching { audioRecord.release() }
                 if (deleteOnDiscard.get()) {
                     output.delete()
                 }
             }
         }, "expressive-opus-rec")
+        ExpressiveOpusCoordinator.registerWorker(worker)
         worker.start()
         NativeOpusRecorderEngine(output, audioRecord, active, deleteOnDiscard, amplitudeRef, worker)
     }.getOrNull()
@@ -213,11 +293,19 @@ internal fun ChatVoiceRecorderBar(
     var recordedWaveform by remember(key) { mutableStateOf<ByteArray?>(null) }
     var engine by remember(key) { mutableStateOf<VoiceRecorderEngine?>(null) }
     var error by remember(key) { mutableStateOf<String?>(null) }
+    var starting by remember(key) { mutableStateOf(false) }
+    /** P2-B2: hold-to-talk: release attaches directly; slide up locks; slide left cancels. */
+    var holdActive by remember(key) { mutableStateOf(false) }
+    var holdLocked by remember(key) { mutableStateOf(false) }
+    var attachWhenReady by remember(key) { mutableStateOf(false) }
+    /** Gesture ended while the recorder was still starting: 1 = stop + attach, 2 = cancel. */
+    var pendingAfterStart by remember(key) { mutableIntStateOf(0) }
 
     fun finishStop(keepFile: Boolean) {
         val currentEngine = engine ?: return
         engine = null
         recording = false
+        ExpressiveOpusCoordinator.abandonFocus(context)
         if (!keepFile) {
             currentEngine.cancelQuick()
             recordedFile?.delete()
@@ -240,6 +328,22 @@ internal fun ChatVoiceRecorderBar(
                 recordedFile = file
                 recordedMime = currentEngine.mime
                 recordedWaveform = wf
+                if (attachWhenReady) {
+                    attachWhenReady = false
+                    val ext = if (recordedMime == "audio/ogg") "ogg" else "m4a"
+                    val attachment = DraftAttachment(
+                        path = file.absolutePath,
+                        name = "voice_${elapsedSeconds}s.$ext",
+                        mime = recordedMime,
+                        kind = "语音",
+                        bytes = file.length(),
+                        waveform = wf
+                    )
+                    recordedFile = null
+                    recordedWaveform = null
+                    elapsedSeconds = 0
+                    onVoiceReady(attachment)
+                }
             }
         }
     }
@@ -252,10 +356,21 @@ internal fun ChatVoiceRecorderBar(
     DisposableEffect(key) {
         onDispose {
             engine?.cancelQuick()
+            if (engine != null) ExpressiveOpusCoordinator.abandonFocus(context)
             engine = null
             recordedFile?.delete()
             recordedFile = null
             recordedWaveform = null
+        }
+    }
+
+    LaunchedEffect(recording, pendingAfterStart) {
+        if (recording && pendingAfterStart != 0) {
+            val action = pendingAfterStart
+            pendingAfterStart = 0
+            if (action == 2) attachWhenReady = false
+            delay(if (action == 1) 400 else 0) // keep a minimal clip instead of an empty file
+            finishStop(keepFile = action == 1)
         }
     }
 
@@ -270,26 +385,7 @@ internal fun ChatVoiceRecorderBar(
         }
     }
 
-    fun startRecording() {
-        error = null
-        if (voiceRestriction != null) {
-            error = voiceRestriction
-            return
-        }
-        val dir = attachmentDirectory(context, key).apply { check(mkdirs() || isDirectory) }
-        val oggOutput = File(dir, "voice_${UUID.randomUUID()}.ogg")
-        val opus = startNativeOpusEngine(oggOutput)
-        if (opus != null) {
-            recordedFile = oggOutput
-            recordedMime = opus.mime
-            recordedWaveform = null
-            engine = opus
-            elapsedSeconds = 0
-            recording = true
-            return
-        }
-        oggOutput.delete()
-
+    fun startAacFallback(dir: File) {
         val m4aOutput = File(dir, "voice_${UUID.randomUUID()}.m4a")
         try {
             @Suppress("DEPRECATION")
@@ -310,13 +406,50 @@ internal fun ChatVoiceRecorderBar(
             recording = true
         } catch (failure: Exception) {
             m4aOutput.delete()
+            ExpressiveOpusCoordinator.abandonFocus(context)
             error = "无法启动录音：${failure.message ?: "请检查麦克风占用或系统权限"}"
+        }
+    }
+
+    fun startRecording() {
+        error = null
+        if (voiceRestriction != null) {
+            error = voiceRestriction
+            return
+        }
+        if (starting) return
+        starting = true
+        scope.launch {
+            val dir = attachmentDirectory(context, key).apply { check(mkdirs() || isDirectory) }
+            val oggOutput = File(dir, "voice_${UUID.randomUUID()}.ogg")
+            ExpressiveOpusCoordinator.requestFocus(context)
+            val holder = AtomicReference<VoiceRecorderEngine?>(null)
+            val opus = try {
+                withContext(Dispatchers.IO) { startNativeOpusEngine(oggOutput).also { holder.set(it) } }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                // Screen left while the engine was starting: never leave a native session running.
+                holder.get()?.cancelQuick()
+                ExpressiveOpusCoordinator.abandonFocus(context)
+                throw cancelled
+            }
+            starting = false
+            if (opus != null) {
+                recordedFile = oggOutput
+                recordedMime = opus.mime
+                recordedWaveform = null
+                engine = opus
+                elapsedSeconds = 0
+                recording = true
+                return@launch
+            }
+            oggOutput.delete()
+            startAacFallback(dir)
         }
     }
 
     fun requestAndStartRecording() {
         error = null
-        if (!enabled || stopping) return
+        if (!enabled || stopping || starting) return
         if (voiceRestriction != null) {
             error = voiceRestriction
             return
@@ -372,7 +505,18 @@ internal fun ChatVoiceRecorderBar(
                             .background(MaterialTheme.colorScheme.tertiary)
                     )
                 }
-                TextButton(enabled = !stopping, onClick = { finishStop(keepFile = false) }) { Text("取消") }
+                if (holdActive && !holdLocked) {
+                    Text("↑ 上滑锁定 · ← 左滑取消", style = MaterialTheme.typography.labelSmall)
+                }
+                TextButton(enabled = !stopping, onClick = { attachWhenReady = false; finishStop(keepFile = false) }) { Text(Ex.cancel) }
+                if (holdLocked) {
+                    Button(
+                        enabled = !stopping,
+                        onClick = { holdLocked = false; attachWhenReady = true; finishStop(keepFile = true) },
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) { Text(Ex.done) }
+                }
                 FilledTonalButton(
                     enabled = !stopping,
                     onClick = { finishStop(keepFile = true) },
@@ -392,7 +536,7 @@ internal fun ChatVoiceRecorderBar(
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     String.format(Locale.ROOT, "语音试听 · %d:%02d", elapsedSeconds / 60, elapsedSeconds % 60) +
-                        if (recordedMime == "audio/ogg") " · Opus" else "",
+                        if (recordedMime == "audio/ogg") " · Opus" else " · AAC（设备不支持 Opus，将作为音频文件发送）",
                     style = MaterialTheme.typography.titleSmall
                 )
                 LocalPlayback(file, waveform = recordedWaveform, isVoice = true)
@@ -442,6 +586,57 @@ internal fun ChatVoiceRecorderBar(
                 Spacer(Modifier.width(4.dp))
                 Text("录制语音", style = MaterialTheme.typography.labelMedium)
             }
+            if (enabled && voiceRestriction == null) {
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                val lockPx = with(density) { 72.dp.toPx() }
+                val cancelPx = with(density) { 96.dp.toPx() }
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.heightIn(min = 36.dp).pointerInput(key) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown()
+                            holdActive = true
+                            holdLocked = false
+                            attachWhenReady = false
+                            requestAndStartRecording()
+                            var decided = RecordGesture.None
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                val dx = change.position.x - down.position.x
+                                val dy = change.position.y - down.position.y
+                                if (decided == RecordGesture.None) {
+                                    decided = classifyRecordGesture(dx, dy, lockPx, cancelPx)
+                                    when (decided) {
+                                        RecordGesture.Lock -> holdLocked = true
+                                        RecordGesture.Cancel -> {
+                                            attachWhenReady = false
+                                            if (engine == null) pendingAfterStart = 2 else finishStop(keepFile = false)
+                                        }
+                                        RecordGesture.None -> Unit
+                                    }
+                                }
+                                if (!change.pressed) break
+                                change.consume()
+                            }
+                            holdActive = false
+                            if (decided == RecordGesture.None) {
+                                // Released without lock / cancel: stop and attach the voice draft at once.
+                                attachWhenReady = true
+                                if (engine == null) pendingAfterStart = 1 else finishStop(keepFile = true)
+                            }
+                        }
+                    }
+                ) {
+                    Text(
+                        "按住说话",
+                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
             if (voiceRestriction != null) {
                 Text(voiceRestriction, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -450,4 +645,13 @@ internal fun ChatVoiceRecorderBar(
     error?.let {
         Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
     }
+}
+
+internal enum class RecordGesture { None, Lock, Cancel }
+
+/** P2-B2: drag from the press point → lock (up) / cancel (left); whichever threshold is crossed first. */
+internal fun classifyRecordGesture(dx: Float, dy: Float, lockThresholdPx: Float, cancelThresholdPx: Float): RecordGesture = when {
+    -dy >= lockThresholdPx && -dy >= -dx -> RecordGesture.Lock
+    -dx >= cancelThresholdPx -> RecordGesture.Cancel
+    else -> RecordGesture.None
 }

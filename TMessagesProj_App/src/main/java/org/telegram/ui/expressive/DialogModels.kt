@@ -12,8 +12,15 @@ internal data class DialogFolder(
     val id: Int,
     val title: String,
     val unreadCount: Int = 0,
-    val isArchive: Boolean = false
+    val isArchive: Boolean = false,
+    /** P1-11: folder locked after Premium expiry (filter.locked). */
+    val locked: Boolean = false
 )
+
+/** Folder chip text. The number is the count of chats with unread messages, so say so ("全部 · 95 未读"). */
+internal fun folderChipLabel(folder: DialogFolder): String =
+    (if (folder.locked) "🔒 " else "") +
+        if (folder.unreadCount > 0) "${folder.title} · ${folder.unreadCount} 未读" else folder.title
 
 internal fun formatDialogPreview(
     message: TLRPC.Message,
@@ -45,5 +52,32 @@ internal data class DialogRow(
     val muted: Boolean = false,
     val kind: PeerKind = PeerKind.User,
     val avatarFile: File? = null,
-    val archived: Boolean = false
+    val archived: Boolean = false,
+    /** P2-B7 list indicators. */
+    val draft: String = "",
+    val typing: String = "",
+    val mentions: Int = 0,
+    val unreadReactions: Int = 0,
+    val senderPrefix: String = "",
+    val outState: DialogOutState = DialogOutState.None,
+    val online: Boolean = false
 )
+
+internal enum class DialogOutState { None, Sending, Sent, Read, Failed }
+
+/** What the second line of a dialog row shows: typing > draft > "sender: preview". */
+internal data class DialogSubtitle(val text: String, val highlight: Boolean, val prefix: String = "")
+
+internal fun buildDialogSubtitle(row: DialogRow): DialogSubtitle = when {
+    row.typing.isNotBlank() -> DialogSubtitle(row.typing, highlight = true)
+    row.draft.isNotBlank() -> DialogSubtitle(row.draft.replace('\n', ' '), highlight = false, prefix = Ex.draftPrefix)
+    else -> DialogSubtitle(row.preview, highlight = false, prefix = row.senderPrefix.takeIf { it.isNotBlank() }?.let { "$it：" }.orEmpty())
+}
+
+internal fun resolveDialogOutState(out: Boolean, messageId: Int, sendState: Int, readOutboxMaxId: Int): DialogOutState = when {
+    !out -> DialogOutState.None
+    sendState == 2 -> DialogOutState.Failed
+    sendState == 1 || messageId < 0 -> DialogOutState.Sending
+    messageId <= readOutboxMaxId -> DialogOutState.Read
+    else -> DialogOutState.Sent
+}

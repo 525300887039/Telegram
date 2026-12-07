@@ -4,6 +4,8 @@ import android.os.Build
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -118,7 +120,9 @@ internal fun readNativeSettingsState(themeMode: ExpressiveThemeMode, dynamicColo
 @Composable
 internal fun ExpressiveSettingsScreen(
     state: ExpressiveSettingsState,
-    callbacks: ExpressiveSettingsCallbacks
+    callbacks: ExpressiveSettingsCallbacks,
+    /** Hoisted by the caller so the scroll position survives opening a settings sub-page and coming back. */
+    listState: LazyListState = rememberLazyListState()
 ) {
     var privacyExpanded by remember { mutableStateOf(false) }
     var logoutConfirmSlot by remember { mutableStateOf<Int?>(null) }
@@ -126,12 +130,13 @@ internal fun ExpressiveSettingsScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
+        state = listState,
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. Current account & multi-account card
         item("settings-account") {
-            SettingsCard("账号中心") {
+            SettingsCard(Ex.settingsAccount) {
                 if (activeAccount != null) {
                     Row(
                         Modifier.fillMaxWidth(),
@@ -177,9 +182,18 @@ internal fun ExpressiveSettingsScreen(
                 } else {
                     Text("尚未登录 Telegram 账号", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                val canAddAccount = remember(state) { findAvailableAuthSlot() != null }
+                if (!canAddAccount) {
+                    Text(
+                        "已达客户端最大账号数上限（${UserConfig.MAX_ACCOUNT_COUNT}）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton(
                         onClick = callbacks.onAddAccount,
+                        enabled = canAddAccount,
                         modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                         shape = RoundedCornerShape(16.dp)
                     ) { Text("添加账号") }
@@ -203,7 +217,7 @@ internal fun ExpressiveSettingsScreen(
 
         // 2. Expressive UI preferences card
         item("settings-expressive") {
-            SettingsCard("外观与主题") {
+            SettingsCard(Ex.settingsAppearance) {
                 Text("主题外观", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     ExpressiveThemeMode.entries.forEach { mode ->
@@ -224,12 +238,13 @@ internal fun ExpressiveSettingsScreen(
                         onCheckedChange = callbacks.onSetDynamicColor
                     )
                 }
+                AppearanceExtrasSection()
             }
         }
 
         // 2b. Expressive daily chat & media experience card
         item("settings-chat-media-ux") {
-            SettingsCard("聊天与媒体体验") {
+            SettingsCard(Ex.settingsChatMedia) {
                 SettingsSwitchRow(
                     title = "发送前二次确认",
                     subtitle = "关闭时点击发送立即发出，开启时弹出确认核对框",
@@ -360,7 +375,7 @@ internal fun ExpressiveSettingsScreen(
                 }) { Text("确认退出", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { logoutConfirmSlot = null }) { Text("取消") }
+                TextButton(onClick = { logoutConfirmSlot = null }) { Text(Ex.cancel) }
             }
         )
     }

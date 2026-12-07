@@ -487,9 +487,9 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
             FileLog.d("VoIPPreNotification.answer(): pending intent is not found");
             return;
         }
-        currentState = null;
         final int account = pendingVoIP.getIntExtra("account", UserConfig.selectedAccount);
         if (VoIPService.getSharedInstance() != null) {
+            currentState = null;
             VoIPService.getSharedInstance().acceptIncomingCall();
         } else {
             pendingVoIP.putExtra("openFragment", true);
@@ -499,8 +499,14 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
                     isVideo() && context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
                 )
             ) {
+                // Keep currentState so the pending call stays visible; the host requests the missing
+                // permissions for the "voip_answer" action and then answers again.
                 try {
-                    PendingIntent.getActivity(context, 0, ExpressiveEntryIntent.createMainIntent(context).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_ONE_SHOT).send();
+                    Intent main = ExpressiveEntryIntent.createMainIntent(context)
+                        .setAction("voip_answer")
+                        .putExtra("currentAccount", account)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    PendingIntent.getActivity(context, 0, main, PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_ONE_SHOT).send();
                 } catch (Exception x) {
                     if (BuildVars.LOGS_ENABLED) {
                         FileLog.e("Error starting main activity", x);
@@ -508,6 +514,7 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
                 }
                 return;
             }
+            currentState = null;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(pendingVoIP);
             } else {

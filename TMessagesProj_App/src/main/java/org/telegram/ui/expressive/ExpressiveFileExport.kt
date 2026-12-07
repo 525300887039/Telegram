@@ -1,5 +1,6 @@
 package org.telegram.ui.expressive
 
+
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
@@ -34,20 +35,54 @@ internal fun sanitizeExportFileName(rawName: String, fallback: String): String {
     return clean.take(120)
 }
 
+private val EXPORT_EXT_MIME = mapOf(
+    "jpg" to "image/jpeg", "jpeg" to "image/jpeg", "png" to "image/png", "gif" to "image/gif",
+    "webp" to "image/webp", "heic" to "image/heic", "mp4" to "video/mp4", "mov" to "video/quicktime",
+    "webm" to "video/webm", "mkv" to "video/x-matroska", "ogg" to "audio/ogg", "oga" to "audio/ogg",
+    "opus" to "audio/ogg", "m4a" to "audio/mp4", "mp3" to "audio/mpeg", "aac" to "audio/aac",
+    "flac" to "audio/flac", "wav" to "audio/wav", "tgs" to "application/x-tgsticker",
+    "pdf" to "application/pdf", "zip" to "application/zip", "txt" to "text/plain", "apk" to "application/vnd.android.package-archive"
+)
+
+/** P1-8: concrete MIME only — MediaStore rejects / misfiles wildcard MIME types (image-star). */
 internal fun resolveExportMime(fileName: String, mimeHint: String, kind: String): String {
     val normalizedHint = mimeHint.trim().lowercase(Locale.ROOT)
-    if (normalizedHint.contains('/') && normalizedHint != "application/octet-stream") {
+    if (normalizedHint.contains('/') && '*' !in normalizedHint && normalizedHint != "application/octet-stream") {
         return normalizedHint
     }
     val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
     if (ext.isNotEmpty()) {
-        runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) }.getOrNull()?.let { return it }
+        EXPORT_EXT_MIME[ext]?.let { return it }
+        runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) }.getOrNull()
+            ?.takeIf { '*' !in it }?.let { return it }
     }
     return when (kind) {
-        "图片" -> "image/*"
+        "图片" -> "image/jpeg"
         "视频", "GIF" -> "video/mp4"
-        "语音", "音频" -> "audio/*"
-        else -> "*/*"
+        "语音" -> "audio/ogg"
+        "音频" -> "audio/mp4"
+        "贴纸" -> "image/webp"
+        else -> "application/octet-stream"
+    }
+}
+
+/** P1-8: extension for a nameless export; stickers are told apart by magic bytes (webp / tgs / webm). */
+internal fun exportFallbackExt(kind: String, mimeHint: String, header: ByteArray): String {
+    val mime = mimeHint.trim().lowercase(Locale.ROOT)
+    return when (kind) {
+        "图片" -> if (mime == "image/png") "png" else "jpg"
+        "视频", "GIF" -> "mp4"
+        "语音" -> "ogg"
+        "音频" -> when (mime) { "audio/mpeg" -> "mp3"; "audio/ogg" -> "ogg"; "audio/flac" -> "flac"; else -> "m4a" }
+        "贴纸" -> when {
+            header.size >= 2 && header[0] == 0x1f.toByte() && header[1] == 0x8b.toByte() -> "tgs"
+            header.size >= 4 && header[0] == 0x1A.toByte() && header[1] == 0x45.toByte() && header[2] == 0xDF.toByte() && header[3] == 0xA3.toByte() -> "webm"
+            header.size >= 12 && String(header, 0, 4, Charsets.ISO_8859_1) == "RIFF" && String(header, 8, 4, Charsets.ISO_8859_1) == "WEBP" -> "webp"
+            mime == "application/x-tgsticker" -> "tgs"
+            mime == "video/webm" -> "webm"
+            else -> "webp"
+        }
+        else -> EXPORT_EXT_MIME.entries.firstOrNull { it.value == mime }?.key ?: "bin"
     }
 }
 
@@ -84,17 +119,18 @@ private fun stageFileInProviderCache(context: Context, source: File, displayName
     return staged
 }
 
-internal fun openFileWithSystemApp(
+internal suspend fun openFileWithSystemApp(
     context: Context,
     file: File,
     displayName: String,
     mimeHint: String,
     kind: String
 ): Result<Unit> = runCatching {
-    require(file.isFile && file.length() > 0L) { "本机文件不存在或尚未下载完成。" }
+    require(withContext(Dispatchers.IO) { file.isFile && file.length() > 0L }) { "本机文件不存在或尚未下载完成。" }
     val authority = "${context.packageName}.provider"
     val uri = runCatching { FileProvider.getUriForFile(context, authority, file) }.getOrElse {
-        val staged = stageFileInProviderCache(context, file, displayName)
+        // P1-8: copying a large file must not block the main thread.
+        val staged = withContext(Dispatchers.IO) { stageFileInProviderCache(context, file, displayName) }
         FileProvider.getUriForFile(context, authority, staged)
     }
     val mime = resolveExportMime(displayName.ifBlank { file.name }, mimeHint, kind)
@@ -120,15 +156,28 @@ internal suspend fun saveFileToLocalStorage(
     displayName: String,
     mimeHint: String,
     kind: String
+): Result<String> {
+    // P1-8: API 23–28 need WRITE_EXTERNAL_STORAGE for the public folders; never silently fall back to a private dir.
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+        val perm = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+        val granted = androidx.core.content.ContextCompat.checkSelfPermission(context, perm) == android.content.pm.PackageManager.PERMISSION_GRANTED ||
+            ((context as? ExpressiveActivity)?.let { act -> withContext(Dispatchers.Main) { act.requestPermissions(arrayOf(perm)) } } == true)
+        if (!granted) return Result.failure(IllegalStateException("需要存储权限才能保存到系统相册/下载目录，请在系统设置中授予后重试。"))
+    }
+    return saveFileToLocalStorageGranted(context, file, displayName, mimeHint, kind)
+}
+
+private suspend fun saveFileToLocalStorageGranted(
+    context: Context,
+    file: File,
+    displayName: String,
+    mimeHint: String,
+    kind: String
 ): Result<String> = withContext(Dispatchers.IO) {
     runCatching {
         require(file.isFile && file.length() > 0L) { "本机文件不存在或尚未下载完成。" }
-        val fallbackExt = when (kind) {
-            "图片" -> "jpg"
-            "视频", "GIF" -> "mp4"
-            "贴纸" -> "webp"
-            else -> "bin"
-        }
+        val header = runCatching { file.inputStream().use { s -> ByteArray(12).also { s.read(it) } } }.getOrDefault(ByteArray(0))
+        val fallbackExt = exportFallbackExt(kind, mimeHint, header)
         val safeName = sanitizeExportFileName(
             displayName.ifBlank { file.name },
             "telegram_${System.currentTimeMillis()}.$fallbackExt"
@@ -173,12 +222,8 @@ internal suspend fun saveFileToLocalStorage(
             }
             @Suppress("DEPRECATION")
             val primaryDir = File(Environment.getExternalStoragePublicDirectory(publicType), "Telegram")
-            val targetDir = runCatching {
-                check(primaryDir.mkdirs() || primaryDir.isDirectory)
-                primaryDir
-            }.getOrElse {
-                val appExt = context.getExternalFilesDir(publicType) ?: context.filesDir
-                File(appExt, "Telegram").apply { check(mkdirs() || isDirectory) }
+            val targetDir = primaryDir.apply {
+                check(mkdirs() || isDirectory) { "无法创建公共目录 ${primaryDir.absolutePath}，请检查存储权限。" }
             }
             var dest = File(targetDir, finalName)
             if (dest.exists()) {
@@ -193,4 +238,18 @@ internal suspend fun saveFileToLocalStorage(
             "已保存至 ${dest.absolutePath}"
         }
     }
+}
+
+/** P0-11: TL_account.updateProfile must carry "about" (flag 4) only when the bio is loaded or edited. */
+internal fun shouldIncludeBioInProfileUpdate(bioLoaded: Boolean, bioModified: Boolean): Boolean = bioLoaded || bioModified
+
+/** Applies EXIF rotation (degrees) and mirroring (1 = horizontal, 2 = vertical) to a decoded bitmap. */
+internal fun applyExifOrientation(bitmap: android.graphics.Bitmap, rotation: Int, invert: Int): android.graphics.Bitmap {
+    if (rotation == 0 && invert == 0) return bitmap
+    val matrix = android.graphics.Matrix()
+    if (invert == 1) matrix.postScale(-1f, 1f) else if (invert == 2) matrix.postScale(1f, -1f)
+    if (rotation != 0) matrix.postRotate(rotation.toFloat())
+    return runCatching {
+        android.graphics.Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }.getOrDefault(bitmap)
 }

@@ -15,11 +15,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.pullToRefresh
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
+import org.telegram.tgnet.ConnectionsManager
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
@@ -49,6 +55,33 @@ internal fun shouldLoadMoreDialogs(
     return lastVisibleIndex >= triggerIndex
 }
 
+internal const val MAX_AUTO_PREFETCH_PAGES = 5
+
+/** P1-11: an empty custom-folder / unread-only view keeps paging (bounded) until something matches. */
+internal fun shouldAutoPrefetchDialogs(
+    visibleEmpty: Boolean,
+    hasMore: Boolean,
+    isLoading: Boolean,
+    autoPagesUsed: Int,
+    searching: Boolean,
+    maxPages: Int = MAX_AUTO_PREFETCH_PAGES
+): Boolean = visibleEmpty && hasMore && !isLoading && !searching && autoPagesUsed < maxPages
+
+/**
+ * P1-11: custom folder order — folder pins first (by their pinnedDialogs rank), then everything by last
+ * message date (main + archive merged).
+ */
+internal fun orderFolderDialogIds(dates: List<Pair<Long, Int>>, pinnedRank: Map<Long, Int>): List<Long> =
+    dates.sortedWith(
+        compareBy<Pair<Long, Int>> { if (pinnedRank.containsKey(it.first)) 0 else 1 }
+            .thenBy { pinnedRank[it.first] ?: Int.MAX_VALUE }
+            .thenByDescending { it.second }
+    ).map { it.first }
+
+/** P1-11: pinned list of a custom folder after pinning / unpinning one dialog. */
+internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, pin: Boolean): List<Long> =
+    if (pin) listOf(dialogId) + currentOrdered.filter { it != dialogId } else currentOrdered.filter { it != dialogId }
+
 /** Reads and bootstraps the account dialogs snapshot; optional navigation opens our cache reader. */
 @Composable internal fun ReadOnlyDialogs(
     visible: Boolean,
@@ -57,6 +90,8 @@ internal fun shouldLoadMoreDialogs(
     listPosition: LazyListState? = null,
     onMultiSelectChanged: ((Boolean) -> Unit)? = null,
     onOpenWithAnchor: ((DialogAccount, DialogRow, Int) -> Unit)? = null,
+    activeAccountSlot: Int = UserConfig.selectedAccount,
+    onSwitchAccount: ((Int) -> Unit)? = null,
     onOpen: ((DialogAccount, DialogRow) -> Unit)? = null
 ) {
     var generation by remember { mutableIntStateOf(0) }
@@ -89,7 +124,11 @@ internal fun shouldLoadMoreDialogs(
             NotificationCenter.dialogFiltersUpdated,
             NotificationCenter.fileLoaded,
             NotificationCenter.onDatabaseReset,
-            NotificationCenter.contentSettingsLoaded
+            NotificationCenter.contentSettingsLoaded,
+            // P1-11: mute icon follows notification settings changes from anywhere.
+            NotificationCenter.notificationsSettingsUpdated,
+            // P2-B7: draft indicator.
+            NotificationCenter.newDraftReceived
         )
         for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) for (e in events) NotificationCenter.getInstance(a).addObserver(observer, e)
         val global = NotificationCenter.getGlobalInstance()
@@ -109,7 +148,7 @@ internal fun shouldLoadMoreDialogs(
         if (accounts.isEmpty()) ExpressiveBitmapCache.evictAll()
     }
     // Keep the holder alive while the demo is visible, including logout invalidation.
-    ReadOnlyDialogAccounts(visible, accounts, UserConfig.selectedAccount) { selected ->
+    ReadOnlyDialogAccounts(visible, accounts, activeAccountSlot, onSwitchAccount) { selected ->
         var selectedFolderId by rememberSaveable { mutableIntStateOf(0) }
         val controller = MessagesController.getInstance(selected.slot)
         val accountInstance = AccountInstance.getInstance(selected.slot)
@@ -136,10 +175,10 @@ internal fun shouldLoadMoreDialogs(
             }
         }
         val mainDialogs = remember(selected, generation) {
-            controller.getDialogs(0).filter { DialogObject.isUserDialog(it.id) || DialogObject.isChatDialog(it.id) }
+            controller.getDialogs(0).filter { isSupportedDialogId(it.id) }
         }
         val archivedDialogs = remember(selected, generation) {
-            controller.getDialogs(1).filter { DialogObject.isUserDialog(it.id) || DialogObject.isChatDialog(it.id) }
+            controller.getDialogs(1).filter { isSupportedDialogId(it.id) }
         }
         val folders = remember(selected, generation) {
             buildList {
@@ -154,7 +193,7 @@ internal fun shouldLoadMoreDialogs(
                             (d.unread_count > 0 || d.unread_mark) &&
                                 runCatching { filter.includesDialog(accountInstance, d.id, d) }.getOrDefault(false)
                         }
-                        add(DialogFolder(filter.id, filter.name.orEmpty(), count))
+                        add(DialogFolder(filter.id, filter.name.orEmpty(), count, locked = filter.locked))
                     }
                 if (archivedDialogs.isNotEmpty()) {
                     val archiveUnread = archivedDialogs.count { it.unread_count > 0 || it.unread_mark }
@@ -165,21 +204,33 @@ internal fun shouldLoadMoreDialogs(
         val activeFolderId = if (folders.any { it.id == selectedFolderId }) selectedFolderId else 0
         SideEffect { if (activeFolderId != selectedFolderId) selectedFolderId = activeFolderId }
         val avatarCache = remember(selected, avatarEpoch) { HashMap<Long, File?>() }
+        val activeFilter = remember(selected, generation, activeFolderId) {
+            if (activeFolderId > 0) controller.dialogFilters.firstOrNull { !it.isDefault() && it.id == activeFolderId } else null
+        }
+        val folderPinnedRank = remember(activeFilter, generation) {
+            val sp = activeFilter?.pinnedDialogs
+            if (sp == null) emptyMap() else (0 until sp.size()).associate { sp.keyAt(it) to sp.valueAt(it) }
+        }
         val rows = remember(selected, generation, activeFolderId, avatarEpoch) {
             val sourceDialogs = when (activeFolderId) {
                 0 -> mainDialogs
                 ARCHIVE_FOLDER_ID -> archivedDialogs
                 else -> {
-                    val filter = controller.dialogFilters.firstOrNull { !it.isDefault() && it.id == activeFolderId }
-                    if (filter == null) mainDialogs else (mainDialogs + archivedDialogs).distinctBy { it.id }.filter { d ->
-                        runCatching { filter.includesDialog(accountInstance, d.id, d) }.getOrDefault(false)
+                    val filter = activeFilter
+                    if (filter == null) mainDialogs else {
+                        val matched = (mainDialogs + archivedDialogs).distinctBy { it.id }.filter { d ->
+                            runCatching { filter.includesDialog(accountInstance, d.id, d) }.getOrDefault(false)
+                        }
+                        val byId = matched.associateBy { it.id }
+                        orderFolderDialogIds(matched.map { it.id to it.last_message_date }, folderPinnedRank).mapNotNull { byId[it] }
                     }
                 }
             }
             val ignoredRestrictions = ignoredRestrictionReasonsForAccount(selected.slot)
             sourceDialogs.map { d ->
-                val user = if (DialogObject.isUserDialog(d.id)) controller.getUser(d.id) else null
-                val chat = if (user == null) controller.getChat(-d.id) else null
+                val secret = isSecretDialog(d.id)
+                val user = if (DialogObject.isUserDialog(d.id)) controller.getUser(d.id) else if (secret) secretChatUser(selected.slot, d.id) else null
+                val chat = if (user == null && d.id < 0) controller.getChat(-d.id) else null
                 val peer = user ?: chat
                 val kind = when {
                     d.id == selected.userId -> PeerKind.Self
@@ -187,7 +238,11 @@ internal fun shouldLoadMoreDialogs(
                     chat != null -> PeerKind.Group
                     else -> PeerKind.User
                 }
-                val title = if (kind == PeerKind.Self) "收藏消息" else DialogObject.getDialogTitle(peer).ifBlank { "未加载名称" }
+                val title = when {
+                    kind == PeerKind.Self -> "收藏消息"
+                    secret -> secretChatTitle(selected.slot, d.id)
+                    else -> DialogObject.getDialogTitle(peer).ifBlank { "未加载名称" }
+                }
                 val latest = controller.dialogMessage.get(d.id)?.firstOrNull()?.messageOwner
                 val preview = latest?.let { formatDialogPreview(it, ignoredRestrictions) }.orEmpty()
                 val time = formatDialogTime(latest?.date ?: d.last_message_date)
@@ -200,24 +255,54 @@ internal fun shouldLoadMoreDialogs(
                     }
                     resolved
                 }
-                DialogRow(d.id, title, d.unread_count, d.unread_mark, preview, time, d.pinned, muted, kind, avatar, archived = d.folder_id == 1)
+                val pinnedHere = if (activeFilter != null) folderPinnedRank.containsKey(d.id) else d.pinned
+                // P2-B7: draft, typing, mentions / reactions, sender name, ticks and online dot.
+                val draftText = runCatching { MediaDataController.getInstance(selected.slot).getDraft(d.id, 0)?.message }.getOrNull().orEmpty()
+                val typing = runCatching { controller.getPrintingString(d.id, 0, true)?.toString() }.getOrNull().orEmpty()
+                val senderPrefix = if (latest == null || chat == null || ChatObject.isChannelAndNotMegaGroup(chat) || latest.action != null) "" else if (latest.out) Ex.you else {
+                    val fromId = MessageObject.getPeerId(latest.from_id)
+                    if (fromId > 0) controller.getUser(fromId)?.let { UserObject.getFirstName(it) }.orEmpty() else ""
+                }
+                val outState = if (latest == null || kind == PeerKind.Self) DialogOutState.None
+                    else resolveDialogOutState(latest.out, latest.id, latest.send_state, d.read_outbox_max_id)
+                val online = user != null && !user.bot && kind != PeerKind.Self &&
+                    (user.status?.expires ?: 0) > ConnectionsManager.getInstance(selected.slot).currentTime
+                DialogRow(
+                    d.id, title, d.unread_count, d.unread_mark, preview, time, pinnedHere, muted, kind, avatar, archived = d.folder_id == 1,
+                    draft = if (d.unread_count == 0) draftText else "",
+                    typing = typing,
+                    mentions = d.unread_mentions_count,
+                    unreadReactions = d.unread_reactions_count,
+                    senderPrefix = senderPrefix,
+                    outState = outState,
+                    online = online
+                )
             }
         }
-        val dialogActions = remember(selected) { nativeDialogListActions(selected) }
+        val dialogActions = remember(selected, activeFolderId) { nativeDialogListActions(selected, activeFolderId) }
+        var paginationEpoch by remember(selected) { mutableIntStateOf(0) }
+        LaunchedEffect(paginationEpoch) {
+            // P1-11: the CONFLATED 120ms pulse may coalesce loading=true→false; re-read once loading settles.
+            if (paginationEpoch == 0) return@LaunchedEffect
+            var waited = 0
+            while (waited < 20_000 && (controller.isLoadingDialogs(0) || controller.isLoadingDialogs(1))) {
+                delay(400)
+                waited += 400
+            }
+            generation++
+        }
         val globalSearch = remember(selected) { nativeGlobalSearchProvider(selected) }
         val targetFolderId = if (activeFolderId == ARCHIVE_FOLDER_ID) 1 else 0
+        val includeArchived = activeFilter?.let { (it.flags and MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED) == 0 } == true
         val isLoadingDialogs = controller.isLoadingDialogs(targetFolderId) ||
-            (activeFolderId > 0 && controller.isLoadingDialogs(1))
+            (activeFolderId > 0 && includeArchived && controller.isLoadingDialogs(1))
         val hasMoreDialogs = when (activeFolderId) {
             ARCHIVE_FOLDER_ID -> !controller.isDialogsEndReached(1)
             0 -> !controller.isDialogsEndReached(0)
-            else -> {
-                val includeArchived = controller.dialogFilters.firstOrNull { !it.isDefault() && it.id == activeFolderId }
-                    ?.let { (it.flags and MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED) == 0 } == true
-                !controller.isDialogsEndReached(0) || (includeArchived && !controller.isDialogsEndReached(1))
-            }
+            else -> !controller.isDialogsEndReached(0) || (includeArchived && !controller.isDialogsEndReached(1))
         }
         val triggerLoadMore: () -> Unit = {
+            paginationEpoch++
             when (activeFolderId) {
                 ARCHIVE_FOLDER_ID -> {
                     if (!controller.isLoadingDialogs(1) && !controller.isDialogsEndReached(1)) {
@@ -232,13 +317,21 @@ internal fun shouldLoadMoreDialogs(
                 else -> {
                     if (!controller.isLoadingDialogs(0) && !controller.isDialogsEndReached(0)) {
                         controller.loadDialogs(0, -1, 100, true)
-                    } else if (!controller.isLoadingDialogs(1) && !controller.isDialogsEndReached(1)) {
+                    } else if (includeArchived && !controller.isLoadingDialogs(1) && !controller.isDialogsEndReached(1)) {
                         controller.loadDialogs(1, -1, 100, true)
                     }
                 }
             }
         }
         ReadOnlyDialogRows(
+            onPullRefresh = {
+                val folder = if (activeFolderId == ARCHIVE_FOLDER_ID) 1 else 0
+                if (!controller.isLoadingDialogs(folder)) controller.loadDialogs(folder, 0, 100, true)
+                var waited = 0
+                delay(300)
+                while (waited < 10_000 && controller.isLoadingDialogs(folder)) { delay(300); waited += 300 }
+                generation++
+            },
             rows = rows,
             position = listPosition ?: rememberLazyListState(),
             folders = folders,
@@ -271,9 +364,23 @@ internal fun shouldLoadMoreDialogs(
     visible: Boolean,
     accounts: List<DialogAccount>,
     initialSlot: Int,
+    onSwitchAccount: ((Int) -> Unit)? = null,
     content: @Composable (DialogAccount) -> Unit
 ) {
     var selectedKey by rememberSaveable { mutableStateOf(accounts.firstOrNull { it.slot == initialSlot }?.key) }
+    // P0-10: follow the global active account (switched from settings, notifications or another chip).
+    // Only a real change of the active slot re-selects; list changes alone keep the current / fallback tab.
+    // If the new slot's account is not listed yet, it is applied as soon as it appears.
+    val accountKeys = accounts.map { it.key }
+    var appliedSlot by rememberSaveable { mutableIntStateOf(initialSlot) }
+    LaunchedEffect(initialSlot, accountKeys) {
+        if (initialSlot != appliedSlot) {
+            accounts.firstOrNull { it.slot == initialSlot }?.let {
+                selectedKey = it.key
+                appliedSlot = initialSlot
+            }
+        }
+    }
     val holder = rememberSaveableStateHolder()
     var retainedKeys by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     val keys = accounts.map { it.key }
@@ -307,7 +414,12 @@ internal fun shouldLoadMoreDialogs(
             accounts.forEach { a ->
                 FilterChip(
                     selected = selected == a,
-                    onClick = { selectedKey = a.key },
+                    onClick = {
+                        // P0-10: switching the list must also switch UserConfig.selectedAccount, otherwise every
+                        // write (send, mark read, pin…) is rejected for the non-selected account.
+                        if (a.slot != UserConfig.selectedAccount) onSwitchAccount?.invoke(a.slot)
+                        selectedKey = a.key
+                    },
                     label = { Text("账号 ${a.slot + 1}") },
                     leadingIcon = if (selected == a) ({ Icon(ExpressiveIcons.Check, null, Modifier.size(16.dp)) }) else null,
                     shape = RoundedCornerShape(16.dp)
@@ -334,8 +446,12 @@ internal fun shouldLoadMoreDialogs(
     onRefresh: () -> Unit = {},
     isLoading: Boolean = false,
     hasMore: Boolean = false,
-    onLoadMore: () -> Unit = {}
+    onLoadMore: () -> Unit = {},
+    /** P2-B7: pull-to-refresh reloads the first dialog page from the server. */
+    onPullRefresh: (suspend () -> Unit)? = null
 ) {
+    var pullRefreshing by remember { mutableStateOf(false) }
+    val pullState = androidx.compose.material3.pulltorefresh.rememberPullToRefreshState()
     var query by rememberSaveable { mutableStateOf("") }
     var unread by rememberSaveable { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
@@ -538,7 +654,7 @@ internal fun shouldLoadMoreDialogs(
                     ) {
                         Icon(ExpressiveIcons.Delete, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("删除")
+                        Text(Ex.delete)
                     }
                 }
             }
@@ -597,7 +713,7 @@ internal fun shouldLoadMoreDialogs(
                 ) { Text(if (onlyHistory) "确认清空" else "确认删除") }
             },
             dismissButton = {
-                TextButton(enabled = !busy, onClick = { deleteConfirm = null }) { Text("取消") }
+                TextButton(enabled = !busy, onClick = { deleteConfirm = null }) { Text(Ex.cancel) }
             }
         )
     }
@@ -611,7 +727,7 @@ internal fun shouldLoadMoreDialogs(
         ) {
             Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(note, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { actionFeedback = null }) { Text("知道了") }
+                TextButton(onClick = { actionFeedback = null }) { Text(Ex.gotIt) }
             }
         }
     }
@@ -624,11 +740,13 @@ internal fun shouldLoadMoreDialogs(
         ) {
             Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { actionError = null }) { Text("关闭") }
+                TextButton(onClick = { actionError = null }) { Text(Ex.close) }
             }
         }
     }
 
+    // Clearing the search also drops focus, so the cursor and keyboard go away with the query.
+    val searchFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
     OutlinedTextField(
         value = query,
         onValueChange = { query = it },
@@ -637,7 +755,7 @@ internal fun shouldLoadMoreDialogs(
         shape = RoundedCornerShape(28.dp),
         leadingIcon = { Icon(ExpressiveIcons.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
         trailingIcon = if (query.isNotEmpty()) ({
-            IconButton(onClick = { query = "" }) {
+            IconButton(onClick = { query = ""; searchFocusManager.clearFocus() }) {
                 Icon(ExpressiveIcons.Close, contentDescription = "清除搜索", modifier = Modifier.size(18.dp))
             }
         }) else null,
@@ -661,10 +779,7 @@ internal fun shouldLoadMoreDialogs(
                     selected = selected,
                     onClick = { onSelectFolder(folder.id) },
                     label = {
-                        Text(
-                            if (folder.unreadCount > 0) "${folder.title} · ${folder.unreadCount}" else folder.title,
-                            maxLines = 1
-                        )
+                        Text(folderChipLabel(folder), maxLines = 1)
                     },
                     leadingIcon = if (folder.isArchive) ({
                         Icon(ExpressiveIcons.Archive, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -702,6 +817,13 @@ internal fun shouldLoadMoreDialogs(
         (!unread || it.count > 0 || it.marked) &&
             (trimmedQuery.isEmpty() || it.name.contains(trimmedQuery, ignoreCase = true) || it.preview.contains(trimmedQuery, ignoreCase = true))
     }
+    var autoPagesUsed by remember(selectedFolderId, unread) { mutableIntStateOf(0) }
+    LaunchedEffect(filtered.isEmpty(), hasMore, isLoading, selectedFolderId, unread, trimmedQuery) {
+        if (shouldAutoPrefetchDialogs(filtered.isEmpty(), hasMore, isLoading, autoPagesUsed, trimmedQuery.isNotEmpty())) {
+            autoPagesUsed++
+            onLoadMore()
+        }
+    }
     LaunchedEffect(position, filtered.size, isLoading, hasMore, trimmedQuery) {
         if (trimmedQuery.isEmpty() && hasMore && !isLoading) {
             snapshotFlow { position.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
@@ -713,9 +835,25 @@ internal fun shouldLoadMoreDialogs(
         }
     }
     val showGlobalSection = globalSearch != null && trimmedQuery.length >= 2
+    if (pullRefreshing) {
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+    } else if (pullState.distanceFraction > 0f) {
+        LinearProgressIndicator(progress = { pullState.distanceFraction.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+    }
+    @OptIn(ExperimentalMaterial3Api::class)
+    val pullModifier = if (onPullRefresh == null) Modifier else Modifier.pullToRefresh(
+        isRefreshing = pullRefreshing,
+        state = pullState,
+        onRefresh = {
+            pullRefreshing = true
+            scope.launch {
+                try { onPullRefresh() } finally { pullRefreshing = false }
+            }
+        }
+    )
     LazyColumn(
         state = position,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().then(pullModifier),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -822,7 +960,17 @@ internal fun shouldLoadMoreDialogs(
                             }
                         }
                     }
-                    ExpressiveAvatar(row.name, row.id, row.kind, row.avatarFile, size = 46.dp)
+                    Box {
+                        ExpressiveAvatar(row.name, row.id, row.kind, row.avatarFile, size = 46.dp)
+                        if (row.online) {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color(0xFF34C759),
+                                border = BorderStroke(2.dp, cardColor),
+                                modifier = Modifier.size(13.dp).align(Alignment.BottomEnd).semantics { contentDescription = "在线" }
+                            ) {}
+                        }
+                    }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
@@ -832,6 +980,13 @@ internal fun shouldLoadMoreDialogs(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            when (row.outState) {
+                                DialogOutState.Read -> Text("✓✓", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                DialogOutState.Sent -> Text("✓", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                DialogOutState.Sending -> Text("🕓", style = MaterialTheme.typography.labelSmall)
+                                DialogOutState.Failed -> Text("!", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                                DialogOutState.None -> Unit
+                            }
                             if (row.time.isNotEmpty()) {
                                 Text(
                                     row.time,
@@ -841,13 +996,18 @@ internal fun shouldLoadMoreDialogs(
                                 )
                             }
                         }
-                        if (row.preview.isNotEmpty() || row.pinned || row.muted) {
+                        val subtitle = buildDialogSubtitle(row)
+                        if (subtitle.text.isNotEmpty() || row.pinned || row.muted || subtitle.prefix.isNotEmpty()) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                val prefixColor = if (subtitle.prefix == Ex.draftPrefix) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
                                 Text(
-                                    row.preview.ifEmpty { if (row.kind == PeerKind.Channel) "频道" else "点击查看消息" },
+                                    buildAnnotatedString {
+                                        if (subtitle.prefix.isNotEmpty()) withStyle(SpanStyle(color = prefixColor)) { append(subtitle.prefix) }
+                                        append(subtitle.text.ifEmpty { if (row.kind == PeerKind.Channel) "频道" else "点击查看消息" })
+                                    },
                                     Modifier.weight(1f),
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (subtitle.highlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -855,6 +1015,14 @@ internal fun shouldLoadMoreDialogs(
                                 if (row.muted) Icon(ExpressiveIcons.Mute, contentDescription = "已静音", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
                             }
                         }
+                    }
+                    if (row.unreadReactions > 0) {
+                        Badge(containerColor = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.semantics { contentDescription = "${row.unreadReactions} 个未读回应" }) { Text("❤") }
+                    }
+                    if (row.mentions > 0) {
+                        Badge(containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.semantics { contentDescription = "${row.mentions} 条提及" }) { Text("@", fontWeight = FontWeight.Bold) }
                     }
                     if (row.count > 0) {
                         Badge(
@@ -871,7 +1039,7 @@ internal fun shouldLoadMoreDialogs(
                 }
             }
         }
-        if (trimmedQuery.isEmpty() && rows.isNotEmpty()) {
+        if (trimmedQuery.isEmpty()) {
             if (isLoading) {
                 item("dialogs-paging-loading") {
                     Row(
@@ -908,7 +1076,7 @@ internal fun shouldLoadMoreDialogs(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text("离线状态 · 仅展示本机会话", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            TextButton(onClick = { globalSearchEpoch++ }) { Text("重试") }
+                            TextButton(onClick = { globalSearchEpoch++ }) { Text(Ex.retry) }
                         }
                     }
                 }
@@ -939,7 +1107,7 @@ internal fun shouldLoadMoreDialogs(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                                TextButton(onClick = { globalSearchEpoch++ }) { Text("重试") }
+                                TextButton(onClick = { globalSearchEpoch++ }) { Text(Ex.retry) }
                             }
                         }
                     }

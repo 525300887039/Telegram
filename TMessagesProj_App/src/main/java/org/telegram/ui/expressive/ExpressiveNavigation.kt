@@ -4,16 +4,27 @@ import androidx.compose.runtime.*
 
 internal const val CHAT_MODE_DEFAULT = 0
 
-internal enum class HomeTab(val label: String) {
-    Chats("消息"),
-    Contacts("联系人"),
-    Settings("设置")
+internal enum class HomeTab {
+    Chats,
+    Contacts,
+    Settings;
+
+    /** P2-B8: localised at read time. */
+    val label: String get() = when (this) {
+        Chats -> Ex.tabChats
+        Contacts -> Ex.tabContacts
+        Settings -> Ex.tabSettings
+    }
 }
 
 internal enum class ManageSection(val label: String) {
     Members("成员"),
     Requests("加入申请"),
-    Topics("话题")
+    Topics("话题"),
+    /** P2-B4: title / about / username / slow mode / auto-delete / default rights / delete. */
+    Settings("资料与设置"),
+    /** P2-B4: exported invite links. */
+    Invites("邀请链接")
 }
 
 internal enum class SettingsSubSection(val key: String, val title: String) {

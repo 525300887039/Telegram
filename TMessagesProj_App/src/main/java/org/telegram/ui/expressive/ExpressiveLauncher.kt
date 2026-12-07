@@ -45,6 +45,9 @@ internal class ExpressiveCrashGuard(
     }
 }
 
+/** P2-A5: the preferences file ExpressiveRoot actually uses (and the crash guard resets). */
+internal const val EXPRESSIVE_UI_PREFS_NAME = "expressive_debug_study"
+
 object ExpressiveLauncher {
     internal fun shouldOpen(activated: Boolean, locked: Boolean, isTop: Boolean, visited: Boolean) =
         activated && !locked && isTop && !visited
@@ -52,7 +55,7 @@ object ExpressiveLauncher {
     internal fun guardFor(context: Context): ExpressiveCrashGuard = ExpressiveCrashGuard(
         prefs = context.getSharedPreferences(ExpressiveCrashGuard.PREFS_NAME, Context.MODE_PRIVATE),
         onTripCircuitBreaker = {
-            context.getSharedPreferences("expressive_study", Context.MODE_PRIVATE).edit().clear().apply()
+            context.getSharedPreferences(EXPRESSIVE_UI_PREFS_NAME, Context.MODE_PRIVATE).edit().clear().apply()
             AndroidUtilities.runOnUIThread {
                 Toast.makeText(
                     context.applicationContext,

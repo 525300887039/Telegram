@@ -120,11 +120,11 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
             }
         }
     }
-    await("all folder rows") { has("林晓") && has("工作 · 1") && has("归档 · 1") }
+    await("all folder rows") { has("林晓") && has("工作 · 1 未读") && has("归档 · 1 未读") }
     capture("folders")
-    tap("工作 · 1")
+    tap("工作 · 1 未读")
     await("work folder active") { selectedFolderId == 2 && has("产品协作群") && !has("林晓") }
-    tap("归档 · 1")
+    tap("归档 · 1 未读")
     await("archive folder active") { selectedFolderId == ARCHIVE_FOLDER_ID && has("归档通知频道") && !has("产品协作群") }
 
     progress("Cloud history pull, explicit mark-read, copy/edit/forward/delete UI")
@@ -252,9 +252,8 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         await("gap filled") { has("补齐的缺失历史消息") && !has("部分消息未缓存 · 拉取缺失历史") }
 
         // Older cloud fetch -> exhausted
-        tap("加载更早云端消息")
-        await("older cloud loader exhausted") { cloudLoader.exhausted }
-        if (!has("已加载全部云端历史")) {
+        // Drag the reversed list toward older messages (needed on short / landscape screens such as MuMu).
+        fun swipeTowardOlder() {
             val listBounds = android.graphics.Rect().also { nodes().first { n -> n.isScrollable }.getBoundsInScreen(it) }
             val down = android.os.SystemClock.uptimeMillis()
             for (step in 0..10) {
@@ -266,6 +265,10 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
             val up = android.view.MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(), android.view.MotionEvent.ACTION_UP, listBounds.exactCenterX(), listBounds.bottom - 80f, 0)
             sendPointerSync(up); up.recycle(); settle()
         }
+        repeat(4) { if (!has("加载更早云端消息")) swipeTowardOlder() }
+        tap("加载更早云端消息")
+        await("older cloud loader exhausted") { cloudLoader.exhausted }
+        repeat(3) { if (!has("已加载全部云端历史")) swipeTowardOlder() }
         await("older cloud exhausted") { has("已加载全部云端历史") && cloudLoader.exhausted }
         check(cloudOffsets.containsAll(listOf(0, 20, 10)))
 
@@ -327,11 +330,12 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         openMenuFor("路线 A 已编辑内容")
         await("action menu for forward") { has("转发消息") }
         tap("转发消息")
-        await("forward picker open") { has("转发到…") && has("收藏消息") && has("产品协作群") }
+        // P2-B5: advanced forward dialog — tick targets, then send with one button.
+        await("forward picker open") { has("转发消息") && has("收藏消息") && has("产品协作群") }
         capture("forward")
         tap("收藏消息")
-        await("forward confirm open") { has("确认转发") && has("目标会话：收藏消息") }
-        tap("确认转发")
+        await("forward target ticked") { has("转发（1）") }
+        tap("转发（1）")
         await("forward executed") { forwardedTo == (20 to 101L) && has("已转发到 收藏消息") }
         tap("知道了")
 

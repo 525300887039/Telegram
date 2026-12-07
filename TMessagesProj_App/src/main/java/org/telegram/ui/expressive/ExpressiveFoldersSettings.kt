@@ -36,6 +36,91 @@ internal fun validateDialogFolderTitle(rawTitle: String): String? {
     }
 }
 
+private const val TL_FILTER_FLAG_EMOTICON = 1 shl 25
+private const val TL_FILTER_FLAG_COLOR = 1 shl 27
+
+/**
+ * P0-3: maps MessagesController.DIALOG_FILTER_FLAG_* (internal masks, EXCLUDE_* = 0x20/0x40/0x80) onto the
+ * TL boolean members. TL_dialogFilter.serializeToStream() recomputes FLAG_0..4 / FLAG_11..13 from those
+ * booleans, so the internal integer must never be copied into tlFilter.flags.
+ * Remote-only attributes (emoticon, title entities, title_noanimate, colour, chatlist structure) are kept.
+ */
+internal fun buildTlDialogFilterFromInternalFlags(
+    id: Int,
+    title: String,
+    internalFlags: Int,
+    pinned: List<TLRPC.InputPeer>,
+    include: List<TLRPC.InputPeer>,
+    exclude: List<TLRPC.InputPeer>,
+    existingColor: Int = -1,
+    remote: TLRPC.DialogFilter? = null,
+    existingTitleEntities: List<TLRPC.MessageEntity>? = null,
+    existingTitle: String? = null
+): TLRPC.DialogFilter {
+    val isChatlist = remote is TLRPC.TL_dialogFilterChatlist ||
+        (internalFlags and MessagesController.DIALOG_FILTER_FLAG_CHATLIST) != 0
+    val filter: TLRPC.DialogFilter = if (isChatlist) TLRPC.TL_dialogFilterChatlist().apply {
+        has_my_invites = (remote as? TLRPC.TL_dialogFilterChatlist)?.has_my_invites
+            ?: ((internalFlags and MessagesController.DIALOG_FILTER_FLAG_CHATLIST_ADMIN) != 0)
+    } else TLRPC.TL_dialogFilter().apply {
+        contacts = (internalFlags and MessagesController.DIALOG_FILTER_FLAG_CONTACTS) != 0
+        non_contacts = (internalFlags and MessagesController.DIALOG_FILTER_FLAG_NON_CONTACTS) != 0
+        groups = (internalFlags and MessagesController.DIALOG_FILTER_FLAG_GROUPS) != 0
+        broadcasts = (internalFlags and MessagesController.DIALOG_FILTER_FLAG_CHANNELS) != 0
+        bots = (internalFlags and MessagesController.DIALOG_FILTER_FLAG_BOTS) != 0
+        exclude_muted = (internalFlags and MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_MUTED) != 0
+        exclude_read = (internalFlags and MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_READ) != 0
+        exclude_archived = (internalFlags and MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED) != 0
+        exclude_peers.addAll(exclude)
+    }
+    filter.id = id
+    filter.flags = 0
+    filter.title = TLRPC.TL_textWithEntities().apply {
+        text = title
+        val keepEntities = when {
+            remote?.title != null && remote.title.text == title -> remote.title.entities
+            existingTitle != null && existingTitle == title -> existingTitleEntities
+            else -> null
+        }
+        keepEntities?.let { entities.addAll(it) }
+    }
+    filter.title_noanimate = remote?.title_noanimate ?: false
+    val emoticon = remote?.emoticon
+    if (!emoticon.isNullOrEmpty()) {
+        filter.emoticon = emoticon
+        filter.flags = filter.flags or TL_FILTER_FLAG_EMOTICON
+    }
+    val color = if (remote != null && (remote.flags and TL_FILTER_FLAG_COLOR) != 0) remote.color else existingColor
+    if (color >= 0) {
+        filter.color = color
+        filter.flags = filter.flags or TL_FILTER_FLAG_COLOR
+    }
+    filter.pinned_peers.addAll(pinned)
+    filter.include_peers.addAll(include)
+    return filter
+}
+
+/**
+ * TL_messages_updateDialogFilter.filter is typed as TL_dialogFilter in this TL schema snapshot; a shared
+ * chatlist folder (TL_dialogFilterChatlist) is sent through this envelope so it is not downgraded.
+ */
+internal class DialogFilterEnvelope(val inner: TLRPC.DialogFilter) : TLRPC.TL_dialogFilter() {
+    init { id = inner.id }
+    override fun serializeToStream(stream: org.telegram.tgnet.OutputSerializedData) = inner.serializeToStream(stream)
+}
+
+internal fun asUpdatableDialogFilter(filter: TLRPC.DialogFilter): TLRPC.TL_dialogFilter =
+    filter as? TLRPC.TL_dialogFilter ?: DialogFilterEnvelope(filter)
+
+/** P0-3: the server order must contain the default "All chats" folder (id 0) at its current position. */
+internal fun buildFolderOrderWithDefault(fullOrder: List<Int>, reorderedCustom: List<Int>): List<Int> {
+    val iterator = reorderedCustom.iterator()
+    val out = fullOrder.map { id -> if (id == 0) 0 else if (iterator.hasNext()) iterator.next() else id }.toMutableList()
+    iterator.forEachRemaining { out.add(it) }
+    if (0 !in out) out.add(0, 0)
+    return out.distinct()
+}
+
 private data class FolderFlagOption(val flag: Int, val label: String)
 
 private val FOLDER_INCLUDE_OPTIONS = listOf(
@@ -68,7 +153,7 @@ private fun describeFilterFlags(flags: Int): String {
     return if (combined.isEmpty()) "自定义会话筛选" else combined.joinToString(" · ")
 }
 
-private fun buildInputPeersFromIds(
+internal fun buildInputPeersFromIds(
     controller: MessagesController,
     ids: Collection<Long>
 ): ArrayList<TLRPC.InputPeer> {
@@ -112,7 +197,6 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
         (controller.getDialogs(0) + controller.getDialogs(1))
             .distinctBy { it.id }
             .filter { DialogObject.isUserDialog(it.id) || DialogObject.isChatDialog(it.id) }
-            .take(80)
             .map { d ->
                 val title = if (d.id == UserConfig.getInstance(accountSlot).clientUserId) "收藏消息"
                 else if (d.id > 0) DialogObject.getDialogTitle(controller.getUser(d.id))
@@ -133,8 +217,9 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
         scope.launch {
             runCatching {
                 check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
+                val fullOrder = controller.dialogFilters.map { it.id }
                 val req = TLRPC.TL_messages_updateDialogFiltersOrder().apply {
-                    order.addAll(reordered.map { it.id })
+                    order.addAll(buildFolderOrderWithDefault(fullOrder, reordered.map { it.id }))
                 }
                 sendExpressiveRpc(accountSlot, req)
             }.onSuccess {
@@ -248,7 +333,7 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
                                         excludeDialogIds = filter.neverShow.toSet()
                                     )
                                 }
-                            ) { Text("编辑") }
+                            ) { Text(Ex.edit) }
                         }
                     }
                 }
@@ -307,22 +392,60 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
                         }
                     }
                     if (selectableDialogs.isNotEmpty()) {
-                        Text("固定包含会话（已选 ${includes.size}）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                        selectableDialogs.take(15).forEach { (did, name) ->
+                        // P1-11: full searchable picker for both "always include" and "always exclude".
+                        Text(
+                            "固定包含 ${includes.size} 个 · 固定排除 ${excludes.size} 个会话",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        var pickerQuery by remember(draft.id) { mutableStateOf("") }
+                        OutlinedTextField(
+                            value = pickerQuery,
+                            onValueChange = { pickerQuery = it },
+                            label = { Text("搜索会话") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        val query = pickerQuery.trim()
+                        val matched = remember(query, selectableDialogs, includes, excludes) {
+                            val base = if (query.isEmpty()) {
+                                // Selected dialogs first so they can always be removed.
+                                selectableDialogs.sortedBy { (did, _) -> if (did in includes || did in excludes) 0 else 1 }
+                            } else selectableDialogs.filter { (_, name) -> name.contains(query, ignoreCase = true) }
+                            base.take(60)
+                        }
+                        matched.forEach { (did, name) ->
                             val isInc = did in includes
+                            val isExc = did in excludes
                             Row(
-                                Modifier.fillMaxWidth().clickable {
-                                    includes = if (isInc) includes - did else (includes + did)
-                                    excludes = excludes - did
-                                }.padding(vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                Modifier.fillMaxWidth().padding(vertical = 1.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Checkbox(checked = isInc, onCheckedChange = {
-                                    includes = if (isInc) includes - did else (includes + did)
-                                    excludes = excludes - did
-                                })
-                                Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                                Text(name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                                FilterChip(
+                                    selected = isInc,
+                                    onClick = {
+                                        includes = if (isInc) includes - did else includes + did
+                                        excludes = excludes - did
+                                    },
+                                    label = { Text("包含") },
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                FilterChip(
+                                    selected = isExc,
+                                    onClick = {
+                                        excludes = if (isExc) excludes - did else excludes + did
+                                        includes = includes - did
+                                    },
+                                    label = { Text("排除") },
+                                    shape = RoundedCornerShape(10.dp)
+                                )
                             }
+                        }
+                        if (query.isNotEmpty() && matched.isEmpty()) {
+                            Text("没有匹配的已加载会话。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     dialogErr?.let {
@@ -355,24 +478,30 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
                                         for (i in 0 until sp.size()) add(sp.keyAt(i))
                                     }
                                 }
-                                val tlFilter = TLRPC.TL_dialogFilter().apply {
-                                    id = draft.id
-                                    this.flags = flags
-                                    this.title = TLRPC.TL_textWithEntities().apply { text = cleanName }
-                                    pinned_peers.addAll(buildInputPeersFromIds(controller, pinnedIds))
-                                    include_peers.addAll(buildInputPeersFromIds(controller, includes))
-                                    exclude_peers.addAll(buildInputPeersFromIds(controller, excludes))
-                                    if (draft.existing != null && draft.existing.color > 0) {
-                                        this.flags = flags or (1 shl 27)
-                                        color = draft.existing.color
-                                    } else {
-                                        this.flags = flags
-                                    }
-                                }
+                                // Fetch the server copy so emoticon / title entities / chatlist structure survive the edit.
+                                val remote = if (draft.existing != null) runCatching {
+                                    (sendExpressiveRpc(accountSlot, TLRPC.TL_messages_getDialogFilters()) as? TLRPC.TL_messages_dialogFilters)
+                                        ?.filters?.firstOrNull { it.id == draft.id && it !is TLRPC.TL_dialogFilterDefault }
+                                }.getOrNull() else null
+                                val effectiveFlags = if (draft.existing != null) {
+                                    flags or (draft.existing.flags and (MessagesController.DIALOG_FILTER_FLAG_CHATLIST or MessagesController.DIALOG_FILTER_FLAG_CHATLIST_ADMIN))
+                                } else flags
+                                val tlFilter = buildTlDialogFilterFromInternalFlags(
+                                    id = draft.id,
+                                    title = cleanName,
+                                    internalFlags = effectiveFlags,
+                                    pinned = buildInputPeersFromIds(controller, pinnedIds),
+                                    include = buildInputPeersFromIds(controller, includes),
+                                    exclude = buildInputPeersFromIds(controller, excludes),
+                                    existingColor = draft.existing?.color ?: -1,
+                                    remote = remote,
+                                    existingTitleEntities = draft.existing?.entities,
+                                    existingTitle = draft.existing?.name
+                                )
                                 val req = TLRPC.TL_messages_updateDialogFilter().apply {
                                     flags = 1
                                     id = draft.id
-                                    filter = tlFilter
+                                    filter = asUpdatableDialogFilter(tlFilter)
                                 }
                                 sendExpressiveRpc(accountSlot, req)
                                 controller.loadRemoteFilters(true)
@@ -391,7 +520,7 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
                 ) { Text(if (busy) "保存中…" else "保存") }
             },
             dismissButton = {
-                TextButton(enabled = !busy, onClick = { editingDraft = null }) { Text("取消") }
+                TextButton(enabled = !busy, onClick = { editingDraft = null }) { Text(Ex.cancel) }
             }
         )
     }
@@ -434,7 +563,7 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
                 ) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(enabled = !busy, onClick = { deleteCandidate = null }) { Text("取消") }
+                TextButton(enabled = !busy, onClick = { deleteCandidate = null }) { Text(Ex.cancel) }
             }
         )
     }

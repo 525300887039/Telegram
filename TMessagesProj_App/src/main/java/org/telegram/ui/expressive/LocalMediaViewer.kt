@@ -14,6 +14,8 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -36,6 +38,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.min
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -55,11 +59,24 @@ import kotlin.math.roundToInt
 
 internal val LocalChatMediaActive = staticCompositionLocalOf { true }
 
+private val VIEWER_KINDS = listOf("图片", "视频", "语音", "音频", "文件", "GIF", "贴纸")
+private val GALLERY_KINDS = listOf("图片", "视频", "GIF")
+
+/**
+ * P2-B3: photos / videos / GIFs page through every loaded visual item of the chat (not only the album);
+ * other kinds keep the album-only behaviour.
+ */
 internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<CachedMessage> {
     val row = messages.firstOrNull { it.id == selected } ?: return emptyList()
     val group = row.source?.grouped_id ?: 0
-    return (if (group == 0L) listOf(row) else messages.filter { it.source?.grouped_id == group })
-        .filter { it.media?.kind in listOf("图片", "视频", "语音", "音频", "文件", "GIF", "贴纸") }
+    val pool = when {
+        row.media?.kind in GALLERY_KINDS && row.media?.secretTtlSeconds == 0 ->
+            messages.filter { (it.media?.kind in GALLERY_KINDS && it.media?.secretTtlSeconds == 0) || it.id == row.id }
+        group == 0L -> listOf(row)
+        else -> messages.filter { it.source?.grouped_id == group }
+    }
+    return pool.filter { it.media?.kind in VIEWER_KINDS }
+        .distinctBy { it.id }
         .sortedWith(compareBy<CachedMessage> { it.date }.thenBy { it.id })
 }
 
@@ -69,7 +86,7 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
     protectedChat: Boolean = false,
     accountSlot: Int = 0,
     canExport: (CachedMessage) -> Boolean = { true },
-    onOpenExternal: ((CachedMessage) -> Unit)? = null,
+    onOpenExternal: (suspend (CachedMessage) -> Unit)? = null,
     onSaveToLocal: (suspend (CachedMessage) -> Result<String>)? = null,
     onClose: () -> Unit
 ) {
@@ -78,6 +95,10 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
     LaunchedEffect(active) { if (!active) onClose() }
     val scope = rememberCoroutineScope()
     var current by rememberSaveable(selected) { mutableIntStateOf(selected) }
+    val pagerState = rememberPagerState(initialPage = items.indexOfFirst { it.id == selected }.coerceAtLeast(0)) { items.size }
+    LaunchedEffect(pagerState, items) {
+        snapshotFlow { pagerState.currentPage }.collect { p -> items.getOrNull(p)?.let { current = it.id } }
+    }
     var dismissFraction by remember { mutableFloatStateOf(0f) }
     var exportFeedback by remember(current) { mutableStateOf<String?>(null) }
     var saving by remember(current) { mutableStateOf(false) }
@@ -98,7 +119,10 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                         val rowExportable = row != null && row.media?.file != null && canExport(row)
                         if (rowExportable && onOpenExternal != null) {
                             TextButton(
-                                onClick = { row?.let(onOpenExternal) },
+                                onClick = {
+                                    val target = row ?: return@TextButton
+                                    scope.launch { runCatching { onOpenExternal(target) }.onFailure { exportFeedback = it.message ?: "无法使用系统应用打开" } }
+                                },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) { Text("外部打开") }
                         }
@@ -129,9 +153,21 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                         Text(msg, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
                     }
                 }
-                if (row == null) Text("消息已移除，请返回聊天。") else key(row.id) {
+                if (row == null) Text("消息已移除，请返回聊天。") else HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    key = { items[it].id },
+                    pageSpacing = 12.dp
+                ) { page ->
+                val row = items[page]
+                val isCurrentPage = page == pagerState.currentPage
+                CompositionLocalProvider(LocalChatMediaActive provides (active && isCurrentPage)) {
+                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                key(row.id) {
+                    val active = active && isCurrentPage
                     val media = checkNotNull(row.media)
                     val rowExportable = media.file != null && canExport(row)
+                    if (row.secretMediaTtlSeconds > 0 && isCurrentPage) SecretMediaLifecycle(row, accountSlot, onExpired = onClose)
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (row.secretMediaTtlSeconds > 0) {
                             Surface(
@@ -207,7 +243,7 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                                         maxSidePx = 640,
                                         fallbackImage = media.image,
                                         contentDescription = media.title,
-                                        modifier = Modifier.fillMaxWidth().aspectRatio(ratio)
+                                        modifier = Modifier.viewerMediaBounds(ratio)
                                     )
                                 }
                                 Text(
@@ -221,6 +257,8 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                             onDismiss = onClose,
                             onDismissFractionChange = { dismissFraction = it }
                         )
+                        else if (media.kind == "视频" && row.source != null && row.id > 0 && media.secretTtlSeconds == 0)
+                            ExpressiveExoVideo(accountSlot, row, active = active)
                         else if (media.kind in listOf("视频", "语音", "音频") && media.file != null)
                             LocalPlayback(
                                 file = media.file,
@@ -229,7 +267,10 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                                 isVoice = media.kind == "语音"
                             )
                         else if (media.file == null) Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
-                            Text("文件未在本机缓存，请返回聊天下载后重试。", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("文件未在本机缓存。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (row.id > 0) FilledTonalButton(onClick = { startViewerDownload(accountSlot, row) }) { Text("在此下载") }
+                            }
                         }
                         else Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -237,7 +278,9 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                                 if (rowExportable && (onOpenExternal != null || onSaveToLocal != null)) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         if (onOpenExternal != null) {
-                                            FilledTonalButton(onClick = { onOpenExternal(row) }, shape = RoundedCornerShape(14.dp)) {
+                                            FilledTonalButton(onClick = {
+                                                scope.launch { runCatching { onOpenExternal(row) }.onFailure { exportFeedback = it.message ?: "无法使用系统应用打开" } }
+                                            }, shape = RoundedCornerShape(14.dp)) {
                                                 Text("用系统应用打开")
                                             }
                                         }
@@ -265,12 +308,15 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                     if (items.size > 1) Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
                         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween) {
-                            TextButton(onClick = { current = items[index - 1].id }, enabled = index > 0) { Text("上一项") }
-                            Text("${index + 1} / ${items.size}", style = MaterialTheme.typography.labelLarge)
-                            TextButton(onClick = { current = items[index + 1].id }, enabled = index < items.lastIndex) { Text("下一项") }
+                            TextButton(onClick = { scope.launch { pagerState.animateScrollToPage(page - 1) } }, enabled = page > 0) { Text("上一项") }
+                            Text("${page + 1} / ${items.size}", style = MaterialTheme.typography.labelLarge)
+                            TextButton(onClick = { scope.launch { pagerState.animateScrollToPage(page + 1) } }, enabled = page < items.lastIndex) { Text("下一项") }
                         }
                     }
-                    if ((row.source?.grouped_id ?: 0) != 0L) Text("相册仅包含已加载的缓存消息", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (items.size > 1) Text("左右滑动浏览已加载的媒体", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                }
+                }
                 }
             }
         }
@@ -298,9 +344,7 @@ private fun ZoomableLocalImage(
         Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLowest, modifier = Modifier.fillMaxWidth()) {
             Box(
                 Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 200.dp, max = 460.dp)
-                    .aspectRatio(1f)
+                    .viewerMediaBounds((bitmap.width.toFloat() / bitmap.height.coerceAtLeast(1)).coerceIn(0.4f, 2.5f))
                     .clip(RoundedCornerShape(20.dp))
                     .clipToBounds()
                     .pointerInput(Unit) {
@@ -491,7 +535,7 @@ internal fun LocalPlayback(
             override fun surfaceChanged(surface: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
             override fun surfaceDestroyed(surface: SurfaceHolder) { pause(); player?.setDisplay(null); holder = null; audio.abandonAudioFocus(focus) }
         })
-    } }, modifier = Modifier.fillMaxWidth().aspectRatio(ratio).semantics { contentDescription = "本机视频画面" })
+    } }, modifier = Modifier.viewerMediaBounds(ratio).semantics { contentDescription = "本机视频画面" })
     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     if (!video) {
         val fraction = if (duration > 0) (progress.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
@@ -596,4 +640,60 @@ internal fun LocalPlayback(
     }
 }
 
+/**
+ * Full width in portrait, but never taller than half the screen (max 460dp), so that in landscape
+ * the zoom / playback controls stay on screen. Width shrinks to keep the aspect ratio; centered.
+ */
+@Composable
+internal fun Modifier.viewerMediaBounds(ratio: Float): Modifier {
+    val cap = min(460.dp, (LocalConfiguration.current.screenHeightDp / 2).dp).coerceAtLeast(200.dp)
+    return fillMaxWidth().wrapContentWidth(Alignment.CenterHorizontally).heightIn(max = cap).aspectRatio(ratio)
+}
+
 private fun playbackTime(ms: Int): String = String.format(Locale.ROOT, "%d:%02d", ms / 60000, ms / 1000 % 60)
+
+/** P1-8: whether opening this media must consume (destroy) it afterwards. */
+internal fun shouldConsumeSecretMedia(ttlSeconds: Int, outgoing: Boolean, repeatViewOnceEnabled: Boolean): Boolean =
+    ttlSeconds > 0 && !outgoing && !repeatViewOnceEnabled
+
+/** P1-8: view-once / timed media: visible countdown, then readMessageContents + local file deletion. */
+@Composable
+private fun SecretMediaLifecycle(row: CachedMessage, accountSlot: Int, onExpired: () -> Unit) {
+    val ttl = row.secretMediaTtlSeconds
+    val consume = remember(row.id) {
+        shouldConsumeSecretMedia(ttl, row.source?.out == true || row.mine, SharedConfig.repeatViewOnceEnabled)
+    }
+    var remaining by remember(row.id) { mutableIntStateOf(if (ttl == Int.MAX_VALUE) 0 else ttl) }
+    if (consume && ttl != Int.MAX_VALUE) {
+        LaunchedEffect(row.id) {
+            while (remaining > 0) {
+                delay(1000)
+                remaining--
+            }
+            onExpired()
+        }
+        Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.errorContainer) {
+            Text(
+                "剩余 ${remaining}s 后自动销毁",
+                Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+        }
+    } else if (consume) {
+        Text("关闭查看器后此媒体将被销毁", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
+    }
+    DisposableEffect(row.id) {
+        onDispose { if (consume) consumeSecretMedia(accountSlot, row) }
+    }
+}
+
+private fun consumeSecretMedia(slot: Int, row: CachedMessage) {
+    val src = row.source ?: return
+    runCatching {
+        org.telegram.messenger.MessagesController.getInstance(slot)
+            .markMessageContentAsRead(org.telegram.messenger.MessageObject(slot, src, false, false))
+    }
+    val file = row.media?.file ?: return
+    org.telegram.messenger.Utilities.globalQueue.postRunnable { runCatching { file.delete() } }
+}

@@ -30,7 +30,9 @@ internal sealed interface ExpressiveAuthStep {
         val phoneFormatted: String,
         val phoneCodeHash: String,
         val deliveryHint: String,
-        val codeLength: Int
+        val codeLength: Int,
+        /** P1-10: TL_auth_sentCodeTypeEmailCode → sign in with TL_emailVerificationCode. */
+        val viaEmail: Boolean = false
     ) : ExpressiveAuthStep
     data class Password(
         val phoneFormatted: String,
@@ -42,12 +44,18 @@ internal sealed interface ExpressiveAuthStep {
     ) : ExpressiveAuthStep
 }
 
-internal fun findAvailableAuthSlot(): Int {
-    for (slot in 0 until UserConfig.MAX_ACCOUNT_COUNT) {
-        if (!UserConfig.getInstance(slot).isClientActivated) return slot
-    }
-    return UserConfig.selectedAccount
-}
+/**
+ * P0-7: returns a free account slot, or null when every slot is logged in. Never fall back to the
+ * selected account — starting an auth flow there would cleanup() its live authorization key.
+ */
+internal fun findAvailableAuthSlot(): Int? = pickFreeAuthSlot(UserConfig.MAX_ACCOUNT_COUNT) { UserConfig.getInstance(it).isClientActivated }
+
+internal fun pickFreeAuthSlot(maxSlots: Int, isActivated: (Int) -> Boolean): Int? =
+    (0 until maxSlots).firstOrNull { !isActivated(it) }
+
+/** True when the slot already holds a logged-in session that an auth flow must never reset. */
+internal fun isAuthSlotOccupied(slot: Int): Boolean =
+    UserConfig.isValidAccount(slot) && UserConfig.getInstance(slot).isClientActivated
 
 internal suspend fun sendAuthRpc(
     accountSlot: Int,
@@ -72,6 +80,28 @@ internal suspend fun sendAuthRpc(
 
 internal class AuthRpcException(val code: Int, val rpcText: String) : Exception(rpcText)
 
+/** P1-10: PHONE_/NETWORK_/USER_/FILE_MIGRATE_X → X. */
+internal fun parseAuthMigrateDc(rpcText: String): Int? {
+    val prefixes = listOf("PHONE_MIGRATE_", "NETWORK_MIGRATE_", "USER_MIGRATE_")
+    val prefix = prefixes.firstOrNull { rpcText.startsWith(it) } ?: return null
+    return rpcText.removePrefix(prefix).toIntOrNull()?.takeIf { it > 0 }
+}
+
+/** Sends an auth request, following up to [maxHops] datacenter migrations. */
+internal suspend fun sendAuthRpcWithMigrate(accountSlot: Int, maxHops: Int = 3, build: () -> TLObject): TLObject {
+    var hops = 0
+    while (true) {
+        try {
+            return sendAuthRpc(accountSlot, build())
+        } catch (rpc: AuthRpcException) {
+            val dc = parseAuthMigrateDc(rpc.rpcText)
+            if (dc == null || hops >= maxHops) throw rpc
+            hops++
+            ConnectionsManager.native_moveDatacenter(accountSlot, dc)
+        }
+    }
+}
+
 internal fun formatAuthError(error: Throwable): String {
     val raw = (error as? AuthRpcException)?.rpcText ?: error.message.orEmpty()
     return when {
@@ -89,13 +119,24 @@ internal fun formatAuthError(error: Throwable): String {
     }
 }
 
-private fun describeCodeDelivery(sent: TLRPC.auth_SentCode): Pair<String, Int> = when (val t = sent.type) {
+private fun describeCodeDelivery(sent: TLRPC.auth_SentCode): Pair<String, Int> = describeSentCodeType(sent.type)
+
+/** P1-10: user-facing hint + code length for every auth.SentCodeType. */
+internal fun describeSentCodeType(type: TLRPC.auth_SentCodeType?): Pair<String, Int> = when (val t = type) {
     is TLRPC.TL_auth_sentCodeTypeApp -> "验证码已发送至你另一台已登录的 Telegram 客户端" to t.length.coerceIn(4, 8)
     is TLRPC.TL_auth_sentCodeTypeSms -> "短信验证码已发送至你的手机" to t.length.coerceIn(4, 8)
     is TLRPC.TL_auth_sentCodeTypeCall -> "正在通过语音电话播报验证码" to t.length.coerceIn(4, 8)
     is TLRPC.TL_auth_sentCodeTypeEmailCode -> "验证码已发送至绑定邮箱 ${t.email_pattern.orEmpty()}" to t.length.coerceIn(4, 8)
+    is TLRPC.TL_auth_sentCodeTypeFragmentSms -> "验证码已发送至 Fragment 匿名号码，请在 fragment.com 查看" to t.length.coerceIn(4, 8)
+    is TLRPC.TL_auth_sentCodeTypeFirebaseSms -> "短信验证码已发送（如未收到，请点击「重新发送」切换通道）" to t.length.coerceIn(4, 8)
+    is TLRPC.TL_auth_sentCodeTypeMissedCall -> "你将收到一通未接来电，请输入来电号码的最后 ${t.length} 位" to t.length.coerceIn(1, 8)
+    is TLRPC.TL_auth_sentCodeTypeFlashCall -> "服务器选择了闪呼验证，本客户端不支持；请点击「重新发送」改用短信" to 5
+    is TLRPC.TL_auth_sentCodeTypeSetUpEmailRequired -> "该账号需要先绑定登录邮箱，请在官方客户端完成邮箱设置后再登录" to 6
+    is TLRPC.TL_auth_sentCodeTypeSmsWord, is TLRPC.TL_auth_sentCodeTypeSmsPhrase -> "短信已发送，请输入短信中的单词或短语" to 1
     else -> "请输入收到的登录验证码" to 5
 }
+
+internal fun isEmailSentCode(sent: TLRPC.auth_SentCode): Boolean = sent.type is TLRPC.TL_auth_sentCodeTypeEmailCode
 
 internal fun activateExpressiveAccount(accountSlot: Int, auth: TLRPC.TL_auth_authorization, afterSignup: Boolean = false) {
     val user = auth.user ?: return
@@ -127,10 +168,21 @@ internal fun activateExpressiveAccount(accountSlot: Int, auth: TLRPC.TL_auth_aut
     if (afterSignup) {
         controller.putDialogsEndReachedAfterRegistration()
     }
+    val previous = UserConfig.selectedAccount
+    if (previous != accountSlot && UserConfig.isValidAccount(previous)) {
+        runCatching { ConnectionsManager.getInstance(previous).setAppPaused(true, false) }
+    }
     UserConfig.selectedAccount = accountSlot
     UserConfig.getInstance(accountSlot).saveConfig(false)
+    // P1-10: selectedAccount is persisted in slot 0's config; resume this slot's connection and push.
+    UserConfig.getInstance(0).saveConfig(false)
+    if (!ApplicationLoader.mainInterfacePaused) connections.setAppPaused(false, false)
+    if (SharedConfig.pushString.isNotEmpty()) {
+        runCatching { controller.registerForPush(SharedConfig.pushType, SharedConfig.pushString) }
+    }
     NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.mainUserInfoChanged)
     NotificationCenter.getInstance(accountSlot).postNotificationName(NotificationCenter.mainUserInfoChanged)
+    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.activeAccountChanged, accountSlot)
 }
 
 @Composable
@@ -140,6 +192,21 @@ internal fun ExpressiveAuthScreen(
     onCancel: () -> Unit = {},
     onAuthenticated: (Int) -> Unit
 ) {
+    if (isAuthSlotOccupied(accountSlot)) {
+        // Defensive guard: never cleanup() an activated account's session from the login flow.
+        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("该账号槽位已登录，无法在此重新登录。", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "客户端最多支持 ${UserConfig.MAX_ACCOUNT_COUNT} 个账号；请先退出一个账号后再添加。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(onClick = { if (canCancel) onCancel() else onAuthenticated(accountSlot) }) { Text(Ex.back) }
+            }
+        }
+        return
+    }
     val scope = rememberCoroutineScope()
     var step by remember(accountSlot) { mutableStateOf<ExpressiveAuthStep>(ExpressiveAuthStep.Phone) }
     var dialCode by remember(accountSlot) { mutableStateOf("86") }
@@ -147,6 +214,7 @@ internal fun ExpressiveAuthScreen(
     var codeInput by remember(accountSlot) { mutableStateOf("") }
     var passwordInput by remember(accountSlot) { mutableStateOf("") }
     var passwordVisible by remember(accountSlot) { mutableStateOf(false) }
+    var passwordRecoveryOpen by remember(accountSlot) { mutableStateOf(false) }
     var firstNameInput by remember(accountSlot) { mutableStateOf("") }
     var lastNameInput by remember(accountSlot) { mutableStateOf("") }
     var busy by remember(accountSlot) { mutableStateOf(false) }
@@ -160,6 +228,7 @@ internal fun ExpressiveAuthScreen(
 
     suspend fun requestCodeWithMigrate(rawPhone: String): TLRPC.auth_SentCode {
         val manager = ConnectionsManager.getInstance(accountSlot)
+        check(!isAuthSlotOccupied(accountSlot)) { "该账号槽位已登录，已取消以保护现有会话。" }
         manager.cleanup(false)
         fun buildReq() = TLRPC.TL_auth_sendCode().apply {
             api_id = BuildVars.APP_ID
@@ -171,19 +240,7 @@ internal fun ExpressiveAuthScreen(
                 allow_missed_call = false
             }
         }
-        return try {
-            sendAuthRpc(accountSlot, buildReq()) as TLRPC.auth_SentCode
-        } catch (rpc: AuthRpcException) {
-            val migrateDc = when {
-                rpc.rpcText.startsWith("PHONE_MIGRATE_") -> rpc.rpcText.removePrefix("PHONE_MIGRATE_").toIntOrNull()
-                rpc.rpcText.startsWith("NETWORK_MIGRATE_") -> rpc.rpcText.removePrefix("NETWORK_MIGRATE_").toIntOrNull()
-                else -> null
-            }
-            if (migrateDc != null && migrateDc > 0) {
-                ConnectionsManager.native_moveDatacenter(accountSlot, migrateDc)
-                sendAuthRpc(accountSlot, buildReq()) as TLRPC.auth_SentCode
-            } else throw rpc
-        }
+        return sendAuthRpcWithMigrate(accountSlot) { buildReq() } as TLRPC.auth_SentCode
     }
 
     suspend fun loadPasswordStep(phoneFormatted: String) {
@@ -236,7 +293,7 @@ internal fun ExpressiveAuthScreen(
                             }
                         }
                         if (canCancel) {
-                            TextButton(onClick = onCancel, enabled = !busy) { Text("取消") }
+                            TextButton(onClick = onCancel, enabled = !busy) { Text(Ex.cancel) }
                         }
                     }
 
@@ -343,7 +400,7 @@ internal fun ExpressiveAuthScreen(
                                                 } else {
                                                     val (hint, len) = describeCodeDelivery(sent)
                                                     codeInput = ""
-                                                    step = ExpressiveAuthStep.Code(digits, sent.phone_code_hash.orEmpty(), hint, len)
+                                                    step = ExpressiveAuthStep.Code(digits, sent.phone_code_hash.orEmpty(), hint, len, viaEmail = isEmailSentCode(sent))
                                                 }
                                             }
                                             .onFailure { error = formatAuthError(it) }
@@ -387,14 +444,15 @@ internal fun ExpressiveAuthScreen(
                                         busy = true; error = null
                                         scope.launch {
                                             runCatching {
-                                                val resend = TLRPC.TL_auth_resendCode().apply {
-                                                    phone_number = current.phoneFormatted
-                                                    phone_code_hash = current.phoneCodeHash
-                                                }
-                                                sendAuthRpc(accountSlot, resend) as TLRPC.auth_SentCode
+                                                sendAuthRpcWithMigrate(accountSlot) {
+                                                    TLRPC.TL_auth_resendCode().apply {
+                                                        phone_number = current.phoneFormatted
+                                                        phone_code_hash = current.phoneCodeHash
+                                                    }
+                                                } as TLRPC.auth_SentCode
                                             }.onSuccess { sent ->
                                                 val (hint, len) = describeCodeDelivery(sent)
-                                                step = current.copy(phoneCodeHash = sent.phone_code_hash.orEmpty(), deliveryHint = hint, codeLength = len)
+                                                step = current.copy(phoneCodeHash = sent.phone_code_hash.orEmpty(), deliveryHint = hint, codeLength = len, viaEmail = isEmailSentCode(sent))
                                                 statusNote = "已重新发送验证码"
                                             }.onFailure { error = formatAuthError(it) }
                                             busy = false
@@ -406,19 +464,24 @@ internal fun ExpressiveAuthScreen(
                                 Button(
                                     onClick = {
                                         val code = codeInput.trim()
-                                        if (code.length < 4) {
+                                        if (code.length < minOf(4, current.codeLength)) {
                                             error = "请输入收到的验证码。"
                                             return@Button
                                         }
                                         busy = true; error = null; statusNote = null
                                         scope.launch {
-                                            val req = TLRPC.TL_auth_signIn().apply {
+                                            fun buildSignIn() = TLRPC.TL_auth_signIn().apply {
                                                 phone_number = current.phoneFormatted
                                                 phone_code_hash = current.phoneCodeHash
-                                                phone_code = code
-                                                flags = flags or 1
+                                                if (current.viaEmail) {
+                                                    email_verification = TLRPC.TL_emailVerificationCode().apply { this.code = code }
+                                                    flags = flags or 2
+                                                } else {
+                                                    phone_code = code
+                                                    flags = flags or 1
+                                                }
                                             }
-                                            runCatching { sendAuthRpc(accountSlot, req) }
+                                            runCatching { sendAuthRpcWithMigrate(accountSlot) { buildSignIn() } }
                                                 .onSuccess { res ->
                                                     when (res) {
                                                         is TLRPC.TL_auth_authorization -> {
@@ -442,7 +505,7 @@ internal fun ExpressiveAuthScreen(
                                             busy = false
                                         }
                                     },
-                                    enabled = !busy && codeInput.length >= 4,
+                                    enabled = !busy && codeInput.length >= minOf(4, current.codeLength),
                                     shape = RoundedCornerShape(18.dp)
                                 ) { Text(if (busy) "验证中…" else "登录") }
                             }
@@ -476,7 +539,7 @@ internal fun ExpressiveAuthScreen(
                                     onClick = { step = ExpressiveAuthStep.Phone; error = null },
                                     enabled = !busy,
                                     shape = RoundedCornerShape(18.dp)
-                                ) { Text("返回") }
+                                ) { Text(Ex.back) }
                                 Button(
                                     onClick = {
                                         val pwdText = passwordInput
@@ -516,6 +579,26 @@ internal fun ExpressiveAuthScreen(
                                     enabled = !busy && passwordInput.isNotEmpty(),
                                     shape = RoundedCornerShape(18.dp)
                                 ) { Text(if (busy) "校验中…" else "确认登录") }
+                            }
+                            if (current.passwordInfo.has_recovery) {
+                                TextButton(enabled = !busy, onClick = { passwordRecoveryOpen = true }) { Text("忘记密码？通过恢复邮箱重置") }
+                            }
+                            if (passwordRecoveryOpen) {
+                                PasswordRecoveryDialog(
+                                    rpc = { req -> sendAuthRpc(accountSlot, req) },
+                                    rpcErrorText = { (it as? AuthRpcException)?.rpcText ?: it.message.orEmpty() },
+                                    onRecovered = { res ->
+                                        passwordRecoveryOpen = false
+                                        val auth = res as? TLRPC.TL_auth_authorization
+                                        if (auth != null) {
+                                            activateExpressiveAccount(accountSlot, auth)
+                                            onAuthenticated(accountSlot)
+                                        } else {
+                                            error = "重置成功，请重新登录。"
+                                        }
+                                    },
+                                    onDismiss = { passwordRecoveryOpen = false }
+                                )
                             }
                         }
 
@@ -653,7 +736,7 @@ private fun ExpressiveQuickProxyDialog(
                         onApplied(false)
                     }) { Text("关闭代理") }
                 }
-                TextButton(onClick = onDismiss) { Text("取消") }
+                TextButton(onClick = onDismiss) { Text(Ex.cancel) }
             }
         }
     )

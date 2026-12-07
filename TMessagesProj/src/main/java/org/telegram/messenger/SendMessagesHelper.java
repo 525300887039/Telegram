@@ -586,6 +586,18 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         }
     });
 
+    /** Expressive: keep "expressive_*" submission markers on album items so they can be tracked, cancelled and retried. */
+    private static void copyExpressiveParams(SendingMediaInfo info, HashMap<String, String> params) {
+        if (info == null || info.params == null || params == null) {
+            return;
+        }
+        for (java.util.Map.Entry<String, String> entry : info.params.entrySet()) {
+            if (entry.getKey() != null && entry.getKey().startsWith("expressive_")) {
+                params.put(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
     public static class SendingMediaInfo {
         public Uri uri;
         public String imagePath;
@@ -10673,6 +10685,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             final String originalPathFinal = originalPath;
                             final String finalPath = path;
                             final HashMap<String, String> params = new HashMap<>();
+                            copyExpressiveParams(info, params);
                             final Bitmap thumbFinal = thumb;
                             final String thumbKeyFinal = thumbKey;
                             final TLRPC.PhotoSize coverFinal = cover;
@@ -10877,6 +10890,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 final TLRPC.TL_photo photoFinal = photo;
                                 final String parentFinal = parentObject;
                                 final HashMap<String, String> params = new HashMap<>();
+                                copyExpressiveParams(info, params);
                                 final Bitmap[] bitmapFinal = new Bitmap[1];
                                 final String[] keyFinal = new String[1];
                                 if (photo.has_stickers = info.masks != null && !info.masks.isEmpty()) {

@@ -1,6 +1,8 @@
 package org.telegram.ui.expressive
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -17,6 +19,8 @@ import org.telegram.tgnet.tl.TL_keyboard
 internal sealed interface InlineButtonAction {
     data class Callback(val data: ByteArray, val requiresPassword: Boolean = false) : InlineButtonAction
     data class Url(val url: String) : InlineButtonAction
+    /** P1-6: login-url button (messages.requestUrlAuth → optional acceptUrlAuth). */
+    data class UrlAuth(val url: String, val buttonId: Int) : InlineButtonAction
     data class SwitchInline(val query: String, val samePeer: Boolean) : InlineButtonAction
     data class CopyText(val copyText: String) : InlineButtonAction
     data class UserProfile(val userId: Long) : InlineButtonAction
@@ -68,7 +72,7 @@ internal fun extractInlineKeyboard(markup: TLRPC.ReplyMarkup?): List<List<Inline
                     requiresPassword = t.requires_password
                 )
                 is TL_keyboard.TL_inlineButtonTypeUrl -> InlineButtonAction.Url(t.url.orEmpty())
-                is TL_keyboard.TL_inlineButtonTypeUrlAuth -> InlineButtonAction.Url(t.url.orEmpty())
+                is TL_keyboard.TL_inlineButtonTypeUrlAuth -> InlineButtonAction.UrlAuth(t.url.orEmpty(), t.button_id)
                 is TL_keyboard.TL_inlineButtonTypeWebView -> InlineButtonAction.Url(t.url.orEmpty())
                 is TL_keyboard.TL_inlineButtonTypeSwitchInline -> InlineButtonAction.SwitchInline(
                     query = t.query.orEmpty(),
@@ -90,7 +94,8 @@ internal fun extractInlineKeyboard(markup: TLRPC.ReplyMarkup?): List<List<Inline
 internal fun resolveActiveReplyKeyboard(messages: List<CachedMessage>): ActiveReplyKeyboard? {
     val candidate = messages
         .asSequence()
-        .filter { !it.mine && it.source?.reply_markup != null }
+        // P1-6: inline markup belongs to its own message bubble; it must not hide / replace the reply keyboard.
+        .filter { !it.mine && it.source?.reply_markup != null && it.source.reply_markup !is TLRPC.TL_replyInlineMarkup }
         .sortedWith(compareByDescending<CachedMessage> { it.date }.thenByDescending { it.id })
         .firstOrNull() ?: return null
     val markup = candidate.source?.reply_markup ?: return null
@@ -132,6 +137,59 @@ internal fun resolveActiveReplyKeyboard(messages: List<CachedMessage>): ActiveRe
         else -> null
     }
 }
+
+/** Outcome of messages.requestUrlAuth / acceptUrlAuth. */
+internal sealed interface UrlAuthOutcome {
+    data class Open(val url: String) : UrlAuthOutcome
+    data class Ask(val url: String, val buttonId: Int, val domain: String, val botName: String, val requestWrite: Boolean) : UrlAuthOutcome
+}
+
+internal suspend fun nativeRequestUrlAuth(target: ChatKey, messageId: Int, buttonId: Int, url: String): UrlAuthOutcome {
+    check(permissionIdentityValid(target)) { "账号已切换，请重试。" }
+    val controller = MessagesController.getInstance(target.account.slot)
+    val peer = controller.getInputPeer(target.dialogId) ?: return UrlAuthOutcome.Open(url)
+    val req = TLRPC.TL_messages_requestUrlAuth().apply {
+        flags = flags or 2
+        this.peer = peer
+        this.msg_id = messageId
+        this.button_id = buttonId
+    }
+    val res = runCatching { withTimeout(12_000L) { sendExpressiveRpc(target.account.slot, req) } }.getOrNull()
+    return when (res) {
+        is TLRPC.TL_urlAuthResultAccepted -> UrlAuthOutcome.Open(res.url?.takeIf { it.isNotBlank() } ?: url)
+        is TLRPC.TL_urlAuthResultRequest -> {
+            if (res.match_codes.orEmpty().isNotEmpty()) return UrlAuthOutcome.Open(url)
+            res.bot?.let { controller.putUser(it, false) }
+            UrlAuthOutcome.Ask(
+                url = url,
+                buttonId = buttonId,
+                domain = res.domain.orEmpty().ifBlank { runCatching { android.net.Uri.parse(url).host }.getOrNull().orEmpty() },
+                botName = res.bot?.let { u -> listOfNotNull(u.first_name, u.last_name).joinToString(" ").ifBlank { u.username.orEmpty() } }.orEmpty(),
+                requestWrite = res.request_write_access
+            )
+        }
+        else -> UrlAuthOutcome.Open(url)
+    }
+}
+
+internal suspend fun nativeAcceptUrlAuth(target: ChatKey, messageId: Int, ask: UrlAuthOutcome.Ask, allowWrite: Boolean): String {
+    check(permissionIdentityValid(target)) { "账号已切换，请重试。" }
+    val controller = MessagesController.getInstance(target.account.slot)
+    val peer = controller.getInputPeer(target.dialogId) ?: return ask.url
+    val req = TLRPC.TL_messages_acceptUrlAuth().apply {
+        flags = flags or 2
+        this.peer = peer
+        this.msg_id = messageId
+        this.button_id = ask.buttonId
+        this.write_allowed = allowWrite && ask.requestWrite
+    }
+    val res = withTimeout(12_000L) { sendExpressiveRpc(target.account.slot, req) }
+    return (res as? TLRPC.TL_urlAuthResultAccepted)?.url?.takeIf { it.isNotBlank() } ?: ask.url
+}
+
+/** P1-6: SwitchInline query text; prefers the via_bot that produced the message. */
+internal fun buildSwitchInlineQuery(botUsername: String?, query: String): String =
+    if (!botUsername.isNullOrBlank()) "@$botUsername $query" else query
 
 internal fun determineChatBottomBarMode(
     isUnjoinedPublicChannel: Boolean,
@@ -340,7 +398,11 @@ internal fun ReplyKeyboardPanel(
                     Text("收起", style = MaterialTheme.typography.labelMedium)
                 }
             }
-            keyboard.rows.take(6).forEach { row ->
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 280.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+            keyboard.rows.forEach { row ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -362,6 +424,7 @@ internal fun ReplyKeyboardPanel(
                         }
                     }
                 }
+            }
             }
         }
     }

@@ -36,8 +36,58 @@ internal data class ExpressivePendingShare(
     val uris: List<Uri>,
     val mimeType: String?,
     val preselectedDialogId: Long = 0L,
-    val token: Long = System.nanoTime()
+    val token: Long = System.nanoTime(),
+    /** Non-null when the shared content cannot be sent (e.g. vCard); shown as an explicit error banner. */
+    val unsupportedReason: String? = null
 )
+
+private val SHARE_MIME_EXT_FALLBACK = mapOf(
+    "image/jpeg" to "jpg", "image/png" to "png", "image/webp" to "webp", "image/gif" to "gif", "image/heic" to "heic",
+    "video/mp4" to "mp4", "video/quicktime" to "mov", "video/webm" to "webm", "video/3gpp" to "3gp",
+    "audio/mpeg" to "mp3", "audio/mp4" to "m4a", "audio/ogg" to "ogg", "audio/flac" to "flac", "audio/wav" to "wav",
+    "application/pdf" to "pdf", "application/zip" to "zip", "text/plain" to "txt",
+    "application/vnd.android.package-archive" to "apk"
+)
+
+/** Strips path separators / control characters; keeps the original name and extension. */
+internal fun sanitizeShareFileName(raw: String): String =
+    raw.replace(Regex("[\\p{Cntrl}/\\\\:*?\"<>|]"), "_").trim().trimStart('.').take(120)
+
+/**
+ * P0-8: keeps DISPLAY_NAME (so SendMessagesHelper preserves name, extension and audio tags) and appends an
+ * extension derived from the MIME type when the provider name has none.
+ */
+internal fun buildShareFileName(
+    rawName: String?,
+    mime: String,
+    kind: String,
+    index: Int,
+    extensionFromMime: (String) -> String? = { SHARE_MIME_EXT_FALLBACK[it] }
+): String {
+    val ext = extensionFromMime(mime.lowercase(Locale.ROOT)) ?: SHARE_MIME_EXT_FALLBACK[mime.lowercase(Locale.ROOT)]
+    val clean = sanitizeShareFileName(rawName.orEmpty())
+    val base = clean.ifBlank {
+        when (kind) {
+            "图片" -> "分享图片_${index + 1}"
+            "视频" -> "分享视频_${index + 1}"
+            "GIF" -> "分享动图_${index + 1}"
+            else -> "分享文件_${index + 1}"
+        }
+    }
+    val hasExt = base.substringAfterLast('.', "").let { it.isNotEmpty() && it.length <= 8 && it != base }
+    return if (hasExt || ext.isNullOrBlank()) base else "$base.$ext"
+}
+
+/** Android 10+ Direct Share shortcut ids are "did3_<peerId>". */
+internal fun parseDirectShareShortcutId(shortcutId: String?): Long =
+    shortcutId?.takeIf { it.startsWith("did3_") }?.removePrefix("did3_")?.toLongOrNull() ?: 0L
+
+internal fun classifyShareKind(mime: String, lowerUri: String): String = when {
+    mime == "image/gif" || lowerUri.endsWith(".gif") -> "GIF"
+    mime.startsWith("image/") || lowerUri.endsWith(".jpg") || lowerUri.endsWith(".jpeg") || lowerUri.endsWith(".png") || lowerUri.endsWith(".webp") -> "图片"
+    mime.startsWith("video/") -> "视频"
+    else -> "文件"
+}
 
 internal data class StagedShareFile(
     val path: String,
@@ -52,7 +102,9 @@ internal fun extractPendingShare(intent: Intent?): ExpressivePendingShare? {
     val action = intent.action ?: return null
     if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return null
     val type = intent.type
-    if (type == ContactsContract.Contacts.CONTENT_VCARD_TYPE) return null
+    if (type == ContactsContract.Contacts.CONTENT_VCARD_TYPE || type == "text/x-vcard") {
+        return ExpressivePendingShare("", emptyList(), type, unsupportedReason = "暂不支持分享联系人名片（vCard），请改用文本或文件方式分享。")
+    }
 
     var rawText = intent.getStringExtra(Intent.EXTRA_TEXT)
         ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
@@ -121,17 +173,35 @@ internal fun extractPendingShare(intent: Intent?): ExpressivePendingShare? {
         rawDialogId != 0L &&
         !SharedConfig.directShareHash.isNullOrEmpty() &&
         SharedConfig.directShareHash == directHash
-    ) rawDialogId else 0L
+    ) rawDialogId else parseDirectShareShortcutId(intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID))
     if (rawText.isBlank() && distinctUris.isEmpty()) return null
     return ExpressivePendingShare(rawText, distinctUris, type, preselectedDialogId)
 }
 
+/** Staging root that AndroidUtilities.isInternalUri() accepts (Telegram cache dir, then external cache). */
+private fun shareStagingRoot(context: Context): File {
+    val candidates = listOfNotNull(
+        runCatching { FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE) }.getOrNull(),
+        context.externalCacheDir,
+        File(context.filesDir, "cache")
+    )
+    for (base in candidates) {
+        val root = File(base, "expressive-share")
+        if (!(root.mkdirs() || root.isDirectory)) continue
+        val internal = runCatching { AndroidUtilities.isInternalUri(Uri.fromFile(File(root, "probe"))) }.getOrDefault(false)
+        if (!internal) return root
+    }
+    return File(context.filesDir, "cache/expressive-share").apply { mkdirs() }
+}
+
 private suspend fun stageShareUris(
     context: Context,
-    pending: ExpressivePendingShare
+    pending: ExpressivePendingShare,
+    accountSlot: Int
 ): List<StagedShareFile> = withContext(Dispatchers.IO) {
     if (pending.uris.isEmpty()) return@withContext emptyList()
-    val rootDir = File(context.cacheDir, "expressive-share").apply { mkdirs() }
+    val maxBytes = maxAttachmentBytesForAccount(accountSlot)
+    val rootDir = shareStagingRoot(context)
     val cutoff = System.currentTimeMillis() - 2 * 60 * 60 * 1000L
     rootDir.listFiles()?.forEach { child ->
         if (child.lastModified() < cutoff) child.deleteRecursively()
@@ -145,24 +215,18 @@ private suspend fun stageShareUris(
         val mime = (resolver.getType(uri) ?: pending.mimeType ?: "application/octet-stream")
             .lowercase(Locale.ROOT)
         val lowerUri = uri.toString().lowercase(Locale.ROOT)
-        val kind = when {
-            mime.startsWith("image/") || lowerUri.endsWith(".jpg") || lowerUri.endsWith(".jpeg") || lowerUri.endsWith(".png") || lowerUri.endsWith(".webp") -> "图片"
-            mime.startsWith("video/") -> "视频"
-            else -> "文件"
-        }
+        val kind = classifyShareKind(mime, lowerUri)
         val rawName = runCatching {
             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst()) c.getString(0) else null
             }
-        }.getOrNull().orEmpty().replace(Regex("[\\p{Cntrl}/\\\\]"), "_").take(120)
-        val displayName = rawName.ifBlank {
-            when (kind) {
-                "图片" -> "分享图片_${idx + 1}.jpg"
-                "视频" -> "分享视频_${idx + 1}.mp4"
-                else -> "分享文件_${idx + 1}"
-            }
+        }.getOrNull()
+        val displayName = buildShareFileName(rawName, mime, kind, idx) { m ->
+            android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(m)
         }
-        val file = File(batchDir, "${idx}_${UUID.randomUUID()}")
+        // One sub directory per item so equal display names never collide.
+        val itemDir = File(batchDir, idx.toString()).apply { check(mkdirs() || isDirectory) }
+        val file = File(itemDir, displayName)
         try {
             resolver.openInputStream(uri)?.use { input ->
                 file.outputStream().use { output ->
@@ -173,7 +237,7 @@ private suspend fun stageShareUris(
                         val read = input.read(buffer)
                         if (read < 0) break
                         total += read
-                        require(total < FileLoader.DEFAULT_MAX_FILE_SIZE) { "共享文件超过 2000 MiB 上限。" }
+                        require(total < maxBytes) { "共享文件超过 ${AndroidUtilities.formatFileSize(maxBytes)} 上限。" }
                         output.write(buffer, 0, read)
                     }
                     output.fd.sync()
@@ -237,7 +301,8 @@ private fun dispatchShareToTarget(
     }
 
     val mediaFiles = staged.filter { it.kind == "图片" || it.kind == "视频" }
-    val docFiles = staged.filter { it.kind == "文件" }
+    // GIFs go through the document route so they stay animated instead of being compressed to a still photo.
+    val docFiles = staged.filter { it.kind == "文件" || it.kind == "GIF" }
     var captionSent = false
 
     if (mediaFiles.isNotEmpty()) {
@@ -327,14 +392,41 @@ internal fun ExpressiveShareSheetScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val targets = remember(account, pending.token) { loadShareableDialogs(account) }
+    // P0-8: a cold start lands here before the dialog list is loaded; observe reloads and kick a load.
+    var dialogsRevision by remember(account) { mutableIntStateOf(0) }
+    var loadingDialogs by remember(account) { mutableStateOf(false) }
+    DisposableEffect(account) {
+        val center = NotificationCenter.getInstance(account.slot)
+        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ ->
+            dialogsRevision++
+        }
+        center.addObserver(observer, NotificationCenter.dialogsNeedReload)
+        center.addObserver(observer, NotificationCenter.updateInterfaces)
+        onDispose {
+            center.removeObserver(observer, NotificationCenter.dialogsNeedReload)
+            center.removeObserver(observer, NotificationCenter.updateInterfaces)
+        }
+    }
+    LaunchedEffect(account) {
+        if (account.isCurrent()) {
+            val controller = MessagesController.getInstance(account.slot)
+            if (controller.getDialogs(0).isNullOrEmpty()) {
+                loadingDialogs = true
+                controller.loadDialogs(0, 0, 100, true)
+                kotlinx.coroutines.delay(8000)
+                loadingDialogs = false
+            }
+        }
+    }
+    val targets = remember(account, pending.token, dialogsRevision) { loadShareableDialogs(account) }
+    LaunchedEffect(targets.size) { if (targets.size > 1) loadingDialogs = false }
     var caption by remember(pending.token) { mutableStateOf(pending.text) }
     var query by remember(pending.token) { mutableStateOf("") }
     val selected = remember(pending.token) { mutableStateListOf<ChatSelection>() }
     var stagedFiles by remember(pending.token) { mutableStateOf<List<StagedShareFile>>(emptyList()) }
     var staging by remember(pending.token) { mutableStateOf(pending.uris.isNotEmpty()) }
     var sending by remember(pending.token) { mutableStateOf(false) }
-    var error by remember(pending.token) { mutableStateOf<String?>(null) }
+    var error by remember(pending.token) { mutableStateOf<String?>(pending.unsupportedReason) }
 
     LaunchedEffect(pending.token, targets) {
         if (pending.preselectedDialogId != 0L && selected.isEmpty()) {
@@ -351,7 +443,7 @@ internal fun ExpressiveShareSheetScreen(
         staging = true
         error = null
         try {
-            stagedFiles = stageShareUris(context, pending)
+            stagedFiles = stageShareUris(context, pending, account.slot)
         } catch (c: CancellationException) {
             throw c
         } catch (t: Throwable) {
@@ -385,7 +477,7 @@ internal fun ExpressiveShareSheetScreen(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Icon(
                                     when (f.kind) {
-                                        "图片" -> ExpressiveIcons.Image
+                                        "图片", "GIF" -> ExpressiveIcons.Image
                                         "视频" -> ExpressiveIcons.Video
                                         else -> ExpressiveIcons.File
                                     },
@@ -418,6 +510,14 @@ internal fun ExpressiveShareSheetScreen(
                 }
             }
 
+            if (loadingDialogs) {
+                item("share-loading") {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text("正在加载会话列表…", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
             item("share-search") {
                 OutlinedTextField(
                     value = query,
@@ -491,7 +591,7 @@ internal fun ExpressiveShareSheetScreen(
                 enabled = !sending,
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.weight(1f).heightIn(min = 46.dp)
-            ) { Text("取消") }
+            ) { Text(Ex.cancel) }
             Button(
                 onClick = {
                     if (!account.isCurrent() || isExpressivePasscodeLocked()) {
@@ -519,7 +619,7 @@ internal fun ExpressiveShareSheetScreen(
                         sending = false
                     }
                 },
-                enabled = !staging && !sending && selected.isNotEmpty() && (stagedFiles.isNotEmpty() || caption.isNotBlank()),
+                enabled = pending.unsupportedReason == null && !staging && !sending && selected.isNotEmpty() && (stagedFiles.isNotEmpty() || caption.isNotBlank()),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.weight(1.5f).heightIn(min = 46.dp)
             ) {

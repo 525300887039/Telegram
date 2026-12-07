@@ -17,6 +17,9 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
@@ -30,6 +33,7 @@ import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.telegram.messenger.*
 import org.telegram.messenger.browser.Browser
@@ -39,7 +43,11 @@ import java.util.UUID
 
 internal val LocalNotificationPermissionRequester = staticCompositionLocalOf<(suspend () -> Boolean)?> { null }
 internal val LocalCameraCapturer = staticCompositionLocalOf<(suspend (Boolean) -> Uri?)?> { null }
+/** P2-A6: a camera result that arrived after process death; consuming it returns (uri, isVideo) once. */
+internal val LocalRecoveredCameraCapture = staticCompositionLocalOf<(() -> Pair<Uri, Boolean>?)?> { null }
 internal val LocalImageUriPicker = staticCompositionLocalOf<(suspend () -> Uri?)?> { null }
+/** P0-9: requests several runtime permissions and resumes with true when all were granted. */
+internal val LocalPermissionsRequester = staticCompositionLocalOf<(suspend (Array<String>) -> Boolean)?> { null }
 
 internal fun hasPostNotificationsPermission(context: Context): Boolean {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -90,7 +98,16 @@ class ExpressiveActivity : FragmentActivity() {
     private var notificationPermissionContinuation: CancellableContinuation<Boolean>? = null
     private var cameraPermissionContinuation: CancellableContinuation<Boolean>? = null
     private var cameraCaptureContinuation: CancellableContinuation<Boolean>? = null
+    private var multiPermissionContinuation: CancellableContinuation<Boolean>? = null
     private var rootComposeView: ComposeView? = null
+    private val hostScope = kotlinx.coroutines.MainScope()
+    private var callWindowFlagsActive = false
+
+    private val multiPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        val cont = multiPermissionContinuation
+        multiPermissionContinuation = null
+        if (cont?.isActive == true) cont.resumeWith(Result.success(result.values.all { it }))
+    }
 
     private val attachmentLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val cont = attachmentContinuation
@@ -126,20 +143,70 @@ class ExpressiveActivity : FragmentActivity() {
     }
 
     private val takePictureLauncher = registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
-        val cont = cameraCaptureContinuation
-        cameraCaptureContinuation = null
-        if (cont?.isActive == true) cont.resumeWith(Result.success(success))
+        onCameraResult(success)
     }
 
     private val captureVideoLauncher = registerForActivityResult(ActivityResultContracts.CaptureVideo()) { success ->
+        onCameraResult(success)
+    }
+
+    /** P2-A6: survives process death via onSaveInstanceState. */
+    private var pendingCameraPath: String? = null
+    private var pendingCameraIsVideo = false
+    private var recoveredCameraCapture by mutableStateOf<Pair<Uri, Boolean>?>(null)
+
+    private fun onCameraResult(success: Boolean) {
         val cont = cameraCaptureContinuation
         cameraCaptureContinuation = null
-        if (cont?.isActive == true) cont.resumeWith(Result.success(success))
+        if (cont?.isActive == true) {
+            cont.resumeWith(Result.success(success))
+        } else {
+            // The process was recreated while the camera app was open: hand the file to the composer later.
+            val path = pendingCameraPath
+            val file = path?.let(::File)
+            if (success && file != null && file.isFile && file.length() > 0L) {
+                runCatching { FileProvider.getUriForFile(this, "${packageName}.provider", file) }.getOrNull()?.let {
+                    recoveredCameraCapture = it to pendingCameraIsVideo
+                }
+            } else {
+                file?.let { runCatching { it.delete() } }
+            }
+        }
+        pendingCameraPath = null
+    }
+
+    private fun consumeRecoveredCameraCapture(): Pair<Uri, Boolean>? =
+        recoveredCameraCapture?.also { recoveredCameraCapture = null }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingCameraPath?.let {
+            outState.putString(STATE_CAMERA_PATH, it)
+            outState.putBoolean(STATE_CAMERA_VIDEO, pendingCameraIsVideo)
+        }
+    }
+
+    /** P1-10: any activation / account switch (login, QR, notification) re-runs per-account effects. */
+    private val activeAccountObserver = NotificationCenter.NotificationCenterDelegate { id, _, _ ->
+        if (id == NotificationCenter.activeAccountChanged) accountRevision++
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ExpressiveHostBridge.setCurrentActivity(this)
+        savedInstanceState?.getString(STATE_CAMERA_PATH)?.let {
+            pendingCameraPath = it
+            pendingCameraIsVideo = savedInstanceState.getBoolean(STATE_CAMERA_VIDEO, false)
+        }
+        NotificationCenter.getGlobalInstance().addObserver(activeAccountObserver, NotificationCenter.activeAccountChanged)
+        // P2-A5: production crash-loop breaker (markHealthy fires after the home screen survives).
+        // The debug-study entry (also used by instrumentation) never reaches the healthy home screen,
+        // so counting it would trip the breaker falsely.
+        if (intent?.action != "org.telegram.messenger.DEBUG_EXPRESSIVE") {
+            runCatching { ExpressiveLauncher.guardFor(this).beginLaunch() }
+        }
+        // P2-A4: startup GC of attachment copies nobody references any more.
+        hostScope.launch(kotlinx.coroutines.Dispatchers.IO) { runCatching { chatDrafts.pruneUnreferencedAttachments() } }
         ApplicationLoader.postInitApplication()
         AndroidUtilities.checkDisplaySize(this, resources.configuration)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -191,15 +258,14 @@ class ExpressiveActivity : FragmentActivity() {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 val locked = passcodeLocked
-                LaunchedEffect(locked) {
-                    if (locked) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                    else if (!SharedConfig.disableFlagSecureEnabled) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                }
-                DisposableEffect(activeChatSelection, passcodeLocked, mediaActive) {
+                val secureRevision = ExpressiveSecureState.revision
+                LaunchedEffect(locked, secureRevision) { applySecureFlag(locked) }
+                val activeTopicId = if (ExpressiveActiveChatState.dialogId == activeChatSelection?.dialogId) ExpressiveActiveChatState.topicId else 0L
+                DisposableEffect(activeChatSelection, passcodeLocked, mediaActive, activeTopicId) {
                     val active = if (mediaActive && !passcodeLocked) activeChatSelection else null
                     if (active != null && UserConfig.isValidAccount(active.account.slot)) {
                         val nc = NotificationsController.getInstance(active.account.slot)
-                        nc.setOpenedDialogId(active.dialogId, 0)
+                        nc.setOpenedDialogId(active.dialogId, activeTopicId)
                         nc.removeNotificationsForDialog(active.dialogId)
                     }
                     onDispose {
@@ -214,15 +280,22 @@ class ExpressiveActivity : FragmentActivity() {
                         onFinishHost = { finish() },
                         onSwitchAccount = { slot -> switchAccount(slot) },
                         onStartCall = { selection, video ->
-                            startExpressiveVoipCall(this@ExpressiveActivity, selection, video)
+                            hostScope.launch {
+                                startExpressiveVoipCall(this@ExpressiveActivity, selection, video, ::requestPermissions)
+                            }
                         },
                         onAnswerIncomingCall = {
-                            acceptExpressiveIncomingCall(this@ExpressiveActivity)
+                            hostScope.launch {
+                                acceptExpressiveIncomingCall(this@ExpressiveActivity, ::requestPermissions)
+                            }
                         },
                         onOpenUrl = { url ->
                             val internalAction = runCatching { parseExpressiveUri(Uri.parse(url)) }.getOrNull()
                             if (internalAction != null) {
                                 pendingIncomingAction = internalAction
+                            } else if (isUnsupportedInternalLink(url)) {
+                                // P1-5: Browser would bounce an unsupported t.me / tg:// link back here (black hole).
+                                openUnsupportedInternalLink(url)
                             } else {
                                 Browser.openUrl(this@ExpressiveActivity, url)
                             }
@@ -253,15 +326,17 @@ class ExpressiveActivity : FragmentActivity() {
                     }
                 }
                 CompositionLocalProvider(
-                    LocalLayoutDirection provides if (LocaleController.isRTL) LayoutDirection.Rtl else LayoutDirection.Ltr,
                     LocalChatMediaActive provides mediaActive,
                     LocalAttachmentPicker provides ::pickAttachment,
                     LocalMultiAttachmentPicker provides ::pickAttachments,
                     LocalAudioPermissionRequester provides ::requestAudioPermission,
                     LocalNotificationPermissionRequester provides ::requestNotificationPermission,
                     LocalCameraCapturer provides ::captureCameraMedia,
-                    LocalImageUriPicker provides ::pickStandaloneImage
+                    LocalRecoveredCameraCapture provides ::consumeRecoveredCameraCapture,
+                    LocalImageUriPicker provides ::pickStandaloneImage,
+                    LocalPermissionsRequester provides ::requestPermissions
                 ) {
+                    ExpressiveLocaleProvider {
                     Box(Modifier.fillMaxSize()) {
                         ExpressiveRootScreen(
                             nav = nav,
@@ -281,7 +356,20 @@ class ExpressiveActivity : FragmentActivity() {
                             onImeVisibleChanged = { imeVisible = it },
                             callbacks = callbacks
                         )
-                        ExpressiveCallOverlay()
+                        if (!locked && !passcodeLocked) {
+                            // P2-B2: global mini player; tapping it jumps back to the playing message.
+                            Box(
+                                Modifier.align(androidx.compose.ui.Alignment.BottomCenter)
+                                    .then(Modifier.navigationBarsPadding())
+                                    .padding(bottom = 72.dp)
+                            ) {
+                                ExpressiveAudioPlayerBar { slot, dialogId, msgId ->
+                                    pendingIncomingAction = ExpressiveIncomingAction.OpenChatById(slot, dialogId, msgId)
+                                }
+                            }
+                        }
+                        ExpressiveCallOverlay(onCallPresenceChanged = ::setCallWindowFlags)
+                    }
                     }
                 }
             }
@@ -317,11 +405,14 @@ class ExpressiveActivity : FragmentActivity() {
             ApplicationLoader.mainInterfacePausedStageQueue = false
             ApplicationLoader.mainInterfacePausedStageQueueTime = System.currentTimeMillis()
         }
-        refreshLockState()
-        if (SharedConfig.lastPauseTime != 0) {
+        val lockedNow = evaluateAndLatchPasscodeLock(reset = true)
+        // Only clear the pause timestamp when the evaluation says "unlocked"; otherwise returning
+        // from background would erase the evidence needed for the auto-lock decision.
+        if (!lockedNow && SharedConfig.lastPauseTime != 0) {
             SharedConfig.lastPauseTime = 0
             SharedConfig.saveConfig()
         }
+        applySecureFlag(lockedNow)
         val current = UserConfig.selectedAccount
         if (UserConfig.isValidAccount(current)) {
             ConnectionsManager.getInstance(current).setAppPaused(false, false)
@@ -342,6 +433,10 @@ class ExpressiveActivity : FragmentActivity() {
             }
         }
         schedulePasscodeLockTimer()
+        // Hide chat content from the recent-apps thumbnail while a passcode is configured.
+        if (SharedConfig.passcodeHash.isNotEmpty() && !SharedConfig.allowScreenCapture && !SharedConfig.disableFlagSecureEnabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
         if (UserConfig.isValidAccount(current)) {
             ConnectionsManager.getInstance(current).setAppPaused(true, false)
             NotificationsController.getInstance(current).setOpenedDialogId(0, 0)
@@ -360,7 +455,13 @@ class ExpressiveActivity : FragmentActivity() {
         super.onLowMemory()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        ExpressiveBitmapCache.trim(level)
+    }
+
     override fun onDestroy() {
+        NotificationCenter.getGlobalInstance().removeObserver(activeAccountObserver, NotificationCenter.activeAccountChanged)
         ExpressiveHostBridge.clearCurrentActivity(this)
         cancelLockTimer()
         attachmentContinuation?.cancel(); attachmentContinuation = null
@@ -368,14 +469,77 @@ class ExpressiveActivity : FragmentActivity() {
         notificationPermissionContinuation?.cancel(); notificationPermissionContinuation = null
         cameraPermissionContinuation?.cancel(); cameraPermissionContinuation = null
         cameraCaptureContinuation?.cancel(); cameraCaptureContinuation = null
+        multiPermissionContinuation?.cancel(); multiPermissionContinuation = null
+        hostScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
         chatBackHandler = null
         chatDrafts.flush()
         rootComposeView = null
         super.onDestroy()
     }
 
+    /** P0-9: an incoming or active call must show over the keyguard and wake the screen. */
+    private fun setCallWindowFlags(active: Boolean) {
+        if (active == callWindowFlagsActive) return
+        callWindowFlagsActive = active
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(active)
+            setTurnScreenOn(active)
+        } else {
+            @Suppress("DEPRECATION")
+            val flags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            if (active) window.addFlags(flags) else window.clearFlags(flags)
+        }
+    }
+
+    internal suspend fun requestPermissions(permissions: Array<String>): Boolean {
+        val missing = permissions.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return suspendCancellableCoroutine { cont ->
+            if (multiPermissionContinuation != null) {
+                cont.resumeWith(Result.success(false))
+                return@suspendCancellableCoroutine
+            }
+            multiPermissionContinuation = cont
+            cont.invokeOnCancellation { if (multiPermissionContinuation === cont) multiPermissionContinuation = null }
+            try {
+                multiPermissionLauncher.launch(missing.toTypedArray())
+            } catch (_: Exception) {
+                multiPermissionContinuation = null
+                if (cont.isActive) cont.resumeWith(Result.success(false))
+            }
+        }
+    }
+
     private fun refreshLockState() {
-        passcodeLocked = isExpressivePasscodeLocked()
+        evaluateAndLatchPasscodeLock(reset = true)
+    }
+
+    /**
+     * P0-4: evaluates the auto-lock once and latches the result into SharedConfig so a second
+     * needShowPasscode() call (which would see a consumed wasInBackground) cannot unlock the app.
+     */
+    private fun evaluateAndLatchPasscodeLock(reset: Boolean): Boolean {
+        if (SharedConfig.passcodeHash.isEmpty()) {
+            passcodeLocked = false
+            return false
+        }
+        val locked = SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter || AndroidUtilities.needShowPasscode(reset)
+        if (locked && (!SharedConfig.appLocked || !SharedConfig.isWaitingForPasscodeEnter)) {
+            SharedConfig.appLocked = true
+            SharedConfig.isWaitingForPasscodeEnter = true
+            SharedConfig.saveConfig()
+        }
+        passcodeLocked = locked
+        return locked
+    }
+
+    private fun applySecureFlag(locked: Boolean) {
+        val flag = WindowManager.LayoutParams.FLAG_SECURE
+        when {
+            SharedConfig.disableFlagSecureEnabled -> window.clearFlags(flag)
+            locked || (SharedConfig.passcodeHash.isNotEmpty() && !SharedConfig.allowScreenCapture) -> window.addFlags(flag)
+            else -> window.clearFlags(flag)
+        }
     }
 
     private fun cancelLockTimer() {
@@ -400,9 +564,8 @@ class ExpressiveActivity : FragmentActivity() {
         val runnable = object : Runnable {
             override fun run() {
                 if (lockRunnable === this) {
-                    if (AndroidUtilities.needShowPasscode(true)) {
-                        refreshLockState()
-                    }
+                    // Read-only check here; the latch persists the lock so onResume cannot miss it.
+                    evaluateAndLatchPasscodeLock(reset = false)
                     lockRunnable = null
                 }
             }
@@ -412,8 +575,40 @@ class ExpressiveActivity : FragmentActivity() {
     }
 
     private fun consumeIncomingIntent(intent: Intent?) {
-        parseExpressiveIntent(intent)?.let { action ->
+        val action = parseExpressiveIntent(intent)
+        if (action != null) {
             pendingIncomingAction = action
+            return
+        }
+        val data = intent?.data
+        if (intent?.action == Intent.ACTION_VIEW && data != null && isUnsupportedInternalLink(data.toString())) {
+            openUnsupportedInternalLink(data.toString())
+        }
+    }
+
+    private fun isUnsupportedInternalLink(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        val host = uri.host?.lowercase().orEmpty()
+        return scheme == "tg" || ((scheme == "http" || scheme == "https") &&
+            host in setOf("t.me", "telegram.me", "telegram.dog", "www.t.me", "www.telegram.me", "www.telegram.dog"))
+    }
+
+    /** Unsupported internal links open in the system browser (http) or show a clear notice (tg://). */
+    private fun openUnsupportedInternalLink(url: String) {
+        val scheme = runCatching { Uri.parse(url).scheme?.lowercase() }.getOrNull()
+        if (scheme == "http" || scheme == "https") {
+            val opened = runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    // Resolve through a generic https selector so the default browser (not this app's
+                    // t.me filter) receives the link and it cannot bounce back here.
+                    selector = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).addCategory(Intent.CATEGORY_BROWSABLE)
+                })
+            }.isSuccess
+            if (!opened) Toast.makeText(this, "无法在浏览器中打开该链接", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "当前独立版暂不支持该 Telegram 链接", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -423,7 +618,6 @@ class ExpressiveActivity : FragmentActivity() {
         ConnectionsManager.getInstance(current).setAppPaused(true, false)
         UserConfig.selectedAccount = slot
         UserConfig.getInstance(0).saveConfig(false)
-        accountRevision++
         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.activeAccountChanged, slot)
         if (!ApplicationLoader.mainInterfacePaused) {
             ConnectionsManager.getInstance(slot).setAppPaused(false, false)
@@ -556,6 +750,8 @@ class ExpressiveActivity : FragmentActivity() {
         val tempFile = File(camDir, "camera_${UUID.randomUUID()}.${if (isVideo) "mp4" else "jpg"}")
         val authority = "${packageName}.provider"
         val outputUri = FileProvider.getUriForFile(this, authority, tempFile)
+        pendingCameraPath = tempFile.absolutePath
+        pendingCameraIsVideo = isVideo
         val ok = suspendCancellableCoroutine<Boolean> { cont ->
             check(cameraCaptureContinuation == null) { "相机正在打开中。" }
             cameraCaptureContinuation = cont
@@ -579,3 +775,6 @@ class ExpressiveActivity : FragmentActivity() {
         return outputUri
     }
 }
+
+private const val STATE_CAMERA_PATH = "expressive_pending_camera_path"
+private const val STATE_CAMERA_VIDEO = "expressive_pending_camera_video"

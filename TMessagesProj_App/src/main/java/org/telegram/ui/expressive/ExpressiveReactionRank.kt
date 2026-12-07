@@ -30,11 +30,18 @@ private enum class RankRangeOption(val label: String) {
     Custom("自定义天数…")
 }
 
-private fun reactionKeyLabel(key: ChannelReactionRankController.ReactionKey): String = when (key.type) {
-    ChannelReactionRankController.ReactionKey.TYPE_EMOJI -> key.emoji.orEmpty().ifBlank { "👍" }
+private fun reactionKeyLabel(key: ChannelReactionRankController.ReactionKey): String =
+    formatReactionKeyLabel(key.type, key.emoji, key.documentId)
+
+/** P1-12: custom emoji reactions keep a distinct visible label instead of all collapsing into "✨". */
+internal fun formatReactionKeyLabel(type: Int, emoji: String?, documentId: Long): String = when (type) {
+    ChannelReactionRankController.ReactionKey.TYPE_EMOJI -> emoji.orEmpty().ifBlank { "👍" }
     ChannelReactionRankController.ReactionKey.TYPE_PAID -> "⭐"
-    else -> "✨"
+    else -> if (documentId != 0L) "✨#${(documentId and 0x7fffffffffffffffL) % 10000}" else "✨"
 }
+
+/** P1-12: opened from the profile (no loaded messages) → start with a real 7-day cloud scan. */
+internal fun initialReactionRankUsesCloudScan(seedCount: Int): Boolean = seedCount == 0
 
 @Composable
 internal fun ExpressiveReactionRankScreen(
@@ -43,7 +50,9 @@ internal fun ExpressiveReactionRankScreen(
     onJumpToMessage: (Int) -> Unit
 ) {
     val slot = selection.account.slot
-    var selectedRange by remember(selection) { mutableStateOf(RankRangeOption.Loaded) }
+    var selectedRange by remember(selection) {
+        mutableStateOf(if (initialReactionRankUsesCloudScan(seedMessages.size)) RankRangeOption.Days7 else RankRangeOption.Loaded)
+    }
     var customDays by remember(selection) { mutableIntStateOf(14) }
     var customDaysDialogOpen by remember { mutableStateOf(false) }
     var keyword by remember(selection) { mutableStateOf("") }
@@ -84,7 +93,11 @@ internal fun ExpressiveReactionRankScreen(
             delegate
         )
         controllerHolder[0] = ctrl
-        ctrl.load(ChannelReactionRankController.RangeSpec.loaded(), false)
+        ctrl.load(
+            if (initialReactionRankUsesCloudScan(seedMessages.size)) ChannelReactionRankController.RangeSpec.last7Days()
+            else ChannelReactionRankController.RangeSpec.loaded(),
+            false
+        )
 
         val center = NotificationCenter.getInstance(slot)
         val obs = NotificationCenter.NotificationCenterDelegate { id, account, args ->
@@ -361,10 +374,10 @@ internal fun ExpressiveReactionRankScreen(
                     customDays = parsed
                     customDaysDialogOpen = false
                     applyRange(RankRangeOption.Custom, parsed)
-                }) { Text("确定") }
+                }) { Text(Ex.ok) }
             },
             dismissButton = {
-                TextButton(onClick = { customDaysDialogOpen = false }) { Text("取消") }
+                TextButton(onClick = { customDaysDialogOpen = false }) { Text(Ex.cancel) }
             }
         )
     }

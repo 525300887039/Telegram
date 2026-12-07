@@ -38,7 +38,7 @@ internal fun formatSpecialReplyPreview(
 
 /** All SQL is confined to the selected account's storage queue and dialog/topic. */
 internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: CacheQuery = CacheQuery()): List<CachedMessage> {
-    require(DialogObject.isUserDialog(key.dialogId) || DialogObject.isChatDialog(key.dialogId))
+    require(isSupportedDialogId(key.dialogId))
     require(key.topicId >= 0 && (key.topicId == 0L || DialogObject.isChatDialog(key.dialogId)))
     require(query.limit == null || query.limit in 1..101)
     val table = if (key.topicId == 0L) "messages_v2" else "messages_topics"
@@ -60,7 +60,11 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
     bound(before, "<"); bound(query.after, ">")
     val order = if (query.ascending) "ASC" else "DESC"
     val limit = if (query.limit != null) { args.add(query.limit); " LIMIT ?" } else ""
-    val cursor = database.queryFinalized("SELECT mid, data, date, out, ttl, send_state FROM $table WHERE $where ORDER BY date $order, mid $order$limit", *args.toTypedArray())
+    val outboxMax = runCatching {
+        val c = database.queryFinalized("SELECT outbox_max FROM dialogs WHERE did = ?", key.dialogId)
+        try { if (c.next()) c.intValue(0) else 0 } finally { c.dispose() }
+    }.getOrDefault(0)
+    val cursor = database.queryFinalized("SELECT mid, data, date, out, ttl, send_state, read_state FROM $table WHERE $where ORDER BY date $order, mid $order$limit", *args.toTypedArray())
     val ignoredRestrictions = ignoredRestrictionReasonsForAccount(key.account.slot)
     val messages = ArrayList<CachedMessage>()
     try {
@@ -77,7 +81,8 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
                 val random = database.queryFinalized("SELECT random_id FROM randoms_v2 WHERE mid = ? AND uid = ?", message.id, key.dialogId)
                 try { if (random.next()) message.random_id = random.longValue(0) } finally { random.dispose() }
             }
-            messages.add(cachedMessage(message, message.id, message.date, message.out, cursor.intValue(4), ignoredRestrictions))
+            val row = cachedMessage(message, message.id, message.date, message.out, cursor.intValue(4), ignoredRestrictions)
+            messages.add(if (row.mine && row.id > 0) row.copy(unread = !isOutgoingMessageRead(row.id, cursor.intValue(6), outboxMax)) else row)
         }
     } finally { cursor.dispose() }
     val holesTable = if (key.topicId == 0L) "messages_holes" else "messages_holes_topics"
@@ -143,25 +148,42 @@ internal suspend fun loadCachedMessages(key: ChatKey, query: CacheQuery = CacheQ
         val result = runCatching {
             check(key.account.isCurrent()) { "Account changed" }
             val rows = readCachedMessages(storage.database, key, query).map { row -> row.copy(media = row.source?.let { cachedMedia(it, key.account.slot) }) }
-            if (SharedConfig.antiDeleteEnabled && rows.isNotEmpty()) {
-                val archivedIds = runCatching {
-                    val archive = LocalMessageArchive.getInstance(key.account.slot)
-                    val maxId = rows.maxOfOrNull { it.id } ?: 0
-                    val loaded = ArrayList(rows.mapNotNull { it.source })
-                    archive.loadMessages(key.dialogId, loaded, maxId + 1, rows.size + 20, key.topicId)
-                        .map { it.id }.toSet()
-                }.getOrDefault(emptySet())
-                if (archivedIds.isEmpty()) rows else rows.map { row ->
-                    if (row.id in archivedIds) row.copy(antiDeleted = true) else row
-                }
+            val merged = if ((SharedConfig.antiDeleteEnabled || SharedConfig.repeatViewOnceEnabled) && query.after == null) {
+                // P1-3: merge archived (deleted / view-once) messages into the page instead of only flagging rows.
+                runCatching {
+                    mergeArchivedMessages(key, query, rows, ignoredRestrictionReasonsForAccount(key.account.slot))
+                }.getOrDefault(rows)
             } else rows
+            // P2-A1: enrich (sender names, service texts) on the storage thread, not the main thread.
+            merged.map { row -> enrichCachedMessage(row, key.account.slot) }
         }
         AndroidUtilities.runOnUIThread {
-            if (continuation.isActive) continuation.resumeWith(if (key.account.isCurrent()) result.map { rows ->
-                rows.map { row -> enrichCachedMessage(row, key.account.slot) }
-            } else Result.failure(IllegalStateException("Account changed")))
+            if (continuation.isActive) continuation.resumeWith(if (key.account.isCurrent()) result
+            else Result.failure(IllegalStateException("Account changed")))
         }
     }
+}
+
+/** Sorts newest first (date, then id) — the order used by every cached page. */
+internal fun sortCachedNewestFirst(rows: List<CachedMessage>): List<CachedMessage> =
+    rows.sortedWith(compareByDescending<CachedMessage> { it.date }.thenByDescending { it.id })
+
+/** Must run on the storage queue. */
+private fun mergeArchivedMessages(key: ChatKey, query: CacheQuery, rows: List<CachedMessage>, ignored: Set<String>): List<CachedMessage> {
+    val archive = LocalMessageArchive.getInstance(key.account.slot)
+    val loaded = ArrayList(rows.mapNotNull { it.source })
+    val latestPage = query.before == null && query.anchorId == 0
+    val maxId = if (latestPage || rows.isEmpty()) 0 else (rows.maxOf { it.id } + 1)
+    val archived = archive.loadMessages(key.dialogId, loaded, maxId, (query.limit ?: rows.size) + 20, key.topicId)
+    if (archived.isEmpty()) return rows
+    val archivedAll = archived.map { it.id }.toSet()
+    val inserted = archive.mergeMessages(key.dialogId, loaded, ArrayList(archived))
+    val existing = rows.map { row -> if (row.id in archivedAll) row.copy(antiDeleted = true) else row }
+    val extra = archived.filter { it.id in inserted }.map { msg ->
+        cachedMessage(msg, msg.id, msg.date, msg.out, 0, ignored)
+            .copy(antiDeleted = true, media = cachedMedia(msg, key.account.slot))
+    }
+    return sortCachedNewestFirst(existing + extra)
 }
 
 /** Keyset pages; a saved anchor starts a bounded window even deep in the local history. */
@@ -215,4 +237,21 @@ internal class CachedHistory(private val read: suspend (CacheQuery) -> List<Cach
         }
     }
     suspend fun retry() { retryAction?.let { if (!loading) update(it) } }
+
+    /** P2-A1: re-resolves downloaded media for the loaded window on a background thread (no SQL). */
+    suspend fun remapMedia(account: Int) {
+        if (loading) return
+        mutex.withLock {
+            val snapshot = messages
+            if (snapshot.isEmpty()) return@withLock
+            val mapped = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                snapshot.map { row ->
+                    val source = row.source ?: return@map row
+                    val media = runCatching { cachedMedia(source, account) }.getOrNull() ?: return@map row
+                    if (media == row.media) row else row.copy(media = media)
+                }
+            }
+            if (messages === snapshot) messages = mapped
+        }
+    }
 }

@@ -60,6 +60,8 @@ public class Browser {
     private static final Pattern PREFIX_T_ME_PATTERN = Pattern.compile("^(?:http(?:s|)://|)([A-z0-9-]+?)\\.t\\.me");
     private static final String EXTRA_FORCE_NOT_INTERNAL_APPS = "force_not_internal_apps";
     private static final String EXTRA_FORCE_REQUEST = "force_request";
+    /** Marks an internal link bounced from Browser into the Expressive host (prevents silent self-loops). */
+    public static final String EXTRA_FROM_INTERNAL_BROWSER = "expressive_from_browser";
 
     private static WeakReference<CustomTabsSession> customTabsCurrentSession;
     private static CustomTabsSession customTabsSession;
@@ -466,6 +468,7 @@ public class Browser {
         intent.putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, context.getPackageName());
         intent.putExtra(EXTRA_FORCE_NOT_INTERNAL_APPS, forceNotInternalForApps);
         intent.putExtra(EXTRA_FORCE_REQUEST, forceRequest);
+        intent.putExtra(EXTRA_FROM_INTERNAL_BROWSER, true);
         try {
             if (activity != null) {
                 intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -542,6 +545,21 @@ public class Browser {
 
     public static boolean openInExternalApp(Context context, String url, boolean allowIntent) {
         if (url == null) return false;
+        final String lowerUrl = url.trim().toLowerCase();
+        if (lowerUrl.startsWith("mailto:") || lowerUrl.startsWith("tel:")) {
+            // Never run mailto:/tel: through the http path rewrite below (it would become "mailto:///").
+            try {
+                Intent intent = new Intent(lowerUrl.startsWith("tel:") ? Intent.ACTION_DIAL : Intent.ACTION_SENDTO, Uri.parse(url.trim()));
+                if (!(context instanceof Activity)) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
+                context.startActivity(intent);
+                return true;
+            } catch (Exception e) {
+                FileLog.e(e);
+                return false;
+            }
+        }
         try {
             if (isTonsite(url) || isInternalUrl(url, null)) return false;
             Uri uri = Uri.parse(url);

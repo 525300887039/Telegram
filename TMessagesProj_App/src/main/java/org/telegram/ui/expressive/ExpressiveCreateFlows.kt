@@ -118,7 +118,19 @@ internal fun ExpressiveCreateGroupScreen(
     onCreated: (ChatSelection) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val contacts = remember(account) { loadLocalSelectableContacts(account) }
+    // P2-A6: refresh the picker when the contact list finishes loading / syncing.
+    var contactsRevision by remember(account) { mutableIntStateOf(0) }
+    DisposableEffect(account) {
+        val center = NotificationCenter.getInstance(account.slot)
+        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> contactsRevision++ }
+        center.addObserver(obs, NotificationCenter.contactsDidLoad)
+        if (!ContactsController.getInstance(account.slot).contactsLoaded) {
+            runCatching { ContactsController.getInstance(account.slot).loadContacts(true, 0) }
+        }
+        onDispose { center.removeObserver(obs, NotificationCenter.contactsDidLoad) }
+    }
+    val contacts = remember(account, contactsRevision) { loadLocalSelectableContacts(account) }
+    var inviteWarning by remember { mutableStateOf<String?>(null) }
     var title by remember { mutableStateOf("") }
     var description by remember { mutableStateOf("") }
     var asSupergroup by remember { mutableStateOf(false) }
@@ -217,7 +229,7 @@ internal fun ExpressiveCreateGroupScreen(
                                     controller.putChats(updates.chats, false)
                                     val chat = updates.chats.firstOrNull()
                                     if (chat != null && memberIds.isNotEmpty()) {
-                                        runCatching {
+                                        val inviteResult = runCatching {
                                             val invite = TLRPC.TL_channels_inviteToChannel().apply {
                                                 channel = controller.getInputChannel(chat.id)
                                                 memberIds.forEach { uid ->
@@ -229,6 +241,9 @@ internal fun ExpressiveCreateGroupScreen(
                                             if (invite.users.isNotEmpty()) {
                                                 sendExpressiveRpc(account.slot, invite)
                                             }
+                                        }
+                                        inviteResult.exceptionOrNull()?.let { err ->
+                                            inviteWarning = "群组已创建，但部分成员未能加入：" + formatExpressiveRpcError(err, "邀请失败")
                                         }
                                     }
                                     chat
@@ -242,6 +257,9 @@ internal fun ExpressiveCreateGroupScreen(
                                     avatarFile = localAvatarFile(account.slot, chat)
                                 )
                             }.onSuccess { sel ->
+                                inviteWarning?.let { warn ->
+                                    android.widget.Toast.makeText(ApplicationLoader.applicationContext, warn, android.widget.Toast.LENGTH_LONG).show()
+                                }
                                 onCreated(sel)
                             }.onFailure { err ->
                                 error = formatExpressiveRpcError(err, "创建群组失败")

@@ -145,14 +145,15 @@ internal fun ColumnScope.ChannelCommentsScreen(
         ) {
             Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { reloadEpoch++ }) { Text("重试") }
+                TextButton(onClick = { reloadEpoch++ }) { Text(Ex.retry) }
             }
         }
         return
     }
 
     val resolved = anchor ?: return
-    val target = ChatKey(destination.selection.account, resolved.discussionDialogId, resolved.rootMessageId.toLong())
+    // P0-6: the discussion group is not a forum; rootMessageId is a comment thread id, not a topic id.
+    val target = ChatKey(destination.selection.account, resolved.discussionDialogId, resolved.rootMessageId.toLong(), isCommentThread = true)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val history = remember(target) { CachedHistory { query -> loadCachedMessages(target, query) } }
@@ -163,7 +164,8 @@ internal fun ColumnScope.ChannelCommentsScreen(
             fetchNativeCloudHistory(target, offsetId, limit)
         }
     }
-    var generation by remember(target) { mutableIntStateOf(0) }
+    var mediaRevision by remember(target) { mutableIntStateOf(0) }
+    var generation by rememberChatNotificationGeneration(target.account, target.dialogId) { mediaRevision++ }
     val active = remember(generation, destination.selection.account) { destination.selection.account.isCurrent() }
     if (!active) { LaunchedEffect(Unit) { onAccountGone() }; return }
     val mediaActive = LocalChatMediaActive.current
@@ -172,6 +174,9 @@ internal fun ColumnScope.ChannelCommentsScreen(
     DisposableEffect(cloudHistory) { onDispose { cloudHistory.close() } }
     LaunchedEffect(generation) {
         if (history.initialized) history.refresh() else history.open(0)
+    }
+    LaunchedEffect(mediaRevision) {
+        if (mediaRevision > 0 && history.initialized) history.remapMedia(target.account.slot)
     }
     LaunchedEffect(target, mediaActive, history.initialized, history.loading, history.messages.size) {
         if (mediaActive && history.initialized && !history.loading && !cloudHistory.autoLoaded && !cloudHistory.loading &&

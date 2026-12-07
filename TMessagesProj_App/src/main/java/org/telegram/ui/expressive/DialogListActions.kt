@@ -17,9 +17,9 @@ internal fun dialogAccountIdentityValid(account: DialogAccount): Boolean =
     account.isCurrent() &&
         !SharedConfig.appLocked &&
         !SharedConfig.isWaitingForPasscodeEnter &&
-        !AndroidUtilities.needShowPasscode(true)
+        !AndroidUtilities.needShowPasscode(false)
 
-internal fun nativeDialogListActions(account: DialogAccount): DialogListActions {
+internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0): DialogListActions {
     val controller = MessagesController.getInstance(account.slot)
     val notifications = NotificationsController.getInstance(account.slot)
     fun checkActiveAccount() {
@@ -28,8 +28,13 @@ internal fun nativeDialogListActions(account: DialogAccount): DialogListActions 
         check(UserConfig.selectedAccount == account.slot) { "请先在 Telegram 主界面切换到此账号，再操作会话。" }
     }
     return DialogListActions(
-        pin = { dialogId, pin ->
+        pin = pinLabel@{ dialogId, pin ->
             checkActiveAccount()
+            if (folderId > 0) {
+                // P1-11: inside a custom folder, pins belong to that filter (pinned_peers), not the main list.
+                pinDialogInFolder(account.slot, folderId, dialogId, pin)
+                return@pinLabel
+            }
             val peer = controller.getInputPeer(dialogId)
             val ok = controller.pinDialog(dialogId, pin, peer, 0)
             if (pin && !ok) {
@@ -80,4 +85,38 @@ internal fun nativeDialogListActions(account: DialogAccount): DialogListActions 
             controller.deleteDialog(dialogId, if (onlyHistory) 1 else 0, revoke)
         }
     )
+}
+
+/** P1-11: pin / unpin a dialog inside a custom folder (messages.updateDialogFilter with new pinned_peers). */
+internal suspend fun pinDialogInFolder(slot: Int, folderId: Int, dialogId: Long, pin: Boolean) {
+    val controller = MessagesController.getInstance(slot)
+    val filter = controller.dialogFilters.firstOrNull { !it.isDefault() && it.id == folderId }
+        ?: error("文件夹尚未加载，请稍后重试。")
+    check(!filter.locked) { "该文件夹已锁定（Premium 已过期），无法修改。" }
+    val sp = filter.pinnedDialogs
+    val currentPinned = (0 until sp.size()).map { sp.keyAt(it) to sp.valueAt(it) }.sortedBy { it.second }.map { it.first }
+    val nextPinned = updateFolderPinnedIds(currentPinned, dialogId, pin)
+    val includes = filter.alwaysShow.filter { it !in nextPinned }
+    val remote = runCatching {
+        (sendExpressiveRpc(slot, TLRPC.TL_messages_getDialogFilters()) as? TLRPC.TL_messages_dialogFilters)
+            ?.filters?.firstOrNull { it.id == folderId && it !is TLRPC.TL_dialogFilterDefault }
+    }.getOrNull()
+    val tlFilter = buildTlDialogFilterFromInternalFlags(
+        id = folderId,
+        title = filter.name.orEmpty(),
+        internalFlags = filter.flags,
+        pinned = buildInputPeersFromIds(controller, nextPinned),
+        include = buildInputPeersFromIds(controller, includes),
+        exclude = buildInputPeersFromIds(controller, filter.neverShow),
+        existingColor = filter.color,
+        remote = remote,
+        existingTitleEntities = filter.entities,
+        existingTitle = filter.name
+    )
+    sendExpressiveRpc(slot, TLRPC.TL_messages_updateDialogFilter().apply {
+        flags = 1
+        id = folderId
+        this.filter = asUpdatableDialogFilter(tlFilter)
+    })
+    controller.loadRemoteFilters(true)
 }

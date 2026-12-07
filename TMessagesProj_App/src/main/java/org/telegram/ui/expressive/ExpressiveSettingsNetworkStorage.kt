@@ -55,11 +55,24 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
     var editingTarget by remember { mutableStateOf<Pair<Boolean, SharedConfig.ProxyInfo?>?>(null) }
     var deleteCandidate by remember { mutableStateOf<SharedConfig.ProxyInfo?>(null) }
 
+    // P2-A6: leaving the proxy page cancels outstanding ping requests.
+    DisposableEffect(accountSlot) {
+        onDispose {
+            SharedConfig.proxyList.toList().forEach { info ->
+                if (info.checking && info.proxyCheckPingId != 0L) {
+                    runCatching { ConnectionsManager.getInstance(accountSlot).cancelRequest(info.proxyCheckPingId.toInt(), true) }
+                    info.checking = false
+                    info.proxyCheckPingId = 0L
+                }
+            }
+        }
+    }
+
     fun pingOne(info: SharedConfig.ProxyInfo) {
         if (info.address.isNullOrBlank()) return
         info.checking = true
         revision++
-        ConnectionsManager.getInstance(accountSlot).checkProxy(
+        info.proxyCheckPingId = ConnectionsManager.getInstance(accountSlot).checkProxy(
             info.address,
             info.port,
             info.username.orEmpty(),
@@ -69,6 +82,7 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
             AndroidUtilities.runOnUIThread {
                 info.availableCheckTime = SystemClock.elapsedRealtime()
                 info.checking = false
+                info.proxyCheckPingId = 0L
                 if (time == -1L) {
                     info.available = false
                     info.ping = 0
@@ -311,7 +325,7 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
                 }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { deleteCandidate = null }) { Text("取消") }
+                TextButton(onClick = { deleteCandidate = null }) { Text(Ex.cancel) }
             }
         )
     }
@@ -465,10 +479,10 @@ private fun ExpressiveProxyEditorDialog(
                     if (isMtproto) secret.trim() else "",
                     activateOnSave
                 )
-            }) { Text("保存") }
+            }) { Text(Ex.save) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss) { Text(Ex.cancel) }
         }
     )
 }
@@ -518,11 +532,18 @@ private fun clearDirFiles(dir: File?, excludedChildName: String? = null) {
     }
 }
 
+/**
+ * P2-A4: MEDIA_DIR_IMAGE_PUBLIC / MEDIA_DIR_VIDEO_PUBLIC are the user's gallery-visible saves; cache
+ * cleanup never scans or deletes them.
+ */
+internal val CLEARABLE_MEDIA_DIR_TYPES: List<Int> = listOf(
+    FileLoader.MEDIA_DIR_IMAGE, FileLoader.MEDIA_DIR_VIDEO, FileLoader.MEDIA_DIR_DOCUMENT,
+    FileLoader.MEDIA_DIR_FILES, FileLoader.MEDIA_DIR_AUDIO, FileLoader.MEDIA_DIR_CACHE, FileLoader.MEDIA_DIR_STORIES
+)
+
 private fun scanCacheBuckets(): Map<CacheBucket, Long> {
-    val photos = computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_IMAGE)) +
-        computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_IMAGE_PUBLIC))
-    val videos = computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_VIDEO)) +
-        computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_VIDEO_PUBLIC))
+    val photos = computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_IMAGE))
+    val videos = computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_VIDEO))
     val docs = computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_DOCUMENT)) +
         computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_FILES))
     val audio = computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_AUDIO))
@@ -541,13 +562,21 @@ private fun scanCacheBuckets(): Map<CacheBucket, Long> {
 }
 
 private fun clearSelectedCacheBuckets(selected: Set<CacheBucket>) {
+    val publicDirs = listOfNotNull(
+        FileLoader.checkDirectory(FileLoader.MEDIA_DIR_IMAGE_PUBLIC),
+        FileLoader.checkDirectory(FileLoader.MEDIA_DIR_VIDEO_PUBLIC)
+    ).map { it.absolutePath }
+    fun clearPrivate(type: Int) {
+        val dir = FileLoader.checkDirectory(type) ?: return
+        // The public folders can live under the image/video roots; skip them by name.
+        val excluded = publicDirs.firstOrNull { File(it).parentFile?.absolutePath == dir.absolutePath }?.let { File(it).name }
+        clearDirFiles(dir, excluded)
+    }
     if (CacheBucket.Photos in selected) {
-        clearDirFiles(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_IMAGE))
-        clearDirFiles(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_IMAGE_PUBLIC))
+        clearPrivate(FileLoader.MEDIA_DIR_IMAGE)
     }
     if (CacheBucket.Videos in selected) {
-        clearDirFiles(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_VIDEO))
-        clearDirFiles(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_VIDEO_PUBLIC))
+        clearPrivate(FileLoader.MEDIA_DIR_VIDEO)
     }
     if (CacheBucket.Documents in selected) {
         clearDirFiles(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_DOCUMENT))
@@ -708,6 +737,10 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
             }
         }
 
+        item("storage-keep-media") {
+            KeepMediaSettingsCard(accountSlot)
+        }
+
         item("storage-autodownload") {
             SettingsCard("自动下载媒体") {
                 SettingsSwitchRow(
@@ -780,6 +813,12 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
                         }
                         ImageLoader.getInstance().clearMemory()
                         ExpressiveBitmapCache.evictAll()
+                        // P2-A4: drop the native path database so FileLoader re-resolves deleted files.
+                        for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) {
+                            if (UserConfig.getInstance(a).isClientActivated) {
+                                runCatching { FileLoader.getInstance(a).fileDatabase.clear() }
+                            }
+                        }
                         sizes = withContext(Dispatchers.IO) { scanCacheBuckets() }
                         clearing = false
                         statusMessage = "缓存清理完成"
@@ -787,7 +826,7 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
                 }) { Text("清理") }
             },
             dismissButton = {
-                TextButton(onClick = { confirmClearOpen = false }) { Text("取消") }
+                TextButton(onClick = { confirmClearOpen = false }) { Text(Ex.cancel) }
             }
         )
     }
@@ -820,10 +859,10 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
                     for (i in 0..2) dc.savePresetToServer(i)
                     settingsGen++
                     confirmResetDownloadOpen = false
-                }) { Text("重置") }
+                }) { Text(Ex.reset) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmResetDownloadOpen = false }) { Text("取消") }
+                TextButton(onClick = { confirmResetDownloadOpen = false }) { Text(Ex.cancel) }
             }
         )
     }

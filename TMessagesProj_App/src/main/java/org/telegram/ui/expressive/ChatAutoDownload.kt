@@ -47,20 +47,62 @@ internal fun shouldAutoDownloadThumb(
     return sizeBytes <= policy.maxThumbBytes
 }
 
+/** P0-2: recoverable failures (e.g. FILE_REFERENCE_EXPIRED) may retry this many times before the key stays locked. */
+internal const val AUTO_DOWNLOAD_MAX_RETRIES = 2
+
+/** Returns true when a failed request key should be released for another attempt. */
+internal fun shouldReleaseFailedAutoDownload(previousFailures: Int, canceled: Boolean): Boolean =
+    !canceled && previousFailures < AUTO_DOWNLOAD_MAX_RETRIES
+
 internal object ChatAutoDownloadCoordinator {
     private val requestedKeys = HashSet<String>()
+    private val keyByFile = HashMap<String, String>()
+    private val failures = HashMap<String, Int>()
+    private val observedAccounts = HashSet<Int>()
     private const val MAX_TRACKED_KEYS = 2500
 
-    private fun markRequested(key: String): Boolean = synchronized(requestedKeys) {
+    private fun markRequested(key: String, fileName: String? = null): Boolean = synchronized(requestedKeys) {
         if (requestedKeys.size > MAX_TRACKED_KEYS) {
             requestedKeys.clear()
+            keyByFile.clear()
+            failures.clear()
         }
-        requestedKeys.add(key)
+        val added = requestedKeys.add(key)
+        if (added && !fileName.isNullOrBlank()) keyByFile[fileName] = key
+        added
+    }
+
+    private fun ensureFailureObserver(account: Int) {
+        synchronized(requestedKeys) { if (!observedAccounts.add(account)) return }
+        AndroidUtilities.runOnUIThread {
+            val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
+                val fileName = args.firstOrNull() as? String ?: return@NotificationCenterDelegate
+                synchronized(requestedKeys) {
+                    val key = keyByFile[fileName] ?: return@synchronized
+                    if (id == NotificationCenter.fileLoaded) {
+                        keyByFile.remove(fileName); failures.remove(key)
+                    } else {
+                        val canceled = (args.getOrNull(1) as? Int) == 1
+                        val previous = failures[key] ?: 0
+                        if (shouldReleaseFailedAutoDownload(previous, canceled)) {
+                            failures[key] = previous + 1
+                            requestedKeys.remove(key)
+                            keyByFile.remove(fileName)
+                        }
+                    }
+                }
+            }
+            val center = NotificationCenter.getInstance(account)
+            center.addObserver(observer, NotificationCenter.fileLoadFailed)
+            center.addObserver(observer, NotificationCenter.fileLoaded)
+        }
     }
 
     fun clear() {
         synchronized(requestedKeys) {
             requestedKeys.clear()
+            keyByFile.clear()
+            failures.clear()
         }
     }
 
@@ -79,11 +121,12 @@ internal object ChatAutoDownloadCoordinator {
             is TLRPC.Chat -> peer.photo?.photo_small
             else -> null
         } ?: return
+        ensureFailureObserver(account)
         val key = "avatar:$account:${small.volume_id}:${small.local_id}:${small.dc_id}"
-        if (!markRequested(key)) return
+        val fileName = FileLoader.getAttachFileName(small)
+        if (!markRequested(key, fileName)) return
         val location = ImageLocation.getForUserOrChat(account, peer, ImageLocation.TYPE_SMALL) ?: return
         val loader = FileLoader.getInstance(account)
-        val fileName = FileLoader.getAttachFileName(small)
         if (fileName.isNullOrBlank() || !loader.isLoadingFile(fileName)) {
             loader.loadFile(location, peer, null, FileLoader.PRIORITY_NORMAL, 1)
         }
@@ -99,20 +142,24 @@ internal object ChatAutoDownloadCoordinator {
         if (!policy.enabled) return
         val isSecret = isTtlSecretMedia(tlMedia)
         if (isSecret) return
+        ensureFailureObserver(account)
         val loader = FileLoader.getInstance(account)
+        val parent = resolveFileRefParent(account, source)
+        // P1-4: honour the native per-network (Wi-Fi / mobile / roaming) presets from "Data and storage".
+        val nativeMode = runCatching { DownloadController.getInstance(account).canDownloadMedia(source) }.getOrDefault(0)
 
         when (tlMedia) {
             is TLRPC.TL_messageMediaPhoto -> {
                 if (mediaModel.image != null) return
                 val photo = tlMedia.photo?.takeIf { it.id != 0L } ?: return
-                val photoSize = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, 1280, false, null, true) ?: return
-                if (photoSize is TLRPC.TL_photoStrippedSize || photoSize is TLRPC.TL_photoPathSize) return
+                if (nativeMode == 0) return
+                val photoSize = selectDownloadPhotoSize(photo.sizes) ?: return
                 if (!shouldAutoDownloadPhoto(photoSize.size.toLong(), isSecret, policy)) return
                 val name = FileLoader.getAttachFileName(photoSize)
-                if (name.isNullOrBlank() || !markRequested("photo:$account:${photo.id}:$name")) return
+                if (name.isNullOrBlank() || !markRequested("photo:$account:${photo.id}:$name", name)) return
                 if (!loader.isLoadingFile(name)) {
                     val loc = ImageLocation.getForPhoto(photoSize, photo) ?: return
-                    loader.loadFile(loc, source, null, FileLoader.PRIORITY_NORMAL, 0)
+                    loader.loadFile(loc, parent, null, FileLoader.PRIORITY_NORMAL, 0)
                 }
             }
             is TLRPC.TL_messageMediaDocument -> {
@@ -122,19 +169,23 @@ internal object ChatAutoDownloadCoordinator {
                     if (thumb != null && thumb !is TLRPC.TL_photoStrippedSize && thumb !is TLRPC.TL_photoPathSize) {
                         if (shouldAutoDownloadThumb(thumb.size.toLong(), isSecret, policy)) {
                             val thumbName = FileLoader.getAttachFileName(thumb)
-                            if (!thumbName.isNullOrBlank() && markRequested("thumb:$account:${doc.id}:$thumbName") && !loader.isLoadingFile(thumbName)) {
+                            if (!thumbName.isNullOrBlank() && markRequested("thumb:$account:${doc.id}:$thumbName", thumbName) && !loader.isLoadingFile(thumbName)) {
                                 val thumbLoc = ImageLocation.getForDocument(thumb, doc)
                                 if (thumbLoc != null) {
-                                    loader.loadFile(thumbLoc, source, null, FileLoader.PRIORITY_NORMAL, 1)
+                                    loader.loadFile(thumbLoc, parent, null, FileLoader.PRIORITY_NORMAL, 1)
                                 }
                             }
                         }
                     }
                 }
-                if (mediaModel.file == null && shouldAutoDownloadDocument(mediaModel.kind, doc.size, isSecret, policy)) {
+                val allowed = nativeMode == 1 && (shouldAutoDownloadDocument(mediaModel.kind, doc.size, isSecret, policy) ||
+                    mediaModel.kind == "语音" || mediaModel.kind == "视频" || mediaModel.kind == "音频" || mediaModel.kind == "文件")
+                if (mediaModel.file == null && allowed) {
                     val docName = FileLoader.getAttachFileName(doc)
-                    if (!docName.isNullOrBlank() && markRequested("doc:$account:${doc.id}:$docName") && !loader.isLoadingFile(docName)) {
-                        loader.loadFile(doc, source, FileLoader.PRIORITY_NORMAL, 1)
+                    if (!docName.isNullOrBlank() && markRequested("doc:$account:${doc.id}:$docName", docName) && !loader.isLoadingFile(docName)) {
+                        // Voice/video/documents go to persistent dirs (cacheType 0); small stickers/GIFs stay in cache.
+                        val cacheType = if (mediaModel.kind == "贴纸" || mediaModel.kind == "GIF") 1 else 0
+                        loader.loadFile(doc, parent, FileLoader.PRIORITY_NORMAL, cacheType)
                     }
                 }
             }

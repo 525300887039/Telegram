@@ -144,7 +144,7 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     )
     val mgmtProvider = GroupManagementProvider(
         permissions = { rolePerms },
-        loadMembers = { filter, _ ->
+        loadMembers = { filter, _, _ ->
             val all = listOf(
                 ManagedMember(1L, "林晓", "普通成员", ManageRole.Member, restricted = false),
                 ManagedMember(2L, "陈越", "管理员", ManageRole.Admin, restricted = false)
@@ -153,6 +153,7 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
                 MemberFilter.Admins -> all.filter { it.role != ManageRole.Member }
                 MemberFilter.Restricted -> all.filter { it.restricted }
                 MemberFilter.All -> all
+                MemberFilter.Kicked -> emptyList()
             }
         },
         editMemberRestriction = { uid, _, _ -> restrictedUserId = uid },

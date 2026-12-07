@@ -13,6 +13,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -21,7 +23,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
-import androidx.core.app.ActivityCompat
+import android.content.Context
+import android.os.Build
+import kotlinx.coroutines.launch
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.delay
@@ -59,8 +63,29 @@ internal data class ExpressiveCallUiState(
     val signalBars: Int = 4,
     val localVideoActive: Boolean = false,
     val remoteVideoActive: Boolean = false,
-    val isFrontCamera: Boolean = true
+    val isFrontCamera: Boolean = true,
+    /** P2-B7: 4-emoji end-to-end key visualisation (empty until keys are exchanged). */
+    val emojiKey: List<String> = emptyList()
 )
+
+/** P2-B7: latest signal strength reported by VoIPService.StateListener.onSignalBarsCountChanged. */
+@Volatile
+private var expressiveSignalBars = 4
+
+/** Text bars for a 0..4 signal value, e.g. "▂▄▆_" for 3. */
+internal fun formatSignalBars(bars: Int): String {
+    val b = bars.coerceIn(0, 4)
+    val glyphs = charArrayOf('▂', '▄', '▆', '█')
+    return buildString { for (i in 0 until 4) append(if (i < b) glyphs[i] else '·') }
+}
+
+/** Emoji fingerprint of an established call: emojifyForCall(SHA256(key ‖ g_a)). */
+internal fun computeCallEmojiKey(key: ByteArray?, ga: ByteArray?): List<String> {
+    if (key == null || ga == null || key.isEmpty() || ga.isEmpty()) return emptyList()
+    return runCatching {
+        org.telegram.messenger.voip.EncryptionKeyEmojifier.emojifyForCall(org.telegram.messenger.Utilities.computeSHA256(key, ga)).toList()
+    }.getOrDefault(emptyList())
+}
 
 internal fun formatCallDuration(durationMs: Long): String {
     val totalSec = (durationMs.coerceAtLeast(0L) / 1000L)
@@ -132,36 +157,51 @@ internal fun mapVoipCallState(
     )
 }
 
-internal fun acceptExpressiveIncomingCall(activity: FragmentActivity): Boolean {
+/** Runtime permissions a call still needs (microphone, plus camera for video). */
+internal fun requiredCallPermissions(video: Boolean, isGranted: (String) -> Boolean): Array<String> = buildList {
+    if (!isGranted(Manifest.permission.RECORD_AUDIO)) add(Manifest.permission.RECORD_AUDIO)
+    if (video && !isGranted(Manifest.permission.CAMERA)) add(Manifest.permission.CAMERA)
+}.toTypedArray()
+
+private fun Context.isPermissionGranted(permission: String): Boolean =
+    ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+/**
+ * P0-9: permissions are requested through the host's RequestMultiplePermissions contract and the answer
+ * continues automatically once granted (no fire-and-forget requestPermissions without a callback).
+ */
+internal suspend fun acceptExpressiveIncomingCall(
+    activity: FragmentActivity,
+    requestPermissions: (suspend (Array<String>) -> Boolean)?
+): Boolean {
     val svc = VoIPService.getSharedInstance()
     val pre = VoIPPreNotificationService.getState()
     if (svc == null && pre == null) return false
-    val isVideo = svc?.let { it.videoCall || it.isVideoAvailable() } ?: pre?.isCallingVideo() ?: false
-    val needed = buildList {
-        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            add(Manifest.permission.RECORD_AUDIO)
-        }
-        if (isVideo && ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            add(Manifest.permission.CAMERA)
-        }
-    }
+    val isVideo = svc?.let { it.videoCall || it.isVideoAvailable() } ?: pre?.isCallingVideo() ?: VoIPPreNotificationService.isVideo()
+    val needed = requiredCallPermissions(isVideo) { activity.isPermissionGranted(it) }
     if (needed.isNotEmpty()) {
-        ActivityCompat.requestPermissions(activity, needed.toTypedArray(), 3104)
-        Toast.makeText(activity, "请先授予麦克风/相机权限后接听通话。", Toast.LENGTH_SHORT).show()
-        return false
+        val granted = requestPermissions?.invoke(needed) ?: false
+        if (!granted || requiredCallPermissions(isVideo) { activity.isPermissionGranted(it) }.contains(Manifest.permission.RECORD_AUDIO)) {
+            Toast.makeText(activity, "未获得麦克风权限，无法接听通话。", Toast.LENGTH_SHORT).show()
+            return false
+        }
     }
-    if (svc != null) {
-        svc.acceptIncomingCall()
-    } else {
-        pre?.acceptIncomingCall()
+    val liveSvc = VoIPService.getSharedInstance()
+    val livePre = VoIPPreNotificationService.getState()
+    when {
+        liveSvc != null -> liveSvc.acceptIncomingCall()
+        livePre != null -> livePre.acceptIncomingCall()
+        else -> return false
     }
+    VoIPService.getSharedInstance()?.updateCurrentForegroundType()
     return true
 }
 
-internal fun startExpressiveVoipCall(
+internal suspend fun startExpressiveVoipCall(
     activity: FragmentActivity,
     selection: ChatSelection,
-    video: Boolean
+    video: Boolean,
+    requestPermissions: (suspend (Array<String>) -> Boolean)? = null
 ) {
     if (selection.dialogId <= 0L || !UserConfig.isValidAccount(selection.account.slot)) {
         Toast.makeText(activity, "仅支持向私聊用户发起通话。", Toast.LENGTH_SHORT).show()
@@ -172,18 +212,13 @@ internal fun startExpressiveVoipCall(
         Toast.makeText(activity, "当前联系人暂不支持语音/视频通话。", Toast.LENGTH_SHORT).show()
         return
     }
-    val neededPermissions = buildList {
-        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            add(Manifest.permission.RECORD_AUDIO)
-        }
-        if (video && ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            add(Manifest.permission.CAMERA)
-        }
-    }
+    val neededPermissions = requiredCallPermissions(video) { activity.isPermissionGranted(it) }
     if (neededPermissions.isNotEmpty()) {
-        ActivityCompat.requestPermissions(activity, neededPermissions.toTypedArray(), 3102)
-        Toast.makeText(activity, "请先授予麦克风/相机权限后再发起通话。", Toast.LENGTH_SHORT).show()
-        return
+        val granted = requestPermissions?.invoke(neededPermissions) ?: false
+        if (!granted) {
+            Toast.makeText(activity, "请先授予麦克风/相机权限后再发起通话。", Toast.LENGTH_SHORT).show()
+            return
+        }
     }
     val existing = VoIPService.getSharedInstance()
     if (existing != null && existing.getCallState() != VoIPService.STATE_ENDED) {
@@ -224,8 +259,13 @@ private fun snapshotActiveCallState(): ExpressiveCallUiState? {
                 durationMs = service.getCallDuration(),
                 localVideoActive = localActive,
                 remoteVideoActive = remoteActive,
-                isFrontCamera = service.isFrontFaceCamera()
-            )
+                isFrontCamera = service.isFrontFaceCamera(),
+                signalBars = expressiveSignalBars
+            ).let { mapped ->
+                if (state == VoIPService.STATE_ESTABLISHED || state == VoIPService.STATE_RECONNECTING) {
+                    mapped.copy(emojiKey = computeCallEmojiKey(runCatching { service.getEncryptionKey() }.getOrNull(), runCatching { service.getGA() }.getOrNull()))
+                } else mapped
+            }
         }
     }
     val preState = VoIPPreNotificationService.getState()
@@ -249,12 +289,25 @@ private fun snapshotActiveCallState(): ExpressiveCallUiState? {
     return null
 }
 
+internal fun audioRouteLabel(route: Int): String = when (route) {
+    VoIPService.AUDIO_ROUTE_SPEAKER -> "扬声器"
+    VoIPService.AUDIO_ROUTE_BLUETOOTH -> "蓝牙"
+    else -> "听筒"
+}
+
 @Composable
-internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
+internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, onCallPresenceChanged: (Boolean) -> Unit = {}) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val permissionsRequester = LocalPermissionsRequester.current
     var callUi by remember { mutableStateOf(snapshotActiveCallState()) }
     var expanded by remember { mutableStateOf(true) }
     var revision by remember { mutableIntStateOf(0) }
+    var routeDialogOpen by remember { mutableStateOf(false) }
+    var pausedByMinimize by remember { mutableStateOf(false) }
+    val callPresent = callUi != null && callUi?.phase != ExpressiveCallPhase.Ended
+    LaunchedEffect(callPresent) { onCallPresenceChanged(callPresent) }
+    DisposableEffect(Unit) { onDispose { onCallPresenceChanged(false) } }
 
     LaunchedEffect(revision, callUi != null) {
         while (true) {
@@ -284,6 +337,11 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
                 override fun onMediaStateUpdated(audioState: Int, videoState: Int) {
                     AndroidUtilities.runOnUIThread { revision++ }
                 }
+
+                override fun onSignalBarsCountChanged(count: Int) {
+                    expressiveSignalBars = count.coerceIn(0, 4)
+                    AndroidUtilities.runOnUIThread { revision++ }
+                }
             }
             liveService.registerStateListener(listener)
             onDispose { liveService.unregisterStateListener(listener) }
@@ -291,6 +349,58 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
     }
 
     val state = callUi ?: return
+    // Collapse the full-screen overlay on system back instead of leaving the screen.
+    val backOwner = context as? androidx.activity.ComponentActivity
+    val backEnabled = expanded && state.phase != ExpressiveCallPhase.Incoming
+    DisposableEffect(backOwner, backEnabled) {
+        val callback = object : androidx.activity.OnBackPressedCallback(backEnabled) {
+            override fun handleOnBackPressed() { expanded = false }
+        }
+        backOwner?.onBackPressedDispatcher?.addCallback(callback)
+        onDispose { callback.remove() }
+    }
+    // Pause local camera capture while minimised; resume when expanded again.
+    LaunchedEffect(expanded, state.localVideoActive) {
+        val svc = VoIPService.getSharedInstance() ?: return@LaunchedEffect
+        if (!expanded && state.localVideoActive) {
+            svc.setVideoState(false, Instance.VIDEO_STATE_PAUSED)
+            pausedByMinimize = true
+        } else if (expanded && pausedByMinimize) {
+            pausedByMinimize = false
+            svc.setVideoState(false, Instance.VIDEO_STATE_ACTIVE)
+        }
+    }
+    if (routeDialogOpen) {
+        val svc = VoIPService.getSharedInstance()
+        val current = svc?.getCurrentAudioRoute() ?: VoIPService.AUDIO_ROUTE_EARPIECE
+        AlertDialog(
+            onDismissRequest = { routeDialogOpen = false },
+            title = { Text("音频输出") },
+            text = {
+                Column {
+                    buildList {
+                        if (svc?.hasEarpiece() != false) add(VoIPService.AUDIO_ROUTE_EARPIECE)
+                        add(VoIPService.AUDIO_ROUTE_SPEAKER)
+                        if (svc?.isBluetoothHeadsetConnected() == true) add(VoIPService.AUDIO_ROUTE_BLUETOOTH)
+                    }.forEach { route ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable {
+                                svc?.setAudioOutput(route)
+                                routeDialogOpen = false
+                                revision++
+                            }.padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(selected = route == current, onClick = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(audioRouteLabel(route))
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { routeDialogOpen = false }) { Text(Ex.close) } }
+        )
+    }
     if (!expanded) {
         Surface(
             color = MaterialTheme.colorScheme.primaryContainer,
@@ -349,14 +459,16 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
     var remoteRenderer by remember { mutableStateOf<TextureViewRenderer?>(null) }
     var localRenderer by remember { mutableStateOf<TextureViewRenderer?>(null) }
 
-    DisposableEffect(liveService, showVideoCanvas, remoteRenderer, localRenderer) {
+    // Separate sinks so toggling the local camera never interrupts the remote picture.
+    DisposableEffect(liveService, showVideoCanvas, remoteRenderer) {
         val svc = liveService
-        if (svc != null && showVideoCanvas) {
-            svc.setSinks(localRenderer, remoteRenderer)
-        }
-        onDispose {
-            svc?.setSinks(null, null)
-        }
+        if (svc != null && showVideoCanvas) svc.setRemoteSink(remoteRenderer, false)
+        onDispose { svc?.setRemoteSink(null, false) }
+    }
+    DisposableEffect(liveService, showVideoCanvas, localRenderer) {
+        val svc = liveService
+        if (svc != null && showVideoCanvas) svc.setLocalSink(localRenderer, false)
+        onDispose { svc?.setLocalSink(null, false) }
     }
 
     Surface(
@@ -416,8 +528,6 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
                             .clip(RoundedCornerShape(18.dp))
                             .background(Color.Black.copy(alpha = 0.45f))
                     )
-                } else {
-                    localRenderer = null
                 }
             }
 
@@ -471,6 +581,32 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (state.phase == ExpressiveCallPhase.Active || state.emojiKey.isNotEmpty()) {
+                        var emojiHelp by remember { mutableStateOf(false) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                formatSignalBars(state.signalBars),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (state.signalBars <= 1) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.semanticsLabel("信号 ${state.signalBars} 格")
+                            )
+                            if (state.emojiKey.isNotEmpty()) {
+                                Text(
+                                    state.emojiKey.joinToString(" "),
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    modifier = Modifier.clickable(onClickLabel = "加密说明") { emojiHelp = true }
+                                )
+                            }
+                        }
+                        if (emojiHelp) {
+                            AlertDialog(
+                                onDismissRequest = { emojiHelp = false },
+                                title = { Text("端到端加密") },
+                                text = { Text("若对方屏幕上显示的 4 个表情与此处 ${state.emojiKey.joinToString(" ")} 完全一致，说明通话已端到端加密且未被中间人窃听。") },
+                                confirmButton = { TextButton(onClick = { emojiHelp = false }) { Text(Ex.gotIt) } }
+                            )
+                        }
+                    }
                     if (state.phase == ExpressiveCallPhase.Incoming) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -491,12 +627,15 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
                                 onClick = {
                                     val activity = context as? FragmentActivity
                                     if (activity != null) {
-                                        acceptExpressiveIncomingCall(activity)
+                                        scope.launch {
+                                            acceptExpressiveIncomingCall(activity, permissionsRequester)
+                                            revision++
+                                        }
                                     } else {
                                         VoIPService.getSharedInstance()?.acceptIncomingCall()
                                             ?: VoIPPreNotificationService.getState()?.acceptIncomingCall()
+                                        revision++
                                     }
-                                    revision++
                                 },
                                 shape = RoundedCornerShape(18.dp),
                                 modifier = Modifier.weight(1f).heightIn(min = 48.dp)
@@ -520,13 +659,28 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
                                 shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier.weight(1f)
                             )
+                            val routeLabel = svc?.let { audioRouteLabel(it.getCurrentAudioRoute()) }
                             FilterChip(
-                                selected = state.speakerOn,
+                                selected = state.speakerOn || svc?.getCurrentAudioRoute() == VoIPService.AUDIO_ROUTE_BLUETOOTH,
                                 onClick = {
-                                    svc?.toggleSpeakerphoneOrShowRouteSheet(context, false)
-                                    revision++
+                                    val service = svc ?: return@FilterChip
+                                    scope.launch {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                            !context.isPermissionGranted(Manifest.permission.BLUETOOTH_CONNECT)) {
+                                            permissionsRequester?.invoke(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
+                                        }
+                                        if (service.isBluetoothHeadsetConnected()) {
+                                            routeDialogOpen = true
+                                        } else {
+                                            service.setAudioOutput(
+                                                if (service.getCurrentAudioRoute() == VoIPService.AUDIO_ROUTE_SPEAKER) VoIPService.AUDIO_ROUTE_EARPIECE
+                                                else VoIPService.AUDIO_ROUTE_SPEAKER
+                                            )
+                                        }
+                                        revision++
+                                    }
                                 },
-                                label = { Text(if (state.speakerOn) "扬声器开" else "扬声器") },
+                                label = { Text(routeLabel ?: (if (state.speakerOn) "扬声器开" else "扬声器")) },
                                 shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier.weight(1f)
                             )
@@ -540,16 +694,19 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
                                     selected = state.localVideoActive,
                                     onClick = {
                                         if (!state.localVideoActive) {
-                                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                                                (context as? FragmentActivity)?.let {
-                                                    ActivityCompat.requestPermissions(it, arrayOf(Manifest.permission.CAMERA), 3103)
+                                            scope.launch {
+                                                val granted = context.isPermissionGranted(Manifest.permission.CAMERA) ||
+                                                    (permissionsRequester?.invoke(arrayOf(Manifest.permission.CAMERA)) ?: false)
+                                                if (!granted) {
+                                                    Toast.makeText(context, "未获得相机权限，无法开启视频画面。", Toast.LENGTH_SHORT).show()
+                                                } else {
+                                                    if (!svc.hasVideoCapturer() && !svc.isVideoAvailable()) {
+                                                        svc.requestVideoCall(false)
+                                                    }
+                                                    svc.setVideoState(false, Instance.VIDEO_STATE_ACTIVE)
+                                                    svc.updateCurrentForegroundType()
                                                 }
-                                                Toast.makeText(context, "请先授予相机权限以开启视频画面。", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                if (!svc.hasVideoCapturer() && !svc.isVideoAvailable()) {
-                                                    svc.requestVideoCall(false)
-                                                }
-                                                svc.setVideoState(false, Instance.VIDEO_STATE_ACTIVE)
+                                                revision++
                                             }
                                         } else {
                                             svc.setVideoState(false, Instance.VIDEO_STATE_INACTIVE)
@@ -604,3 +761,6 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
         }
     }
 }
+
+private fun Modifier.semanticsLabel(label: String): Modifier =
+    this.semantics { contentDescription = label }

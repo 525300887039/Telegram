@@ -140,8 +140,12 @@ internal val LocalAttachmentPicker = staticCompositionLocalOf<(suspend (String) 
 internal val LocalMultiAttachmentPicker = staticCompositionLocalOf<(suspend (String) -> List<Uri>)?> { null }
 internal fun attachmentIntent(kind: String) = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
     addCategory(Intent.CATEGORY_OPENABLE)
-    type = when (kind) { "图片" -> "image/*"; "视频" -> "video/*"; else -> "*/*" }
-    if (kind == "图片") putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+    type = when (kind) { "图片" -> "*/*"; "视频" -> "video/*"; else -> "*/*" }
+    if (kind == "图片") {
+        // P1-4: the album picker mixes photos and videos.
+        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+    }
     putExtra(Intent.EXTRA_LOCAL_ONLY, true)
     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 }
@@ -206,7 +210,8 @@ internal suspend fun prepareGroupedMediaInfo(
 ): ArrayList<SendMessagesHelper.SendingMediaInfo> = withContext(Dispatchers.IO) {
     val list = draft.allAttachments
     require(list.size in 2..MAX_DRAFT_ATTACHMENTS) { "批量相册支持 2 至 $MAX_DRAFT_ATTACHMENTS 个媒体附件。" }
-    require(draft.text.length <= 1024) { "媒体说明最多 1024 字符，草稿保留。" }
+    val captionLimit = runCatching { MessagesController.getInstance(key.account.slot).captionMaxLengthLimit }.getOrDefault(1024).coerceIn(1, 4096)
+    require(draft.text.length <= captionLimit) { "媒体说明最多 $captionLimit 字符，草稿保留。" }
     val result = ArrayList<SendMessagesHelper.SendingMediaInfo>(list.size)
     val builtEntities = buildTlMessageEntities(draft.text, draft.entitySpans) { uid ->
         MessagesController.getInstance(key.account.slot).getInputUser(uid)
@@ -240,7 +245,8 @@ internal suspend fun attachmentSendParams(
 ): SendMessagesHelper.SendMessageParams = withContext(Dispatchers.IO) {
     val attachment = checkNotNull(draft.primaryAttachment)
     validateAttachment(context, key, attachment)
-    require(draft.text.length <= 1024) { "媒体说明最多 1024 字符，草稿保留。" }
+    val captionLimit = runCatching { MessagesController.getInstance(key.account.slot).captionMaxLengthLimit }.getOrDefault(1024).coerceIn(1, 4096)
+    require(draft.text.length <= captionLimit) { "媒体说明最多 $captionLimit 字符，草稿保留。" }
     val result = withContext(Dispatchers.Main) { textSendParams(key, draft, reply, top, token, options) }
     result.message = null
     result.caption = draft.text
@@ -261,13 +267,17 @@ internal suspend fun attachmentSendParams(
                     java.io.FileInputStream(attachment.path).use { reader.setDataSource(it.fd) }
                     ((reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1000L) / 1000.0).coerceAtLeast(1.0)
                 } catch (_: Exception) { 1.0 } finally { reader.release() }
-                val wf = attachment.waveform?.takeIf { it.isNotEmpty() }
-                    ?: if (attachment.mime == "audio/ogg" || attachment.path.endsWith(".ogg", ignoreCase = true)) {
-                        runCatching { MediaController.getWaveform(attachment.path) }.getOrNull()?.takeIf { it.isNotEmpty() }
-                    } else null
+                val isOpus = attachment.mime == "audio/ogg" || attachment.path.endsWith(".ogg", ignoreCase = true)
+                val wf = if (!isOpus) null else attachment.waveform?.takeIf { it.isNotEmpty() }
+                    ?: ExpressiveOpusCoordinator.waveform(attachment.path)
                 attributes.add(TLRPC.TL_documentAttributeAudio().apply {
-                    voice = true
+                    // P0-5: AAC fallback recordings are sent as plain audio, never as an Opus voice note.
+                    voice = isOpus
                     duration = durationSec
+                    if (!isOpus) {
+                        flags = flags or 1
+                        title = "语音录音"
+                    }
                     if (wf != null) {
                         flags = flags or 4
                         waveform = wf
@@ -285,14 +295,63 @@ internal suspend fun attachmentSendParams(
                     attributes.add(TLRPC.TL_documentAttributeVideo().apply {
                         w = if (rotation % 180 == 0) width else height; h = if (rotation % 180 == 0) height else width
                         duration = millis / 1000.0
-                        supports_streaming = false // Original file; no assumption about MP4 atom order.
+                        // P1-7: only a faststart MP4 (moov before mdat) can be streamed by receivers.
+                        supports_streaming = isMp4FastStart(File(attachment.path))
                     })
+                    // P1-7: receivers need a real cover; 90px + 320px JPEG thumbs like the native video path.
+                    reader.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { frame ->
+                        try {
+                            val small = ImageLoader.scaleAndSaveImage(frame, 90f, 90f, 55, false)
+                            val big = ImageLoader.scaleAndSaveImage(frame, 320f, 320f, 80, false)
+                            listOfNotNull(small, big).forEach { thumbs.add(it) }
+                            if (thumbs.isNotEmpty()) flags = flags or 1
+                        } finally {
+                            frame.recycle()
+                        }
+                    }
                 } finally { reader.release() }
             }
         }
     }
     result
 }
+
+/** Top-level MP4/MOV box types in file order (stops at the first malformed box). */
+internal fun readMp4TopLevelBoxes(file: File, maxBoxes: Int = 64): List<String> {
+    if (!file.isFile) return emptyList()
+    val types = ArrayList<String>()
+    java.io.RandomAccessFile(file, "r").use { raf ->
+        val length = raf.length()
+        var pos = 0L
+        val header = ByteArray(8)
+        while (pos + 8 <= length && types.size < maxBoxes) {
+            raf.seek(pos)
+            raf.readFully(header)
+            var size = ((header[0].toLong() and 0xff) shl 24) or ((header[1].toLong() and 0xff) shl 16) or
+                ((header[2].toLong() and 0xff) shl 8) or (header[3].toLong() and 0xff)
+            val type = String(header, 4, 4, Charsets.ISO_8859_1)
+            if (size == 1L) {
+                if (pos + 16 > length) break
+                size = raf.readLong()
+            } else if (size == 0L) {
+                size = length - pos
+            }
+            if (size < 8) break
+            types.add(type)
+            pos += size
+        }
+    }
+    return types
+}
+
+internal fun mp4BoxesAreFastStart(types: List<String>): Boolean {
+    val moov = types.indexOf("moov")
+    val mdat = types.indexOf("mdat")
+    return moov >= 0 && (mdat < 0 || moov < mdat)
+}
+
+internal fun isMp4FastStart(file: File): Boolean =
+    runCatching { mp4BoxesAreFastStart(readMp4TopLevelBoxes(file)) }.getOrDefault(false)
 
 internal class AttachmentPickerController(
     val selecting: Boolean,
@@ -314,11 +373,25 @@ internal fun rememberAttachmentPickerController(
     val singlePicker = LocalAttachmentPicker.current
     val multiPicker = LocalMultiAttachmentPicker.current
     val cameraCapturer = LocalCameraCapturer.current
+    val recoveredCapture = LocalRecoveredCameraCapture.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val current by rememberUpdatedState(draft)
     var selecting by remember(key) { mutableStateOf(false) }
     var error by remember(key) { mutableStateOf<String?>(null) }
+    // P2-A6: a photo/video taken right before the process was killed is attached once the chat is back.
+    LaunchedEffect(key, recoveredCapture) {
+        if (current.submission.isNotEmpty()) return@LaunchedEffect
+        val (uri, isVideo) = recoveredCapture?.invoke() ?: return@LaunchedEffect
+        runCatching {
+            importAttachment(context, key, uri, if (isVideo) "视频" else "图片")
+        }.onSuccess { imported ->
+            onDraft(current.withAttachments(current.allAttachments + imported))
+        }.onFailure { error = it.message ?: "恢复拍摄内容失败。" }
+        uri.lastPathSegment?.takeIf { it.startsWith("camera_") }?.let { name ->
+            withContext(Dispatchers.IO) { runCatching { File(context.filesDir, "cache/expressive-camera/$name").delete() } }
+        }
+    }
     var previewIndex by remember(key) { mutableStateOf<Int?>(null) }
     val hasPicker = singlePicker != null || multiPicker != null
     return AttachmentPickerController(
@@ -339,7 +412,9 @@ internal fun rememberAttachmentPickerController(
                             val imported = ArrayList<DraftAttachment>(uris.size)
                             try {
                                 for (uri in uris) {
-                                    imported.add(importAttachment(context, key, uri, kind))
+                                    val effectiveKind = if (kind == "图片" &&
+                                        context.contentResolver.getType(uri)?.startsWith("video/") == true) "视频" else kind
+                                    imported.add(importAttachment(context, key, uri, effectiveKind))
                                 }
                             } catch (e: Throwable) {
                                 imported.forEach { File(it.path).delete() }
@@ -372,7 +447,14 @@ internal fun rememberAttachmentPickerController(
                         val uri = cameraCapturer.invoke(isVideo)
                         if (uri != null) {
                             val kind = if (isVideo) "视频" else "图片"
-                            val imported = importAttachment(context, key, uri, kind)
+                            val imported = try {
+                                importAttachment(context, key, uri, kind)
+                            } finally {
+                                // P2-A4: the camera temp file is no longer needed once copied (or on failure).
+                                uri.lastPathSegment?.takeIf { it.startsWith("camera_") }?.let { name ->
+                                    withContext(Dispatchers.IO) { runCatching { File(context.filesDir, "cache/expressive-camera/$name").delete() } }
+                                }
+                            }
                             if (current.submission.isNotEmpty()) {
                                 File(imported.path).delete()
                                 error("草稿已提交，拍摄内容未加入。")
@@ -432,12 +514,20 @@ internal fun AttachmentBannerAndPreview(
                         TextButton(onClick = { controller.openPreview(0) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
                             Text("预览：${attachment.name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        TextButton(enabled = draft.submission.isEmpty(), onClick = { onDraft(draft.withAttachments(emptyList())) }) { Text("移除附件") }
+                        TextButton(enabled = draft.submission.isEmpty(), onClick = {
+                            val removed = draft.allAttachments
+                            onDraft(draft.withAttachments(emptyList()))
+                            releaseDraftAttachmentFiles(removed)
+                        }) { Text("移除附件") }
                     }
                 } else {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("已选 ${all.size} 个附件 · ${AndroidUtilities.formatFileSize(totalBytes)}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                        TextButton(enabled = draft.submission.isEmpty(), onClick = { onDraft(draft.withAttachments(emptyList())) }) { Text("清空全部") }
+                        TextButton(enabled = draft.submission.isEmpty(), onClick = {
+                            val removed = draft.allAttachments
+                            onDraft(draft.withAttachments(emptyList()))
+                            releaseDraftAttachmentFiles(removed)
+                        }) { Text("清空全部") }
                     }
                     Row(
                         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -467,7 +557,10 @@ internal fun AttachmentBannerAndPreview(
                                         }
                                         TextButton(
                                             enabled = draft.submission.isEmpty(),
-                                            onClick = { onDraft(draft.withAttachments(all.filterIndexed { i, _ -> i != idx })) },
+                                            onClick = {
+                                                onDraft(draft.withAttachments(all.filterIndexed { i, _ -> i != idx }))
+                                                releaseDraftAttachmentFiles(listOf(att))
+                                            },
                                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                                         ) { Text("移除", style = MaterialTheme.typography.labelSmall) }
                                     }

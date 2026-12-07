@@ -20,6 +20,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
@@ -34,25 +36,43 @@ internal data class StickerChoice(
     val document: TLRPC.Document? = null
 )
 
+internal data class StickerPackChoice(
+    val id: Long,
+    val title: String,
+    val stickers: List<StickerChoice>
+)
+
 internal data class GifChoice(
     val id: Long,
     val title: String,
     val durationSec: Int = 0,
     val thumbFile: File? = null,
-    val document: TLRPC.Document? = null
+    val document: TLRPC.Document? = null,
+    val inlineQueryId: Long = 0L,
+    val inlineResultId: String = ""
 )
 
 internal fun formatGifDuration(durationSec: Int): String =
     if (durationSec > 0) "GIF · ${durationSec}s" else "GIF"
 
+internal fun filterLocalGifs(gifs: List<GifChoice>, query: String): List<GifChoice> {
+    val needle = query.trim()
+    if (needle.isEmpty()) return gifs
+    return gifs.filter { it.title.contains(needle, ignoreCase = true) }
+}
+
 internal class StickerPanelProvider(
+    val accountSlot: Int = -1,
     val canSendStickers: () -> Boolean = { false },
     val recentEmojis: () -> List<String> = { DEFAULT_RECENT_EMOJIS },
     val stickers: () -> List<StickerChoice> = { emptyList() },
+    val stickerPacks: () -> List<StickerPackChoice> = { emptyList() },
     val sendSticker: suspend (StickerChoice) -> Unit = { error("当前不支持发送贴纸。") },
     val canSendGifs: () -> Boolean = { false },
     val gifs: () -> List<GifChoice> = { emptyList() },
-    val sendGif: suspend (GifChoice) -> Unit = { error("当前不支持发送 GIF。") }
+    val sendGif: suspend (GifChoice) -> Unit = { error("当前不支持发送 GIF。") },
+    val searchOnlineGifs: (suspend (String) -> List<GifChoice>)? = null,
+    val prefetchThumb: (TLRPC.Document?) -> Unit = {}
 )
 
 internal val DEFAULT_RECENT_EMOJIS = listOf(
@@ -65,10 +85,66 @@ private val EMOJI_CATEGORIES: List<Pair<String, List<String>>> = listOf(
     "符号" to listOf("❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍", "💔", "❗", "❓", "⭐", "🔥", "💥", "💬", "📌", "📎", "🔔", "🎵", "🚀", "☕", "🍀")
 )
 
+private fun resolveStickerThumbFile(slot: Int, doc: TLRPC.Document): File? {
+    val bestThumb = FileLoader.getClosestPhotoSizeWithSize(doc.thumbs, 180, false, null, true)
+    if (bestThumb != null && bestThumb !is TLRPC.TL_photoStrippedSize && bestThumb !is TLRPC.TL_photoPathSize) {
+        localAttachment(slot, bestThumb, FileLoader.MEDIA_DIR_CACHE)?.let { return it }
+    }
+    doc.thumbs.orEmpty().firstNotNullOfOrNull { size ->
+        if (size is TLRPC.TL_photoStrippedSize || size is TLRPC.TL_photoPathSize) null
+        else localAttachment(slot, size, FileLoader.MEDIA_DIR_CACHE)
+    }?.let { return it }
+    val localDoc = localAttachment(slot, doc, FileLoader.MEDIA_DIR_DOCUMENT)
+    return if (localDoc != null && !MessageObject.isAnimatedStickerDocument(doc, true) && !MessageObject.isVideoStickerDocument(doc)) {
+        localDoc
+    } else {
+        null
+    }
+}
+
+private fun docToStickerChoice(slot: Int, doc: TLRPC.Document): StickerChoice {
+    val alt = doc.attributes.filterIsInstance<TLRPC.TL_documentAttributeSticker>().firstOrNull()?.alt.orEmpty().ifBlank { "🎨" }
+    return StickerChoice(
+        id = doc.id,
+        emoji = alt,
+        title = FileLoader.getDocumentFileName(doc).ifBlank { "贴纸 $alt" },
+        thumbFile = resolveStickerThumbFile(slot, doc),
+        document = doc
+    )
+}
+
+private fun docToGifChoice(slot: Int, doc: TLRPC.Document, titleOverride: String = "", queryId: Long = 0L, resultId: String = ""): GifChoice {
+    val dur = doc.attributes.filterIsInstance<TLRPC.TL_documentAttributeVideo>().firstOrNull()?.duration?.toInt() ?: 0
+    val bestThumb = FileLoader.getClosestPhotoSizeWithSize(doc.thumbs, 240, false, null, true)
+    val thumb = (if (bestThumb != null && bestThumb !is TLRPC.TL_photoStrippedSize && bestThumb !is TLRPC.TL_photoPathSize) {
+        localAttachment(slot, bestThumb, FileLoader.MEDIA_DIR_CACHE)
+    } else null) ?: doc.thumbs.orEmpty().firstNotNullOfOrNull { size ->
+        if (size is TLRPC.TL_photoStrippedSize || size is TLRPC.TL_photoPathSize) null
+        else localAttachment(slot, size, FileLoader.MEDIA_DIR_CACHE)
+    } ?: localAttachment(slot, doc, FileLoader.MEDIA_DIR_DOCUMENT)
+    return GifChoice(
+        id = doc.id,
+        title = titleOverride.ifBlank { FileLoader.getDocumentFileName(doc) }.ifBlank { "GIF 动图" },
+        durationSec = dur,
+        thumbFile = thumb,
+        document = doc,
+        inlineQueryId = queryId,
+        inlineResultId = resultId
+    )
+}
+
 internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
     val controller = MessagesController.getInstance(key.account.slot)
     val mediaData = MediaDataController.getInstance(key.account.slot)
+
+    fun resolveTopMsg(): MessageObject? = if (key.topicId != 0L) {
+        controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage?.let {
+            MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = true }
+        }
+    } else null
+
     return StickerPanelProvider(
+        accountSlot = key.account.slot,
         canSendStickers = {
             if (!permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) false
             else if (key.dialogId > 0) true
@@ -78,7 +154,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
             }
         },
         recentEmojis = {
-            val loaded = runCatching { Emoji.recentEmoji.filter { it.isNotBlank() }.take(18) }.getOrDefault(emptyList())
+            val loaded = runCatching { Emoji.recentEmoji.filter { it.isNotBlank() }.take(24) }.getOrDefault(emptyList())
             if (loaded.isNotEmpty()) loaded else DEFAULT_RECENT_EMOJIS
         },
         stickers = {
@@ -90,23 +166,41 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                     .forEach { doc -> docs[doc.id] = doc }
                 runCatching { mediaData.getStickerSets(MediaDataController.TYPE_IMAGE) }
                     .getOrDefault(emptyList())
-                    .take(5)
                     .forEach { set ->
-                        set.documents.take(8).forEach { doc -> docs.putIfAbsent(doc.id, doc) }
+                        set.documents.forEach { doc -> docs.putIfAbsent(doc.id, doc) }
                     }
-                docs.values.take(36).map { doc ->
-                    val alt = doc.attributes.filterIsInstance<TLRPC.TL_documentAttributeSticker>().firstOrNull()?.alt.orEmpty().ifBlank { "🎨" }
-                    val thumb = doc.thumbs.orEmpty().firstNotNullOfOrNull { size ->
-                        localAttachment(key.account.slot, size, FileLoader.MEDIA_DIR_CACHE)
-                    } ?: localAttachment(key.account.slot, doc, FileLoader.MEDIA_DIR_DOCUMENT)
-                    StickerChoice(
-                        id = doc.id,
-                        emoji = alt,
-                        title = FileLoader.getDocumentFileName(doc).ifBlank { "贴纸 $alt" },
-                        thumbFile = thumb,
-                        document = doc
+                docs.values.map { doc -> docToStickerChoice(key.account.slot, doc) }
+            }
+        },
+        stickerPacks = {
+            if (!key.account.isCurrent()) emptyList()
+            else buildList {
+                val recentDocs = runCatching { mediaData.getRecentStickers(MediaDataController.TYPE_IMAGE) }
+                    .getOrDefault(emptyList())
+                if (recentDocs.isNotEmpty()) {
+                    add(
+                        StickerPackChoice(
+                            id = -1L,
+                            title = "最近",
+                            stickers = recentDocs.map { docToStickerChoice(key.account.slot, it) }
+                        )
                     )
                 }
+                runCatching { mediaData.getStickerSets(MediaDataController.TYPE_IMAGE) }
+                    .getOrDefault(emptyList())
+                    .forEach { set ->
+                        val setMeta = set.set ?: return@forEach
+                        val items = set.documents.map { docToStickerChoice(key.account.slot, it) }
+                        if (items.isNotEmpty()) {
+                            add(
+                                StickerPackChoice(
+                                    id = setMeta.id,
+                                    title = setMeta.title.orEmpty().ifBlank { "贴纸包" },
+                                    stickers = items
+                                )
+                            )
+                        }
+                    }
             }
         },
         sendSticker = { choice ->
@@ -117,11 +211,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                 check(chat != null && ChatObject.canSendStickers(chat)) { "当前群组不允许发送贴纸。" }
             }
             val doc = choice.document ?: error("贴纸文件不可用。")
-            val top = if (key.topicId != 0L) {
-                controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage?.let {
-                    MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = true }
-                }
-            } else null
+            val top = resolveTopMsg()
             SendMessagesHelper.getInstance(key.account.slot).sendSticker(
                 doc, null, key.dialogId, top, top, null, null, null, true, 0, 0, true, null, null, 0L, 0L, null
             )
@@ -137,23 +227,9 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
         gifs = {
             if (!key.account.isCurrent()) emptyList()
             else {
-                runCatching { mediaData.loadRecents(MediaDataController.TYPE_IMAGE, true, true, false) }
                 runCatching { mediaData.getRecentGifs() }
                     .getOrDefault(emptyList())
-                    .take(36)
-                    .map { doc ->
-                        val dur = doc.attributes.filterIsInstance<TLRPC.TL_documentAttributeVideo>().firstOrNull()?.duration?.toInt() ?: 0
-                        val thumb = doc.thumbs.orEmpty().firstNotNullOfOrNull { size ->
-                            localAttachment(key.account.slot, size, FileLoader.MEDIA_DIR_CACHE)
-                        } ?: localAttachment(key.account.slot, doc, FileLoader.MEDIA_DIR_DOCUMENT)
-                        GifChoice(
-                            id = doc.id,
-                            title = FileLoader.getDocumentFileName(doc).ifBlank { "GIF 动图" },
-                            durationSec = dur,
-                            thumbFile = thumb,
-                            document = doc
-                        )
-                    }
+                    .map { doc -> docToGifChoice(key.account.slot, doc) }
             }
         },
         sendGif = { choice ->
@@ -163,15 +239,89 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                 val chat = controller.getChat(-key.dialogId)
                 check(chat != null && ChatObject.canSendStickers(chat)) { "当前群组不允许发送 GIF。" }
             }
-            val doc = choice.document ?: error("GIF 文件不可用。")
-            val top = if (key.topicId != 0L) {
-                controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage?.let {
-                    MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = true }
+            val top = resolveTopMsg()
+            if (choice.inlineQueryId != 0L && choice.inlineResultId.isNotBlank()) {
+                val req = TLRPC.TL_messages_sendInlineBotResult().apply {
+                    peer = controller.getInputPeer(key.dialogId) ?: error("会话地址尚未加载。")
+                    random_id = Utilities.random.nextLong()
+                    query_id = choice.inlineQueryId
+                    id = choice.inlineResultId
+                    top?.let { t ->
+                        flags = flags or 1
+                        reply_to = TLRPC.TL_inputReplyToMessage().apply {
+                            flags = flags or 1
+                            reply_to_msg_id = t.id
+                            top_msg_id = t.id
+                        }
+                    }
                 }
-            } else null
-            SendMessagesHelper.getInstance(key.account.slot).sendSticker(
-                doc, null, key.dialogId, top, top, null, null, null, true, 0, 0, true, null, null, 0L, 0L, null
-            )
+                val updates = sendExpressiveRpc(key.account.slot, req) as? TLRPC.Updates
+                if (updates != null) {
+                    controller.processUpdates(updates, false)
+                }
+            } else {
+                val doc = choice.document ?: error("GIF 文件不可用。")
+                SendMessagesHelper.getInstance(key.account.slot).sendSticker(
+                    doc, null, key.dialogId, top, top, null, null, null, true, 0, 0, true, null, null, 0L, 0L, null
+                )
+            }
+        },
+        searchOnlineGifs = { queryText ->
+            val trimmed = queryText.trim()
+            if (trimmed.isEmpty() || !permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) {
+                emptyList()
+            } else {
+                var botUser = controller.getUser("gif")
+                if (botUser == null) {
+                    val resolved = sendExpressiveRpc(
+                        key.account.slot,
+                        TLRPC.TL_contacts_resolveUsername().apply { username = "gif" }
+                    ) as? TLRPC.TL_contacts_resolvedPeer
+                    if (resolved != null) {
+                        controller.putUsers(resolved.users, false)
+                        controller.putChats(resolved.chats, false)
+                        botUser = resolved.users.firstOrNull()
+                    }
+                }
+                if (botUser == null) emptyList()
+                else {
+                    val res = sendExpressiveRpc(
+                        key.account.slot,
+                        TLRPC.TL_messages_getInlineBotResults().apply {
+                            bot = controller.getInputUser(botUser)
+                            peer = controller.getInputPeer(key.dialogId) ?: TLRPC.TL_inputPeerEmpty()
+                            query = trimmed
+                            offset = ""
+                        }
+                    ) as? TLRPC.messages_BotResults
+                    val qid = res?.query_id ?: 0L
+                    res?.results.orEmpty().mapNotNull { item ->
+                        val doc = (item as? TLRPC.TL_botInlineMediaResult)?.document ?: item.document ?: return@mapNotNull null
+                        docToGifChoice(key.account.slot, doc, item.title.orEmpty(), qid, item.id.orEmpty())
+                    }
+                }
+            }
+        },
+        prefetchThumb = { doc ->
+            if (doc != null && doc.id != 0L && UserConfig.isValidAccount(key.account.slot) && UserConfig.getInstance(key.account.slot).isClientActivated) {
+                val loader = FileLoader.getInstance(key.account.slot)
+                val thumb = FileLoader.getClosestPhotoSizeWithSize(doc.thumbs, 180, false, null, true)
+                if (thumb != null && thumb !is TLRPC.TL_photoStrippedSize && thumb !is TLRPC.TL_photoPathSize) {
+                    val already = localAttachment(key.account.slot, thumb, FileLoader.MEDIA_DIR_CACHE)
+                    val fileName = FileLoader.getAttachFileName(thumb)
+                    if (already == null && !fileName.isNullOrBlank() && !loader.isLoadingFile(fileName)) {
+                        ImageLocation.getForDocument(thumb, doc)?.let { loc ->
+                            loader.loadFile(loc, doc, null, FileLoader.PRIORITY_NORMAL, 1)
+                        }
+                    }
+                } else if (doc.size in 1..(512L * 1024L)) {
+                    val already = localAttachment(key.account.slot, doc, FileLoader.MEDIA_DIR_DOCUMENT)
+                    val fileName = FileLoader.getAttachFileName(doc)
+                    if (already == null && !fileName.isNullOrBlank() && !loader.isLoadingFile(fileName)) {
+                        loader.loadFile(doc, doc, FileLoader.PRIORITY_NORMAL, 1)
+                    }
+                }
+            }
         }
     )
 }
@@ -181,26 +331,153 @@ internal fun ChatEmojiStickerPanel(
     provider: StickerPanelProvider,
     onInsertEmoji: (String) -> Unit,
     onStickerSent: (String) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    confirmBeforeSend: Boolean = false
 ) {
     var tab by remember { mutableIntStateOf(0) } // 0 = Emoji, 1 = Stickers, 2 = GIF
     var categoryIndex by remember { mutableIntStateOf(0) }
+    var selectedPackId by remember { mutableStateOf<Long?>(null) }
+    var gifSearchQuery by remember { mutableStateOf("") }
+    var onlineGifs by remember { mutableStateOf<List<GifChoice>>(emptyList()) }
+    var onlineGifLoading by remember { mutableStateOf(false) }
+    var onlineGifError by remember { mutableStateOf<String?>(null) }
     var previewSticker by remember { mutableStateOf<StickerChoice?>(null) }
     var previewGif by remember { mutableStateOf<GifChoice?>(null) }
     var sending by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var mediaRevision by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
 
-    val recent = remember(provider) { provider.recentEmojis() }
-    val stickers = remember(provider, tab) { if (tab == 1) provider.stickers() else emptyList() }
-    val canStickers = remember(provider, tab) { provider.canSendStickers() }
-    val gifs = remember(provider, tab) { if (tab == 2) provider.gifs() else emptyList() }
-    val canGifs = remember(provider, tab) { provider.canSendGifs() }
+    val slot = provider.accountSlot
+    val pulse = remember(slot) { Channel<Unit>(Channel.CONFLATED) }
+    LaunchedEffect(pulse) {
+        for (ignored in pulse) {
+            delay(100)
+            mediaRevision++
+        }
+    }
+    DisposableEffect(slot) {
+        if (slot >= 0 && UserConfig.isValidAccount(slot)) {
+            val nc = NotificationCenter.getInstance(slot)
+            val events = intArrayOf(
+                NotificationCenter.stickersDidLoad,
+                NotificationCenter.recentDocumentsDidLoad,
+                NotificationCenter.fileLoaded,
+                NotificationCenter.fileLoadFailed
+            )
+            val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> pulse.trySend(Unit) }
+            events.forEach { nc.addObserver(obs, it) }
+            onDispose { events.forEach { nc.removeObserver(obs, it) } }
+        } else {
+            onDispose {}
+        }
+    }
+
+    LaunchedEffect(tab, slot) {
+        if (slot >= 0 && UserConfig.isValidAccount(slot)) {
+            val mdc = MediaDataController.getInstance(slot)
+            if (tab == 1) {
+                runCatching { mdc.checkStickers(MediaDataController.TYPE_IMAGE) }
+                runCatching { mdc.loadRecents(MediaDataController.TYPE_IMAGE, false, true, false) }
+            } else if (tab == 2) {
+                runCatching { mdc.loadRecents(MediaDataController.TYPE_IMAGE, true, true, false) }
+            }
+        }
+    }
+
+    LaunchedEffect(tab, gifSearchQuery, provider.searchOnlineGifs) {
+        val searchFn = provider.searchOnlineGifs
+        val trimmed = gifSearchQuery.trim()
+        if (tab != 2 || trimmed.isEmpty() || searchFn == null) {
+            onlineGifs = emptyList()
+            onlineGifLoading = false
+            onlineGifError = null
+            return@LaunchedEffect
+        }
+        delay(350)
+        onlineGifLoading = true
+        onlineGifError = null
+        try {
+            onlineGifs = searchFn(trimmed)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (err: Exception) {
+            onlineGifs = emptyList()
+            onlineGifError = "在线检索失败，已显示本地匹配"
+        } finally {
+            onlineGifLoading = false
+        }
+    }
+
+    val recent = remember(provider, mediaRevision) { provider.recentEmojis() }
+    val packs = remember(provider, tab, mediaRevision) {
+        if (tab == 1) provider.stickerPacks() else emptyList()
+    }
+    val stickers = remember(provider, tab, mediaRevision, packs, selectedPackId) {
+        if (tab != 1) emptyList()
+        else if (packs.isNotEmpty()) {
+            val targetPack = packs.firstOrNull { it.id == selectedPackId } ?: packs.first()
+            targetPack.stickers
+        } else {
+            provider.stickers()
+        }
+    }
+    val activePackId = packs.firstOrNull { it.id == selectedPackId }?.id ?: packs.firstOrNull()?.id
+    val canStickers = remember(provider, tab, mediaRevision) { provider.canSendStickers() }
+    val localGifs = remember(provider, tab, mediaRevision) { if (tab == 2) provider.gifs() else emptyList() }
+    val filteredLocalGifs = remember(localGifs, gifSearchQuery) { filterLocalGifs(localGifs, gifSearchQuery) }
+    val displayGifs = remember(filteredLocalGifs, onlineGifs, gifSearchQuery) {
+        if (gifSearchQuery.trim().isEmpty()) localGifs
+        else (onlineGifs + filteredLocalGifs).distinctBy { it.id to it.inlineResultId }
+    }
+    val canGifs = remember(provider, tab, mediaRevision) { provider.canSendGifs() }
+
+    fun handleStickerTap(chosen: StickerChoice) {
+        if (confirmBeforeSend) {
+            previewSticker = chosen
+        } else if (!sending) {
+            sending = true
+            error = null
+            scope.launch {
+                try {
+                    provider.sendSticker(chosen)
+                    onStickerSent("已发送贴纸 ${chosen.emoji}")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = failure.message ?: "贴纸发送失败，请重试。"
+                } finally {
+                    sending = false
+                }
+            }
+        }
+    }
+
+    fun handleGifTap(chosen: GifChoice) {
+        if (confirmBeforeSend) {
+            previewGif = chosen
+        } else if (!sending) {
+            sending = true
+            error = null
+            scope.launch {
+                try {
+                    provider.sendGif(chosen)
+                    onStickerSent("已发送 GIF 动图")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = failure.message ?: "GIF 发送失败，请重试。"
+                } finally {
+                    sending = false
+                }
+            }
+        }
+    }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 2.dp,
-        modifier = Modifier.fillMaxWidth().height(280.dp)
+        modifier = Modifier.fillMaxWidth().height(310.dp)
     ) {
         Column(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
@@ -271,6 +548,21 @@ internal fun ChatEmojiStickerPanel(
                     }
                 }
             } else if (tab == 1) {
+                if (packs.size > 1) {
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        packs.forEach { pack ->
+                            FilterChip(
+                                selected = pack.id == activePackId,
+                                onClick = { selectedPackId = pack.id },
+                                label = { Text("${pack.title} · ${pack.stickers.size}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                        }
+                    }
+                }
                 if (!canStickers) {
                     Text(
                         "当前会话不支持或无权限发送贴纸。",
@@ -293,6 +585,11 @@ internal fun ChatEmojiStickerPanel(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(stickers, key = { it.id }) { sticker ->
+                            LaunchedEffect(sticker.id, sticker.thumbFile == null) {
+                                if (sticker.thumbFile == null) {
+                                    provider.prefetchThumb(sticker.document)
+                                }
+                            }
                             val bitmap by produceState<android.graphics.Bitmap?>(null, sticker.thumbFile) {
                                 value = sticker.thumbFile?.let { file ->
                                     withContext(Dispatchers.IO) { runCatching { decodeCachedImage(file, 160) }.getOrNull() }
@@ -301,7 +598,7 @@ internal fun ChatEmojiStickerPanel(
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.size(64.dp).clickable { previewSticker = sticker }
+                                modifier = Modifier.size(64.dp).clickable(enabled = !sending) { handleStickerTap(sticker) }
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     if (bitmap != null) {
@@ -320,6 +617,21 @@ internal fun ChatEmojiStickerPanel(
                     }
                 }
             } else {
+                if (canGifs) {
+                    OutlinedTextField(
+                        value = gifSearchQuery,
+                        onValueChange = { gifSearchQuery = it.take(64) },
+                        placeholder = { Text("搜索动图（@gif）…") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        trailingIcon = if (gifSearchQuery.isNotEmpty()) ({
+                            IconButton(onClick = { gifSearchQuery = "" }) {
+                                Icon(ExpressiveIcons.Close, contentDescription = "清除 GIF 搜索", modifier = Modifier.size(16.dp))
+                            }
+                        }) else null,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
                 if (!canGifs) {
                     Text(
                         "当前会话不支持或无权限发送 GIF。",
@@ -327,21 +639,34 @@ internal fun ChatEmojiStickerPanel(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                } else if (gifs.isEmpty()) {
+                } else if (onlineGifLoading && displayGifs.isEmpty()) {
+                    Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text("正在搜索 @gif 动图…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else if (displayGifs.isEmpty()) {
                     Text(
-                        "本机尚无最近 GIF，正在同步或请稍后重试。",
+                        onlineGifError ?: if (gifSearchQuery.isBlank()) "本机尚无最近 GIF，输入关键词可搜索在线动图。" else "没有找到匹配的 GIF。",
                         Modifier.padding(12.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
+                    onlineGifError?.let {
+                        Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(minSize = 96.dp),
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        items(gifs, key = { it.id }) { gif ->
+                        items(displayGifs, key = { "${it.id}:${it.inlineResultId}" }) { gif ->
+                            LaunchedEffect(gif.id, gif.thumbFile == null) {
+                                if (gif.thumbFile == null) {
+                                    provider.prefetchThumb(gif.document)
+                                }
+                            }
                             val bitmap by produceState<android.graphics.Bitmap?>(null, gif.thumbFile) {
                                 value = gif.thumbFile?.let { file ->
                                     withContext(Dispatchers.IO) { runCatching { decodeCachedImage(file, 220) }.getOrNull() }
@@ -350,7 +675,7 @@ internal fun ChatEmojiStickerPanel(
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.height(84.dp).fillMaxWidth().clickable { previewGif = gif }
+                                modifier = Modifier.height(84.dp).fillMaxWidth().clickable(enabled = !sending) { handleGifTap(gif) }
                             ) {
                                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                     if (bitmap != null) {
@@ -359,6 +684,15 @@ internal fun ChatEmojiStickerPanel(
                                             contentDescription = gif.title,
                                             modifier = Modifier.fillMaxSize(),
                                             contentScale = ContentScale.Crop
+                                        )
+                                    } else {
+                                        Text(
+                                            gif.title,
+                                            modifier = Modifier.padding(horizontal = 6.dp),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                     Surface(

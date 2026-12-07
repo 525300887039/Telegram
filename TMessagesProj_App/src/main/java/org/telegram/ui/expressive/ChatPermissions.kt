@@ -118,7 +118,7 @@ internal suspend fun loadPermissionMetadata(key: ChatKey, metadata: PermissionMe
         }
     } else {
         val chat = controller.getChat(-key.dialogId) ?: error("会话地址尚未就绪，请返回列表后重试。")
-        check(chat !is TLRPC.TL_community) { "此类社区请在原版功能中使用。" }
+        check(chat !is TLRPC.TL_community) { "当前客户端暂不支持在此类特殊社区发言。" }
         if (controller.getChatFull(chat.id) == null) {
             val query = if (ChatObject.isChannel(chat)) TLRPC.TL_channels_getFullChannel().apply { channel = controller.getInputChannel(chat.id) }
                 else TLRPC.TL_messages_getFullChat().apply { chat_id = chat.id }

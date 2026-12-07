@@ -54,6 +54,13 @@ public final class TelegramQRCodeWriter {
 
   private int imageSize;
 
+  public static Bitmap encodeBitmap(String contents, int sizePx) throws WriterException {
+    java.util.HashMap<EncodeHintType, Object> hints = new java.util.HashMap<>();
+    hints.put(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M);
+    hints.put(EncodeHintType.MARGIN, 2);
+    return new TelegramQRCodeWriter().encode(contents, sizePx, sizePx, hints, null, 1.0f, 0xffffffff, 0xff000000);
+  }
+
   public Bitmap encode(String contents, int width, int height, Map<EncodeHintType, ?> hints, Bitmap bitmap) throws WriterException {
     return encode(contents, width, height, hints, bitmap, 1.0f, 0xffffffff, 0xff000000);
   }

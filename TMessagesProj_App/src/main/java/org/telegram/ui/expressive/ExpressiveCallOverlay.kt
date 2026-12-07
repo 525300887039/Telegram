@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -12,10 +13,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -25,8 +29,12 @@ import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.ContactsController
 import org.telegram.messenger.MessagesController
 import org.telegram.messenger.UserConfig
+import org.telegram.messenger.voip.Instance
+import org.telegram.messenger.voip.VideoCapturerDevice
 import org.telegram.messenger.voip.VoIPPreNotificationService
 import org.telegram.messenger.voip.VoIPService
+import org.webrtc.RendererCommon
+import org.webrtc.TextureViewRenderer
 import java.util.Locale
 
 internal enum class ExpressiveCallPhase {
@@ -48,7 +56,10 @@ internal data class ExpressiveCallUiState(
     val durationText: String,
     val muted: Boolean,
     val speakerOn: Boolean,
-    val signalBars: Int = 4
+    val signalBars: Int = 4,
+    val localVideoActive: Boolean = false,
+    val remoteVideoActive: Boolean = false,
+    val isFrontCamera: Boolean = true
 )
 
 internal fun formatCallDuration(durationMs: Long): String {
@@ -72,7 +83,10 @@ internal fun mapVoipCallState(
     muted: Boolean,
     speakerOn: Boolean,
     durationMs: Long,
-    signalBars: Int = 4
+    signalBars: Int = 4,
+    localVideoActive: Boolean = false,
+    remoteVideoActive: Boolean = false,
+    isFrontCamera: Boolean = true
 ): ExpressiveCallUiState {
     val (phase, label) = when (callState) {
         VoIPService.STATE_WAITING_INCOMING ->
@@ -111,8 +125,37 @@ internal fun mapVoipCallState(
         durationText = formatCallDuration(durationMs),
         muted = muted,
         speakerOn = speakerOn,
-        signalBars = signalBars.coerceIn(0, 4)
+        signalBars = signalBars.coerceIn(0, 4),
+        localVideoActive = localVideoActive,
+        remoteVideoActive = remoteVideoActive,
+        isFrontCamera = isFrontCamera
     )
+}
+
+internal fun acceptExpressiveIncomingCall(activity: FragmentActivity): Boolean {
+    val svc = VoIPService.getSharedInstance()
+    val pre = VoIPPreNotificationService.getState()
+    if (svc == null && pre == null) return false
+    val isVideo = svc?.let { it.videoCall || it.isVideoAvailable() } ?: pre?.isCallingVideo() ?: false
+    val needed = buildList {
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (isVideo && ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            add(Manifest.permission.CAMERA)
+        }
+    }
+    if (needed.isNotEmpty()) {
+        ActivityCompat.requestPermissions(activity, needed.toTypedArray(), 3104)
+        Toast.makeText(activity, "请先授予麦克风/相机权限后接听通话。", Toast.LENGTH_SHORT).show()
+        return false
+    }
+    if (svc != null) {
+        svc.acceptIncomingCall()
+    } else {
+        pre?.acceptIncomingCall()
+    }
+    return true
 }
 
 internal fun startExpressiveVoipCall(
@@ -168,15 +211,20 @@ private fun snapshotActiveCallState(): ExpressiveCallUiState? {
         if (state != VoIPService.STATE_ENDED) {
             val user = service.getUser()
             val name = user?.let { ContactsController.formatName(it.first_name, it.last_name) }.orEmpty()
+            val localActive = service.getVideoState(false) == Instance.VIDEO_STATE_ACTIVE
+            val remoteActive = service.getRemoteVideoState() == Instance.VIDEO_STATE_ACTIVE
             return mapVoipCallState(
                 callState = state,
                 isOutgoing = service.isOutgoing(),
-                isVideo = service.videoCall || service.isVideoAvailable(),
+                isVideo = service.videoCall || service.isVideoAvailable() || localActive || remoteActive,
                 peerName = name,
                 peerId = user?.id ?: 0L,
                 muted = service.isMicMute(),
                 speakerOn = service.isSpeakerphoneOn(),
-                durationMs = service.getCallDuration()
+                durationMs = service.getCallDuration(),
+                localVideoActive = localActive,
+                remoteVideoActive = remoteActive,
+                isFrontCamera = service.isFrontFaceCamera()
             )
         }
     }
@@ -261,7 +309,7 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
-                    ExpressiveIcons.Phone,
+                    if (state.isVideo) ExpressiveIcons.Video else ExpressiveIcons.Phone,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.size(18.dp)
@@ -295,40 +343,115 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
         return
     }
 
+    val showVideoCanvas = state.phase != ExpressiveCallPhase.Incoming &&
+        (state.isVideo || state.localVideoActive || state.remoteVideoActive)
+
+    var remoteRenderer by remember { mutableStateOf<TextureViewRenderer?>(null) }
+    var localRenderer by remember { mutableStateOf<TextureViewRenderer?>(null) }
+
+    DisposableEffect(liveService, showVideoCanvas, remoteRenderer, localRenderer) {
+        val svc = liveService
+        if (svc != null && showVideoCanvas) {
+            svc.setSinks(localRenderer, remoteRenderer)
+        }
+        onDispose {
+            svc?.setSinks(null, null)
+        }
+    }
+
     Surface(
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
+        color = if (showVideoCanvas) Color(0xFF0E1014) else MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
         modifier = modifier.fillMaxSize().zIndex(20f)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .systemBarsPadding()
-                .padding(24.dp),
+                .systemBarsPadding(),
             contentAlignment = Alignment.Center
         ) {
+            if (showVideoCanvas) {
+                AndroidView(
+                    factory = { ctx ->
+                        TextureViewRenderer(ctx).apply {
+                            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                            setEnableHardwareScaler(true)
+                            runCatching {
+                                val egl = VideoCapturerDevice.getEglBase()
+                                if (egl != null) init(egl.eglBaseContext, null)
+                            }
+                            remoteRenderer = this
+                        }
+                    },
+                    onRelease = { view ->
+                        if (remoteRenderer === view) remoteRenderer = null
+                        runCatching { view.release() }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (state.localVideoActive) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureViewRenderer(ctx).apply {
+                                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                                setEnableHardwareScaler(true)
+                                setMirror(state.isFrontCamera)
+                                runCatching {
+                                    val egl = VideoCapturerDevice.getEglBase()
+                                    if (egl != null) init(egl.eglBaseContext, null)
+                                }
+                                localRenderer = this
+                            }
+                        },
+                        update = { view ->
+                            view.setMirror(state.isFrontCamera)
+                        },
+                        onRelease = { view ->
+                            if (localRenderer === view) localRenderer = null
+                            runCatching { view.release() }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(16.dp)
+                            .size(width = 108.dp, height = 152.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color.Black.copy(alpha = 0.45f))
+                    )
+                } else {
+                    localRenderer = null
+                }
+            }
+
+            val cardAlign = if (showVideoCanvas) Alignment.BottomCenter else Alignment.Center
             Surface(
                 shape = RoundedCornerShape(28.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                color = if (showVideoCanvas) MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.9f)
+                else MaterialTheme.colorScheme.surfaceContainerLow,
                 tonalElevation = 3.dp,
-                modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth()
+                modifier = Modifier
+                    .align(cardAlign)
+                    .padding(20.dp)
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
             ) {
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(24.dp),
+                    modifier = Modifier.fillMaxWidth().padding(22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.size(72.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                if (state.isVideo) ExpressiveIcons.Video else ExpressiveIcons.Phone,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(32.dp)
-                            )
+                    if (!showVideoCanvas) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.size(72.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    if (state.isVideo) ExpressiveIcons.Video else ExpressiveIcons.Phone,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                            }
                         }
                     }
                     Text(
@@ -348,7 +471,6 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Spacer(Modifier.height(6.dp))
                     if (state.phase == ExpressiveCallPhase.Incoming) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -367,8 +489,13 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
                             }
                             Button(
                                 onClick = {
-                                    VoIPService.getSharedInstance()?.acceptIncomingCall()
-                                        ?: VoIPPreNotificationService.getState()?.acceptIncomingCall()
+                                    val activity = context as? FragmentActivity
+                                    if (activity != null) {
+                                        acceptExpressiveIncomingCall(activity)
+                                    } else {
+                                        VoIPService.getSharedInstance()?.acceptIncomingCall()
+                                            ?: VoIPPreNotificationService.getState()?.acceptIncomingCall()
+                                    }
                                     revision++
                                 },
                                 shape = RoundedCornerShape(18.dp),
@@ -381,7 +508,7 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
                         val svc = VoIPService.getSharedInstance()
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             FilterChip(
                                 selected = state.muted,
@@ -403,6 +530,47 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier) {
                                 shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier.weight(1f)
                             )
+                        }
+                        if (svc != null && state.phase == ExpressiveCallPhase.Active) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilterChip(
+                                    selected = state.localVideoActive,
+                                    onClick = {
+                                        if (!state.localVideoActive) {
+                                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                                                (context as? FragmentActivity)?.let {
+                                                    ActivityCompat.requestPermissions(it, arrayOf(Manifest.permission.CAMERA), 3103)
+                                                }
+                                                Toast.makeText(context, "请先授予相机权限以开启视频画面。", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                if (!svc.hasVideoCapturer() && !svc.isVideoAvailable()) {
+                                                    svc.requestVideoCall(false)
+                                                }
+                                                svc.setVideoState(false, Instance.VIDEO_STATE_ACTIVE)
+                                            }
+                                        } else {
+                                            svc.setVideoState(false, Instance.VIDEO_STATE_INACTIVE)
+                                        }
+                                        revision++
+                                    },
+                                    label = { Text(if (state.localVideoActive) "关闭摄像头" else "开启摄像头") },
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (state.localVideoActive) {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            svc.switchCamera()
+                                            revision++
+                                        },
+                                        shape = RoundedCornerShape(16.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("翻转镜头") }
+                                }
+                            }
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),

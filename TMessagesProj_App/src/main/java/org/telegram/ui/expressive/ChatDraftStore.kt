@@ -31,7 +31,8 @@ internal data class LocalChatDraft(
     val offset: Int = 0,
     val submission: String = "",
     val attachment: DraftAttachment? = null,
-    val attachments: List<DraftAttachment> = listOfNotNull(attachment)
+    val attachments: List<DraftAttachment> = listOfNotNull(attachment),
+    val entitySpans: List<ComposerEntitySpan> = emptyList()
 ) {
     val allAttachments: List<DraftAttachment>
         get() = if (attachments.isNotEmpty()) attachments else listOfNotNull(attachment)
@@ -61,6 +62,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         }.orEmpty()
         val legacy = json.optJSONObject("attachment")?.let(DraftAttachment::fromJson)
         val merged = if (list.isNotEmpty()) list else listOfNotNull(legacy)
+        val entitySpans = ComposerEntitySpan.listFromJsonArray(json.optJSONArray("entity_spans"))
         return LocalChatDraft(
             text = json.optString("text"),
             replyId = json.optInt("reply"),
@@ -68,13 +70,15 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             offset = json.optInt("offset").coerceAtLeast(0),
             submission = json.optString("submission"),
             attachment = merged.firstOrNull(),
-            attachments = merged
+            attachments = merged,
+            entitySpans = entitySpans
         )
     }
 
     fun write(key: ChatKey, draft: LocalChatDraft) {
         val all = draft.allAttachments
         val arr = JSONArray().apply { all.forEach { put(it.json()) } }
+        val spansArr = ComposerEntitySpan.listToJsonArray(draft.entitySpans)
         prefs.edit().putString(
             key.storageKey,
             JSONObject()
@@ -85,6 +89,9 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                 .put("submission", draft.submission)
                 .put("attachment", all.firstOrNull()?.json())
                 .put("attachments", arr)
+                .apply {
+                    if (spansArr.length() > 0) put("entity_spans", spansArr)
+                }
                 .toString()
         ).apply()
     }
@@ -95,7 +102,14 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         // Retain every submitted copy until this login identity is removed, including uncertain handoffs.
         prefs.edit().putString("${key.storageKey}:sent:${previous.submission}", prefs.getString(key.storageKey, null)).apply()
         check(flush()) { "提交副本保存失败，原草稿保留。" }
-        return previous.copy(text = "", replyId = 0, submission = "", attachment = null, attachments = emptyList())
+        return previous.copy(
+            text = "",
+            replyId = 0,
+            submission = "",
+            attachment = null,
+            attachments = emptyList(),
+            entitySpans = emptyList()
+        )
             .also { write(key, it); check(flush()) { "新草稿保存失败，请重试。" } }
     }
 

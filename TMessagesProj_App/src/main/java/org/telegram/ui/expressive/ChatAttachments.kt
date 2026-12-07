@@ -23,11 +23,114 @@ import org.telegram.tgnet.TLRPC
 import java.io.File
 import java.util.UUID
 
-internal data class DraftAttachment(val path: String, val name: String, val mime: String, val kind: String, val bytes: Long) {
-    fun json() = JSONObject().put("path", path).put("name", name).put("mime", mime).put("kind", kind).put("bytes", bytes)
-    fun media() = CachedMedia(kind, name, AndroidUtilities.formatFileSize(bytes) + if (kind == "图片") " · 压缩图片" else " · 原文件", File(path), if (kind == "图片") File(path) else null)
+internal fun encodeWaveformBase64(bytes: ByteArray): String {
+    if (bytes.isEmpty()) return ""
+    val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    val out = StringBuilder((bytes.size + 2) / 3 * 4)
+    var i = 0
+    while (i < bytes.size) {
+        val b0 = bytes[i++].toInt() and 0xFF
+        val hasB1 = i < bytes.size
+        val b1 = if (hasB1) bytes[i++].toInt() and 0xFF else 0
+        val hasB2 = i < bytes.size
+        val b2 = if (hasB2) bytes[i++].toInt() and 0xFF else 0
+        out.append(alphabet[b0 ushr 2])
+        out.append(alphabet[((b0 and 0x03) shl 4) or (b1 ushr 4)])
+        out.append(if (hasB1) alphabet[((b1 and 0x0F) shl 2) or (b2 ushr 6)] else '=')
+        out.append(if (hasB2) alphabet[b2 and 0x3F] else '=')
+    }
+    return out.toString()
+}
+
+internal fun decodeWaveformBase64(encoded: String): ByteArray? {
+    val clean = encoded.trim()
+    if (clean.isEmpty()) return null
+    val table = IntArray(128) { -1 }
+    val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    for (idx in alphabet.indices) table[alphabet[idx].code] = idx
+    val out = ArrayList<Byte>(clean.length * 3 / 4)
+    var i = 0
+    while (i + 3 < clean.length) {
+        val c0 = clean[i++].code.let { if (it < 128) table[it] else -1 }
+        val c1 = clean[i++].code.let { if (it < 128) table[it] else -1 }
+        val ch2 = clean[i++]
+        val ch3 = clean[i++]
+        if (c0 < 0 || c1 < 0) return null
+        out.add(((c0 shl 2) or (c1 ushr 4)).toByte())
+        if (ch2 != '=') {
+            val c2 = ch2.code.let { if (it < 128) table[it] else -1 }.takeIf { it >= 0 } ?: return null
+            out.add((((c1 and 0x0F) shl 4) or (c2 ushr 2)).toByte())
+            if (ch3 != '=') {
+                val c3 = ch3.code.let { if (it < 128) table[it] else -1 }.takeIf { it >= 0 } ?: return null
+                out.add((((c2 and 0x03) shl 6) or c3).toByte())
+            }
+        }
+    }
+    return out.toByteArray()
+}
+
+internal data class DraftAttachment(
+    val path: String,
+    val name: String,
+    val mime: String,
+    val kind: String,
+    val bytes: Long,
+    val waveform: ByteArray? = null
+) {
+    fun json(): JSONObject = JSONObject()
+        .put("path", path)
+        .put("name", name)
+        .put("mime", mime)
+        .put("kind", kind)
+        .put("bytes", bytes)
+        .apply {
+            if (waveform != null && waveform.isNotEmpty()) {
+                put("waveform", encodeWaveformBase64(waveform))
+            }
+        }
+
+    fun media() = CachedMedia(
+        kind = kind,
+        title = name,
+        detail = AndroidUtilities.formatFileSize(bytes) + if (kind == "图片") " · 压缩图片" else " · 原文件",
+        file = File(path),
+        image = if (kind == "图片") File(path) else null,
+        waveform = waveform
+    )
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is DraftAttachment) return false
+        return path == other.path &&
+            name == other.name &&
+            mime == other.mime &&
+            kind == other.kind &&
+            bytes == other.bytes &&
+            waveform.contentEquals(other.waveform)
+    }
+
+    override fun hashCode(): Int {
+        var result = path.hashCode()
+        result = 31 * result + name.hashCode()
+        result = 31 * result + mime.hashCode()
+        result = 31 * result + kind.hashCode()
+        result = 31 * result + bytes.hashCode()
+        result = 31 * result + (waveform?.contentHashCode() ?: 0)
+        return result
+    }
+
     companion object {
-        fun fromJson(json: JSONObject) = DraftAttachment(json.getString("path"), json.getString("name"), json.getString("mime"), json.getString("kind"), json.getLong("bytes"))
+        fun fromJson(json: JSONObject): DraftAttachment {
+            val wf = json.optString("waveform", "").takeIf { it.isNotEmpty() }?.let(::decodeWaveformBase64)
+            return DraftAttachment(
+                json.getString("path"),
+                json.getString("name"),
+                json.getString("mime"),
+                json.getString("kind"),
+                json.getLong("bytes"),
+                wf
+            )
+        }
     }
 }
 
@@ -105,13 +208,19 @@ internal suspend fun prepareGroupedMediaInfo(
     require(list.size in 2..MAX_DRAFT_ATTACHMENTS) { "批量相册支持 2 至 $MAX_DRAFT_ATTACHMENTS 个媒体附件。" }
     require(draft.text.length <= 1024) { "媒体说明最多 1024 字符，草稿保留。" }
     val result = ArrayList<SendMessagesHelper.SendingMediaInfo>(list.size)
+    val builtEntities = buildTlMessageEntities(draft.text, draft.entitySpans) { uid ->
+        MessagesController.getInstance(key.account.slot).getInputUser(uid)
+    }
     list.forEachIndexed { idx, att ->
         validateAttachment(context, key, att)
         val info = SendMessagesHelper.SendingMediaInfo().apply {
             path = att.path
             isVideo = att.kind == "视频"
             forceImage = att.kind == "图片"
-            if (idx == 0 && draft.text.isNotBlank()) caption = draft.text
+            if (idx == 0 && draft.text.isNotBlank()) {
+                caption = draft.text
+                if (builtEntities.isNotEmpty()) entities = builtEntities
+            }
             params = hashMapOf("expressive_submission" to token, "expressive_media_kind" to att.kind)
         }
         result.add(info)
@@ -152,9 +261,17 @@ internal suspend fun attachmentSendParams(
                     java.io.FileInputStream(attachment.path).use { reader.setDataSource(it.fd) }
                     ((reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1000L) / 1000.0).coerceAtLeast(1.0)
                 } catch (_: Exception) { 1.0 } finally { reader.release() }
+                val wf = attachment.waveform?.takeIf { it.isNotEmpty() }
+                    ?: if (attachment.mime == "audio/ogg" || attachment.path.endsWith(".ogg", ignoreCase = true)) {
+                        runCatching { MediaController.getWaveform(attachment.path) }.getOrNull()?.takeIf { it.isNotEmpty() }
+                    } else null
                 attributes.add(TLRPC.TL_documentAttributeAudio().apply {
                     voice = true
                     duration = durationSec
+                    if (wf != null) {
+                        flags = flags or 4
+                        waveform = wf
+                    }
                 })
             } else if (attachment.kind == "视频") {
                 val reader = MediaMetadataRetriever()
@@ -181,6 +298,8 @@ internal class AttachmentPickerController(
     val selecting: Boolean,
     val error: String?,
     val pick: (String) -> Unit,
+    val capture: ((Boolean) -> Unit)? = null,
+    val canCapture: Boolean = false,
     val previewIndex: Int?,
     val openPreview: (Int) -> Unit,
     val closePreview: () -> Unit
@@ -194,6 +313,7 @@ internal fun rememberAttachmentPickerController(
 ): AttachmentPickerController {
     val singlePicker = LocalAttachmentPicker.current
     val multiPicker = LocalMultiAttachmentPicker.current
+    val cameraCapturer = LocalCameraCapturer.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val current by rememberUpdatedState(draft)
@@ -243,6 +363,34 @@ internal fun rememberAttachmentPickerController(
                 }
             }
         },
+        capture = if (cameraCapturer != null) ({ isVideo ->
+            if (!selecting && current.submission.isEmpty()) {
+                selecting = true
+                error = null
+                scope.launch {
+                    try {
+                        val uri = cameraCapturer.invoke(isVideo)
+                        if (uri != null) {
+                            val kind = if (isVideo) "视频" else "图片"
+                            val imported = importAttachment(context, key, uri, kind)
+                            if (current.submission.isNotEmpty()) {
+                                File(imported.path).delete()
+                                error("草稿已提交，拍摄内容未加入。")
+                            }
+                            onDraft(current.withAttachments(listOf(imported)))
+                            previewIndex = 0
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        error = failure.message ?: "拍摄失败，请重试。"
+                    } finally {
+                        selecting = false
+                    }
+                }
+            }
+        }) else null,
+        canCapture = cameraCapturer != null,
         previewIndex = previewIndex,
         openPreview = { previewIndex = it },
         closePreview = { previewIndex = null }

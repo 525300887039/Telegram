@@ -37,6 +37,18 @@ import java.io.File
 
 private val bootstrappedDialogAccounts = HashSet<String>()
 
+internal fun shouldLoadMoreDialogs(
+    totalCount: Int,
+    lastVisibleIndex: Int,
+    isLoading: Boolean,
+    endReached: Boolean,
+    threshold: Int = 12
+): Boolean {
+    if (totalCount <= 0 || lastVisibleIndex < 0 || isLoading || endReached) return false
+    val triggerIndex = (totalCount - 1 - threshold.coerceAtLeast(0)).coerceAtLeast(0)
+    return lastVisibleIndex >= triggerIndex
+}
+
 /** Reads and bootstraps the account dialogs snapshot; optional navigation opens our cache reader. */
 @Composable internal fun ReadOnlyDialogs(
     visible: Boolean,
@@ -193,7 +205,39 @@ private val bootstrappedDialogAccounts = HashSet<String>()
         }
         val dialogActions = remember(selected) { nativeDialogListActions(selected) }
         val globalSearch = remember(selected) { nativeGlobalSearchProvider(selected) }
-        val isLoadingDialogs = controller.isLoadingDialogs(if (activeFolderId == ARCHIVE_FOLDER_ID) 1 else 0)
+        val targetFolderId = if (activeFolderId == ARCHIVE_FOLDER_ID) 1 else 0
+        val isLoadingDialogs = controller.isLoadingDialogs(targetFolderId) ||
+            (activeFolderId > 0 && controller.isLoadingDialogs(1))
+        val hasMoreDialogs = when (activeFolderId) {
+            ARCHIVE_FOLDER_ID -> !controller.isDialogsEndReached(1)
+            0 -> !controller.isDialogsEndReached(0)
+            else -> {
+                val includeArchived = controller.dialogFilters.firstOrNull { !it.isDefault() && it.id == activeFolderId }
+                    ?.let { (it.flags and MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED) == 0 } == true
+                !controller.isDialogsEndReached(0) || (includeArchived && !controller.isDialogsEndReached(1))
+            }
+        }
+        val triggerLoadMore: () -> Unit = {
+            when (activeFolderId) {
+                ARCHIVE_FOLDER_ID -> {
+                    if (!controller.isLoadingDialogs(1) && !controller.isDialogsEndReached(1)) {
+                        controller.loadDialogs(1, -1, 100, true)
+                    }
+                }
+                0 -> {
+                    if (!controller.isLoadingDialogs(0) && !controller.isDialogsEndReached(0)) {
+                        controller.loadDialogs(0, -1, 100, true)
+                    }
+                }
+                else -> {
+                    if (!controller.isLoadingDialogs(0) && !controller.isDialogsEndReached(0)) {
+                        controller.loadDialogs(0, -1, 100, true)
+                    } else if (!controller.isLoadingDialogs(1) && !controller.isDialogsEndReached(1)) {
+                        controller.loadDialogs(1, -1, 100, true)
+                    }
+                }
+            }
+        }
         ReadOnlyDialogRows(
             rows = rows,
             position = listPosition ?: rememberLazyListState(),
@@ -207,12 +251,18 @@ private val bootstrappedDialogAccounts = HashSet<String>()
             onMultiSelectChanged = onMultiSelectChanged,
             activeDialogId = activeDialogId,
             onRefresh = {
-                if (!controller.isLoadingDialogs(0) && mainDialogs.isEmpty()) {
-                    controller.loadDialogs(0, 0, 100, false)
+                if (!controller.isLoadingDialogs(targetFolderId)) {
+                    if (targetFolderId == 0 && mainDialogs.isEmpty()) {
+                        controller.loadDialogs(0, 0, 100, false)
+                    } else if (targetFolderId == 1 && archivedDialogs.isEmpty()) {
+                        controller.loadDialogs(1, 0, 100, false)
+                    }
                 }
                 generation++
             },
-            isLoading = isLoadingDialogs
+            isLoading = isLoadingDialogs,
+            hasMore = hasMoreDialogs,
+            onLoadMore = triggerLoadMore
         )
     }
 }
@@ -282,7 +332,9 @@ private val bootstrappedDialogAccounts = HashSet<String>()
     onMultiSelectChanged: ((Boolean) -> Unit)? = null,
     activeDialogId: Long? = null,
     onRefresh: () -> Unit = {},
-    isLoading: Boolean = false
+    isLoading: Boolean = false,
+    hasMore: Boolean = false,
+    onLoadMore: () -> Unit = {}
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var unread by rememberSaveable { mutableStateOf(false) }
@@ -367,7 +419,7 @@ private val bootstrappedDialogAccounts = HashSet<String>()
     val selectedRows = remember(rows, selectedIds) { rows.filter { it.id in selectedIds } }
     val multiSelectMode = actions != null && selectedIds.isNotEmpty()
 
-    if (multiSelectMode && actions != null) {
+    if (multiSelectMode) {
         val allPinned = selectedRows.isNotEmpty() && selectedRows.all { it.pinned }
         val allMuted = selectedRows.isNotEmpty() && selectedRows.all { it.muted }
         val anyUnread = selectedRows.any { it.count > 0 || it.marked }
@@ -650,6 +702,16 @@ private val bootstrappedDialogAccounts = HashSet<String>()
         (!unread || it.count > 0 || it.marked) &&
             (trimmedQuery.isEmpty() || it.name.contains(trimmedQuery, ignoreCase = true) || it.preview.contains(trimmedQuery, ignoreCase = true))
     }
+    LaunchedEffect(position, filtered.size, isLoading, hasMore, trimmedQuery) {
+        if (trimmedQuery.isEmpty() && hasMore && !isLoading) {
+            snapshotFlow { position.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+                .collect { lastIdx ->
+                    if (shouldLoadMoreDialogs(filtered.size, lastIdx, isLoading, !hasMore)) {
+                        onLoadMore()
+                    }
+                }
+        }
+    }
     val showGlobalSection = globalSearch != null && trimmedQuery.length >= 2
     LazyColumn(
         state = position,
@@ -805,6 +867,29 @@ private val bootstrappedDialogAccounts = HashSet<String>()
                             containerColor = if (row.muted) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.primary,
                             modifier = Modifier.semantics { contentDescription = "已标为未读" }
                         )
+                    }
+                }
+            }
+        }
+        if (trimmedQuery.isEmpty() && rows.isNotEmpty()) {
+            if (isLoading) {
+                item("dialogs-paging-loading") {
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("正在加载更多会话…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            } else if (hasMore) {
+                item("dialogs-paging-more") {
+                    Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                        TextButton(onClick = onLoadMore) {
+                            Text("加载更多会话")
+                        }
                     }
                 }
             }

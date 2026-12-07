@@ -68,7 +68,9 @@ internal class ExpressiveSettingsCallbacks(
     val onSetConfirmBeforeSend: (Boolean) -> Unit = {},
     val onSetAutoDownloadMedia: (Boolean) -> Unit = {},
     val onSetAutoMarkRead: (Boolean) -> Unit = {},
-    val onOpenNativeSetting: (String) -> Unit = {}
+    val onOpenNativeSetting: (String) -> Unit = {},
+    val onEditProfile: () -> Unit = {},
+    val onLogoutAccount: (Int) -> Unit = {}
 )
 
 internal fun readNativeSettingsAccounts(): List<SettingsAccountInfo> {
@@ -119,6 +121,7 @@ internal fun ExpressiveSettingsScreen(
     callbacks: ExpressiveSettingsCallbacks
 ) {
     var privacyExpanded by remember { mutableStateOf(false) }
+    var logoutConfirmSlot by remember { mutableStateOf<Int?>(null) }
     val activeAccount = state.accounts.firstOrNull { it.active } ?: state.accounts.firstOrNull()
 
     LazyColumn(
@@ -174,11 +177,27 @@ internal fun ExpressiveSettingsScreen(
                 } else {
                     Text("尚未登录 Telegram 账号", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                FilledTonalButton(
-                    onClick = callbacks.onAddAccount,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
-                    shape = RoundedCornerShape(16.dp)
-                ) { Text("添加账号") }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = callbacks.onAddAccount,
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(16.dp)
+                    ) { Text("添加账号") }
+                    if (activeAccount != null) {
+                        FilledTonalButton(
+                            onClick = callbacks.onEditProfile,
+                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                            shape = RoundedCornerShape(16.dp)
+                        ) { Text("编辑资料") }
+                    }
+                }
+                if (activeAccount != null) {
+                    OutlinedButton(
+                        onClick = { logoutConfirmSlot = activeAccount.slot },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                        shape = RoundedCornerShape(16.dp)
+                    ) { Text("退出当前账号", color = MaterialTheme.colorScheme.error) }
+                }
             }
         }
 
@@ -306,6 +325,7 @@ internal fun ExpressiveSettingsScreen(
                     "privacy" to "隐私与安全",
                     "data" to "数据与存储",
                     "sessions" to "设备与登录会话",
+                    "folders" to "对话文件夹",
                     "proxy" to "代理设置",
                     "language" to "语言"
                 ).forEachIndexed { idx, (key, title) ->
@@ -325,6 +345,24 @@ internal fun ExpressiveSettingsScreen(
                 }
             }
         }
+    }
+
+    logoutConfirmSlot?.let { targetSlot ->
+        AlertDialog(
+            onDismissRequest = { logoutConfirmSlot = null },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("退出登录", color = MaterialTheme.colorScheme.error) },
+            text = { Text("退出当前账号将清除本机登录凭据与该账号本地草稿。如开启了两步验证密码，重新登录时需验证。确定要继续吗？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    logoutConfirmSlot = null
+                    callbacks.onLogoutAccount(targetSlot)
+                }) { Text("确认退出", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { logoutConfirmSlot = null }) { Text("取消") }
+            }
+        )
     }
 }
 

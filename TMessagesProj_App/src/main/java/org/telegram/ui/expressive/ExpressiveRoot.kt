@@ -157,6 +157,15 @@ internal fun ExpressiveRootScreen(
             return@LaunchedEffect
         }
 
+        if (action is ExpressiveIncomingAction.VoipCall) {
+            lastHandledActionToken = action.token
+            onConsumeIncomingAction()
+            if (action.autoAnswer) {
+                callbacks.onAnswerIncomingCall()
+            }
+            return@LaunchedEffect
+        }
+
         val acc = activeAccount
         if (acc == null) {
             lastHandledActionToken = action.token
@@ -258,6 +267,7 @@ internal fun ExpressiveRootScreen(
                         Toast.makeText(context, formatExpressiveRpcError(err, "邀请链接无效或已过期"), Toast.LENGTH_SHORT).show()
                     }
             }
+            is ExpressiveIncomingAction.VoipCall -> Unit
             is ExpressiveIncomingAction.UnsupportedNotice -> Unit
         }
     }
@@ -761,6 +771,19 @@ internal fun ExpressiveRootScreen(
                                                 hideKeyboardNow()
                                                 nav.push(ExpressiveDestination.SettingsSub(section))
                                             }
+                                        },
+                                        onEditProfile = {
+                                            hideKeyboardNow()
+                                            nav.push(ExpressiveDestination.SettingsSub(SettingsSubSection.EditProfile))
+                                        },
+                                        onLogoutAccount = { targetSlot ->
+                                            hideKeyboardNow()
+                                            performExpressiveLogout(targetSlot, chatDrafts) {
+                                                onInChatChanged(false)
+                                                nav.clearForAccountChange()
+                                                settingsRevision++
+                                                Toast.makeText(context, "已退出当前账号", Toast.LENGTH_SHORT).show()
+                                            }
                                         }
                                     )
                                 )
@@ -988,6 +1011,11 @@ internal fun ExpressiveRootScreen(
                                         SettingsSubSection.DataStorage -> ExpressiveDataStorageScreen(slot)
                                         SettingsSubSection.Sessions -> ExpressiveSessionsSettingsScreen(slot)
                                         SettingsSubSection.Proxy -> ExpressiveProxySettingsScreen(slot)
+                                        SettingsSubSection.Folders -> ExpressiveFoldersSettingsScreen(slot)
+                                        SettingsSubSection.EditProfile -> ExpressiveEditProfileScreen(
+                                            accountSlot = slot,
+                                            onProfileUpdated = { settingsRevision++ }
+                                        )
                                         SettingsSubSection.Language -> ExpressiveLanguageSettingsScreen(
                                             accountSlot = slot,
                                             onLanguageApplied = { settingsRevision++ }

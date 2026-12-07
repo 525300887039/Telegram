@@ -1,6 +1,10 @@
 package org.telegram.ui.expressive
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -10,6 +14,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -24,6 +29,8 @@ import java.nio.charset.StandardCharsets
 
 @Composable
 internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
+    val context = LocalContext.current
+    val notifRequester = LocalNotificationPermissionRequester.current
     val scope = rememberCoroutineScope()
     var revision by remember { mutableIntStateOf(0) }
     var resetting by remember { mutableStateOf(false) }
@@ -32,6 +39,27 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
 
     val nc = remember(accountSlot, revision) { NotificationsController.getInstance(accountSlot) }
     val prefs = remember(accountSlot, revision) { MessagesController.getNotificationsSettings(accountSlot) }
+    val globalNotifyPrefs = remember(revision) { MessagesController.getGlobalNotificationsSettings() }
+
+    val notificationsAllowed = remember(revision) { hasPostNotificationsPermission(context) }
+    val hasGooglePlayPush = remember(revision) {
+        runCatching { ApplicationLoader.getPushProvider().hasServices() }.getOrDefault(false)
+    }
+    val pushTokenPresent = remember(revision) { !SharedConfig.pushString.isNullOrBlank() }
+    val keepAliveOn = remember(accountSlot, revision) {
+        if (globalNotifyPrefs.contains("pushService")) {
+            globalNotifyPrefs.getBoolean("pushService", true)
+        } else {
+            MessagesController.getMainSettings(accountSlot).getBoolean("keepAliveService", false)
+        }
+    }
+    val ignoringBatteryOptimizations = remember(revision) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) true
+        else runCatching {
+            val pm = context.getSystemService(PowerManager::class.java)
+            pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+        }.getOrDefault(true)
+    }
 
     val privateOn = remember(accountSlot, revision) { nc.isGlobalNotificationsEnabled(NotificationsController.TYPE_PRIVATE) }
     val groupOn = remember(accountSlot, revision) { nc.isGlobalNotificationsEnabled(NotificationsController.TYPE_GROUP) }
@@ -64,6 +92,125 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item("notify-system-channel") {
+            SettingsCard("系统通知权限与推送通道") {
+                val permSummary = if (notificationsAllowed) {
+                    "系统通知权限已开启，可正常接收新消息与来电提醒。"
+                } else {
+                    "当前系统未开启应用通知权限，新消息与来电提醒将被系统拦截。"
+                }
+                Text(
+                    permSummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (notificationsAllowed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
+                )
+                if (!notificationsAllowed) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && notifRequester != null) {
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        notifRequester()
+                                        revision++
+                                    }
+                                },
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 42.dp)
+                            ) { Text("立即授权") }
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                val intent = Intent().apply {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                        action = Settings.ACTION_APP_NOTIFICATION_SETTINGS
+                                        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                    } else {
+                                        action = Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+                                        data = Uri.fromParts("package", context.packageName, null)
+                                    }
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                runCatching { context.startActivity(intent) }
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 42.dp)
+                        ) { Text("系统通知设置") }
+                    }
+                }
+                HorizontalDivider()
+                val pushStatusLabel = when {
+                    hasGooglePlayPush && pushTokenPresent -> "Google FCM 推送已就绪"
+                    !hasGooglePlayPush || SharedConfig.pushStringStatus == "__NO_GOOGLE_PLAY_SERVICES__" ->
+                        "未检测到 Google Play 服务（当前使用后台保活连接）"
+                    else -> "FCM 令牌注册中（无 GMS 环境建议开启后台保活）"
+                }
+                Text("推送通道状态", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(pushStatusLabel, style = MaterialTheme.typography.bodyMedium)
+                SettingsSwitchRow(
+                    title = "后台长连接保活服务",
+                    subtitle = "在无 GMS 或严格后台环境下保持消息及时送达",
+                    checked = keepAliveOn,
+                    onCheckedChange = { want ->
+                        globalNotifyPrefs.edit().putBoolean("pushService", want).apply()
+                        MessagesController.getMainSettings(accountSlot).edit().putBoolean("keepAliveService", want).apply()
+                        runCatching { ApplicationLoader.startPushService() }
+                        revision++
+                    }
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    HorizontalDivider()
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("电池优化白名单", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                if (ignoringBatteryOptimizations) "已忽略电池优化，后台接收更稳定"
+                                else "当前受系统省电限制，可能延迟后台通知",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (!ignoringBatteryOptimizations) {
+                            FilledTonalButton(
+                                onClick = {
+                                    val opened = runCatching {
+                                        val reqPerm = "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+                                        if (context.packageManager.checkPermission(reqPerm, context.packageName) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                            context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                                data = Uri.parse("package:${context.packageName}")
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            })
+                                            true
+                                        } else false
+                                    }.getOrDefault(false)
+                                    if (!opened) {
+                                        runCatching {
+                                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            })
+                                        }.onFailure {
+                                            runCatching {
+                                                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                                    data = Uri.fromParts("package", context.packageName, null)
+                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                })
+                                            }
+                                        }
+                                    }
+                                    revision++
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) { Text("去设置") }
+                        }
+                    }
+                }
+            }
+        }
+
         item("notify-global") {
             SettingsCard("全局消息通知") {
                 SettingsSwitchRow(
@@ -707,6 +854,10 @@ internal fun ExpressivePrivacySettingsScreen(
                     }
                 }
             }
+        }
+
+        item("privacy-two-step") {
+            TwoStepPasswordCard(accountSlot)
         }
 
         item("privacy-rules") {

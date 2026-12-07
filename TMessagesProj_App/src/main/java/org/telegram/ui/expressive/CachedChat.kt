@@ -188,6 +188,8 @@ internal fun shouldAutoMarkDialogRead(
         val (unreadCount, unreadMark) = remember(target, generation) { nativeDialogUnreadState(target) }
         val pinnedMessageId = remember(target, generation, permissions.ready) { readNativePinnedMessageId(target, metadata) }
         val stickerProvider = remember(target) { nativeStickerPanelProvider(target) }
+        val scheduledProvider = remember(target) { nativeScheduledMessagesProvider(target) }
+        val livePrefs = rememberExpressivePreferences()
         val isBroadcastChannel = remember(target, generation) {
             if (selection.kind != PeerKind.Channel || selection.dialogId >= 0) false
             else {
@@ -232,11 +234,12 @@ internal fun shouldAutoMarkDialogRead(
             onOpenUsername = onOpenUsername,
             onOpenUrl = onOpenUrl,
             stickerProvider = stickerProvider,
+            scheduledProvider = scheduledProvider,
             onOpenReactionRank = if (isBroadcastChannel && onOpenReactionRank != null) ({ onOpenReactionRank(history.messages) }) else null,
             onOpenComments = if (isBroadcastChannel) onOpenComments else null,
             onRegisterBackHandler = onRegisterBackHandler,
-            confirmBeforeSend = readExpressiveConfirmBeforeSend(),
-            autoMarkReadEnabled = readExpressiveAutoMarkRead(),
+            confirmBeforeSend = livePrefs.confirmBeforeSend,
+            autoMarkReadEnabled = livePrefs.autoMarkRead,
             onAutoMarkAsRead = {
                 val newest = history.messages.firstOrNull { it.id > 0 }
                 nativeMarkDialogAsRead(target, newest?.id ?: 0, newest?.date ?: 0)
@@ -293,6 +296,7 @@ internal fun shouldAutoMarkDialogRead(
     onOpenUsername: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
     stickerProvider: StickerPanelProvider? = null,
+    scheduledProvider: ScheduledMessagesProvider? = null,
     onOpenReactionRank: (() -> Unit)? = null,
     onOpenComments: ((CachedMessage) -> Unit)? = null,
     onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
@@ -333,6 +337,9 @@ internal fun shouldAutoMarkDialogRead(
     var replyKeyboardOpen by remember(target) { mutableStateOf(false) }
     var dismissedReplyKeyboardMsgId by remember(target) { mutableIntStateOf(0) }
     var sendReviewActive by remember(target) { mutableStateOf(false) }
+    var scheduledItems by remember(target) { mutableStateOf<List<ScheduledMessageItem>>(emptyList()) }
+    var scheduledQueueOpen by remember(target) { mutableStateOf(false) }
+    var scheduledRefreshNonce by remember(target) { mutableIntStateOf(0) }
     var pendingBotCallbackKey by remember(target) { mutableStateOf<String?>(null) }
     var botCallbackAlert by remember(target) { mutableStateOf<String?>(null) }
     var specialBarBusy by remember(target) { mutableStateOf(false) }
@@ -420,6 +427,11 @@ internal fun shouldAutoMarkDialogRead(
     }
 
     val mediaActiveForRead = LocalChatMediaActive.current
+    LaunchedEffect(target, scheduledProvider, mediaActiveForRead, scheduledRefreshNonce) {
+        if (scheduledProvider != null && mediaActiveForRead) {
+            runCatching { scheduledProvider.load() }.onSuccess { scheduledItems = it }
+        }
+    }
     var lastAutoMarkedKey by remember(target) { mutableStateOf("") }
     val latestPositiveId = messages.firstOrNull { it.id > 0 }?.id ?: 0
     val autoMarkCallback by rememberUpdatedState(onAutoMarkAsRead)
@@ -616,6 +628,15 @@ internal fun shouldAutoMarkDialogRead(
             confirmButton = { TextButton(onClick = { botCallbackAlert = null }) { Text("确定") } }
         )
     }
+    if (scheduledQueueOpen && scheduledProvider != null) {
+        ChatScheduledQueueDialog(
+            provider = scheduledProvider,
+            initialItems = scheduledItems,
+            onChanged = { scheduledItems = it },
+            onFeedback = { feedback = it; actionError = null },
+            onDismiss = { scheduledQueueOpen = false }
+        )
+    }
     if (messageActions != null) {
         MessageActionDialogs(
             selectedMessage = actionTarget,
@@ -704,6 +725,14 @@ internal fun shouldAutoMarkDialogRead(
                         Icon(ExpressiveIcons.Trophy, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Reaction 排行")
+                    }
+                }
+                if (scheduledProvider != null && scheduledItems.isNotEmpty()) {
+                    TextButton(
+                        onClick = { scheduledQueueOpen = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("定时 · ${scheduledItems.size}")
                     }
                 }
                 if (onLoadCloudLatest != null) {
@@ -1555,7 +1584,8 @@ internal fun shouldAutoMarkDialogRead(
                     },
                     externalSendNonce = externalSendNonce,
                     externalDraftToSend = externalDraftToSend,
-                    onExternalSendConsumed = { externalDraftToSend = null }
+                    onExternalSendConsumed = { externalDraftToSend = null },
+                    onScheduledSubmitted = { scheduledRefreshNonce++ }
                 )
             } else {
                 Text("本机草稿 · 不发送或同步", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1599,7 +1629,8 @@ internal fun shouldAutoMarkDialogRead(
                         }
                     },
                     onStickerSent = { msg -> feedback = msg; onRefresh() },
-                    onClose = { emojiPanelOpen = false }
+                    onClose = { emojiPanelOpen = false },
+                    confirmBeforeSend = confirmBeforeSend
                 )
             } else if (replyKeyboardOpen && activeReplyKeyboard != null) {
                 ReplyKeyboardPanel(

@@ -31,9 +31,20 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
     check(ExpressiveEntryIntent.getMainActivityClass() == ExpressiveActivity::class.java)
     check(ExpressiveEntryIntent.createMainIntent(targetContext).component?.className == ExpressiveActivity::class.java.name)
 
+    val launchIntent = checkNotNull(targetContext.packageManager.getLaunchIntentForPackage(targetContext.packageName)) {
+        "PackageManager did not resolve a MAIN/LAUNCHER entry for ${targetContext.packageName}"
+    }
+    val launchComponent = checkNotNull(launchIntent.component)
+    val resolvedInfo = targetContext.packageManager.getActivityInfo(launchComponent, 0)
+    check(
+        resolvedInfo.name == ExpressiveActivity::class.java.name ||
+            resolvedInfo.targetActivity == ExpressiveActivity::class.java.name
+    ) {
+        "Resolved launcher entry ${launchComponent.flattenToShortString()} targets ${resolvedInfo.targetActivity}, expected ${ExpressiveActivity::class.java.name}"
+    }
     android.os.ParcelFileDescriptor.AutoCloseInputStream(
         uiAutomation.executeShellCommand(
-            "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER ${targetContext.packageName}"
+            "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n ${launchComponent.flattenToShortString()}"
         )
     ).use { it.readBytes() }
 

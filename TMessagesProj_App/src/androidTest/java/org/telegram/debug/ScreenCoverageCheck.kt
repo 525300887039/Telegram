@@ -280,7 +280,10 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
             }
         }
     }
-    await("settings mounted") { has("测试账号一") && has("外观与主题") }
+    await("settings mounted") { has("测试账号一") && has("外观与主题") && has("编辑资料") && has("退出当前账号") }
+    val attWithWf = DraftAttachment("/tmp/voice.ogg", "voice.ogg", "audio/ogg", "语音", 256L, byteArrayOf(1, 5, 9))
+    check(DraftAttachment.fromJson(attWithWf.json()) == attWithWf)
+    check((parseExpressiveIntent(android.content.Intent("voip_answer")) as? ExpressiveIncomingAction.VoipCall)?.autoAnswer == true)
     capture("settings")
     var scrollAttempts = 0
     while (!has("发送前二次确认") && scrollAttempts++ < 4) scrollDown()
@@ -304,5 +307,8 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     await("privacy panel expanded") { has("防撤回（保留已删消息）") }
     tap("防撤回（保留已删消息）")
     await("anti-delete toggled in fixture") { settingsState.antiDeleteEnabled }
+    scrollAttempts = 0
+    while (!has("对话文件夹") && scrollAttempts++ < 6) scrollDown()
+    await("folders bridge visible") { has("对话文件夹") }
     check(openedNativeSetting.isEmpty())
 }

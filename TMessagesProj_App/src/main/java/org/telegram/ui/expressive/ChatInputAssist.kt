@@ -1,0 +1,628 @@
+package org.telegram.ui.expressive
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import org.telegram.messenger.*
+import org.telegram.tgnet.TLRPC
+
+internal sealed interface InputAssistTrigger {
+    data class Mention(val query: String, val replaceStart: Int, val replaceEnd: Int) : InputAssistTrigger
+    data class BotCommand(val query: String, val replaceStart: Int, val replaceEnd: Int) : InputAssistTrigger
+    data class InlineBot(val botUsername: String, val query: String) : InputAssistTrigger
+}
+
+private val INLINE_BOT_USERNAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]{2,31}$")
+
+internal fun parseInputAssistTrigger(text: String, cursor: Int): InputAssistTrigger? {
+    if (text.isEmpty()) return null
+    val c = cursor.coerceIn(0, text.length)
+    if (c == 0) return null
+
+    if (text.startsWith('/')) {
+        val prefix = text.substring(0, c)
+        if (!prefix.any { it.isWhitespace() }) {
+            return InputAssistTrigger.BotCommand(
+                query = text.substring(1, c),
+                replaceStart = 0,
+                replaceEnd = c
+            )
+        }
+    }
+
+    if (text.startsWith('@')) {
+        val firstSpace = text.indexOf(' ')
+        if (firstSpace in 2..33 && c > firstSpace) {
+            val botName = text.substring(1, firstSpace)
+            val tail = text.substring(firstSpace + 1, c)
+            if (INLINE_BOT_USERNAME_REGEX.matches(botName) && !tail.contains('\n')) {
+                return InputAssistTrigger.InlineBot(botUsername = botName, query = tail)
+            }
+        }
+    }
+
+    var tokenStart = c
+    while (tokenStart > 0 && !text[tokenStart - 1].isWhitespace()) {
+        tokenStart--
+    }
+    if (tokenStart < c && text[tokenStart] == '@') {
+        val query = text.substring(tokenStart + 1, c)
+        if (!query.contains('@') && query.all { it.isLetterOrDigit() || it == '_' }) {
+            return InputAssistTrigger.Mention(
+                query = query,
+                replaceStart = tokenStart,
+                replaceEnd = c
+            )
+        }
+    }
+    return null
+}
+
+internal enum class ComposerFormatStyle(val label: String) {
+    Bold("加粗"),
+    Italic("斜体"),
+    Underline("下划线"),
+    Strike("删除线"),
+    Code("代码"),
+    Spoiler("剧透"),
+    Quote("引用"),
+    Link("链接"),
+    MentionName("提及用户")
+}
+
+internal data class ComposerEntitySpan(
+    val start: Int,
+    val end: Int,
+    val style: ComposerFormatStyle,
+    val url: String = "",
+    val userId: Long = 0L
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("start", start)
+        .put("end", end)
+        .put("style", style.name)
+        .put("url", url)
+        .put("userId", userId)
+
+    companion object {
+        fun fromJson(json: JSONObject): ComposerEntitySpan? {
+            val style = ComposerFormatStyle.entries.firstOrNull { it.name == json.optString("style") } ?: return null
+            val s = json.optInt("start", -1)
+            val e = json.optInt("end", -1)
+            if (s < 0 || e <= s) return null
+            return ComposerEntitySpan(
+                start = s,
+                end = e,
+                style = style,
+                url = json.optString("url"),
+                userId = json.optLong("userId", 0L)
+            )
+        }
+
+        fun listToJsonArray(spans: List<ComposerEntitySpan>): JSONArray =
+            JSONArray().apply { spans.forEach { put(it.toJson()) } }
+
+        fun listFromJsonArray(arr: JSONArray?): List<ComposerEntitySpan> =
+            if (arr == null) emptyList()
+            else (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::fromJson) }
+    }
+}
+
+internal fun adjustEntitySpansForTextEdit(
+    oldText: String,
+    newText: String,
+    spans: List<ComposerEntitySpan>
+): List<ComposerEntitySpan> {
+    if (spans.isEmpty() || oldText == newText) return spans
+    if (newText.isEmpty()) return emptyList()
+    var prefix = 0
+    val minLen = minOf(oldText.length, newText.length)
+    while (prefix < minLen && oldText[prefix] == newText[prefix]) {
+        prefix++
+    }
+    var suffix = 0
+    while (
+        suffix < minLen - prefix &&
+        oldText[oldText.length - 1 - suffix] == newText[newText.length - 1 - suffix]
+    ) {
+        suffix++
+    }
+    val oldEnd = oldText.length - suffix
+    val newEnd = newText.length - suffix
+    val delta = newEnd - oldEnd
+
+    return spans.mapNotNull { span ->
+        val nextStart = when {
+            span.start < prefix -> span.start
+            span.start < oldEnd -> prefix
+            else -> span.start + delta
+        }.coerceIn(0, newText.length)
+        val nextEnd = when {
+            span.end <= prefix -> span.end
+            span.end <= oldEnd -> prefix
+            else -> span.end + delta
+        }.coerceIn(0, newText.length)
+        if (nextEnd <= nextStart) null else span.copy(start = nextStart, end = nextEnd)
+    }
+}
+
+internal fun toggleEntitySpan(
+    spans: List<ComposerEntitySpan>,
+    start: Int,
+    end: Int,
+    style: ComposerFormatStyle,
+    url: String = "",
+    userId: Long = 0L
+): List<ComposerEntitySpan> {
+    val s = minOf(start, end)
+    val e = maxOf(start, end)
+    if (s < 0 || e <= s) return spans
+    val exact = spans.firstOrNull {
+        it.start == s && it.end == e && it.style == style && (style != ComposerFormatStyle.Link || it.url == url)
+    }
+    val cleaned = spans.filterNot {
+        it.style == style && it.start < e && it.end > s
+    }
+    return if (exact != null && style != ComposerFormatStyle.Link && style != ComposerFormatStyle.MentionName) {
+        cleaned
+    } else {
+        cleaned + ComposerEntitySpan(start = s, end = e, style = style, url = url, userId = userId)
+    }
+}
+
+internal fun buildTlMessageEntities(
+    text: String,
+    spans: List<ComposerEntitySpan>,
+    resolveInputUser: ((Long) -> TLRPC.InputUser?)? = null
+): ArrayList<TLRPC.MessageEntity> {
+    val out = ArrayList<TLRPC.MessageEntity>()
+    if (text.isEmpty() || spans.isEmpty()) return out
+    spans.forEach { span ->
+        val s = span.start.coerceIn(0, text.length)
+        val e = span.end.coerceIn(0, text.length)
+        if (e <= s) return@forEach
+        val entity: TLRPC.MessageEntity? = when (span.style) {
+            ComposerFormatStyle.Bold -> TLRPC.TL_messageEntityBold()
+            ComposerFormatStyle.Italic -> TLRPC.TL_messageEntityItalic()
+            ComposerFormatStyle.Underline -> TLRPC.TL_messageEntityUnderline()
+            ComposerFormatStyle.Strike -> TLRPC.TL_messageEntityStrike()
+            ComposerFormatStyle.Code -> TLRPC.TL_messageEntityCode()
+            ComposerFormatStyle.Spoiler -> TLRPC.TL_messageEntitySpoiler()
+            ComposerFormatStyle.Quote -> TLRPC.TL_messageEntityBlockquote()
+            ComposerFormatStyle.Link -> span.url.trim().takeIf { it.isNotEmpty() }?.let { urlVal ->
+                TLRPC.TL_messageEntityTextUrl().apply { url = urlVal }
+            }
+            ComposerFormatStyle.MentionName -> if (span.userId > 0L) {
+                val inputUser = resolveInputUser?.invoke(span.userId)
+                if (inputUser != null) {
+                    TLRPC.TL_inputMessageEntityMentionName().apply { user_id = inputUser }
+                } else {
+                    TLRPC.TL_messageEntityMentionName().apply { user_id = span.userId }
+                }
+            } else null
+        }
+        if (entity != null) {
+            entity.offset = s
+            entity.length = e - s
+            out.add(entity)
+        }
+    }
+    return out
+}
+
+internal fun buildComposerAnnotatedString(
+    text: String,
+    spans: List<ComposerEntitySpan>,
+    accent: Color,
+    spoilerHighlight: Color
+): AnnotatedString = buildAnnotatedString {
+    append(text)
+    spans.forEach { span ->
+        val s = span.start.coerceIn(0, text.length)
+        val e = span.end.coerceIn(0, text.length)
+        if (e <= s) return@forEach
+        val style = when (span.style) {
+            ComposerFormatStyle.Bold -> SpanStyle(fontWeight = FontWeight.Bold)
+            ComposerFormatStyle.Italic -> SpanStyle(fontStyle = FontStyle.Italic)
+            ComposerFormatStyle.Underline -> SpanStyle(textDecoration = TextDecoration.Underline)
+            ComposerFormatStyle.Strike -> SpanStyle(textDecoration = TextDecoration.LineThrough)
+            ComposerFormatStyle.Code -> SpanStyle(fontFamily = FontFamily.Monospace, background = accent.copy(alpha = 0.12f))
+            ComposerFormatStyle.Spoiler -> SpanStyle(background = spoilerHighlight)
+            ComposerFormatStyle.Quote -> SpanStyle(fontStyle = FontStyle.Italic, background = accent.copy(alpha = 0.08f))
+            ComposerFormatStyle.Link, ComposerFormatStyle.MentionName -> SpanStyle(color = accent, textDecoration = TextDecoration.Underline)
+        }
+        addStyle(style, s, e)
+    }
+}
+
+internal data class MentionCandidate(
+    val userId: Long,
+    val displayName: String,
+    val username: String
+)
+
+internal data class BotCommandCandidate(
+    val command: String,
+    val description: String
+)
+
+internal data class InlineAssistResultItem(
+    val queryId: Long,
+    val id: String,
+    val title: String,
+    val description: String
+)
+
+internal suspend fun loadMentionCandidates(key: ChatKey, query: String): List<MentionCandidate> {
+    if (!key.account.isCurrent() || key.dialogId >= 0L) return emptyList()
+    val controller = MessagesController.getInstance(key.account.slot)
+    val chatId = -key.dialogId
+    val chat = controller.getChat(chatId) ?: return emptyList()
+    if (ChatObject.isChannelAndNotMegaGroup(chat)) return emptyList()
+
+    val collected = LinkedHashMap<Long, MentionCandidate>()
+    fun addUser(u: TLRPC.User?) {
+        if (u == null || UserObject.isDeleted(u) || u is TLRPC.TL_userEmpty || u.self) return
+        val name = ContactsController.formatName(u.first_name, u.last_name).trim()
+            .ifBlank { u.username?.takeIf { it.isNotBlank() }?.let { "@$it" } ?: return }
+        collected.putIfAbsent(u.id, MentionCandidate(u.id, name, u.username.orEmpty()))
+    }
+
+    controller.getChatFull(chatId)?.participants?.participants.orEmpty().forEach { part ->
+        addUser(controller.getUser(part.user_id))
+    }
+
+    val needle = query.trim().lowercase()
+    var matched = collected.values.filter { cand ->
+        needle.isEmpty() ||
+            cand.displayName.lowercase().contains(needle) ||
+            cand.username.lowercase().contains(needle)
+    }
+
+    if (matched.size < 6 && ChatObject.isChannel(chat) && UserConfig.selectedAccount == key.account.slot) {
+        runCatching {
+            val req = TLRPC.TL_channels_getParticipants().apply {
+                channel = controller.getInputChannel(chatId)
+                filter = TLRPC.TL_channelParticipantsSearch().apply { q = query.trim() }
+                offset = 0
+                limit = 20
+                hash = 0
+            }
+            sendExpressiveRpc(key.account.slot, req) as? TLRPC.channels_ChannelParticipants
+        }.getOrNull()?.let { res ->
+            controller.putUsers(res.users, false)
+            res.users.forEach { addUser(it) }
+            matched = collected.values.filter { cand ->
+                needle.isEmpty() ||
+                    cand.displayName.lowercase().contains(needle) ||
+                    cand.username.lowercase().contains(needle)
+            }
+        }
+    }
+
+    return matched.take(15)
+}
+
+internal fun loadBotCommandCandidates(key: ChatKey, query: String): List<BotCommandCandidate> {
+    if (!key.account.isCurrent()) return emptyList()
+    val controller = MessagesController.getInstance(key.account.slot)
+    val commands = LinkedHashMap<String, BotCommandCandidate>()
+    if (key.dialogId > 0L) {
+        controller.getUserFull(key.dialogId)?.bot_info?.commands.orEmpty().forEach { cmd ->
+            val name = cmd.command.orEmpty().removePrefix("/")
+            if (name.isNotBlank()) commands.putIfAbsent(name, BotCommandCandidate(name, cmd.description.orEmpty()))
+        }
+    } else {
+        controller.getChatFull(-key.dialogId)?.bot_info.orEmpty().forEach { info ->
+            info.commands.orEmpty().forEach { cmd ->
+                val name = cmd.command.orEmpty().removePrefix("/")
+                if (name.isNotBlank()) commands.putIfAbsent(name, BotCommandCandidate(name, cmd.description.orEmpty()))
+            }
+        }
+    }
+    val needle = query.trim().lowercase()
+    return commands.values.filter {
+        needle.isEmpty() || it.command.lowercase().startsWith(needle) || it.command.lowercase().contains(needle)
+    }.take(20)
+}
+
+internal suspend fun loadInlineBotResults(
+    key: ChatKey,
+    botUsername: String,
+    query: String
+): List<InlineAssistResultItem> {
+    if (!permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) return emptyList()
+    val controller = MessagesController.getInstance(key.account.slot)
+    var botUser = controller.getUser(botUsername)
+    if (botUser == null) {
+        val resolved = runCatching {
+            sendExpressiveRpc(
+                key.account.slot,
+                TLRPC.TL_contacts_resolveUsername().apply { username = botUsername }
+            ) as? TLRPC.TL_contacts_resolvedPeer
+        }.getOrNull() ?: return emptyList()
+        controller.putUsers(resolved.users, false)
+        controller.putChats(resolved.chats, false)
+        botUser = resolved.users.firstOrNull()
+    }
+    if (botUser == null || !botUser.bot) return emptyList()
+    val res = runCatching {
+        sendExpressiveRpc(
+            key.account.slot,
+            TLRPC.TL_messages_getInlineBotResults().apply {
+                bot = controller.getInputUser(botUser)
+                peer = controller.getInputPeer(key.dialogId) ?: TLRPC.TL_inputPeerEmpty()
+                this.query = query
+                offset = ""
+            }
+        ) as? TLRPC.messages_BotResults
+    }.getOrNull() ?: return emptyList()
+    return res.results.orEmpty().take(15).map { r ->
+        InlineAssistResultItem(
+            queryId = res.query_id,
+            id = r.id.orEmpty(),
+            title = r.title.orEmpty().ifBlank { r.type.orEmpty().ifBlank { "行内结果" } },
+            description = r.description.orEmpty()
+        )
+    }
+}
+
+internal suspend fun sendInlineAssistResult(
+    key: ChatKey,
+    item: InlineAssistResultItem,
+    replyToId: Int
+) {
+    check(permissionIdentityValid(key) && UserConfig.selectedAccount == key.account.slot) {
+        "当前账号已切换或锁定，请重新打开会话。"
+    }
+    val controller = MessagesController.getInstance(key.account.slot)
+    val peer = controller.getInputPeer(key.dialogId) ?: error("会话地址尚未加载。")
+    val req = TLRPC.TL_messages_sendInlineBotResult().apply {
+        this.peer = peer
+        random_id = Utilities.random.nextLong()
+        query_id = item.queryId
+        id = item.id
+        if (replyToId > 0) {
+            flags = flags or 1
+            reply_to = TLRPC.TL_inputReplyToMessage().apply { reply_to_msg_id = replyToId }
+        }
+    }
+    val updates = sendExpressiveRpc(key.account.slot, req) as? TLRPC.Updates
+    if (updates != null) {
+        controller.processUpdates(updates, false)
+    }
+}
+
+@Composable
+internal fun ChatInputAssistStrip(
+    key: ChatKey,
+    text: String,
+    cursor: Int,
+    replyToId: Int,
+    onApplyMention: (MentionCandidate, InputAssistTrigger.Mention) -> Unit,
+    onApplyCommand: (BotCommandCandidate, InputAssistTrigger.BotCommand) -> Unit,
+    onInlineSent: () -> Unit,
+    onError: (String) -> Unit
+) {
+    val trigger = remember(text, cursor) { parseInputAssistTrigger(text, cursor) } ?: return
+    val scope = rememberCoroutineScope()
+    var mentions by remember { mutableStateOf<List<MentionCandidate>>(emptyList()) }
+    var commands by remember { mutableStateOf<List<BotCommandCandidate>>(emptyList()) }
+    var inlineResults by remember { mutableStateOf<List<InlineAssistResultItem>>(emptyList()) }
+    var inlineBusy by remember { mutableStateOf(false) }
+
+    LaunchedEffect(trigger, key) {
+        mentions = emptyList()
+        commands = emptyList()
+        inlineResults = emptyList()
+        when (trigger) {
+            is InputAssistTrigger.Mention -> {
+                delay(120)
+                mentions = loadMentionCandidates(key, trigger.query)
+            }
+            is InputAssistTrigger.BotCommand -> {
+                commands = loadBotCommandCandidates(key, trigger.query)
+            }
+            is InputAssistTrigger.InlineBot -> {
+                delay(350)
+                inlineBusy = true
+                try {
+                    inlineResults = loadInlineBotResults(key, trigger.botUsername, trigger.query)
+                } finally {
+                    inlineBusy = false
+                }
+            }
+        }
+    }
+
+    val hasAny = mentions.isNotEmpty() || commands.isNotEmpty() || inlineResults.isNotEmpty() || inlineBusy
+    if (!hasAny) return
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(16.dp),
+        tonalElevation = 2.dp,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+    ) {
+        if (inlineBusy && inlineResults.isEmpty()) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                Text("正在查询行内机器人…", style = MaterialTheme.typography.labelMedium)
+            }
+        } else {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (trigger is InputAssistTrigger.Mention) {
+                    mentions.forEach { m ->
+                        AssistChip(
+                            onClick = { onApplyMention(m, trigger) },
+                            label = {
+                                Text(
+                                    if (m.username.isNotBlank()) "${m.displayName} (@${m.username})" else m.displayName,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                    }
+                }
+                if (trigger is InputAssistTrigger.BotCommand) {
+                    commands.forEach { cmd ->
+                        AssistChip(
+                            onClick = { onApplyCommand(cmd, trigger) },
+                            label = {
+                                Text(
+                                    if (cmd.description.isNotBlank()) "/${cmd.command} · ${cmd.description}" else "/${cmd.command}",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                    }
+                }
+                if (trigger is InputAssistTrigger.InlineBot) {
+                    inlineResults.forEach { res ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.widthIn(min = 120.dp, max = 220.dp).clickable {
+                                scope.launch {
+                                    try {
+                                        sendInlineAssistResult(key, res, replyToId)
+                                        onInlineSent()
+                                    } catch (c: CancellationException) {
+                                        throw c
+                                    } catch (err: Exception) {
+                                        onError(err.message ?: "发送行内结果失败")
+                                    }
+                                }
+                            }
+                        ) {
+                            Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                                Text(res.title, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (res.description.isNotBlank()) {
+                                    Text(res.description, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ComposerFormatBar(
+    selectionStart: Int,
+    selectionEnd: Int,
+    spans: List<ComposerEntitySpan>,
+    onToggleStyle: (ComposerFormatStyle, String) -> Unit,
+    onClearAll: () -> Unit,
+    onHint: (String) -> Unit
+) {
+    var linkDialogOpen by remember { mutableStateOf(false) }
+    var linkUrl by remember { mutableStateOf("https://") }
+
+    val hasSelection = minOf(selectionStart, selectionEnd) < maxOf(selectionStart, selectionEnd)
+    val s = minOf(selectionStart, selectionEnd)
+    val e = maxOf(selectionStart, selectionEnd)
+
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val styles = listOf(
+            ComposerFormatStyle.Bold,
+            ComposerFormatStyle.Italic,
+            ComposerFormatStyle.Underline,
+            ComposerFormatStyle.Strike,
+            ComposerFormatStyle.Code,
+            ComposerFormatStyle.Spoiler,
+            ComposerFormatStyle.Quote
+        )
+        styles.forEach { style ->
+            val selected = hasSelection && spans.any { it.style == style && it.start <= s && it.end >= e }
+            FilterChip(
+                selected = selected,
+                onClick = {
+                    if (!hasSelection) onHint("请先在输入框中长按选中需要设置格式的文字")
+                    else onToggleStyle(style, "")
+                },
+                label = { Text(style.label, style = MaterialTheme.typography.labelSmall) },
+                shape = RoundedCornerShape(12.dp)
+            )
+        }
+        AssistChip(
+            onClick = {
+                if (!hasSelection) onHint("请先在输入框中选中要添加链接的文字")
+                else {
+                    linkUrl = "https://"
+                    linkDialogOpen = true
+                }
+            },
+            label = { Text("链接", style = MaterialTheme.typography.labelSmall) },
+            shape = RoundedCornerShape(12.dp)
+        )
+        if (spans.isNotEmpty()) {
+            TextButton(onClick = onClearAll, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                Text("清除格式", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+
+    if (linkDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { linkDialogOpen = false },
+            title = { Text("添加超链接") },
+            text = {
+                OutlinedTextField(
+                    value = linkUrl,
+                    onValueChange = { linkUrl = it.trim() },
+                    label = { Text("链接 URL") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = linkUrl.startsWith("http://") || linkUrl.startsWith("https://") || linkUrl.startsWith("tg://"),
+                    onClick = {
+                        onToggleStyle(ComposerFormatStyle.Link, linkUrl)
+                        linkDialogOpen = false
+                    }
+                ) { Text("确定") }
+            },
+            dismissButton = {
+                TextButton(onClick = { linkDialogOpen = false }) { Text("取消") }
+            }
+        )
+    }
+}

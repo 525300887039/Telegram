@@ -217,7 +217,7 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
             checkActiveWrite()
             val chat = currentChat() ?: error("群组资料尚未加载。")
             check(ChatObject.canBlockUsers(chat)) { "当前没有管理成员限制的权限。" }
-            check(ChatObject.isChannel(chat)) { "普通基础群禁言请在原版处理。" }
+            check(ChatObject.isChannel(chat)) { "普通基础群暂不支持单人禁言，升级为超级群后可使用完整权限管理。" }
             val user = controller.getUser(userId) ?: error("目标用户资料未就绪。")
             val rights = TLRPC.TL_chatBannedRights().apply {
                 if (remove) {

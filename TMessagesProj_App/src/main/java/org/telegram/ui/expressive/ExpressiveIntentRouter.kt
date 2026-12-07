@@ -53,6 +53,11 @@ internal sealed interface ExpressiveIncomingAction {
         override val token: Long = System.nanoTime()
     ) : ExpressiveIncomingAction
 
+    data class VoipCall(
+        val autoAnswer: Boolean,
+        override val token: Long = System.nanoTime()
+    ) : ExpressiveIncomingAction
+
     data class UnsupportedNotice(
         val message: String,
         override val token: Long = System.nanoTime()
@@ -81,6 +86,13 @@ private val RESERVED_TME_PATHS = setOf(
 )
 
 private val USERNAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]{3,63}$")
+
+internal fun parseExpressiveAction(action: String?): ExpressiveIncomingAction? = when (action) {
+    "voip" -> ExpressiveIncomingAction.VoipCall(autoAnswer = false)
+    "voip_answer" -> ExpressiveIncomingAction.VoipCall(autoAnswer = true)
+    "new_dialog" -> ExpressiveIncomingAction.OpenContacts()
+    else -> null
+}
 
 internal fun parseExpressiveIntent(intent: Intent?): ExpressiveIncomingAction? {
     if (intent == null) return null
@@ -111,9 +123,7 @@ internal fun parseExpressiveIntent(intent: Intent?): ExpressiveIncomingAction? {
         return null
     }
 
-    if (action == "new_dialog") {
-        return ExpressiveIncomingAction.OpenContacts()
-    }
+    parseExpressiveAction(action)?.let { return it }
 
     if (action == Intent.ACTION_VIEW) {
         return parseExpressiveUri(intent.data)

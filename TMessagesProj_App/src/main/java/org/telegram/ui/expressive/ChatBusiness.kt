@@ -16,6 +16,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -414,9 +419,13 @@ internal fun textSendParams(
     require(draft.replyId == 0 || reply?.id == draft.replyId && reply.id > 0)
     require(key.topicId == 0L || top?.id?.toLong() == key.topicId)
     val topObject = top?.let { MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = true } }
+    val resolvedEntities = buildTlMessageEntities(draft.text, draft.entitySpans) { uid ->
+        MessagesController.getInstance(key.account.slot).getInputUser(uid)
+    }
     return SendMessagesHelper.SendMessageParams.of(draft.text, key.dialogId).apply {
         notify = options.notify; searchLinks = false
         scheduleDate = options.scheduleDate
+        if (resolvedEntities.isNotEmpty()) entities = resolvedEntities
         replyToTopMsg = topObject
         replyToMsg = reply?.let { MessageObject(key.account.slot, it, false, false) } ?: topObject
         params = hashMapOf("expressive_submission" to token)
@@ -480,19 +489,30 @@ internal suspend fun submitChatDraft(
     onToggleReplyKeyboard: () -> Unit = {},
     externalSendNonce: Int = 0,
     externalDraftToSend: LocalChatDraft? = null,
-    onExternalSendConsumed: () -> Unit = {}
+    onExternalSendConsumed: () -> Unit = {},
+    onScheduledSubmitted: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     var toolsOpen by remember(key) { mutableStateOf(false) }
+    var formatBarOpen by remember(key) { mutableStateOf(false) }
     var panel by remember(key) { mutableStateOf(false) }
     var confirm by remember(key) { mutableStateOf<NativeDraft?>(null) }
     var snapshot by remember(key) { mutableStateOf<NativeDraft?>(null) }
     var error by remember(key) { mutableStateOf<String?>(null) }
+    var assistHint by remember(key) { mutableStateOf<String?>(null) }
     var busy by remember(key) { mutableStateOf(false) }
     var copies by remember(key) { mutableStateOf<List<String>?>(null) }
     var sendOptionsOpen by remember(key) { mutableStateOf(false) }
     var sendOptions by remember(key) { mutableStateOf(SendOptions()) }
     var voiceTriggerNonce by remember(key) { mutableIntStateOf(0) }
+    var textSelection by remember(key) { mutableStateOf(TextRange(draft.text.length)) }
+    val clampedSelection = TextRange(
+        textSelection.start.coerceIn(0, draft.text.length),
+        textSelection.end.coerceIn(0, draft.text.length)
+    )
+    if (clampedSelection != textSelection) {
+        SideEffect { textSelection = clampedSelection }
+    }
     val active = LocalChatMediaActive.current
     val slowmodeLeftInitial = business.slowmodeRemaining?.invoke() ?: 0
     var slowmodeTick by remember { mutableIntStateOf(0) }
@@ -541,6 +561,7 @@ internal suspend fun submitChatDraft(
                 .onSuccess {
                     error = null
                     sendOptions = SendOptions()
+                    if (chosenOptions.scheduleDate > 0) onScheduledSubmitted()
                     if (!confirmBeforeSend) {
                         runCatching { store.nextDraft(key) }.onSuccess(onDraft)
                     }
@@ -597,7 +618,7 @@ internal suspend fun submitChatDraft(
         }
     }
 
-    if (hasPickerProvider) {
+    if (hasPickerProvider || pickerController.canCapture) {
         AttachmentBannerAndPreview(draft, pickerController, onDraft)
     }
     ChatVoiceRecorderBar(
@@ -608,6 +629,66 @@ internal suspend fun submitChatDraft(
         showIdleButton = false,
         triggerRecordNonce = voiceTriggerNonce
     )
+
+    if (draft.submission.isEmpty() && restriction == null) {
+        ChatInputAssistStrip(
+            key = key,
+            text = draft.text,
+            cursor = clampedSelection.end,
+            replyToId = draft.replyId,
+            onApplyMention = { mention, trig ->
+                val insertText = if (mention.username.isNotBlank()) "@${mention.username} " else "${mention.displayName} "
+                val before = draft.text.substring(0, trig.replaceStart)
+                val after = draft.text.substring(trig.replaceEnd)
+                val nextText = before + insertText + after
+                var adjusted = adjustEntitySpansForTextEdit(draft.text, nextText, draft.entitySpans)
+                if (mention.username.isBlank() && mention.userId > 0L) {
+                    val entityEnd = trig.replaceStart + mention.displayName.length
+                    adjusted = toggleEntitySpan(adjusted, trig.replaceStart, entityEnd, ComposerFormatStyle.MentionName, userId = mention.userId)
+                }
+                if (nextText.length <= 4096) {
+                    onDraft(draft.copy(text = nextText, entitySpans = adjusted))
+                    textSelection = TextRange(trig.replaceStart + insertText.length)
+                }
+            },
+            onApplyCommand = { cmd, trig ->
+                val insertText = "/${cmd.command} "
+                val nextText = draft.text.substring(0, trig.replaceStart) + insertText + draft.text.substring(trig.replaceEnd)
+                if (nextText.length <= 4096) {
+                    val adjusted = adjustEntitySpansForTextEdit(draft.text, nextText, draft.entitySpans)
+                    onDraft(draft.copy(text = nextText, entitySpans = adjusted))
+                    textSelection = TextRange(trig.replaceStart + insertText.length)
+                }
+            },
+            onInlineSent = {
+                onDraft(draft.copy(text = "", entitySpans = emptyList()))
+                textSelection = TextRange(0)
+                onRefresh()
+            },
+            onError = { error = it }
+        )
+    }
+
+    if (formatBarOpen || draft.entitySpans.isNotEmpty()) {
+        ComposerFormatBar(
+            selectionStart = clampedSelection.start,
+            selectionEnd = clampedSelection.end,
+            spans = draft.entitySpans,
+            onToggleStyle = { style, url ->
+                assistHint = null
+                val nextSpans = toggleEntitySpan(draft.entitySpans, clampedSelection.start, clampedSelection.end, style, url = url)
+                onDraft(draft.copy(entitySpans = nextSpans))
+            },
+            onClearAll = {
+                assistHint = null
+                onDraft(draft.copy(entitySpans = emptyList()))
+            },
+            onHint = { assistHint = it }
+        )
+    }
+    assistHint?.let {
+        Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+    }
 
     if (draft.submission.isNotEmpty() && (confirmBeforeSend || error != null || busy)) {
         Surface(
@@ -702,13 +783,33 @@ internal suspend fun submitChatDraft(
                 )
             }
         }
+        val composerAccent = MaterialTheme.colorScheme.primary
+        val spoilerBg = MaterialTheme.colorScheme.surfaceVariant
+        val formatVisualTransformation = remember(draft.entitySpans, composerAccent, spoilerBg) {
+            if (draft.entitySpans.isEmpty()) VisualTransformation.None
+            else VisualTransformation { input ->
+                TransformedText(
+                    buildComposerAnnotatedString(input.text, draft.entitySpans, composerAccent, spoilerBg),
+                    OffsetMapping.Identity
+                )
+            }
+        }
         OutlinedTextField(
-            value = draft.text,
-            onValueChange = {
-                val nextTooLong = it.length > 4096
-                onTooLongChange(nextTooLong)
-                if (!nextTooLong) onDraft(draft.copy(text = it))
+            value = TextFieldValue(draft.text, clampedSelection),
+            onValueChange = { nextValue ->
+                val nextText = nextValue.text
+                textSelection = nextValue.selection
+                if (nextText != draft.text) {
+                    assistHint = null
+                    val nextTooLong = nextText.length > 4096
+                    onTooLongChange(nextTooLong)
+                    if (!nextTooLong) {
+                        val adjusted = adjustEntitySpansForTextEdit(draft.text, nextText, draft.entitySpans)
+                        onDraft(draft.copy(text = nextText, entitySpans = adjusted))
+                    }
+                }
             },
+            visualTransformation = formatVisualTransformation,
             modifier = Modifier.weight(1f),
             placeholder = {
                 Text(
@@ -809,6 +910,30 @@ internal suspend fun submitChatDraft(
                         }
                     }
                 }
+                if (pickerController.canCapture && pickerController.capture != null) {
+                    FilledTonalButton(
+                        enabled = !pickerController.selecting && draft.submission.isEmpty(),
+                        onClick = { pickerController.capture.invoke(false); toolsOpen = false },
+                        shape = RoundedCornerShape(16.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 36.dp)
+                    ) {
+                        Icon(ExpressiveIcons.Image, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("拍照", style = MaterialTheme.typography.labelMedium)
+                    }
+                    FilledTonalButton(
+                        enabled = !pickerController.selecting && draft.submission.isEmpty(),
+                        onClick = { pickerController.capture.invoke(true); toolsOpen = false },
+                        shape = RoundedCornerShape(16.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 36.dp)
+                    ) {
+                        Icon(ExpressiveIcons.Video, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("录像", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
                 FilledTonalButton(
                     enabled = draft.submission.isEmpty() && voiceRestriction == null,
                     onClick = { voiceTriggerNonce++; toolsOpen = false },
@@ -819,6 +944,14 @@ internal suspend fun submitChatDraft(
                     Icon(ExpressiveIcons.Mic, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("录制语音", style = MaterialTheme.typography.labelMedium)
+                }
+                FilledTonalButton(
+                    onClick = { formatBarOpen = !formatBarOpen; toolsOpen = false },
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 36.dp)
+                ) {
+                    Text(if (formatBarOpen) "隐藏格式栏" else "文本格式", style = MaterialTheme.typography.labelMedium)
                 }
                 FilledTonalButton(
                     onClick = { sendOptionsOpen = true },
@@ -913,7 +1046,10 @@ internal suspend fun submitChatDraft(
     }, confirmButton = { TextButton(enabled = !busy, onClick = {
         if (!busy) { busy = true; scope.launch {
             runCatching { submitChatDraft(key, native, draft, store, business, onDraft, sendOptions) }
-                .onSuccess { onDraft(it); error = null; sendOptions = SendOptions() }
+                .onSuccess {
+                    if (sendOptions.scheduleDate > 0) onScheduledSubmitted()
+                    onDraft(it); error = null; sendOptions = SendOptions()
+                }
                 .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; error = it.message; onDraft(store.read(key)) }
             busy = false; confirm = null; onRefresh()
         } }

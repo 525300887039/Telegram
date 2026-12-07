@@ -49,7 +49,7 @@ internal fun findAvailableAuthSlot(): Int {
     return UserConfig.selectedAccount
 }
 
-private suspend fun sendAuthRpc(
+internal suspend fun sendAuthRpc(
     accountSlot: Int,
     request: TLObject,
     flags: Int = ConnectionsManager.RequestFlagFailOnServerErrors or ConnectionsManager.RequestFlagWithoutLogin
@@ -70,9 +70,9 @@ private suspend fun sendAuthRpc(
     cont.invokeOnCancellation { manager.cancelRequest(reqId, true) }
 }
 
-private class AuthRpcException(val code: Int, val rpcText: String) : Exception(rpcText)
+internal class AuthRpcException(val code: Int, val rpcText: String) : Exception(rpcText)
 
-private fun formatAuthError(error: Throwable): String {
+internal fun formatAuthError(error: Throwable): String {
     val raw = (error as? AuthRpcException)?.rpcText ?: error.message.orEmpty()
     return when {
         raw.contains("PHONE_NUMBER_INVALID") -> "手机号格式无效，请检查国家区号与号码。"
@@ -152,6 +152,7 @@ internal fun ExpressiveAuthScreen(
     var busy by remember(accountSlot) { mutableStateOf(false) }
     var error by remember(accountSlot) { mutableStateOf<String?>(null) }
     var statusNote by remember(accountSlot) { mutableStateOf<String?>(null) }
+    var qrMode by remember(accountSlot) { mutableStateOf(false) }
     var proxyDialogOpen by remember { mutableStateOf(false) }
     var proxyEnabled by remember { mutableStateOf(SharedConfig.isProxyEnabled()) }
 
@@ -259,6 +260,33 @@ internal fun ExpressiveAuthScreen(
 
                     when (val current = step) {
                         is ExpressiveAuthStep.Phone -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(
+                                    selected = !qrMode,
+                                    onClick = { qrMode = false; error = null },
+                                    enabled = !busy,
+                                    label = { Text("手机号登录") },
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                FilterChip(
+                                    selected = qrMode,
+                                    onClick = { qrMode = true; error = null },
+                                    enabled = !busy,
+                                    label = { Text("二维码扫码登录") },
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                            }
+                            if (qrMode) {
+                                ExpressiveQrAuthPanel(
+                                    accountSlot = accountSlot,
+                                    onAuthenticated = onAuthenticated,
+                                    onRequire2faPassword = { pwd ->
+                                        passwordInput = ""
+                                        error = null
+                                        step = ExpressiveAuthStep.Password("扫码登录", pwd)
+                                    }
+                                )
+                            } else {
                             Text("输入手机号", style = MaterialTheme.typography.titleMedium)
                             Text(
                                 "验证码将优先发送到你其他已登录的 Telegram 客户端。",
@@ -327,6 +355,7 @@ internal fun ExpressiveAuthScreen(
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                             ) {
                                 Text(if (busy) "正在发送验证码…" else "获取验证码")
+                            }
                             }
                         }
 

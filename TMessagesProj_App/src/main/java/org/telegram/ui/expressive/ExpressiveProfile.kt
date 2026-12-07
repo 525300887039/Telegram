@@ -140,7 +140,7 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
             linkedChatTitle = linkedTitle,
             muted = muted,
             blocked = blocked,
-            canCall = chat != null && !isBroadcast && ChatObject.canManageCalls(chat),
+            canCall = false,
             canManageGroup = canManage,
             isBroadcastChannel = isBroadcast,
             highResAvatarFile = avatarBig

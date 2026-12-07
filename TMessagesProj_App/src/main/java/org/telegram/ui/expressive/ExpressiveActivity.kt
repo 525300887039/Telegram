@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
@@ -22,14 +23,37 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.telegram.messenger.*
 import org.telegram.messenger.browser.Browser
 import org.telegram.tgnet.ConnectionsManager
 import java.io.File
+import java.util.UUID
+
+internal val LocalNotificationPermissionRequester = staticCompositionLocalOf<(suspend () -> Boolean)?> { null }
+internal val LocalCameraCapturer = staticCompositionLocalOf<(suspend (Boolean) -> Uri?)?> { null }
+internal val LocalImageUriPicker = staticCompositionLocalOf<(suspend () -> Uri?)?> { null }
+
+internal fun hasPostNotificationsPermission(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            return false
+        }
+    }
+    return NotificationManagerCompat.from(context).areNotificationsEnabled()
+}
+
+private fun isRunningUnderInstrumentation(): Boolean = runCatching {
+    val cls = Class.forName("androidx.test.platform.app.InstrumentationRegistry")
+    cls.getMethod("getInstrumentation").invoke(null) != null
+}.getOrDefault(false)
 
 /**
  * Pure standalone Compose Activity host (Phase C Manifest cutover target).
@@ -63,6 +87,9 @@ class ExpressiveActivity : FragmentActivity() {
 
     private var attachmentContinuation: CancellableContinuation<List<Uri>>? = null
     private var audioPermissionContinuation: CancellableContinuation<Boolean>? = null
+    private var notificationPermissionContinuation: CancellableContinuation<Boolean>? = null
+    private var cameraPermissionContinuation: CancellableContinuation<Boolean>? = null
+    private var cameraCaptureContinuation: CancellableContinuation<Boolean>? = null
     private var rootComposeView: ComposeView? = null
 
     private val attachmentLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -84,6 +111,30 @@ class ExpressiveActivity : FragmentActivity() {
         val cont = audioPermissionContinuation
         audioPermissionContinuation = null
         if (cont?.isActive == true) cont.resumeWith(Result.success(granted))
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val cont = notificationPermissionContinuation
+        notificationPermissionContinuation = null
+        if (cont?.isActive == true) cont.resumeWith(Result.success(granted))
+    }
+
+    private val cameraPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val cont = cameraPermissionContinuation
+        cameraPermissionContinuation = null
+        if (cont?.isActive == true) cont.resumeWith(Result.success(granted))
+    }
+
+    private val takePictureLauncher = registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        val cont = cameraCaptureContinuation
+        cameraCaptureContinuation = null
+        if (cont?.isActive == true) cont.resumeWith(Result.success(success))
+    }
+
+    private val captureVideoLauncher = registerForActivityResult(ActivityResultContracts.CaptureVideo()) { success ->
+        val cont = cameraCaptureContinuation
+        cameraCaptureContinuation = null
+        if (cont?.isActive == true) cont.resumeWith(Result.success(success))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -165,6 +216,9 @@ class ExpressiveActivity : FragmentActivity() {
                         onStartCall = { selection, video ->
                             startExpressiveVoipCall(this@ExpressiveActivity, selection, video)
                         },
+                        onAnswerIncomingCall = {
+                            acceptExpressiveIncomingCall(this@ExpressiveActivity)
+                        },
                         onOpenUrl = { url ->
                             val internalAction = runCatching { parseExpressiveUri(Uri.parse(url)) }.getOrNull()
                             if (internalAction != null) {
@@ -184,12 +238,29 @@ class ExpressiveActivity : FragmentActivity() {
                     )
                 }
                 val isDebugStudy = BuildConfig.DEBUG && intent?.action == "org.telegram.messenger.DEBUG_EXPRESSIVE"
+                LaunchedEffect(isDebugStudy, accountRevision, locked) {
+                    if (!isDebugStudy && !locked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !isRunningUnderInstrumentation()) {
+                        val slot = UserConfig.selectedAccount
+                        if (UserConfig.isValidAccount(slot) && UserConfig.getInstance(slot).isClientActivated) {
+                            val mainPrefs = MessagesController.getGlobalMainSettings()
+                            val promptedKey = "expressive_notif_perm_prompted_v1"
+                            if (!mainPrefs.getBoolean(promptedKey, false) && !hasPostNotificationsPermission(this@ExpressiveActivity)) {
+                                delay(800)
+                                mainPrefs.edit().putBoolean(promptedKey, true).apply()
+                                requestNotificationPermission()
+                            }
+                        }
+                    }
+                }
                 CompositionLocalProvider(
                     LocalLayoutDirection provides if (LocaleController.isRTL) LayoutDirection.Rtl else LayoutDirection.Ltr,
                     LocalChatMediaActive provides mediaActive,
                     LocalAttachmentPicker provides ::pickAttachment,
                     LocalMultiAttachmentPicker provides ::pickAttachments,
-                    LocalAudioPermissionRequester provides ::requestAudioPermission
+                    LocalAudioPermissionRequester provides ::requestAudioPermission,
+                    LocalNotificationPermissionRequester provides ::requestNotificationPermission,
+                    LocalCameraCapturer provides ::captureCameraMedia,
+                    LocalImageUriPicker provides ::pickStandaloneImage
                 ) {
                     Box(Modifier.fillMaxSize()) {
                         ExpressiveRootScreen(
@@ -294,6 +365,9 @@ class ExpressiveActivity : FragmentActivity() {
         cancelLockTimer()
         attachmentContinuation?.cancel(); attachmentContinuation = null
         audioPermissionContinuation?.cancel(); audioPermissionContinuation = null
+        notificationPermissionContinuation?.cancel(); notificationPermissionContinuation = null
+        cameraPermissionContinuation?.cancel(); cameraPermissionContinuation = null
+        cameraCaptureContinuation?.cancel(); cameraCaptureContinuation = null
         chatBackHandler = null
         chatDrafts.flush()
         rootComposeView = null
@@ -379,6 +453,34 @@ class ExpressiveActivity : FragmentActivity() {
 
     private suspend fun pickAttachment(kind: String): Uri? = pickAttachments(kind).firstOrNull()
 
+    private suspend fun pickStandaloneImage(): Uri? {
+        val currentSlot = UserConfig.selectedAccount
+        check(UserConfig.isValidAccount(currentSlot) && UserConfig.getInstance(currentSlot).isClientActivated && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
+            "当前账号状态不可用，请重试。"
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+            putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val uris = suspendCancellableCoroutine<List<Uri>> { cont ->
+            check(attachmentContinuation == null) { "文件选择器已打开。" }
+            attachmentContinuation = cont
+            cont.invokeOnCancellation { if (attachmentContinuation === cont) attachmentContinuation = null }
+            try {
+                attachmentLauncher.launch(intent)
+            } catch (err: Exception) {
+                attachmentContinuation = null
+                cont.resumeWith(Result.failure(err))
+            }
+        }
+        check(UserConfig.selectedAccount == currentSlot && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
+            "账号状态已变化，请重新选择。"
+        }
+        return uris.firstOrNull()
+    }
+
     private suspend fun requestAudioPermission(): Boolean {
         if (hasRecordAudioPermission(this)) return true
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
@@ -396,5 +498,84 @@ class ExpressiveActivity : FragmentActivity() {
                 if (cont.isActive) cont.resumeWith(Result.success(false))
             }
         }
+    }
+
+    private suspend fun requestNotificationPermission(): Boolean {
+        if (hasPostNotificationsPermission(this)) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return NotificationManagerCompat.from(this).areNotificationsEnabled()
+        return suspendCancellableCoroutine { cont ->
+            if (notificationPermissionContinuation != null) {
+                cont.resumeWith(Result.success(false))
+                return@suspendCancellableCoroutine
+            }
+            notificationPermissionContinuation = cont
+            cont.invokeOnCancellation { if (notificationPermissionContinuation === cont) notificationPermissionContinuation = null }
+            try {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } catch (_: Exception) {
+                notificationPermissionContinuation = null
+                if (cont.isActive) cont.resumeWith(Result.success(false))
+            }
+        }
+    }
+
+    private suspend fun requestCameraPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        ) {
+            return true
+        }
+        return suspendCancellableCoroutine { cont ->
+            if (cameraPermissionContinuation != null) {
+                cont.resumeWith(Result.success(false))
+                return@suspendCancellableCoroutine
+            }
+            cameraPermissionContinuation = cont
+            cont.invokeOnCancellation { if (cameraPermissionContinuation === cont) cameraPermissionContinuation = null }
+            try {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            } catch (_: Exception) {
+                cameraPermissionContinuation = null
+                if (cont.isActive) cont.resumeWith(Result.success(false))
+            }
+        }
+    }
+
+    private suspend fun captureCameraMedia(isVideo: Boolean): Uri? {
+        val selection = activeChatSelection ?: error("请先选择会话。")
+        val identity = selection.account
+        check(identity.isCurrent() && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter)
+        if (!requestCameraPermission()) {
+            error("未获得相机权限，请在系统设置中开启后重试。")
+        }
+        val camDir = File(filesDir, "cache/expressive-camera").apply {
+            check(mkdirs() || isDirectory) { "无法创建相机临时目录。" }
+            val cutoff = System.currentTimeMillis() - 30L * 60L * 1000L
+            listFiles()?.filter { it.lastModified() < cutoff }?.forEach { runCatching { it.delete() } }
+        }
+        val tempFile = File(camDir, "camera_${UUID.randomUUID()}.${if (isVideo) "mp4" else "jpg"}")
+        val authority = "${packageName}.provider"
+        val outputUri = FileProvider.getUriForFile(this, authority, tempFile)
+        val ok = suspendCancellableCoroutine<Boolean> { cont ->
+            check(cameraCaptureContinuation == null) { "相机正在打开中。" }
+            cameraCaptureContinuation = cont
+            cont.invokeOnCancellation { if (cameraCaptureContinuation === cont) cameraCaptureContinuation = null }
+            try {
+                if (isVideo) captureVideoLauncher.launch(outputUri) else takePictureLauncher.launch(outputUri)
+            } catch (err: Exception) {
+                cameraCaptureContinuation = null
+                runCatching { tempFile.delete() }
+                cont.resumeWith(Result.failure(err))
+            }
+        }
+        check(activeChatSelection == selection && identity.isCurrent() && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
+            runCatching { tempFile.delete() }
+            "账号已变化，请重新拍摄。"
+        }
+        if (!ok || !tempFile.isFile || tempFile.length() <= 0L) {
+            runCatching { tempFile.delete() }
+            return null
+        }
+        return outputUri
     }
 }

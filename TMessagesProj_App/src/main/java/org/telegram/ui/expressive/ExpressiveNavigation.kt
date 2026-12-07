@@ -22,6 +22,8 @@ internal enum class SettingsSubSection(val key: String, val title: String) {
     DataStorage("data", "数据与存储"),
     Sessions("sessions", "设备与登录会话"),
     Proxy("proxy", "代理设置"),
+    Folders("folders", "对话文件夹"),
+    EditProfile("edit_profile", "编辑个人资料"),
     Language("language", "语言");
 
     companion object {

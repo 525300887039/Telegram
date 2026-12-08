@@ -7,10 +7,15 @@ import assert from 'node:assert/strict';
  * Refuses to draw conclusions from debuggable=true packages unless --allow-debug is explicitly passed.
  *
  * Usage:
- *   node docs/design/bench-expressive-perf.mjs <adb> <serial> [pkg] [evidence-dir-url]
+ *   node docs/design/bench-expressive-perf.mjs <adb> <serial> [pkg] [evidence-dir-url] [--x=<0..1>]
+ *
+ * --x picks the horizontal swipe position as a fraction of the current screen width (default 0.5). On a
+ * multi-pane layout (landscape tablet) the screen centre is the empty detail pane, so point it at the list.
  */
 const args = process.argv.slice(2);
 const allowDebug = args.includes('--allow-debug');
+const xFraction = Number((args.find(a => a.startsWith('--x=')) || '--x=0.5').slice(4));
+if (!(xFraction > 0 && xFraction < 1)) throw Error('--x must be a fraction between 0 and 1');
 const positional = args.filter(a => !a.startsWith('--'));
 const [adb, serial, pkgArg, evidenceDir] = positional;
 if (!adb || !serial) {
@@ -31,12 +36,15 @@ const dir = evidenceDir
     : new URL('./evidence/telegram-adaptive-perf/', import.meta.url);
 mkdirSync(dir, {recursive: true});
 
-const sizeMatch = sh('wm', 'size').match(/(\d+)x(\d+)/);
+// `wm size` reports the natural (portrait) size; swipes use the current rotation, so prefer the default
+// display's current size (e.g. 2560x1600 on a landscape tablet whose physical size is 1600x2560).
+const sizeMatch = sh('dumpsys', 'window', 'displays').match(/mDisplayId=0\b[\s\S]*?\bcur=(\d+)x(\d+)/)
+    || sh('wm', 'size').match(/(\d+)x(\d+)/);
 const width = sizeMatch ? Number(sizeMatch[1]) : 1080;
 const height = sizeMatch ? Number(sizeMatch[2]) : 2400;
 
 sh('dumpsys', 'gfxinfo', pkg, 'reset');
-const cx = Math.round(width * 0.5);
+const cx = Math.round(width * xFraction);
 const yStart = Math.round(height * 0.78);
 const yEnd = Math.round(height * 0.25);
 
@@ -64,6 +72,7 @@ const totalPssKb = Number((mem.match(/TOTAL PSS:\s*(\d+)/) || [])[1] || 0);
 const summary = {
     serial,
     pkg,
+    swipe: {width, height, x: cx, yStart, yEnd},
     api: sh('getprop', 'ro.build.version.sdk').trim(),
     debuggable: isDebuggable,
     totalFrames,
@@ -87,6 +96,8 @@ writeFileSync(new URL('perf-summary.json', dir), JSON.stringify(summary, null, 2
 writeFileSync(new URL('gfxinfo.txt', dir), gfx);
 writeFileSync(new URL('meminfo.txt', dir), mem);
 console.log(JSON.stringify(summary, null, 2));
+// A run whose swipes missed every scrollable surface renders no frames and would otherwise pass silently.
+assert.ok(totalFrames > 0, `No frames rendered during the swipes at x=${cx} on ${width}x${height}: wrong orientation or --x?`);
 if (!isDebuggable && totalFrames > 0) {
     assert.ok(summary.gates.p90Pass && summary.gates.p95Pass && summary.gates.jankPass,
         `Performance gate failed: P90=${p90}ms, P95=${p95}ms, jank=${jankPct}%`);

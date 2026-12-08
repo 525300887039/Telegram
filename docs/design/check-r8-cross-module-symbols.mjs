@@ -17,12 +17,21 @@ import path from 'node:path';
 const ROOT = process.cwd();
 const variantIdx = process.argv.indexOf('--variant');
 const requestedVariant = variantIdx >= 0 && process.argv[variantIdx + 1] ? process.argv[variantIdx + 1] : null;
-const EXPRESSIVE_CLASSES_BASE = path.join(ROOT, 'TMessagesProj_App', 'build', 'tmp', 'kotlin-classes');
+const APP_BUILD = path.join(ROOT, 'TMessagesProj_App', 'build');
+// AGP's built-in Kotlin writes to intermediates/built_in_kotlinc. tmp/kotlin-classes is the old Kotlin Gradle
+// plugin location and keeps classes from whatever build last used that toolchain, so it can be stale.
+function kotlinClassesRoot(variant) {
+  const task = `compile${variant.charAt(0).toUpperCase() + variant.slice(1)}Kotlin`;
+  const candidates = [
+    path.join(APP_BUILD, 'intermediates', 'built_in_kotlinc', variant, task, 'classes'),
+    path.join(APP_BUILD, 'tmp', 'kotlin-classes', variant),
+  ];
+  return candidates.find((dir) => fs.existsSync(dir)) ?? candidates[0];
+}
 const VARIANT = requestedVariant
-  || (fs.existsSync(path.join(EXPRESSIVE_CLASSES_BASE, 'arm64Release')) ? 'arm64Release' : 'afatRelease');
+  || (fs.existsSync(kotlinClassesRoot('arm64Release')) ? 'arm64Release' : 'afatRelease');
 const EXPRESSIVE_CLASSES_DIR = path.join(
-  EXPRESSIVE_CLASSES_BASE,
-  VARIANT,
+  kotlinClassesRoot(VARIANT),
   'org',
   'telegram',
   'ui',
@@ -336,7 +345,7 @@ function main() {
   }
 
   console.log(
-    `OK: Audited ${classFiles.length} Expressive .class files -> ${libClassRefs.length} TMessagesProj classes, ${checkedMemberCount} member refs, ${bridgeSigCount} reflective bridge signatures: 0 stripped symbols.`
+    `OK: Audited ${classFiles.length} Expressive .class files (${path.relative(ROOT, EXPRESSIVE_CLASSES_DIR)}) -> ${libClassRefs.length} TMessagesProj classes, ${checkedMemberCount} member refs, ${bridgeSigCount} reflective bridge signatures: 0 stripped symbols.`
   );
 }
 

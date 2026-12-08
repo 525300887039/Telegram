@@ -62,8 +62,8 @@ import kotlin.math.roundToInt
 
 internal val LocalChatMediaActive = staticCompositionLocalOf { true }
 
-private val VIEWER_KINDS = listOf("图片", "视频", "语音", "音频", "文件", "GIF", "贴纸")
-private val GALLERY_KINDS = listOf("图片", "视频", "GIF")
+private val VIEWER_KINDS = setOf(MediaKind.Photo, MediaKind.Video, MediaKind.Voice, MediaKind.Audio, MediaKind.Document, MediaKind.Gif, MediaKind.Sticker)
+private val GALLERY_KINDS = setOf(MediaKind.Photo, MediaKind.Video, MediaKind.Gif)
 
 /**
  * P2-B3: photos / videos / GIFs page through every loaded visual item of the chat (not only the album);
@@ -206,8 +206,8 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                         }
                         Text(media.title, style = MaterialTheme.typography.titleMedium)
                         val image = when {
-                            media.kind == "图片" -> media.file
-                            media.kind == "文件" -> media.image
+                            media.kind == MediaKind.Photo -> media.file
+                            media.kind == MediaKind.Document -> media.image
                             media.isSticker && !media.isAnimatedSticker && !media.isVideoSticker -> media.file ?: media.image
                             else -> null
                         }
@@ -268,7 +268,7 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                             }
                         } else if (image != null) {
                             val origState by produceState<Pair<File?, Boolean>>(null to false, row.id, image, fileLoadGen) {
-                                value = if (media.kind != "图片" || row.id <= 0 || media.secretTtlSeconds > 0) {
+                                value = if (media.kind != MediaKind.Photo || row.id <= 0 || media.secretTtlSeconds > 0) {
                                     null to false
                                 } else {
                                     withContext(Dispatchers.IO) {
@@ -310,14 +310,14 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                                     }
                                 }
                             }
-                        } else if (media.kind == "视频" && row.source != null && row.id > 0 && media.secretTtlSeconds == 0)
+                        } else if (media.kind == MediaKind.Video && row.source != null && row.id > 0 && media.secretTtlSeconds == 0)
                             ExpressiveExoVideo(accountSlot, row, active = active, forceSecure = forceSecure)
-                        else if (media.kind in listOf("视频", "语音", "音频") && media.file != null)
+                        else if (media.kind in listOf(MediaKind.Video, MediaKind.Voice, MediaKind.Audio) && media.file != null)
                             LocalPlayback(
                                 file = media.file,
-                                video = media.kind == "视频",
+                                video = media.kind == MediaKind.Video,
                                 waveform = media.waveform,
-                                isVoice = media.kind == "语音"
+                                isVoice = media.kind == MediaKind.Voice
                             )
                         else if (media.file == null) Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

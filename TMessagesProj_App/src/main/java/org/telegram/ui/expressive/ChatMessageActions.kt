@@ -809,7 +809,7 @@ internal fun MessageActionDialogs(
             val msg = current.message
             val initial = remember(msg) { msg.source?.message ?: msg.text }
             // Web page previews are not media: they keep the 4096 text limit and the "edit text" title.
-            val hasMedia = msg.media != null && msg.media.kind != "网页"
+            val hasMedia = msg.media != null && msg.media.kind != MediaKind.WebPage
             val maxLen = if (hasMedia) mediaCaptionLimit else 4096
             var text by remember(msg) { mutableStateOf(initial) }
             val trimmed = text.trim()

@@ -195,7 +195,7 @@ internal fun formatOutgoingStatus(sendState: Int, id: Int, unread: Boolean, encr
     }
 }
 @Immutable
-internal data class CachedMedia(val kind: String, val title: String, val detail: String = "", val file: File? = null, val image: File? = null,
+internal data class CachedMedia(val kind: MediaKind, val title: String, val detail: String = "", val file: File? = null, val image: File? = null,
     val imageStamp: Long = image?.lastModified() ?: 0, val waveform: ByteArray? = null,
     val spoiler: Boolean = false,
     val secretTtlSeconds: Int = 0,
@@ -310,7 +310,7 @@ internal fun maskSpoilerText(text: String, entities: List<TLRPC.MessageEntity>?)
 }
 
 internal data class DocumentMediaMetadata(
-    val kind: String,
+    val kind: MediaKind,
     val isSticker: Boolean,
     val isAnimatedSticker: Boolean,
     val isVideoSticker: Boolean,
@@ -342,12 +342,12 @@ internal fun inspectDocumentMedia(document: TLRPC.Document): DocumentMediaMetada
     val isVoice = !isSticker && !isGif && audioAttr?.voice == true
     val isVideo = !isSticker && !isGif && videoAttr != null
     val kind = when {
-        isSticker -> "贴纸"
-        isGif -> "GIF"
-        isVoice -> "语音"
-        isVideo -> "视频"
-        audioAttr != null -> "音频"
-        else -> "文件"
+        isSticker -> MediaKind.Sticker
+        isGif -> MediaKind.Gif
+        isVoice -> MediaKind.Voice
+        isVideo -> MediaKind.Video
+        audioAttr != null -> MediaKind.Audio
+        else -> MediaKind.Document
     }
     val duration = when {
         audioAttr != null -> audioAttr.duration.toInt()
@@ -564,7 +564,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
     val media = message.media ?: return null
     if (isExpiredSecretMedia(media)) {
         return CachedMedia(
-            kind = "限时媒体",
+            kind = MediaKind.Expired,
             title = "限时媒体已过期",
             detail = "该阅后即焚或限时媒体已失效",
             secretTtlSeconds = media.ttl_seconds.coerceAtLeast(0)
@@ -586,7 +586,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 else -> "图片"
             }
             CachedMedia(
-                kind = "图片",
+                kind = MediaKind.Photo,
                 title = title,
                 file = image,
                 image = image,
@@ -597,7 +597,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             )
         }
         is TLRPC.TL_messageMediaDocument -> {
-            val document = media.document ?: return CachedMedia("文件", "文件信息不可用")
+            val document = media.document ?: return CachedMedia(MediaKind.Document, "文件信息不可用")
             val meta = inspectDocumentMedia(document)
             val audio = document.attributes.firstOrNull { it is TLRPC.TL_documentAttributeAudio } as? TLRPC.TL_documentAttributeAudio
             val fileDir = when {
@@ -612,7 +612,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 meta.isSticker -> if (meta.stickerEmoji.isNotBlank()) "贴纸 ${meta.stickerEmoji}" else "贴纸"
                 meta.isGif -> "GIF 动图"
                 meta.isRound -> "圆形视频"
-                else -> docName.ifBlank { meta.kind }
+                else -> docName.ifBlank { meta.kind.label }
             }
             val detail = when {
                 meta.isSticker -> listOfNotNull(AndroidUtilities.formatFileSize(document.size)).joinToString(" · ")
@@ -649,12 +649,12 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 durationSeconds = meta.durationSeconds
             )
         }
-        is TLRPC.TL_messageMediaContact -> CachedMedia("联系人", listOfNotNull(media.first_name, media.last_name).joinToString(" "), media.phone_number.orEmpty())
+        is TLRPC.TL_messageMediaContact -> CachedMedia(MediaKind.Contact, listOfNotNull(media.first_name, media.last_name).joinToString(" "), media.phone_number.orEmpty())
         is TLRPC.TL_messageMediaGeoLive ->
-            CachedMedia("位置", media.title?.takeIf { it.isNotBlank() } ?: "实时位置", media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
+            CachedMedia(MediaKind.Location, media.title?.takeIf { it.isNotBlank() } ?: "实时位置", media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
         is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaVenue ->
-            CachedMedia("位置", media.title?.takeIf { it.isNotBlank() } ?: "位置", media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
-        is TLRPC.TL_messageMediaWebPage -> media.webpage?.let { CachedMedia("网页", it.title?.takeIf { t -> t.isNotBlank() } ?: it.site_name.orEmpty(), it.description.orEmpty()) }
+            CachedMedia(MediaKind.Location, media.title?.takeIf { it.isNotBlank() } ?: "位置", media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
+        is TLRPC.TL_messageMediaWebPage -> media.webpage?.let { CachedMedia(MediaKind.WebPage, it.title?.takeIf { t -> t.isNotBlank() } ?: it.site_name.orEmpty(), it.description.orEmpty()) }
         is TLRPC.TL_messageMediaPoll -> {
             val poll = media.poll ?: return null
             val res = media.results
@@ -680,7 +680,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 solution = res?.solution.orEmpty()
             )
             CachedMedia(
-                kind = "投票",
+                kind = MediaKind.Poll,
                 title = model.question,
                 detail = listOfNotNull(
                     if (model.isQuiz) "测验" else "投票",
@@ -692,15 +692,15 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
         }
         is TLRPC.TL_messageMediaDice -> {
             val emoji = media.emoticon?.takeIf { it.isNotBlank() } ?: "🎲"
-            CachedMedia("动态表情", if (media.value > 0) "$emoji 掷出 ${media.value}" else "$emoji 动态表情")
+            CachedMedia(MediaKind.Dice, if (media.value > 0) "$emoji 掷出 ${media.value}" else "$emoji 动态表情")
         }
         is TLRPC.TL_messageMediaStory -> CachedMedia(
-            kind = "故事",
+            kind = MediaKind.Story,
             title = "动态故事 #${media.id}",
             detail = if (media.via_mention) "在故事中提及了此会话" else "分享了动态故事"
         )
         is TLRPC.TL_messageMediaGiveaway -> CachedMedia(
-            kind = "抽奖",
+            kind = MediaKind.Giveaway,
             title = "抽奖赠品（${media.quantity} 份）",
             detail = listOfNotNull(
                 if (media.months > 0) "${media.months} 个月 Premium" else null,
@@ -709,7 +709,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             extraLines = listOfNotNull(media.prize_description?.takeIf { it.isNotBlank() })
         )
         is TLRPC.TL_messageMediaGiveawayResults -> CachedMedia(
-            kind = "抽奖结果",
+            kind = MediaKind.GiveawayResults,
             title = "抽奖开奖：${media.winners_count} 位中奖",
             detail = listOfNotNull(
                 if (media.unclaimed_count > 0) "待领 ${media.unclaimed_count} 份" else null,
@@ -718,17 +718,17 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             extraLines = listOfNotNull(media.prize_description?.takeIf { it.isNotBlank() })
         )
         is TLRPC.TL_messageMediaPaidMedia -> CachedMedia(
-            kind = "付费内容",
+            kind = MediaKind.PaidMedia,
             title = "付费内容（${media.stars_amount} Stars）",
             detail = "包含 ${media.extended_media.orEmpty().size} 项媒体"
         )
         is TLRPC.TL_messageMediaGame -> CachedMedia(
-            kind = "小游戏",
+            kind = MediaKind.Game,
             title = media.game?.title.orEmpty().ifBlank { "小游戏" },
             detail = media.game?.description.orEmpty()
         )
         is TLRPC.TL_messageMediaInvoice -> CachedMedia(
-            kind = "账单",
+            kind = MediaKind.Invoice,
             title = media.title.orEmpty().ifBlank { "账单详情" },
             detail = listOfNotNull(
                 media.currency?.takeIf { it.isNotBlank() },
@@ -742,7 +742,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 "$mark ${item.title?.text.orEmpty()}"
             }
             CachedMedia(
-                kind = "待办清单",
+                kind = MediaKind.Todo,
                 title = media.todo?.title?.text.orEmpty().ifBlank { "待办清单" },
                 detail = "已完成 ${doneIds.size} / ${lines.size} 项",
                 extraLines = lines
@@ -893,7 +893,7 @@ internal fun cachedRichText(
     }
     val webUrl = ((message.source?.media as? TLRPC.TL_messageMediaWebPage)?.webpage?.url)?.let(::normalizeEntityUrl)
     message.media?.let { media ->
-        if (media.kind == "网页" && webUrl != null && onEntityClick != null) {
+        if (media.kind == MediaKind.WebPage && webUrl != null && onEntityClick != null) {
             // P1-5: tapping a link-preview card opens its URL.
             Box(Modifier.fillMaxWidth().clickable(onClickLabel = "打开网页") { onEntityClick(MessageEntityClick.Url(webUrl)) }) {
                 CachedMediaContent(media, null, audioEnabled, onVotePoll, accountSlot)
@@ -1016,8 +1016,8 @@ internal fun shouldUseNativeAudioPlayer(
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val icon = when (media.kind) {
-                    "图片" -> ExpressiveIcons.Image
-                    "视频" -> ExpressiveIcons.Video
+                    MediaKind.Photo -> ExpressiveIcons.Image
+                    MediaKind.Video -> ExpressiveIcons.Video
                     else -> ExpressiveIcons.File
                 }
                 Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
@@ -1123,7 +1123,7 @@ internal fun shouldUseNativeAudioPlayer(
                     }
                 }
             }
-            if (media.secretTtlSeconds > 0 && media.kind != "限时媒体") {
+            if (media.secretTtlSeconds > 0 && media.kind != MediaKind.Expired) {
                 val ttlText = if (media.secretTtlSeconds == Int.MAX_VALUE) "阅后即焚媒体 · 点击进入查看器" else "限时 ${formatTtlDuration(media.secretTtlSeconds)} 媒体 · 点击进入查看器"
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -1188,29 +1188,29 @@ internal fun shouldUseNativeAudioPlayer(
                 }
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                if (media.kind in listOf("图片", "文件", "语音", "音频", "视频")) {
+                if (media.kind in listOf(MediaKind.Photo, MediaKind.Document, MediaKind.Voice, MediaKind.Audio, MediaKind.Video)) {
                     Text(
                         if (media.file == null) "未下载到本机" else "本机文件",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (onOpen != null && media.kind in listOf("图片", "文件", "视频", "语音", "音频")) {
+                if (onOpen != null && media.kind in listOf(MediaKind.Photo, MediaKind.Document, MediaKind.Video, MediaKind.Voice, MediaKind.Audio)) {
                     TextButton(onClick = onOpen, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
                         Text(if (media.secretTtlSeconds > 0) "查看限时媒体" else "打开本机媒体")
                     }
                 }
             }
-            if (audioEnabled && media.secretTtlSeconds == 0 && (media.kind == "语音" || media.kind == "音频")) {
+            if (audioEnabled && media.secretTtlSeconds == 0 && (media.kind == MediaKind.Voice || media.kind == MediaKind.Audio)) {
                 val src = sourceForPlayback
                 val accountActivated = runCatching {
                     org.telegram.messenger.UserConfig.getInstance(accountSlot).isClientActivated
                 }.getOrDefault(false)
                 if (shouldUseNativeAudioPlayer(src, media.file != null, accountActivated)) {
                     // P2-B2: real messages play through MediaController so playback survives navigation.
-                    NativeMessageAudioPlayer(accountSlot, src!!, isVoice = media.kind == "语音")
+                    NativeMessageAudioPlayer(accountSlot, src!!, isVoice = media.kind == MediaKind.Voice)
                 } else {
-                    media.file?.let { LocalPlayback(it, waveform = media.waveform, isVoice = media.kind == "语音") }
+                    media.file?.let { LocalPlayback(it, waveform = media.waveform, isVoice = media.kind == MediaKind.Voice) }
                 }
             }
         }

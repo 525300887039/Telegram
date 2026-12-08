@@ -186,8 +186,8 @@ private data class ResolvedTransferTarget(
                         key.account.slot,
                         it,
                         if (it is TLRPC.PhotoSize) FileLoader.MEDIA_DIR_IMAGE
-                        else if (message.media?.kind == "视频") FileLoader.MEDIA_DIR_VIDEO
-                        else if (message.media?.kind == "语音") FileLoader.MEDIA_DIR_AUDIO
+                        else if (message.media?.kind == MediaKind.Video) FileLoader.MEDIA_DIR_VIDEO
+                        else if (message.media?.kind == MediaKind.Voice) FileLoader.MEDIA_DIR_AUDIO
                         else FileLoader.MEDIA_DIR_DOCUMENT
                     )
                 } != null

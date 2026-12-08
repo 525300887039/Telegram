@@ -50,19 +50,19 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
     }
     try {
         progress("content URI import, type validation, private scope, durable attachment, photo/video/document parameters")
-        for ((kind, mime) in listOf("图片" to "*/*", "视频" to "video/*", "文件" to "*/*")) {
+        for ((kind, mime) in listOf(MediaKind.Photo to "*/*", MediaKind.Video to "video/*", MediaKind.Document to "*/*")) {
             val intent = attachmentIntent(kind)
             check(intent.action == android.content.Intent.ACTION_OPEN_DOCUMENT && intent.type == mime && intent.hasCategory(android.content.Intent.CATEGORY_OPENABLE))
-            if (kind == "图片") {
+            if (kind == MediaKind.Photo) {
                 check(intent.getStringArrayExtra(android.content.Intent.EXTRA_MIME_TYPES)?.contentEquals(arrayOf("image/*", "video/*")) == true)
                 check(intent.getBooleanExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, false))
             }
         }
         runBlocking {
-            check(runCatching { importAttachment(fixtureContext, key, Uri.fromFile(file), "文件") }.isFailure)
-            check(runCatching { importAttachment(fixtureContext, key, uri(empty), "文件") }.isFailure)
-            check(runCatching { importAttachment(fixtureContext, key, uri(file), "图片") }.isFailure)
-            for ((f, kind) in listOf(image to "图片", video to "视频", file to "文件")) {
+            check(runCatching { importAttachment(fixtureContext, key, Uri.fromFile(file), MediaKind.Document) }.isFailure)
+            check(runCatching { importAttachment(fixtureContext, key, uri(empty), MediaKind.Document) }.isFailure)
+            check(runCatching { importAttachment(fixtureContext, key, uri(file), MediaKind.Photo) }.isFailure)
+            for ((f, kind) in listOf(image to MediaKind.Photo, video to MediaKind.Video, file to MediaKind.Document)) {
                 val imported = importAttachment(fixtureContext, key, uri(f), kind)
                 check(File(imported.path).readBytes().contentEquals(f.readBytes()))
                 validateAttachment(fixtureContext, key, imported)
@@ -74,8 +74,8 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
                 check(params.peer == key.dialogId && params.caption == "说明" && params.message == null && params.path == imported.path && params.notify)
                 check(params.params["expressive_submission"] == "test-media")
                 when (kind) {
-                    "图片" -> check(params.photo != null && params.photo.sizes.isNotEmpty() && params.document == null)
-                    "视频" -> check(MessageObject.isVideoDocument(params.document) && params.document.attributes.any { it is TLRPC.TL_documentAttributeVideo && it.w > 0 && it.duration > 0 })
+                    MediaKind.Photo -> check(params.photo != null && params.photo.sizes.isNotEmpty() && params.document == null)
+                    MediaKind.Video -> check(MessageObject.isVideoDocument(params.document) && params.document.attributes.any { it is TLRPC.TL_documentAttributeVideo && it.w > 0 && it.duration > 0 })
                     else -> check(params.document.mime_type == "text/plain" && params.document.size == file.length() && FileLoader.getDocumentFileName(params.document) == file.name)
                 }
                 check(runCatching { attachmentSendParams(fixtureContext, key, draft.copy(text = "x".repeat(1025)), null, null, "bad") }.isFailure)
@@ -124,7 +124,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         var cancelPick = false
         runOnMainSync {
             checkNotNull(composeView(activity.window.decorView)).setContent {
-                CompositionLocalProvider(androidx.compose.ui.platform.LocalContext provides fixtureContext, LocalAttachmentPicker provides { kind -> if (cancelPick) null else uri(if (kind == "图片") image else if (kind == "视频") video else file) }) {
+                CompositionLocalProvider(androidx.compose.ui.platform.LocalContext provides fixtureContext, LocalAttachmentPicker provides { kind -> if (cancelPick) null else uri(if (kind == MediaKind.Photo) image else if (kind == MediaKind.Video) video else file) }) {
                     MaterialExpressiveTheme { Column(Modifier.fillMaxSize().systemBarsPadding()) {
                         CachedChatBody(key, Result.success(rows), store, business = business, confirmBeforeSend = true, onRefresh = {})
                     } }
@@ -137,7 +137,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         tap("选择照片/视频"); await("selected image preview") { has("关闭查看器") && nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
         capture("preview"); check(sends == 0)
         tap("关闭查看器"); await("selected attachment") { hasDescription("发送附件") }
-        check(store.read(key).attachment?.kind == "图片")
+        check(store.read(key).attachment?.kind == MediaKind.Photo)
         tap("移除附件"); await("removed attachment") { store.read(key).attachment == null }
         cancelPick = true
         tapDescription("附件与工具"); await("file option") { has("选择文件") }
@@ -154,7 +154,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         runOnMainSync {
             rows = listOf(CachedMessage(-31, "失败附件", 1, true, true,
                 source = TLRPC.TL_message().apply { id = -31; random_id = 567; params = hashMapOf("expressive_submission" to "failed-media") },
-                media = CachedMedia("文件", "原附件", file = file), sendState = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR))
+                media = CachedMedia(MediaKind.Document, "原附件", file = file), sendState = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR))
         }
         await("failed media retry action") { has("重试原消息") }
         tap("重试原消息"); await("retry original media identity") { retries == 1 }; check(sends == 1)
@@ -180,7 +180,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         tap("取消本次发送"); await("upload cancel again") { has("确认取消发送") }; tap("确认取消发送")
         await("upload canceled") { cancels == 2 && !has("确认取消发送") }
         val restoreKey = key.copy(dialogId = -904)
-        val restoredAttachment = runBlocking { importAttachment(fixtureContext, restoreKey, uri(file), "文件") }
+        val restoredAttachment = runBlocking { importAttachment(fixtureContext, restoreKey, uri(file), MediaKind.Document) }
         val restoreStore = ChatDraftStore(targetContext.getSharedPreferences("expressive-transfer-restore", Context.MODE_PRIVATE))
         restoreStore.write(restoreKey, LocalChatDraft("另起进程恢复附件 👋", submission = "uncertain-fixture-handoff", attachment = restoredAttachment))
         check(restoreStore.flush())

@@ -60,7 +60,7 @@ internal fun sanitizeShareFileName(raw: String): String =
 internal fun buildShareFileName(
     rawName: String?,
     mime: String,
-    kind: String,
+    kind: MediaKind,
     index: Int,
     extensionFromMime: (String) -> String? = { SHARE_MIME_EXT_FALLBACK[it] }
 ): String {
@@ -68,9 +68,9 @@ internal fun buildShareFileName(
     val clean = sanitizeShareFileName(rawName.orEmpty())
     val base = clean.ifBlank {
         when (kind) {
-            "图片" -> "分享图片_${index + 1}"
-            "视频" -> "分享视频_${index + 1}"
-            "GIF" -> "分享动图_${index + 1}"
+            MediaKind.Photo -> "分享图片_${index + 1}"
+            MediaKind.Video -> "分享视频_${index + 1}"
+            MediaKind.Gif -> "分享动图_${index + 1}"
             else -> "分享文件_${index + 1}"
         }
     }
@@ -82,18 +82,18 @@ internal fun buildShareFileName(
 internal fun parseDirectShareShortcutId(shortcutId: String?): Long =
     shortcutId?.takeIf { it.startsWith("did3_") }?.removePrefix("did3_")?.toLongOrNull() ?: 0L
 
-internal fun classifyShareKind(mime: String, lowerUri: String): String = when {
-    mime == "image/gif" || lowerUri.endsWith(".gif") -> "GIF"
-    mime.startsWith("image/") || lowerUri.endsWith(".jpg") || lowerUri.endsWith(".jpeg") || lowerUri.endsWith(".png") || lowerUri.endsWith(".webp") -> "图片"
-    mime.startsWith("video/") -> "视频"
-    else -> "文件"
+internal fun classifyShareKind(mime: String, lowerUri: String): MediaKind = when {
+    mime == "image/gif" || lowerUri.endsWith(".gif") -> MediaKind.Gif
+    mime.startsWith("image/") || lowerUri.endsWith(".jpg") || lowerUri.endsWith(".jpeg") || lowerUri.endsWith(".png") || lowerUri.endsWith(".webp") -> MediaKind.Photo
+    mime.startsWith("video/") -> MediaKind.Video
+    else -> MediaKind.Document
 }
 
 internal data class StagedShareFile(
     val path: String,
     val name: String,
     val mime: String,
-    val kind: String,
+    val kind: MediaKind,
     val bytes: Long
 )
 
@@ -300,9 +300,9 @@ private fun dispatchShareToTarget(
         return
     }
 
-    val mediaFiles = staged.filter { it.kind == "图片" || it.kind == "视频" }
+    val mediaFiles = staged.filter { it.kind == MediaKind.Photo || it.kind == MediaKind.Video }
     // GIFs go through the document route so they stay animated instead of being compressed to a still photo.
-    val docFiles = staged.filter { it.kind == "文件" || it.kind == "GIF" }
+    val docFiles = staged.filter { it.kind == MediaKind.Document || it.kind == MediaKind.Gif }
     var captionSent = false
 
     if (mediaFiles.isNotEmpty()) {
@@ -311,8 +311,8 @@ private fun dispatchShareToTarget(
             mediaList.add(
                 SendMessagesHelper.SendingMediaInfo().apply {
                     path = file.path
-                    isVideo = file.kind == "视频"
-                    forceImage = file.kind == "图片"
+                    isVideo = file.kind == MediaKind.Video
+                    forceImage = file.kind == MediaKind.Photo
                     if (idx == 0 && docFiles.isEmpty() && trimmed.isNotEmpty() && trimmed.length <= 1024) {
                         caption = trimmed
                         captionSent = true
@@ -478,8 +478,8 @@ internal fun ExpressiveShareSheetScreen(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Icon(
                                     when (f.kind) {
-                                        "图片", "GIF" -> ExpressiveIcons.Image
-                                        "视频" -> ExpressiveIcons.Video
+                                        MediaKind.Photo, MediaKind.Gif -> ExpressiveIcons.Image
+                                        MediaKind.Video -> ExpressiveIcons.Video
                                         else -> ExpressiveIcons.File
                                     },
                                     contentDescription = null,

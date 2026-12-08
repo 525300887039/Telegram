@@ -73,7 +73,7 @@ internal data class DraftAttachment(
     val path: String,
     val name: String,
     val mime: String,
-    val kind: String,
+    val kind: MediaKind,
     val bytes: Long,
     val waveform: ByteArray? = null
 ) {
@@ -81,7 +81,7 @@ internal data class DraftAttachment(
         .put("path", path)
         .put("name", name)
         .put("mime", mime)
-        .put("kind", kind)
+        .put("kind", kind.label)
         .put("bytes", bytes)
         .apply {
             if (waveform != null && waveform.isNotEmpty()) {
@@ -92,9 +92,9 @@ internal data class DraftAttachment(
     fun media() = CachedMedia(
         kind = kind,
         title = name,
-        detail = AndroidUtilities.formatFileSize(bytes) + if (kind == "图片") " · 压缩图片" else " · 原文件",
+        detail = AndroidUtilities.formatFileSize(bytes) + if (kind == MediaKind.Photo) " · 压缩图片" else " · 原文件",
         file = File(path),
-        image = if (kind == "图片") File(path) else null,
+        image = if (kind == MediaKind.Photo) File(path) else null,
         waveform = waveform
     )
 
@@ -126,7 +126,7 @@ internal data class DraftAttachment(
                 json.getString("path"),
                 json.getString("name"),
                 json.getString("mime"),
-                json.getString("kind"),
+                MediaKind.fromLabel(json.getString("kind")) ?: MediaKind.Document,
                 json.getLong("bytes"),
                 wf
             )
@@ -136,12 +136,12 @@ internal data class DraftAttachment(
 
 internal const val MAX_DRAFT_ATTACHMENTS = 10
 
-internal val LocalAttachmentPicker = staticCompositionLocalOf<(suspend (String) -> Uri?)?> { null }
-internal val LocalMultiAttachmentPicker = staticCompositionLocalOf<(suspend (String) -> List<Uri>)?> { null }
-internal fun attachmentIntent(kind: String) = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+internal val LocalAttachmentPicker = staticCompositionLocalOf<(suspend (MediaKind) -> Uri?)?> { null }
+internal val LocalMultiAttachmentPicker = staticCompositionLocalOf<(suspend (MediaKind) -> List<Uri>)?> { null }
+internal fun attachmentIntent(kind: MediaKind) = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
     addCategory(Intent.CATEGORY_OPENABLE)
-    type = when (kind) { "图片" -> "*/*"; "视频" -> "video/*"; else -> "*/*" }
-    if (kind == "图片") {
+    type = when (kind) { MediaKind.Photo -> "*/*"; MediaKind.Video -> "video/*"; else -> "*/*" }
+    if (kind == MediaKind.Photo) {
         // P1-4: the album picker mixes photos and videos.
         putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
@@ -161,13 +161,13 @@ internal fun maxAttachmentBytesForAccount(accountSlot: Int): Long {
 }
 
 /** Copy the granted content stream, never a provider-supplied filesystem path. Originals are untouched. */
-internal suspend fun importAttachment(context: Context, key: ChatKey, uri: Uri, kind: String): DraftAttachment = withContext(Dispatchers.IO) {
+internal suspend fun importAttachment(context: Context, key: ChatKey, uri: Uri, kind: MediaKind): DraftAttachment = withContext(Dispatchers.IO) {
     require(uri.scheme == "content") { "请选择系统文件提供器中的文件。" }
-    require(kind in listOf("图片", "视频", "文件"))
+    require(kind in listOf(MediaKind.Photo, MediaKind.Video, MediaKind.Document))
     val resolver = context.contentResolver
     val mime = resolver.getType(uri)?.takeIf { it.length <= 128 && it.matches(Regex("[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+")) }
         ?.lowercase(java.util.Locale.ROOT) ?: "application/octet-stream"
-    require(kind == "文件" || mime.startsWith(if (kind == "图片") "image/" else "video/")) { "所选文件类型不匹配。" }
+    require(kind == MediaKind.Document || mime.startsWith(if (kind == MediaKind.Photo) "image/" else "video/")) { "所选文件类型不匹配。" }
     val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
         if (it.moveToFirst()) it.getString(0) else null
     }.orEmpty().replace(Regex("[\\p{Cntrl}/\\\\]"), "_").take(200).ifBlank { "附件" }
@@ -199,7 +199,7 @@ internal fun validateAttachment(context: Context, key: ChatKey, attachment: Draf
     val maxBytes = maxAttachmentBytesForAccount(key.account.slot)
     require(file.canonicalFile.parentFile == attachmentDirectory(context, key).canonicalFile) { "附件不属于当前会话。" }
     require(file.isFile && file.length() == attachment.bytes && attachment.bytes in 1 until maxBytes) { "附件已移除或超出大小限制，请重新选择。" }
-    require(attachment.kind in listOf("图片", "视频", "文件", "语音"))
+    require(attachment.kind in listOf(MediaKind.Photo, MediaKind.Video, MediaKind.Document, MediaKind.Voice))
 }
 
 internal suspend fun prepareGroupedMediaInfo(
@@ -220,13 +220,13 @@ internal suspend fun prepareGroupedMediaInfo(
         validateAttachment(context, key, att)
         val info = SendMessagesHelper.SendingMediaInfo().apply {
             path = att.path
-            isVideo = att.kind == "视频"
-            forceImage = att.kind == "图片"
+            isVideo = att.kind == MediaKind.Video
+            forceImage = att.kind == MediaKind.Photo
             if (idx == 0 && draft.text.isNotBlank()) {
                 caption = draft.text
                 if (builtEntities.isNotEmpty()) entities = builtEntities
             }
-            params = hashMapOf("expressive_submission" to token, "expressive_media_kind" to att.kind)
+            params = hashMapOf("expressive_submission" to token, "expressive_media_kind" to att.kind.label)
         }
         result.add(info)
     }
@@ -251,9 +251,9 @@ internal suspend fun attachmentSendParams(
     result.message = null
     result.caption = draft.text
     result.path = attachment.path
-    result.params["expressive_media_kind"] = attachment.kind
-    if (attachment.kind == "文件") result.params["forceDocument"] = "1"
-    if (attachment.kind == "图片") {
+    result.params["expressive_media_kind"] = attachment.kind.label
+    if (attachment.kind == MediaKind.Document) result.params["forceDocument"] = "1"
+    if (attachment.kind == MediaKind.Photo) {
         result.photo = SendMessagesHelper.getInstance(key.account.slot).generatePhotoSizes(attachment.path, null)
             ?: error("图片无法解码，请作为文件发送。")
     } else {
@@ -261,7 +261,7 @@ internal suspend fun attachmentSendParams(
             file_reference = byteArrayOf(); size = attachment.bytes; mime_type = attachment.mime
             date = (System.currentTimeMillis() / 1000).toInt()
             attributes.add(TLRPC.TL_documentAttributeFilename().apply { file_name = attachment.name })
-            if (attachment.kind == "语音") {
+            if (attachment.kind == MediaKind.Voice) {
                 val reader = MediaMetadataRetriever()
                 val durationSec = try {
                     java.io.FileInputStream(attachment.path).use { reader.setDataSource(it.fd) }
@@ -283,7 +283,7 @@ internal suspend fun attachmentSendParams(
                         waveform = wf
                     }
                 })
-            } else if (attachment.kind == "视频") {
+            } else if (attachment.kind == MediaKind.Video) {
                 val reader = MediaMetadataRetriever()
                 try {
                     java.io.FileInputStream(attachment.path).use { reader.setDataSource(it.fd) }
@@ -356,7 +356,7 @@ internal fun isMp4FastStart(file: File): Boolean =
 internal class AttachmentPickerController(
     val selecting: Boolean,
     val error: String?,
-    val pick: (String) -> Unit,
+    val pick: (MediaKind) -> Unit,
     val capture: ((Boolean) -> Unit)? = null,
     val canCapture: Boolean = false,
     val previewIndex: Int?,
@@ -384,7 +384,7 @@ internal fun rememberAttachmentPickerController(
         if (current.submission.isNotEmpty()) return@LaunchedEffect
         val (uri, isVideo) = recoveredCapture?.invoke(key.account.slot, key.dialogId) ?: return@LaunchedEffect
         runCatching {
-            importAttachment(context, key, uri, if (isVideo) "视频" else "图片")
+            importAttachment(context, key, uri, if (isVideo) MediaKind.Video else MediaKind.Photo)
         }.onSuccess { imported ->
             onDraft(current.withAttachments(current.allAttachments + imported))
         }.onFailure { error = it.message ?: "恢复拍摄内容失败。" }
@@ -405,15 +405,15 @@ internal fun rememberAttachmentPickerController(
                     try {
                         val uris = if (multiPicker != null) multiPicker(kind) else listOfNotNull(singlePicker?.invoke(kind))
                         if (uris.isNotEmpty()) {
-                            val existing = if (kind == "图片" && current.allAttachments.all { it.kind == "图片" || it.kind == "视频" }) current.allAttachments else emptyList()
+                            val existing = if (kind == MediaKind.Photo && current.allAttachments.all { it.kind == MediaKind.Photo || it.kind == MediaKind.Video }) current.allAttachments else emptyList()
                             if (existing.size + uris.size > MAX_DRAFT_ATTACHMENTS) {
                                 error("单组相册最多支持 $MAX_DRAFT_ATTACHMENTS 个媒体附件，已拒绝超限选择。")
                             }
                             val imported = ArrayList<DraftAttachment>(uris.size)
                             try {
                                 for (uri in uris) {
-                                    val effectiveKind = if (kind == "图片" &&
-                                        context.contentResolver.getType(uri)?.startsWith("video/") == true) "视频" else kind
+                                    val effectiveKind = if (kind == MediaKind.Photo &&
+                                        context.contentResolver.getType(uri)?.startsWith("video/") == true) MediaKind.Video else kind
                                     imported.add(importAttachment(context, key, uri, effectiveKind))
                                 }
                             } catch (e: Throwable) {
@@ -424,7 +424,7 @@ internal fun rememberAttachmentPickerController(
                                 imported.forEach { File(it.path).delete() }
                                 error("草稿已提交，所选附件未加入。")
                             }
-                            val nextList = if (kind == "图片" && existing.isNotEmpty()) existing + imported else imported
+                            val nextList = if (kind == MediaKind.Photo && existing.isNotEmpty()) existing + imported else imported
                             onDraft(current.withAttachments(nextList))
                             previewIndex = if (nextList.size == 1) 0 else null
                         }
@@ -446,7 +446,7 @@ internal fun rememberAttachmentPickerController(
                     try {
                         val uri = cameraCapturer.invoke(isVideo)
                         if (uri != null) {
-                            val kind = if (isVideo) "视频" else "图片"
+                            val kind = if (isVideo) MediaKind.Video else MediaKind.Photo
                             val imported = try {
                                 importAttachment(context, key, uri, kind)
                             } finally {
@@ -504,9 +504,9 @@ internal fun AttachmentBannerAndPreview(
                     val attachment = all.first()
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         val icon = when (attachment.kind) {
-                            "图片" -> ExpressiveIcons.Image
-                            "视频" -> ExpressiveIcons.Video
-                            "语音" -> ExpressiveIcons.Mic
+                            MediaKind.Photo -> ExpressiveIcons.Image
+                            MediaKind.Video -> ExpressiveIcons.Video
+                            MediaKind.Voice -> ExpressiveIcons.Mic
                             else -> ExpressiveIcons.File
                         }
                         Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))

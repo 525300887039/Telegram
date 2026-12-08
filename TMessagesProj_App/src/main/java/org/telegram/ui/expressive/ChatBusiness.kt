@@ -183,7 +183,7 @@ internal class ChatBusiness(
     val send: suspend (LocalChatDraft, String, NativeDraft) -> Unit,
     val retry: suspend (CachedMessage) -> Unit,
     val destination: () -> String = { "当前测试会话" },
-    val mediaPermission: (String) -> String? = { permission() },
+    val mediaPermission: (MediaKind) -> String? = { permission() },
     val syncNativeDraft: ((String, Int) -> Unit)? = null,
     val clearNativeDraft: (() -> Unit)? = null,
     val isBlockedPeer: (() -> Boolean)? = null,
@@ -192,7 +192,7 @@ internal class ChatBusiness(
     val sendWithOptions: (suspend (LocalChatDraft, String, NativeDraft, SendOptions) -> Unit)? = null
 )
 
-internal fun nativeSendRestriction(key: ChatKey, kind: String? = null, metadata: PermissionMetadata? = null): String? {
+internal fun nativeSendRestriction(key: ChatKey, kind: MediaKind? = null, metadata: PermissionMetadata? = null): String? {
     if (!key.account.isCurrent()) return "账号已退出或重新登录，请重新打开会话。"
     if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) return "请先解锁 Telegram。"
     if (UserConfig.selectedAccount != key.account.slot) return "请先在 Telegram 主界面切换到此账号，再发送。"
@@ -214,10 +214,10 @@ internal fun nativeSendRestriction(key: ChatKey, kind: String? = null, metadata:
         val full = controller.getChatFull(chat.id) ?: return "发送权限资料尚未加载。"
         if (full.blocked) return "此会话已被屏蔽，请先解除屏蔽后再发送。"
         if (ChatObject.isNotInChat(chat) || !ChatObject.canSendMessages(chat) || !(when (kind) {
-                "图片" -> ChatObject.canSendPhoto(chat)
-                "视频" -> ChatObject.canSendVideo(chat)
-                "文件" -> ChatObject.canSendDocument(chat)
-                "语音" -> ChatObject.canSendVoice(chat)
+                MediaKind.Photo -> ChatObject.canSendPhoto(chat)
+                MediaKind.Video -> ChatObject.canSendVideo(chat)
+                MediaKind.Document -> ChatObject.canSendDocument(chat)
+                MediaKind.Voice -> ChatObject.canSendVoice(chat)
                 else -> ChatObject.canSendPlain(chat)
             }) ||
             ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.canPost(chat)) return "当前没有发送${kind ?: "文字"}的权限。"
@@ -292,10 +292,10 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
         val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
         return if (chat != null) ChatObject.getSendAsPeerId(chat, controller.getChatFull(chat.id), true) else key.account.userId
     }
-    fun restriction(kind: String? = null): String? =
+    fun restriction(kind: MediaKind? = null): String? =
         if (permissions != null && !permissions.ready) "发送权限资料尚未就绪。"
         else nativeSendRestriction(key, kind, metadata)
-    fun checkCurrent(kind: String? = null) { check(Looper.myLooper() == Looper.getMainLooper()); check(restriction(kind) == null) { restriction(kind).orEmpty() } }
+    fun checkCurrent(kind: MediaKind? = null) { check(Looper.myLooper() == Looper.getMainLooper()); check(restriction(kind) == null) { restriction(kind).orEmpty() } }
     /** Secret chats may reply to their own (negative id) delivered messages. */
     suspend fun loadReplySource(draft: LocalChatDraft): TLRPC.Message? {
         if (draft.replyId == 0) return null
@@ -331,7 +331,7 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                 PreparedAlbum(prepared, replyMessageObj, topMessageObj, quoteObj)
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
-            val forceDoc = attachments.any { it.kind == "文件" }
+            val forceDoc = attachments.any { it.kind == MediaKind.Document }
             SendMessagesHelper.prepareSendingMedia(
                 AccountInstance.getInstance(key.account.slot),
                 preparedList,
@@ -383,11 +383,11 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
         send = { draft, token, expected -> dispatchWithOptions(draft, token, expected, SendOptions()) },
         sendWithOptions = ::dispatchWithOptions,
         retry = { message ->
-            checkCurrent(message.source?.params?.get("expressive_media_kind") ?: message.media?.kind)
+            checkCurrent(MediaKind.fromLabel(message.source?.params?.get("expressive_media_kind")) ?: message.media?.kind)
             check(!SendMessagesHelper.getInstance(key.account.slot).isSendingMessage(message.id)) { "原消息已在发送中。" }
             // Re-read immediately before retry. Reuse the original id/random_id via Telegram's retry path.
             val fresh = loadCachedMessage(key, message.id)
-            checkCurrent(fresh?.source?.params?.get("expressive_media_kind") ?: fresh?.media?.kind)
+            checkCurrent(MediaKind.fromLabel(fresh?.source?.params?.get("expressive_media_kind")) ?: fresh?.media?.kind)
             check(fresh != null && fresh.mine && fresh.source != null && fresh.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR &&
                 fresh.source.params?.containsKey("expressive_submission") == true) { "此消息状态已变化，请刷新。" }
             check(!SendMessagesHelper.getInstance(key.account.slot).isSendingMessage(message.id)) { "原消息已在发送中。" }
@@ -634,7 +634,7 @@ internal suspend fun submitChatDraft(
     slowmodeTick
     val restriction = if (attachments.isEmpty()) business.permission()
         else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
-    val voiceRestriction = business.mediaPermission("语音")
+    val voiceRestriction = business.mediaPermission(MediaKind.Voice)
     val hasPickerProvider = LocalAttachmentPicker.current != null || LocalMultiAttachmentPicker.current != null
     val pickerController = rememberAttachmentPickerController(key, draft, onDraft)
     LaunchedEffect(confirm != null || busy || sendOptionsOpen) {
@@ -1132,9 +1132,9 @@ internal suspend fun submitChatDraft(
             ) {
                 if (hasPickerProvider) {
                     listOf(
-                        "图片" to ExpressiveIcons.Image,
-                        "视频" to ExpressiveIcons.Video,
-                        "文件" to ExpressiveIcons.File
+                        MediaKind.Photo to ExpressiveIcons.Image,
+                        MediaKind.Video to ExpressiveIcons.Video,
+                        MediaKind.Document to ExpressiveIcons.File
                     ).forEach { (kind, icon) ->
                         FilledTonalButton(
                             enabled = !pickerController.selecting && draft.submission.isEmpty(),
@@ -1145,7 +1145,7 @@ internal suspend fun submitChatDraft(
                         ) {
                             Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text(if (kind == "图片") "选择照片/视频" else "选择$kind", style = MaterialTheme.typography.labelMedium)
+                            Text(if (kind == MediaKind.Photo) "选择照片/视频" else "选择$kind", style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }

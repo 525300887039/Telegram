@@ -214,7 +214,7 @@ class ExpressivePhase8And9Test {
             attributes.add(TLRPC.TL_documentAttributeImageSize().apply { w = 512; h = 512 })
         }
         val staticMeta = inspectDocumentMedia(staticSticker)
-        assertEquals("贴纸", staticMeta.kind)
+        assertEquals(MediaKind.Sticker, staticMeta.kind)
         assertTrue(staticMeta.isSticker)
         assertFalse(staticMeta.isAnimatedSticker)
         assertFalse(staticMeta.isVideoSticker)
@@ -243,7 +243,7 @@ class ExpressivePhase8And9Test {
             attributes.add(TLRPC.TL_documentAttributeVideo().apply { w = 480; h = 320; duration = 3.0 })
         }
         val gifMeta = inspectDocumentMedia(gifDoc)
-        assertEquals("GIF", gifMeta.kind)
+        assertEquals(MediaKind.Gif, gifMeta.kind)
         assertTrue(gifMeta.isGif && !gifMeta.isSticker && !gifMeta.isVideo)
         assertEquals("GIF 动图", describeMediaFallback(TLRPC.TL_messageMediaDocument().apply { document = gifDoc }))
     }
@@ -259,12 +259,12 @@ class ExpressivePhase8And9Test {
         assertFalse(shouldAutoDownloadPhoto(2_000_000L, isTtlSecret = false, policy = disabled))
         assertFalse(shouldAutoDownloadPhoto(10_000_000L, isTtlSecret = false, policy = wifi))
 
-        assertTrue(shouldAutoDownloadDocument("贴纸", 500_000L, isTtlSecret = false, policy = mobile))
-        assertTrue(shouldAutoDownloadDocument("GIF", 4_000_000L, isTtlSecret = false, policy = wifi))
-        assertFalse(shouldAutoDownloadDocument("GIF", 4_000_000L, isTtlSecret = false, policy = mobile))
-        assertFalse(shouldAutoDownloadDocument("GIF", 500_000L, isTtlSecret = true, policy = wifi))
-        assertFalse(shouldAutoDownloadDocument("视频", 100_000L, isTtlSecret = false, policy = wifi))
-        assertFalse(shouldAutoDownloadDocument("文件", 100_000L, isTtlSecret = false, policy = wifi))
+        assertTrue(shouldAutoDownloadDocument(MediaKind.Sticker, 500_000L, isTtlSecret = false, policy = mobile))
+        assertTrue(shouldAutoDownloadDocument(MediaKind.Gif, 4_000_000L, isTtlSecret = false, policy = wifi))
+        assertFalse(shouldAutoDownloadDocument(MediaKind.Gif, 4_000_000L, isTtlSecret = false, policy = mobile))
+        assertFalse(shouldAutoDownloadDocument(MediaKind.Gif, 500_000L, isTtlSecret = true, policy = wifi))
+        assertFalse(shouldAutoDownloadDocument(MediaKind.Video, 100_000L, isTtlSecret = false, policy = wifi))
+        assertFalse(shouldAutoDownloadDocument(MediaKind.Document, 100_000L, isTtlSecret = false, policy = wifi))
 
         assertTrue(shouldAutoDownloadThumb(128_000L, isTtlSecret = false, policy = mobile))
         assertFalse(shouldAutoDownloadThumb(128_000L, isTtlSecret = true, policy = wifi))
@@ -286,8 +286,8 @@ class ExpressivePhase8And9Test {
 
         assertEquals("hello_world.pdf", sanitizeExportFileName("../hello/world.pdf", "fallback.bin"))
         assertEquals("fallback.bin", sanitizeExportFileName("..", "fallback.bin"))
-        assertEquals("video/mp4", resolveExportMime("clip.mp4", "", "GIF"))
-        assertEquals("application/pdf", resolveExportMime("doc.pdf", "application/pdf", "文件"))
+        assertEquals("video/mp4", resolveExportMime("clip.mp4", "", MediaKind.Gif))
+        assertEquals("application/pdf", resolveExportMime("doc.pdf", "application/pdf", MediaKind.Document))
     }
 
     @Test

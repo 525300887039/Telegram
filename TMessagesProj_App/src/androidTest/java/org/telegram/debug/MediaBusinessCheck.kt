@@ -175,9 +175,9 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         progress("viewer: image zoom, album navigation, video prepare/seek/pause, lifecycle, missing/corrupt file retry")
         val source = TLRPC.TL_message().apply { grouped_id = 7; message = "相册说明" }
         val rows = listOf(
-            CachedMessage(1, "相册说明", 1, false, true, source = source, media = CachedMedia("图片", "相册图片 1", file = image, image = image)),
-            CachedMessage(2, "相册说明", 2, false, true, source = source, media = CachedMedia("视频", "本机视频 2", file = video)),
-            CachedMessage(3, "other", 3, false, true, media = CachedMedia("图片", "other", file = image, image = image))
+            CachedMessage(1, "相册说明", 1, false, true, source = source, media = CachedMedia(MediaKind.Photo, "相册图片 1", file = image, image = image)),
+            CachedMessage(2, "相册说明", 2, false, true, source = source, media = CachedMedia(MediaKind.Video, "本机视频 2", file = video)),
+            CachedMessage(3, "other", 3, false, true, media = CachedMedia(MediaKind.Photo, "other", file = image, image = image))
         )
         // P2-B3: photos / videos page through every loaded visual item of the chat, not only the album.
         check(viewerItems(rows, 1).map { it.id } == listOf(1, 2, 3))

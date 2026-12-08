@@ -45,7 +45,7 @@ private val EXPORT_EXT_MIME = mapOf(
 )
 
 /** P1-8: concrete MIME only — MediaStore rejects / misfiles wildcard MIME types (image-star). */
-internal fun resolveExportMime(fileName: String, mimeHint: String, kind: String): String {
+internal fun resolveExportMime(fileName: String, mimeHint: String, kind: MediaKind): String {
     val normalizedHint = mimeHint.trim().lowercase(Locale.ROOT)
     if (normalizedHint.contains('/') && '*' !in normalizedHint && normalizedHint != "application/octet-stream") {
         return normalizedHint
@@ -57,24 +57,24 @@ internal fun resolveExportMime(fileName: String, mimeHint: String, kind: String)
             ?.takeIf { '*' !in it }?.let { return it }
     }
     return when (kind) {
-        "图片" -> "image/jpeg"
-        "视频", "GIF" -> "video/mp4"
-        "语音" -> "audio/ogg"
-        "音频" -> "audio/mp4"
-        "贴纸" -> "image/webp"
+        MediaKind.Photo -> "image/jpeg"
+        MediaKind.Video, MediaKind.Gif -> "video/mp4"
+        MediaKind.Voice -> "audio/ogg"
+        MediaKind.Audio -> "audio/mp4"
+        MediaKind.Sticker -> "image/webp"
         else -> "application/octet-stream"
     }
 }
 
 /** P1-8: extension for a nameless export; stickers are told apart by magic bytes (webp / tgs / webm). */
-internal fun exportFallbackExt(kind: String, mimeHint: String, header: ByteArray): String {
+internal fun exportFallbackExt(kind: MediaKind, mimeHint: String, header: ByteArray): String {
     val mime = mimeHint.trim().lowercase(Locale.ROOT)
     return when (kind) {
-        "图片" -> if (mime == "image/png") "png" else "jpg"
-        "视频", "GIF" -> "mp4"
-        "语音" -> "ogg"
-        "音频" -> when (mime) { "audio/mpeg" -> "mp3"; "audio/ogg" -> "ogg"; "audio/flac" -> "flac"; else -> "m4a" }
-        "贴纸" -> when {
+        MediaKind.Photo -> if (mime == "image/png") "png" else "jpg"
+        MediaKind.Video, MediaKind.Gif -> "mp4"
+        MediaKind.Voice -> "ogg"
+        MediaKind.Audio -> when (mime) { "audio/mpeg" -> "mp3"; "audio/ogg" -> "ogg"; "audio/flac" -> "flac"; else -> "m4a" }
+        MediaKind.Sticker -> when {
             header.size >= 2 && header[0] == 0x1f.toByte() && header[1] == 0x8b.toByte() -> "tgs"
             header.size >= 4 && header[0] == 0x1A.toByte() && header[1] == 0x45.toByte() && header[2] == 0xDF.toByte() && header[3] == 0xA3.toByte() -> "webm"
             header.size >= 12 && String(header, 0, 4, Charsets.ISO_8859_1) == "RIFF" && String(header, 8, 4, Charsets.ISO_8859_1) == "WEBP" -> "webp"
@@ -129,7 +129,7 @@ internal suspend fun openFileWithSystemApp(
     file: File,
     displayName: String,
     mimeHint: String,
-    kind: String
+    kind: MediaKind
 ): Result<Unit> = runCatching {
     require(withContext(Dispatchers.IO) { file.isFile && file.length() > 0L }) { "本机文件不存在或尚未下载完成。" }
     val authority = "${context.packageName}.provider"
@@ -160,7 +160,7 @@ internal suspend fun saveFileToLocalStorage(
     file: File,
     displayName: String,
     mimeHint: String,
-    kind: String
+    kind: MediaKind
 ): Result<String> {
     // P1-8: API 23–28 need WRITE_EXTERNAL_STORAGE for the public folders; never silently fall back to a private dir.
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -177,7 +177,7 @@ private suspend fun saveFileToLocalStorageGranted(
     file: File,
     displayName: String,
     mimeHint: String,
-    kind: String
+    kind: MediaKind
 ): Result<String> = withContext(Dispatchers.IO) {
     runCatching {
         require(file.isFile && file.length() > 0L) { "本机文件不存在或尚未下载完成。" }
@@ -193,9 +193,9 @@ private suspend fun saveFileToLocalStorageGranted(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val (collection, relativeDir) = when {
-                kind == "图片" || mime.startsWith("image/") ->
+                kind == MediaKind.Photo || mime.startsWith("image/") ->
                     MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "${Environment.DIRECTORY_PICTURES}/Telegram"
-                kind == "视频" || kind == "GIF" || mime.startsWith("video/") ->
+                kind == MediaKind.Video || kind == MediaKind.Gif || mime.startsWith("video/") ->
                     MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "${Environment.DIRECTORY_MOVIES}/Telegram"
                 else ->
                     MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "${Environment.DIRECTORY_DOWNLOADS}/Telegram"
@@ -221,8 +221,8 @@ private suspend fun saveFileToLocalStorageGranted(
             "已保存至 $relativeDir/$finalName"
         } else {
             val publicType = when {
-                kind == "图片" || mime.startsWith("image/") -> Environment.DIRECTORY_PICTURES
-                kind == "视频" || kind == "GIF" || mime.startsWith("video/") -> Environment.DIRECTORY_MOVIES
+                kind == MediaKind.Photo || mime.startsWith("image/") -> Environment.DIRECTORY_PICTURES
+                kind == MediaKind.Video || kind == MediaKind.Gif || mime.startsWith("video/") -> Environment.DIRECTORY_MOVIES
                 else -> Environment.DIRECTORY_DOWNLOADS
             }
             @Suppress("DEPRECATION")

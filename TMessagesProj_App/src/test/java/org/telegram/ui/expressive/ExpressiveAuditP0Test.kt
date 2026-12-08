@@ -161,12 +161,12 @@ class ExpressiveAuditP0Test {
     // ---- P0-8 share staging ----
     @Test
     fun buildShareFileName_keepsNameAndExtension() {
-        assertEquals("report.pdf", buildShareFileName("report.pdf", "application/pdf", "文件", 0))
-        assertEquals("photo.jpg", buildShareFileName("photo", "image/jpeg", "图片", 0))
-        assertEquals("分享文件_2.pdf", buildShareFileName(null, "application/pdf", "文件", 1))
-        assertEquals("a_b_c.txt", buildShareFileName("a/b\\c.txt", "text/plain", "文件", 0))
-        assertEquals("song.mp3", buildShareFileName("song.mp3", "audio/mpeg", "文件", 0) { null })
-        assertEquals("blob", buildShareFileName("blob", "application/x-unknown", "文件", 0) { null })
+        assertEquals("report.pdf", buildShareFileName("report.pdf", "application/pdf", MediaKind.Document, 0))
+        assertEquals("photo.jpg", buildShareFileName("photo", "image/jpeg", MediaKind.Photo, 0))
+        assertEquals("分享文件_2.pdf", buildShareFileName(null, "application/pdf", MediaKind.Document, 1))
+        assertEquals("a_b_c.txt", buildShareFileName("a/b\\c.txt", "text/plain", MediaKind.Document, 0))
+        assertEquals("song.mp3", buildShareFileName("song.mp3", "audio/mpeg", MediaKind.Document, 0) { null })
+        assertEquals("blob", buildShareFileName("blob", "application/x-unknown", MediaKind.Document, 0) { null })
     }
 
     @Test
@@ -174,10 +174,10 @@ class ExpressiveAuditP0Test {
         assertEquals(-100123L, parseDirectShareShortcutId("did3_-100123"))
         assertEquals(0L, parseDirectShareShortcutId("other_1"))
         assertEquals(0L, parseDirectShareShortcutId(null))
-        assertEquals("GIF", classifyShareKind("image/gif", "content://x/1"))
-        assertEquals("图片", classifyShareKind("image/png", "content://x/1"))
-        assertEquals("视频", classifyShareKind("video/mp4", "content://x/1"))
-        assertEquals("文件", classifyShareKind("application/zip", "content://x/1"))
+        assertEquals(MediaKind.Gif, classifyShareKind("image/gif", "content://x/1"))
+        assertEquals(MediaKind.Photo, classifyShareKind("image/png", "content://x/1"))
+        assertEquals(MediaKind.Video, classifyShareKind("video/mp4", "content://x/1"))
+        assertEquals(MediaKind.Document, classifyShareKind("application/zip", "content://x/1"))
     }
 
     // ---- P0-9 call permissions ----

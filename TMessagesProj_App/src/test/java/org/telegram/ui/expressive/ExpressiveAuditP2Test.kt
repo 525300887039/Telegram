@@ -80,9 +80,9 @@ class ExpressiveAuditP2Test {
 
     @Test
     fun viewerItems_pagesThroughAllVisualMedia() {
-        fun msg(id: Int, kind: String?, date: Int = id) =
-            CachedMessage(id, "", date, false, true, media = kind?.let { CachedMedia(it, it) })
-        val list = listOf(msg(3, "图片"), msg(1, "视频"), msg(2, "文件"), msg(4, null), msg(5, "GIF"))
+        fun msg(id: Int, kind: MediaKind?, date: Int = id) =
+            CachedMessage(id, "", date, false, true, media = kind?.let { CachedMedia(it, it.label) })
+        val list = listOf(msg(3, MediaKind.Photo), msg(1, MediaKind.Video), msg(2, MediaKind.Document), msg(4, null), msg(5, MediaKind.Gif))
         assertEquals(listOf(1, 3, 5), viewerItems(list, 3).map { it.id })
         assertEquals(listOf(2), viewerItems(list, 2).map { it.id })
         assertTrue(viewerItems(list, 99).isEmpty())
@@ -282,5 +282,16 @@ class ExpressiveAuditP2Test {
     fun uatQrLoginExplainsAHangingConnection() {
         assertTrue(QR_SLOW_CONNECTION_HINT_MS in 10_000L..30_000L)
         assertTrue(QR_SLOW_CONNECTION_HINT.contains("配置代理"))
+    }
+
+    @Test
+    fun mediaKind_labelsAreUniqueAndRoundTrip() {
+        // Labels are persisted (draft JSON, "expressive_media_kind" params): each must map back to one kind.
+        assertEquals(MediaKind.entries.size, MediaKind.entries.map { it.label }.toSet().size)
+        MediaKind.entries.forEach { assertEquals(it, MediaKind.fromLabel(it.label)) }
+        assertEquals("图片", MediaKind.Photo.label)
+        assertEquals("[语音]", "[${MediaKind.Voice}]")
+        assertNull(MediaKind.fromLabel("未知"))
+        assertNull(MediaKind.fromLabel(null))
     }
 }

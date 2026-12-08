@@ -173,23 +173,23 @@ class ExpressiveAuditP1Test {
     // ---- P1-8 export ----
     @Test
     fun exportMime_isAlwaysConcrete() {
-        assertEquals("image/jpeg", resolveExportMime("photo", "image/*", "图片"))
-        assertEquals("audio/ogg", resolveExportMime("voice", "", "语音"))
-        assertEquals("audio/mp4", resolveExportMime("song.m4a", "", "音频"))
-        assertEquals("application/x-tgsticker", resolveExportMime("s.tgs", "", "贴纸"))
-        assertEquals("application/octet-stream", resolveExportMime("blob", "*/*", "文件"))
-        assertEquals("video/mp4", resolveExportMime("clip", "video/mp4", "视频"))
+        assertEquals("image/jpeg", resolveExportMime("photo", "image/*", MediaKind.Photo))
+        assertEquals("audio/ogg", resolveExportMime("voice", "", MediaKind.Voice))
+        assertEquals("audio/mp4", resolveExportMime("song.m4a", "", MediaKind.Audio))
+        assertEquals("application/x-tgsticker", resolveExportMime("s.tgs", "", MediaKind.Sticker))
+        assertEquals("application/octet-stream", resolveExportMime("blob", "*/*", MediaKind.Document))
+        assertEquals("video/mp4", resolveExportMime("clip", "video/mp4", MediaKind.Video))
     }
 
     @Test
     fun exportFallbackExt_byKindAndStickerMagic() {
-        assertEquals("ogg", exportFallbackExt("语音", "", ByteArray(0)))
-        assertEquals("m4a", exportFallbackExt("音频", "audio/mp4", ByteArray(0)))
-        assertEquals("tgs", exportFallbackExt("贴纸", "", byteArrayOf(0x1f, 0x8b.toByte())))
-        assertEquals("webm", exportFallbackExt("贴纸", "", byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte())))
+        assertEquals("ogg", exportFallbackExt(MediaKind.Voice, "", ByteArray(0)))
+        assertEquals("m4a", exportFallbackExt(MediaKind.Audio, "audio/mp4", ByteArray(0)))
+        assertEquals("tgs", exportFallbackExt(MediaKind.Sticker, "", byteArrayOf(0x1f, 0x8b.toByte())))
+        assertEquals("webm", exportFallbackExt(MediaKind.Sticker, "", byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte())))
         val webp = "RIFF".toByteArray() + byteArrayOf(0, 0, 0, 0) + "WEBP".toByteArray()
-        assertEquals("webp", exportFallbackExt("贴纸", "", webp))
-        assertEquals("pdf", exportFallbackExt("文件", "application/pdf", ByteArray(0)))
+        assertEquals("webp", exportFallbackExt(MediaKind.Sticker, "", webp))
+        assertEquals("pdf", exportFallbackExt(MediaKind.Document, "application/pdf", ByteArray(0)))
     }
 
     @Test

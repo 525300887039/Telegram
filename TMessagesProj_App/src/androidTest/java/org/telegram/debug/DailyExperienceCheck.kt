@@ -45,7 +45,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
     val store = ChatDraftStore(prefs)
     val key = ChatKey(DialogAccount(0, 501, 99), -1001L)
     // Legacy singular "attachment" JSON must deserialize cleanly into both attachment and allAttachments
-    val legacyAtt = DraftAttachment("/tmp/legacy.jpg", "legacy.jpg", "image/jpeg", "图片", 1024L)
+    val legacyAtt = DraftAttachment("/tmp/legacy.jpg", "legacy.jpg", "image/jpeg", MediaKind.Photo, 1024L)
     prefs.edit().putString(
         key.storageKey,
         JSONObject()
@@ -62,7 +62,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
 
     // Multi-attachment roundtrip (up to MAX_DRAFT_ATTACHMENTS)
     val many = (1..MAX_DRAFT_ATTACHMENTS).map { i ->
-        DraftAttachment("/tmp/img_$i.jpg", "img_$i.jpg", "image/jpeg", "图片", i * 512L)
+        DraftAttachment("/tmp/img_$i.jpg", "img_$i.jpg", "image/jpeg", MediaKind.Photo, i * 512L)
     }
     store.write(key, LocalChatDraft(text = "十图相册", submission = "sub-1").withAttachments(many))
     check(store.flush())

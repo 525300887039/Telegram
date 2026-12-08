@@ -60,7 +60,7 @@ internal fun buildChatDisplayItems(messages: List<CachedMessage>): List<ChatDisp
     while (i < messages.size) {
         val current = messages[i]
         val gid = current.source?.grouped_id ?: 0L
-        val albumMedia = current.media?.kind in listOf("图片", "视频") && !current.service
+        val albumMedia = current.media?.kind in listOf(MediaKind.Photo, MediaKind.Video) && !current.service
         if (gid != 0L && albumMedia) {
             val run = ArrayList<CachedMessage>(4)
             run.add(current)
@@ -68,7 +68,7 @@ internal fun buildChatDisplayItems(messages: List<CachedMessage>): List<ChatDisp
             while (j < messages.size) {
                 val next = messages[j]
                 val nextGid = next.source?.grouped_id ?: 0L
-                val nextAlbumMedia = next.media?.kind in listOf("图片", "视频") && !next.service
+                val nextAlbumMedia = next.media?.kind in listOf(MediaKind.Photo, MediaKind.Video) && !next.service
                 if (nextGid == gid && nextAlbumMedia && next.mine == current.mine) {
                     run.add(next)
                     j++
@@ -314,7 +314,7 @@ private fun AlbumMediaTile(
                 modifier = Modifier.padding(8.dp)
             ) {
                 Icon(
-                    imageVector = if (media?.kind == "视频") ExpressiveIcons.Video else ExpressiveIcons.Image,
+                    imageVector = if (media?.kind == MediaKind.Video) ExpressiveIcons.Video else ExpressiveIcons.Image,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(22.dp)
@@ -333,7 +333,7 @@ private fun AlbumMediaTile(
                 )
             }
         }
-        if (media?.kind == "视频") {
+        if (media?.kind == MediaKind.Video) {
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.62f),

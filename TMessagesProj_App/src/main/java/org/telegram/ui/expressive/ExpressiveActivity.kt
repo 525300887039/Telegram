@@ -649,7 +649,7 @@ class ExpressiveActivity : FragmentActivity() {
         }
     }
 
-    private suspend fun pickAttachments(kind: String): List<Uri> {
+    private suspend fun pickAttachments(kind: MediaKind): List<Uri> {
         val selection = activeChatSelection ?: error("请先选择会话。")
         val identity = selection.account
         check(identity.isCurrent() && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter)
@@ -670,7 +670,7 @@ class ExpressiveActivity : FragmentActivity() {
         return uris
     }
 
-    private suspend fun pickAttachment(kind: String): Uri? = pickAttachments(kind).firstOrNull()
+    private suspend fun pickAttachment(kind: MediaKind): Uri? = pickAttachments(kind).firstOrNull()
 
     private suspend fun pickStandaloneImage(): Uri? {
         val currentSlot = UserConfig.selectedAccount

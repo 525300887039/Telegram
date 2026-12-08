@@ -471,7 +471,7 @@ internal fun ExpressiveProfileScreen(
             date = 0,
             mine = false,
             replyable = false,
-            media = CachedMedia("图片", snapshot.selection.name, "", snapshot.highResAvatarFile, snapshot.highResAvatarFile)
+            media = CachedMedia(MediaKind.Photo, snapshot.selection.name, "", snapshot.highResAvatarFile, snapshot.highResAvatarFile)
         )
         LocalMediaViewer(listOf(avatarMsg), 1, accountSlot = snapshot.selection.account.slot) { avatarPreviewOpen = false }
     }

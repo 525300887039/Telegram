@@ -342,7 +342,7 @@ internal class VoiceRecorderController(
                         path = file.absolutePath,
                         name = "voice_${elapsedSeconds}s.$ext",
                         mime = recordedMime,
-                        kind = "语音",
+                        kind = MediaKind.Voice,
                         bytes = file.length(),
                         waveform = wf
                     )
@@ -642,7 +642,7 @@ internal fun ChatVoiceRecorderBar(
                                 path = file.absolutePath,
                                 name = "voice_${controller.elapsedSeconds}s.$ext",
                                 mime = controller.recordedMime,
-                                kind = "语音",
+                                kind = MediaKind.Voice,
                                 bytes = file.length(),
                                 waveform = controller.recordedWaveform
                             )

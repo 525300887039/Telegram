@@ -25,15 +25,15 @@ internal fun shouldAutoDownloadPhoto(
 }
 
 internal fun shouldAutoDownloadDocument(
-    kind: String,
+    kind: MediaKind,
     sizeBytes: Long,
     isTtlSecret: Boolean,
     policy: AutoDownloadPolicy
 ): Boolean {
     if (!policy.enabled || isTtlSecret || sizeBytes < 0L) return false
     return when (kind) {
-        "贴纸" -> sizeBytes <= policy.maxStickerBytes
-        "GIF" -> sizeBytes <= policy.maxGifBytes
+        MediaKind.Sticker -> sizeBytes <= policy.maxStickerBytes
+        MediaKind.Gif -> sizeBytes <= policy.maxGifBytes
         else -> false
     }
 }
@@ -179,12 +179,12 @@ internal object ChatAutoDownloadCoordinator {
                     }
                 }
                 val allowed = nativeMode == 1 && (shouldAutoDownloadDocument(mediaModel.kind, doc.size, isSecret, policy) ||
-                    mediaModel.kind == "语音" || mediaModel.kind == "视频" || mediaModel.kind == "音频" || mediaModel.kind == "文件")
+                    mediaModel.kind == MediaKind.Voice || mediaModel.kind == MediaKind.Video || mediaModel.kind == MediaKind.Audio || mediaModel.kind == MediaKind.Document)
                 if (mediaModel.file == null && allowed) {
                     val docName = FileLoader.getAttachFileName(doc)
                     if (!docName.isNullOrBlank() && markRequested("doc:$account:${doc.id}:$docName", docName) && !loader.isLoadingFile(docName)) {
                         // Voice/video/documents go to persistent dirs (cacheType 0); small stickers/GIFs stay in cache.
-                        val cacheType = if (mediaModel.kind == "贴纸" || mediaModel.kind == "GIF") 1 else 0
+                        val cacheType = if (mediaModel.kind == MediaKind.Sticker || mediaModel.kind == MediaKind.Gif) 1 else 0
                         loader.loadFile(doc, parent, FileLoader.PRIORITY_NORMAL, cacheType)
                     }
                 }

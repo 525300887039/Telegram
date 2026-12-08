@@ -107,8 +107,8 @@ class ExpressiveP0P1P2Test {
             assertNotNull(decoded)
             assertArrayEquals(raw, decoded)
         }
-        val a1 = DraftAttachment("/tmp/a.ogg", "v.ogg", "audio/ogg", "语音", 120, byteArrayOf(1, 2, 3))
-        val a2 = DraftAttachment("/tmp/a.ogg", "v.ogg", "audio/ogg", "语音", 120, byteArrayOf(1, 2, 3))
+        val a1 = DraftAttachment("/tmp/a.ogg", "v.ogg", "audio/ogg", MediaKind.Voice, 120, byteArrayOf(1, 2, 3))
+        val a2 = DraftAttachment("/tmp/a.ogg", "v.ogg", "audio/ogg", MediaKind.Voice, 120, byteArrayOf(1, 2, 3))
         assertEquals(a1, a2)
         assertEquals(a1.hashCode(), a2.hashCode())
     }

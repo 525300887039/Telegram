@@ -19,8 +19,8 @@ class ExpressiveChatPresentationTest {
         assertFalse(emptyDraft.hasAttachments)
         assertNull(emptyDraft.primaryAttachment)
 
-        val a1 = DraftAttachment("/tmp/a.jpg", "a.jpg", "image/jpeg", "图片", 1200L)
-        val a2 = DraftAttachment("/tmp/b.png", "b.png", "image/png", "图片", 2400L)
+        val a1 = DraftAttachment("/tmp/a.jpg", "a.jpg", "image/jpeg", MediaKind.Photo, 1200L)
+        val a2 = DraftAttachment("/tmp/b.png", "b.png", "image/png", MediaKind.Photo, 2400L)
         val populated = emptyDraft.withAttachments(listOf(a1, a2))
         assertTrue(populated.hasAttachments)
         assertEquals(2, populated.allAttachments.size)

@@ -77,33 +77,8 @@ internal class GlobalSearchProvider(
     val searchMessages: suspend (String, GlobalSearchTab, GlobalMessageCursor?) -> GlobalMessagesPage = { _, _, _ -> GlobalMessagesPage() }
 )
 
-private suspend fun sendGlobalSearchRequest(account: DialogAccount, request: TLObject, timeoutMillis: Long = 20_000): TLObject {
-    check(dialogAccountIdentityValid(account)) { "账号或锁定状态已变化，请重新搜索。" }
-    return withTimeout(timeoutMillis) {
-        suspendCancellableCoroutine { continuation ->
-            if (!dialogAccountIdentityValid(account)) {
-                continuation.cancel()
-                return@suspendCancellableCoroutine
-            }
-            val manager = ConnectionsManager.getInstance(account.slot)
-            val reqId = manager.sendRequest(request, { response, error ->
-                AndroidUtilities.runOnUIThread {
-                    if (continuation.isActive) {
-                        if (!dialogAccountIdentityValid(account)) {
-                            continuation.cancel()
-                        } else if (error != null || response == null) {
-                            val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                            continuation.resumeWithException(IllegalStateException("云端搜索失败$detail，请重试。"))
-                        } else {
-                            continuation.resume(response)
-                        }
-                    }
-                }
-            })
-            continuation.invokeOnCancellation { manager.cancelRequest(reqId, true) }
-        }
-    }
-}
+private suspend fun sendGlobalSearchRequest(account: DialogAccount, request: TLObject, timeoutMillis: Long = 20_000): TLObject =
+    sendGuardedRpc(account.slot, request, "云端搜索失败", "账号或锁定状态已变化，请重新搜索。", { dialogAccountIdentityValid(account) }, timeoutMillis)
 
 internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchProvider {
     val controller = MessagesController.getInstance(account.slot)

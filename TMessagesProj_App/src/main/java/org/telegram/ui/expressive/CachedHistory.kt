@@ -94,15 +94,23 @@ internal fun cachedMessagesSqlSpec(key: ChatKey): CachedMessagesSqlSpec {
     }
 }
 
-private fun hasTableColumn(database: SQLiteDatabase, table: String, column: String): Boolean = runCatching {
-    val cursor = database.queryFinalized("PRAGMA table_info($table)")
-    try {
-        while (cursor.next()) {
-            if (column.equals(cursor.stringValue(1), ignoreCase = true)) return@runCatching true
-        }
-        false
-    } finally { cursor.dispose() }
-}.getOrDefault(false)
+/** The schema only changes when MessagesStorage recreates the database, so PRAGMA results are kept per instance. */
+private val tableColumnCache = java.util.WeakHashMap<SQLiteDatabase, MutableMap<String, Boolean>>()
+
+private fun hasTableColumn(database: SQLiteDatabase, table: String, column: String): Boolean {
+    val cacheKey = "$table.$column"
+    synchronized(tableColumnCache) { tableColumnCache[database]?.get(cacheKey) }?.let { return it }
+    val found = runCatching {
+        val cursor = database.queryFinalized("PRAGMA table_info($table)")
+        try {
+            var hit = false
+            while (!hit && cursor.next()) hit = column.equals(cursor.stringValue(1), ignoreCase = true)
+            hit
+        } finally { cursor.dispose() }
+    }.getOrNull() ?: return false
+    synchronized(tableColumnCache) { tableColumnCache.getOrPut(database) { HashMap() }[cacheKey] = found }
+    return found
+}
 
 /** All SQL is confined to the selected account's storage queue and dialog/topic. */
 internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: CacheQuery = CacheQuery()): List<CachedMessage> {
@@ -223,6 +231,10 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
         }
     }
 }
+
+/** Re-reads one message (fresh TL source) from the local cache; null once it is gone. */
+internal suspend fun loadCachedMessage(key: ChatKey, id: Int): CachedMessage? =
+    loadCachedMessages(key, CacheQuery(anchorId = id, limit = 1)).firstOrNull { it.id == id }
 
 internal suspend fun loadCachedMessages(key: ChatKey, query: CacheQuery = CacheQuery()): List<CachedMessage> = suspendCancellableCoroutine { continuation ->
     val storage = MessagesStorage.getInstance(key.account.slot)

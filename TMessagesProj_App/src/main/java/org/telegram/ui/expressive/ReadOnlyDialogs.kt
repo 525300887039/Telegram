@@ -101,17 +101,18 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
     LaunchedEffect(pulse) {
         for (ev in pulse) {
             delay(120)
-            if (avatarDirty.getAndSet(false) || ev == NotificationCenter.fileLoaded || ev == NotificationCenter.updateInterfaces) avatarEpoch++
+            // Avatar cache is only dropped for avatar changes, not for every typing / online pulse.
+            if (avatarDirty.getAndSet(false)) avatarEpoch++
             generation++
         }
     }
     DisposableEffect(Unit) {
-        val observer = NotificationCenter.NotificationCenterDelegate { id, _, _ ->
+        val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
             if (id == NotificationCenter.appDidLogout || id == NotificationCenter.onDatabaseReset) {
                 bootstrappedDialogAccounts.clear()
                 ChatAutoDownloadCoordinator.clear()
             }
-            if (id == NotificationCenter.fileLoaded || id == NotificationCenter.updateInterfaces || id == NotificationCenter.mainUserInfoChanged) {
+            if (id == NotificationCenter.fileLoaded || id == NotificationCenter.mainUserInfoChanged || isInterfaceUpdate(id, args, AVATAR_UPDATE_MASK)) {
                 avatarDirty.set(true)
             }
             pulse.trySend(id)
@@ -807,7 +808,7 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
             shape = RoundedCornerShape(16.dp)
         )
         Spacer(Modifier.weight(1f))
-        val unreadTotal = rows.count { it.count > 0 || it.marked }
+        val unreadTotal = remember(rows) { rows.count { it.count > 0 || it.marked } }
         Text(
             if (unread) "未读 · $unreadTotal" else "会话 · ${rows.size}",
             style = MaterialTheme.typography.labelMedium,
@@ -816,9 +817,11 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
             overflow = TextOverflow.Ellipsis
         )
     }
-    val filtered = rows.filter {
-        (!unread || it.count > 0 || it.marked) &&
-            (trimmedQuery.isEmpty() || it.name.contains(trimmedQuery, ignoreCase = true) || it.preview.contains(trimmedQuery, ignoreCase = true))
+    val filtered = remember(rows, unread, trimmedQuery) {
+        rows.filter {
+            (!unread || it.count > 0 || it.marked) &&
+                (trimmedQuery.isEmpty() || it.name.contains(trimmedQuery, ignoreCase = true) || it.preview.contains(trimmedQuery, ignoreCase = true))
+        }
     }
     var autoPagesUsed by remember(selectedFolderId, unread) { mutableIntStateOf(0) }
     LaunchedEffect(filtered.isEmpty(), hasMore, isLoading, selectedFolderId, unread, trimmedQuery) {
@@ -838,9 +841,11 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
         }
     }
     val showGlobalSection = globalSearch != null && trimmedQuery.length >= 2
+    // Only the "pulling or not" edge recomposes this list; the indicator lambda reads the fraction itself.
+    val pulling by remember(pullState) { derivedStateOf { pullState.distanceFraction > 0f } }
     if (pullRefreshing) {
         LinearProgressIndicator(Modifier.fillMaxWidth())
-    } else if (pullState.distanceFraction > 0f) {
+    } else if (pulling) {
         LinearProgressIndicator(progress = { pullState.distanceFraction.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
     }
     @OptIn(ExperimentalMaterial3Api::class)

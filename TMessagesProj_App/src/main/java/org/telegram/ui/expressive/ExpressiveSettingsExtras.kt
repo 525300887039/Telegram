@@ -89,7 +89,6 @@ internal fun KeepMediaSettingsCard(accountSlot: Int) {
 // P2-B7: privacy — default auto-delete timer and archive & mute new non-contacts
 // ---------------------------------------------------------------------------------------------
 
-internal val DEFAULT_TTL_CHOICES = listOf(0, 86_400, 604_800, 2_678_400)
 
 @Composable
 internal fun PrivacyExtrasCard(accountSlot: Int) {
@@ -107,7 +106,7 @@ internal fun PrivacyExtrasCard(accountSlot: Int) {
     SettingsCard(Ex.privacyExtras) {
         Text("新聊天的默认消息自动删除", style = MaterialTheme.typography.labelMedium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            DEFAULT_TTL_CHOICES.forEach { period ->
+            HISTORY_TTL_CHOICES.forEach { period ->
                 FilterChip(
                     selected = ttl == period,
                     enabled = ttl != null && !busy,

@@ -11,13 +11,23 @@ import org.telegram.tgnet.TLRPC
 /** Event classes a chat screen reacts to. */
 internal enum class ChatEventKind { Ignore, Reload, Media }
 
-/** updateInterfaces masks that can change something rendered inside a chat (typing/online live in the header). */
-internal val CHAT_RELEVANT_UPDATE_MASK: Int
+/** updateInterfaces masks that change a peer's name, picture or chat info (not typing / online status). */
+internal val PEER_INFO_UPDATE_MASK: Int
     get() = MessagesController.UPDATE_MASK_NAME or MessagesController.UPDATE_MASK_AVATAR or
         MessagesController.UPDATE_MASK_CHAT or MessagesController.UPDATE_MASK_CHAT_NAME or
-        MessagesController.UPDATE_MASK_CHAT_AVATAR or
-        MessagesController.UPDATE_MASK_SEND_STATE or
-        MessagesController.UPDATE_MASK_REACTIONS_READ
+        MessagesController.UPDATE_MASK_CHAT_AVATAR
+
+/** updateInterfaces masks that can change an avatar picture. */
+internal val AVATAR_UPDATE_MASK: Int
+    get() = MessagesController.UPDATE_MASK_AVATAR or MessagesController.UPDATE_MASK_CHAT_AVATAR
+
+/** updateInterfaces masks that can change something rendered inside a chat (typing/online live in the header). */
+internal val CHAT_RELEVANT_UPDATE_MASK: Int
+    get() = PEER_INFO_UPDATE_MASK or MessagesController.UPDATE_MASK_SEND_STATE or MessagesController.UPDATE_MASK_REACTIONS_READ
+
+/** True for an updateInterfaces notification whose mask (args[0]) intersects [mask]; typing / online pulses usually do not. */
+internal fun isInterfaceUpdate(id: Int, args: Array<out Any?>, mask: Int): Boolean =
+    id == NotificationCenter.updateInterfaces && ((args.getOrNull(0) as? Int ?: 0) and mask) != 0
 
 /** Pure classification used by the chat observer (P2-A1: no unbounded "else -> true" reloads). */
 internal fun classifyChatEvent(id: Int, args: Array<out Any?>, dialogId: Long): ChatEventKind {

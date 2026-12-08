@@ -15,6 +15,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLObject
@@ -418,21 +419,20 @@ internal fun InviteLinksPanel(selection: ChatSelection, modifier: Modifier = Mod
         loading = true
         try {
             val me = UserConfig.getInstance(slot).currentUser ?: error("账号未就绪。")
-            val activeRes = sendExpressiveRpc(slot, TLRPC.TL_messages_getExportedChatInvites().apply {
+            fun invitesRequest(revokedLinks: Boolean) = TLRPC.TL_messages_getExportedChatInvites().apply {
                 peer = controller.getInputPeer(selection.dialogId)
                 admin_id = controller.getInputUser(me)
-                revoked = false
+                revoked = revokedLinks
                 limit = 50
-            }) as? TLRPC.TL_messages_exportedChatInvites ?: error("邀请链接格式异常。")
+            }
+            // Active and revoked lists are independent: fetch both in one round trip.
+            val (activeOrNull, revokedRes) = kotlinx.coroutines.coroutineScope {
+                val active = async { sendExpressiveRpc(slot, invitesRequest(false)) as? TLRPC.TL_messages_exportedChatInvites }
+                val revoked = async { runCatching { sendExpressiveRpc(slot, invitesRequest(true)) as? TLRPC.TL_messages_exportedChatInvites }.getOrNull() }
+                active.await() to revoked.await()
+            }
+            val activeRes = activeOrNull ?: error("邀请链接格式异常。")
             controller.putUsers(activeRes.users, false)
-            val revokedRes = runCatching {
-                sendExpressiveRpc(slot, TLRPC.TL_messages_getExportedChatInvites().apply {
-                    peer = controller.getInputPeer(selection.dialogId)
-                    admin_id = controller.getInputUser(me)
-                    revoked = true
-                    limit = 50
-                }) as? TLRPC.TL_messages_exportedChatInvites
-            }.getOrNull()
             revokedRes?.users?.let { controller.putUsers(it, false) }
             val activeList = activeRes.invites.filterIsInstance<TLRPC.TL_chatInviteExported>()
             val revokedList = revokedRes?.invites.orEmpty().filterIsInstance<TLRPC.TL_chatInviteExported>()

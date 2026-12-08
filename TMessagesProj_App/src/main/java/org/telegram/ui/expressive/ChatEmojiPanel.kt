@@ -225,7 +225,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
     suspend fun resolveReplyObject(replyId: Int): MessageObject? {
         if (replyId <= 0) return null
         val cached = runCatching {
-            loadCachedMessages(key, CacheQuery(anchorId = replyId, limit = 1)).firstOrNull { it.id == replyId }?.source
+            loadCachedMessage(key, replyId)?.source
         }.getOrNull()
         val msg = cached ?: TLRPC.TL_message().apply {
             id = replyId

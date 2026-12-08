@@ -22,6 +22,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -131,11 +132,16 @@ internal val ExpressiveTypography = Typography(
 @Composable
 internal fun ExpressiveTheme(dark: Boolean, dynamicColor: Boolean = true, content: @Composable () -> Unit) {
     val context = LocalContext.current
-    val scheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-            if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        dark -> ExpressiveDarkColors
-        else -> ExpressiveLightColors
+    // ColorScheme has no equals(): a fresh dynamic scheme per recomposition would defeat skipping app-wide.
+    // Wallpaper/palette changes arrive as configuration changes, which re-key the cached scheme.
+    val configuration = LocalConfiguration.current
+    val scheme = remember(dark, dynamicColor, context, configuration) {
+        when {
+            dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+                if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            dark -> ExpressiveDarkColors
+            else -> ExpressiveLightColors
+        }
     }
     MaterialExpressiveTheme(colorScheme = scheme, shapes = ExpressiveShapes, typography = ExpressiveTypography) {
         ExpressiveFontScaleProvider(content)

@@ -63,24 +63,10 @@ internal suspend fun sendAuthRpc(
     accountSlot: Int,
     request: TLObject,
     flags: Int = ConnectionsManager.RequestFlagFailOnServerErrors or ConnectionsManager.RequestFlagWithoutLogin
-): TLObject = suspendCancellableCoroutine { cont ->
-    val manager = ConnectionsManager.getInstance(accountSlot)
-    val reqId = manager.sendRequest(request, { response, error ->
-        AndroidUtilities.runOnUIThread {
-            if (!cont.isActive) return@runOnUIThread
-            if (error != null) {
-                cont.resumeWithException(AuthRpcException(error.code, error.text.orEmpty()))
-            } else if (response == null) {
-                cont.resumeWithException(AuthRpcException(-1, "EMPTY_RESPONSE"))
-            } else {
-                cont.resume(response)
-            }
-        }
-    }, flags)
-    cont.invokeOnCancellation { manager.cancelRequest(reqId, true) }
-}
+): TLObject = sendExpressiveRpc(accountSlot, request, flags)
 
-internal class AuthRpcException(val code: Int, val rpcText: String) : Exception(rpcText)
+/** Auth flows use the shared RPC bridge and its error type; only the default flags differ. */
+internal typealias AuthRpcException = ExpressiveRpcException
 
 /** P1-10: PHONE_/NETWORK_/USER_/FILE_MIGRATE_X → X. */
 internal fun parseAuthMigrateDc(rpcText: String): Int? {

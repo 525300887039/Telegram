@@ -18,6 +18,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLObject
@@ -46,6 +47,45 @@ internal suspend fun sendExpressiveRpc(
         }
     }, flags)
     cont.invokeOnCancellation { manager.cancelRequest(reqId, true) }
+}
+
+/**
+ * RPC bridge for screens bound to one account identity: fails fast with [staleMessage] when [isValid] is false,
+ * cancels silently if it turns false while waiting, and reports failures as "[failLabel]（ERROR），请重试。".
+ */
+internal suspend fun sendGuardedRpc(
+    slot: Int,
+    request: TLObject,
+    failLabel: String,
+    staleMessage: String,
+    isValid: () -> Boolean,
+    timeoutMillis: Long = 20_000
+): TLObject {
+    check(isValid()) { staleMessage }
+    return withTimeout(timeoutMillis) {
+        suspendCancellableCoroutine { continuation ->
+            if (!isValid()) {
+                continuation.cancel()
+                return@suspendCancellableCoroutine
+            }
+            val manager = ConnectionsManager.getInstance(slot)
+            val reqId = manager.sendRequest(request, { response, error ->
+                AndroidUtilities.runOnUIThread {
+                    if (continuation.isActive) {
+                        if (!isValid()) {
+                            continuation.cancel()
+                        } else if (error != null || response == null) {
+                            val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                            continuation.resumeWithException(IllegalStateException("$failLabel$detail，请重试。"))
+                        } else {
+                            continuation.resume(response)
+                        }
+                    }
+                }
+            })
+            continuation.invokeOnCancellation { manager.cancelRequest(reqId, true) }
+        }
+    }
 }
 
 internal fun formatExpressiveRpcError(error: Throwable, fallback: String): String {

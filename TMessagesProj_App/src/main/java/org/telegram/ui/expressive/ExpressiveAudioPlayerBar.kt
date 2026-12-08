@@ -79,28 +79,54 @@ private fun readGlobalAudioState(): GlobalAudioState {
     )
 }
 
-@Composable
-internal fun rememberGlobalAudioState(): State<GlobalAudioState> {
-    val state = remember { mutableStateOf(readGlobalAudioState()) }
-    DisposableEffect(Unit) {
-        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> state.value = readGlobalAudioState() }
-        for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) PLAYER_EVENTS.forEach { NotificationCenter.getInstance(a).addObserver(obs, it) }
-        NotificationCenter.getGlobalInstance().addObserver(obs, NotificationCenter.messagePlayingSpeedChanged)
-        onDispose {
-            for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) PLAYER_EVENTS.forEach { NotificationCenter.getInstance(a).removeObserver(obs, it) }
-            NotificationCenter.getGlobalInstance().removeObserver(obs, NotificationCenter.messagePlayingSpeedChanged)
+/**
+ * One observer set shared by the bar, the root and every voice bubble (main thread only): progress fires every
+ * ~17 ms while playing, so per-composable observers would multiply that work by the number of visible bubbles.
+ */
+private object GlobalAudioStateHolder {
+    val state = mutableStateOf(GlobalAudioState())
+    private var users = 0
+    private val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> state.value = readGlobalAudioState() }
+
+    fun acquire() {
+        if (users++ == 0) {
+            for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) PLAYER_EVENTS.forEach { NotificationCenter.getInstance(a).addObserver(observer, it) }
+            NotificationCenter.getGlobalInstance().addObserver(observer, NotificationCenter.messagePlayingSpeedChanged)
+        }
+        state.value = readGlobalAudioState()
+    }
+
+    fun release() {
+        if (--users == 0) {
+            for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) PLAYER_EVENTS.forEach { NotificationCenter.getInstance(a).removeObserver(observer, it) }
+            NotificationCenter.getGlobalInstance().removeObserver(observer, NotificationCenter.messagePlayingSpeedChanged)
         }
     }
-    return state
+}
+
+@Composable
+internal fun rememberGlobalAudioState(): State<GlobalAudioState> {
+    DisposableEffect(Unit) {
+        GlobalAudioStateHolder.acquire()
+        onDispose { GlobalAudioStateHolder.release() }
+    }
+    return GlobalAudioStateHolder.state
 }
 
 /** P2-B2: plays a voice / audio bubble through MediaController (notification controls, proximity, queue). */
 @Composable
 internal fun NativeMessageAudioPlayer(accountSlot: Int, source: TLRPC.Message, isVoice: Boolean) {
-    val global by rememberGlobalAudioState()
+    val globalState = rememberGlobalAudioState()
     val messageObject = remember(accountSlot, source.id) { MessageObject(accountSlot, source, false, false) }
-    val isThis = global.active && global.accountSlot == accountSlot && global.messageId == source.id &&
-        global.dialogId == messageObject.dialogId
+    // Bubbles that are not playing see a constant idle state and skip the per-tick progress updates.
+    val global by remember(globalState, messageObject) {
+        derivedStateOf {
+            val g = globalState.value
+            if (g.active && g.accountSlot == accountSlot && g.messageId == source.id && g.dialogId == messageObject.dialogId) g
+            else GlobalAudioState()
+        }
+    }
+    val isThis = global.active
     var dragProgress by remember(source.id) { mutableStateOf<Float?>(null) }
     val mc = MediaController.getInstance()
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {

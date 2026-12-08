@@ -210,7 +210,7 @@ internal suspend fun prepareGroupedMediaInfo(
 ): ArrayList<SendMessagesHelper.SendingMediaInfo> = withContext(Dispatchers.IO) {
     val list = draft.allAttachments
     require(list.size in 2..MAX_DRAFT_ATTACHMENTS) { "批量相册支持 2 至 $MAX_DRAFT_ATTACHMENTS 个媒体附件。" }
-    val captionLimit = runCatching { MessagesController.getInstance(key.account.slot).captionMaxLengthLimit }.getOrDefault(1024).coerceIn(1, 4096)
+    val captionLimit = serverCaptionLimit(key.account.slot)
     require(draft.text.length <= captionLimit) { "媒体说明最多 $captionLimit 字符，草稿保留。" }
     val result = ArrayList<SendMessagesHelper.SendingMediaInfo>(list.size)
     val builtEntities = buildTlMessageEntities(draft.text, draft.entitySpans) { uid ->
@@ -245,7 +245,7 @@ internal suspend fun attachmentSendParams(
 ): SendMessagesHelper.SendMessageParams = withContext(Dispatchers.IO) {
     val attachment = checkNotNull(draft.primaryAttachment)
     validateAttachment(context, key, attachment)
-    val captionLimit = runCatching { MessagesController.getInstance(key.account.slot).captionMaxLengthLimit }.getOrDefault(1024).coerceIn(1, 4096)
+    val captionLimit = serverCaptionLimit(key.account.slot)
     require(draft.text.length <= captionLimit) { "媒体说明最多 $captionLimit 字符，草稿保留。" }
     val result = withContext(Dispatchers.Main) { textSendParams(key, draft, reply, top, token, options) }
     result.message = null
@@ -580,36 +580,3 @@ internal fun AttachmentBannerAndPreview(
     }
 }
 
-@Composable internal fun AttachmentActions(
-    key: ChatKey,
-    draft: LocalChatDraft,
-    onDraft: (LocalChatDraft) -> Unit,
-    showPickerRow: Boolean = true
-) {
-    if (LocalAttachmentPicker.current == null && LocalMultiAttachmentPicker.current == null) return
-    val controller = rememberAttachmentPickerController(key, draft, onDraft)
-    if (showPickerRow) FlowRow(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        listOf(
-            "图片" to ExpressiveIcons.Image,
-            "视频" to ExpressiveIcons.Video,
-            "文件" to ExpressiveIcons.File
-        ).forEach { (kind, icon) ->
-            FilledTonalButton(
-                enabled = !controller.selecting && draft.submission.isEmpty(),
-                shape = RoundedCornerShape(16.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.heightIn(min = 36.dp),
-                onClick = { controller.pick(kind) }
-            ) {
-                Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("选择$kind", style = MaterialTheme.typography.labelMedium)
-            }
-        }
-    }
-    AttachmentBannerAndPreview(draft, controller, onDraft)
-}

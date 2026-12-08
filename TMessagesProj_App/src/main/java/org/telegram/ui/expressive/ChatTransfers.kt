@@ -76,7 +76,7 @@ internal fun nativeMediaTransfer(key: ChatKey, message: CachedMessage, upload: B
         state = { TransferState(if (upload) message.sendState == MessageObject.MESSAGE_SEND_STATE_SENDING else loader.isLoadingFile(name)) },
         start = {
             checkIdentity()
-            val fresh = loadCachedMessages(key, CacheQuery(anchorId = message.id, limit = 1)).firstOrNull { it.id == message.id }
+            val fresh = loadCachedMessage(key, message.id)
             checkIdentity()
             check(fresh != null && downloadAttachment(fresh, key.account.slot)?.let { FileLoader.getAttachFileName(it) } == name) { "媒体已变化或不可用，请刷新。" }
             val freshSource = fresh.source!!
@@ -91,7 +91,7 @@ internal fun nativeMediaTransfer(key: ChatKey, message: CachedMessage, upload: B
         cancel = {
             checkIdentity()
             if (upload) {
-                val fresh = loadCachedMessages(key, CacheQuery(anchorId = message.id, limit = 1)).firstOrNull { it.id == message.id }
+                val fresh = loadCachedMessage(key, message.id)
                 checkIdentity()
                 check(fresh != null && fresh.mine && fresh.id < 0 && fresh.sendState == MessageObject.MESSAGE_SEND_STATE_SENDING &&
                     fresh.source?.params?.get("expressive_submission") == source.params?.get("expressive_submission")) { "发送状态已变化，请刷新核对。" }

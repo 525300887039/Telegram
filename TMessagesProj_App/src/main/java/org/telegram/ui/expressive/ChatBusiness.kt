@@ -96,6 +96,13 @@ internal fun formatSlowmodeNotice(remainingSeconds: Int, actionLabel: String = "
     if (remainingSeconds <= 0) null
     else "慢速模式冷却中，请 ${formatTtlDuration(remainingSeconds)} 后再$actionLabel。"
 
+/** P1-4: media captions follow the server caption limit (1024 default / 4096 premium). */
+internal fun serverCaptionLimit(slot: Int): Int =
+    runCatching { MessagesController.getInstance(slot).captionMaxLengthLimit }.getOrDefault(1024).coerceIn(1, 4096)
+
+/** Plain text messages allow 4096 characters; with media the text is a caption. */
+internal fun composerTextLimit(slot: Int, hasMedia: Boolean): Int = if (hasMedia) serverCaptionLimit(slot) else 4096
+
 internal fun mergeNativeDraft(
     local: LocalChatDraft,
     native: NativeDraft,
@@ -167,8 +174,7 @@ internal fun validateScheduleDate(scheduleDate: Int, nowSeconds: Int): String? {
 }
 
 internal fun formatScheduleLabel(scheduleDate: Int): String =
-    if (scheduleDate <= 0) ""
-    else DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(scheduleDate * 1000L))
+    if (scheduleDate <= 0) "" else formatBubbleDateTime(scheduleDate)
 
 /** Callbacks allow isolated checks to exercise the same actions without a Telegram account or network. */
 internal class ChatBusiness(
@@ -260,10 +266,7 @@ internal suspend fun resolveThreadTopMessage(key: ChatKey): TLRPC.Message? {
     val controller = MessagesController.getInstance(key.account.slot)
     if (!key.isCommentThread) return controller.topicsController.findTopic(-key.dialogId, key.topicId)?.topicStartMessage
     val rootId = key.topicId.toInt()
-    val cached = runCatching {
-        loadCachedMessages(key.copy(topicId = 0L, isCommentThread = false), CacheQuery(anchorId = rootId, limit = 1))
-            .firstOrNull { it.id == rootId }?.source
-    }.getOrNull()
+    val cached = runCatching { loadCachedMessage(key.copy(topicId = 0L, isCommentThread = false), rootId)?.source }.getOrNull()
     return cached ?: buildCommentThreadRootPlaceholder(key.dialogId, rootId, controller.getPeer(key.dialogId))
 }
 
@@ -274,6 +277,13 @@ internal fun buildCommentThreadRootPlaceholder(dialogId: Long, rootId: Int, peer
         peer_id = peer
         message = ""
     }
+
+private data class PreparedAlbum(
+    val media: ArrayList<SendMessagesHelper.SendingMediaInfo>,
+    val reply: MessageObject?,
+    val top: MessageObject?,
+    val quote: org.telegram.messenger.ReplyQuote?
+)
 
 internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = null, permissions: ChatPermissions? = null): ChatBusiness {
     val controller = MessagesController.getInstance(key.account.slot)
@@ -286,6 +296,14 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
         if (permissions != null && !permissions.ready) "发送权限资料尚未就绪。"
         else nativeSendRestriction(key, kind, metadata)
     fun checkCurrent(kind: String? = null) { check(Looper.myLooper() == Looper.getMainLooper()); check(restriction(kind) == null) { restriction(kind).orEmpty() } }
+    /** Secret chats may reply to their own (negative id) delivered messages. */
+    suspend fun loadReplySource(draft: LocalChatDraft): TLRPC.Message? {
+        if (draft.replyId == 0) return null
+        val allowNegativeReply = isSecretDialog(key.dialogId)
+        return loadCachedMessage(key, draft.replyId)
+            ?.takeIf { it.replyable && (it.id > 0 || (allowNegativeReply && it.id < 0 && it.sendState == 0)) }?.source
+            ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
+    }
     suspend fun dispatchWithOptions(draft: LocalChatDraft, token: String, expected: NativeDraft, options: SendOptions) {
         val attachments = draft.allAttachments
         val firstKind = attachments.firstOrNull()?.kind
@@ -294,15 +312,10 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
             validateScheduleDate(options.scheduleDate, nowSec)?.let { throw NotSubmitted(it) }
         }
         if (attachments.size >= 2) {
-            val (preparedTriple, quoteObj, _) = try {
+            val (preparedList, replyObj, topObj, quoteObj) = try {
                 attachments.forEach { checkCurrent(it.kind) }
                 val sender = sendAsId()
-                val reply = if (draft.replyId == 0) null else {
-                    val allowNegativeReply = isSecretDialog(key.dialogId)
-                    loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
-                        .firstOrNull { it.id == draft.replyId && it.replyable && (it.id > 0 || (allowNegativeReply && it.id < 0 && it.sendState == 0)) }?.source
-                        ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
-                }
+                val reply = loadReplySource(draft)
                 val top = resolveThreadTopMessage(key)
                 if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
                 check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
@@ -315,10 +328,9 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                 val quoteObj = if (replyMessageObj != null && draftQuoteText(draft, reply?.message) != null) {
                     runCatching { org.telegram.messenger.ReplyQuote.from(replyMessageObj, draft.quoteStart, draft.quoteEnd) }.getOrNull()
                 } else null
-                Triple(Triple(prepared, replyMessageObj, topMessageObj), quoteObj, Unit)
+                PreparedAlbum(prepared, replyMessageObj, topMessageObj, quoteObj)
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
-            val (preparedList, replyObj, topObj) = preparedTriple
             val forceDoc = attachments.any { it.kind == "文件" }
             SendMessagesHelper.prepareSendingMedia(
                 AccountInstance.getInstance(key.account.slot),
@@ -348,12 +360,7 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
             val params = try {
                 checkCurrent(firstKind)
                 val sender = sendAsId()
-                val reply = if (draft.replyId == 0) null else {
-                    val allowNegativeReply = isSecretDialog(key.dialogId)
-                    loadCachedMessages(key, CacheQuery(anchorId = draft.replyId, limit = 1))
-                        .firstOrNull { it.id == draft.replyId && it.replyable && (it.id > 0 || (allowNegativeReply && it.id < 0 && it.sendState == 0)) }?.source
-                        ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
-                }
+                val reply = loadReplySource(draft)
                 checkCurrent(firstKind)
                 check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
                 val top = resolveThreadTopMessage(key)
@@ -379,7 +386,7 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
             checkCurrent(message.source?.params?.get("expressive_media_kind") ?: message.media?.kind)
             check(!SendMessagesHelper.getInstance(key.account.slot).isSendingMessage(message.id)) { "原消息已在发送中。" }
             // Re-read immediately before retry. Reuse the original id/random_id via Telegram's retry path.
-            val fresh = loadCachedMessages(key, CacheQuery(anchorId = message.id, limit = 1)).firstOrNull { it.id == message.id }
+            val fresh = loadCachedMessage(key, message.id)
             checkCurrent(fresh?.source?.params?.get("expressive_media_kind") ?: fresh?.media?.kind)
             check(fresh != null && fresh.mine && fresh.source != null && fresh.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR &&
                 fresh.source.params?.containsKey("expressive_submission") == true) { "此消息状态已变化，请刷新。" }
@@ -485,8 +492,7 @@ internal fun textSendParams(
     options: SendOptions = SendOptions()
 ): SendMessagesHelper.SendMessageParams {
     val hasAttachments = draft.hasAttachments
-    val captionLimit = runCatching { MessagesController.getInstance(key.account.slot).captionMaxLengthLimit }.getOrDefault(1024).coerceIn(1, 4096)
-    require((draft.text.isNotBlank() || hasAttachments) && draft.text.length <= if (!hasAttachments) 4096 else captionLimit)
+    require((draft.text.isNotBlank() || hasAttachments) && draft.text.length <= composerTextLimit(key.account.slot, hasAttachments))
     require(token.isNotBlank())
     require(draft.replyId == 0 || (reply?.id == draft.replyId && (reply.id > 0 || (isSecretDialog(key.dialogId) && reply.id < 0))))
     require(key.topicId == 0L || top?.id?.toLong() == key.topicId)
@@ -522,10 +528,9 @@ internal suspend fun submitChatDraft(
     options: SendOptions = SendOptions()
 ): LocalChatDraft {
     val attachments = draft.allAttachments
-    val captionLimit = runCatching { MessagesController.getInstance(key.account.slot).captionMaxLengthLimit }.getOrDefault(1024).coerceIn(1, 4096)
-    val limit = if (attachments.isEmpty()) 4096 else captionLimit
+    val limit = composerTextLimit(key.account.slot, attachments.isNotEmpty())
     check((draft.text.isNotBlank() || attachments.isNotEmpty()) && draft.text.length <= limit) {
-        if (attachments.isEmpty()) "文字最多 4096 字符。" else "媒体说明最多 $captionLimit 字符。"
+        if (attachments.isEmpty()) "文字最多 4096 字符。" else "媒体说明最多 $limit 字符。"
     }
     val current = store.read(key)
     check(draft.submission.isEmpty() && current.submission.isEmpty()) { "这份草稿已提交，请查看消息状态。" }
@@ -608,11 +613,7 @@ internal suspend fun submitChatDraft(
     }
     val clampedSelection = fieldValue.selection
     SideEffect { cursorState?.selection = clampedSelection }
-    // P1-4: media captions follow the server caption limit (1024 default / 4096 premium).
-    val textLimit = remember(key.account.slot, draft.hasAttachments) {
-        if (!draft.hasAttachments) 4096
-        else runCatching { MessagesController.getInstance(key.account.slot).captionMaxLengthLimit }.getOrDefault(1024).coerceIn(1, 4096)
-    }
+    val textLimit = remember(key.account.slot, draft.hasAttachments) { composerTextLimit(key.account.slot, draft.hasAttachments) }
     val active = LocalChatMediaActive.current
     val slowmodeLeftInitial = business.slowmodeRemaining?.invoke() ?: 0
     var slowmodeTick by remember { mutableIntStateOf(0) }
@@ -795,7 +796,6 @@ internal suspend fun submitChatDraft(
         enabled = draft.submission.isEmpty(),
         voiceRestriction = voiceRestriction,
         onVoiceReady = onVoiceReady,
-        showIdleButton = false,
         triggerRecordNonce = voiceTriggerNonce,
         controller = voiceController
     )
@@ -833,7 +833,7 @@ internal suspend fun submitChatDraft(
             onInlineSent = {
                 textSelection = TextRange(0)
                 cursorState?.pendingSelection = TextRange(0)
-                onDraft(draft.copy(text = "", entitySpans = emptyList(), replyId = 0, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0))
+                onDraft(draft.withReply(0).copy(text = "", entitySpans = emptyList()))
                 onRefresh()
             },
             onError = { error = it }

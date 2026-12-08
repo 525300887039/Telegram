@@ -175,6 +175,7 @@ public class ChannelReactionRankController {
         public final int views;
         public final int forwards;
         public final String text;
+        private final String textLower;
         public final int totalReactions;
         private final HashMap<ReactionKey, Integer> reactionCounts;
 
@@ -186,6 +187,7 @@ public class ChannelReactionRankController {
             views = message.views;
             forwards = message.forwards;
             text = message.message == null ? "" : message.message;
+            textLower = text.toLowerCase(Locale.ROOT);
             reactionCounts = extractReactionCounts(message.reactions);
             int total = 0;
             for (Integer value : reactionCounts.values()) {
@@ -370,7 +372,7 @@ public class ChannelReactionRankController {
         String normalizedKeyword = TextUtils.isEmpty(keyword) ? null : keyword.trim().toLowerCase(Locale.ROOT);
         for (int i = 0; i < messagesById.size(); i++) {
             RankedMessage message = messagesById.valueAt(i);
-            if (normalizedKeyword != null && !message.text.toLowerCase(Locale.ROOT).contains(normalizedKeyword)) {
+            if (normalizedKeyword != null && !message.textLower.contains(normalizedKeyword)) {
                 continue;
             }
             int count = message.getCount(selectedReactions);
@@ -564,7 +566,7 @@ public class ChannelReactionRankController {
                 message.dialog_id = dialogId;
                 MessageObject messageObject = loadedSnapshotById.get(message.id);
                 if (messageObject == null) {
-                    messageObject = new MessageObject(currentAccount, message, false, true);
+                    messageObject = new MessageObject(currentAccount, message, false, false); // ranking never draws: skip text layout
                 }
                 if (isEligible(messageObject)) {
                     putMessage(messageObject, true);

@@ -169,15 +169,6 @@ internal fun ExpressiveRootScreen(
             return@LaunchedEffect
         }
 
-        if (action is ExpressiveIncomingAction.VoipCall) {
-            lastHandledActionToken = action.token
-            onConsumeIncomingAction()
-            if (action.autoAnswer) {
-                callbacks.onAnswerIncomingCall()
-            }
-            return@LaunchedEffect
-        }
-
         val acc = activeAccount
         if (acc == null) {
             lastHandledActionToken = action.token

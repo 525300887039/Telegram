@@ -520,15 +520,6 @@ private fun clearDirFiles(dir: File?, excludedChildName: String? = null) {
     }
 }
 
-/**
- * P2-A4: MEDIA_DIR_IMAGE_PUBLIC / MEDIA_DIR_VIDEO_PUBLIC are the user's gallery-visible saves; cache
- * cleanup never scans or deletes them.
- */
-internal val CLEARABLE_MEDIA_DIR_TYPES: List<Int> = listOf(
-    FileLoader.MEDIA_DIR_IMAGE, FileLoader.MEDIA_DIR_VIDEO, FileLoader.MEDIA_DIR_DOCUMENT,
-    FileLoader.MEDIA_DIR_FILES, FileLoader.MEDIA_DIR_AUDIO, FileLoader.MEDIA_DIR_CACHE, FileLoader.MEDIA_DIR_STORIES
-)
-
 private fun scanCacheBuckets(): Map<CacheBucket, Long> {
     val photos = computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_IMAGE))
     val videos = computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_VIDEO))

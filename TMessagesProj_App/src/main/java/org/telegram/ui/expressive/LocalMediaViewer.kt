@@ -93,7 +93,7 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
     onSaveToLocal: (suspend (CachedMessage) -> Result<String>)? = null,
     onClose: () -> Unit
 ) {
-    val items = viewerItems(messages, selected)
+    val items = remember(messages, selected) { viewerItems(messages, selected) }
     val active = LocalChatMediaActive.current
     LaunchedEffect(active) { if (!active) onClose() }
     val scope = rememberCoroutineScope()

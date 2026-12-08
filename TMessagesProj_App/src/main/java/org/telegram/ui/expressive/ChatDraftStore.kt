@@ -76,6 +76,9 @@ internal fun releaseDraftAttachmentFiles(removed: List<DraftAttachment>) {
     org.telegram.messenger.Utilities.globalQueue.postRunnable { removed.forEach { runCatching { File(it.path).delete() } } }
 }
 
+/** Sets (0 = clears) the reply target; a quote always belongs to the previous reply, so it is dropped. */
+internal fun LocalChatDraft.withReply(replyId: Int): LocalChatDraft = copy(replyId = replyId, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0)
+
 internal fun LocalChatDraft.resetAfterSubmission(): LocalChatDraft = copy(
     text = "",
     replyId = 0,

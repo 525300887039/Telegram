@@ -55,6 +55,10 @@ internal fun typingDelayBeforeNextSend(nowMs: Long, lastSentMs: Long, intervalMs
     return (intervalMs - (nowMs - lastSentMs)).coerceAtLeast(0L)
 }
 
+/** Newest delivered message: secret chats use negative local ids, cloud chats positive server ids. */
+internal fun List<CachedMessage>.newestReadable(secret: Boolean): CachedMessage? =
+    firstOrNull { if (secret) it.id < 0 else it.id > 0 }
+
 internal fun shouldAutoMarkDialogRead(
     enabled: Boolean,
     mediaActive: Boolean,
@@ -193,6 +197,11 @@ internal fun shouldAutoMarkDialogRead(
                 chat != null && ChatObject.isChannelAndNotMegaGroup(chat)
             }
         }
+        val markRead: () -> Unit = {
+            val newest = history.messages.newestReadable(isSecretDialog(target.dialogId))
+            nativeMarkDialogAsRead(target, newest?.id ?: 0, newest?.date ?: 0)
+            generation++
+        }
         CachedChatBody(
             target,
             if (!history.initialized && history.failure == null) null else history.failure?.let { Result.failure(it) } ?: Result.success(history.messages),
@@ -218,12 +227,7 @@ internal fun shouldAutoMarkDialogRead(
             },
             unreadCount = unreadCount,
             unreadMark = unreadMark,
-            onMarkRead = {
-                val secret = isSecretDialog(target.dialogId)
-                val newest = if (secret) history.messages.firstOrNull { it.id < 0 } else history.messages.firstOrNull { it.id > 0 }
-                nativeMarkDialogAsRead(target, newest?.id ?: 0, newest?.date ?: 0)
-                generation++
-            },
+            onMarkRead = markRead,
             messageActions = messageActions,
             pinnedMessageId = pinnedMessageId,
             autoOpenSearch = autoOpenSearch,
@@ -244,12 +248,7 @@ internal fun shouldAutoMarkDialogRead(
             onRegisterBackHandler = onRegisterBackHandler,
             confirmBeforeSend = livePrefs.confirmBeforeSend,
             autoMarkReadEnabled = livePrefs.autoMarkRead,
-            onAutoMarkAsRead = {
-                val secret = isSecretDialog(target.dialogId)
-                val newest = if (secret) history.messages.firstOrNull { it.id < 0 } else history.messages.firstOrNull { it.id > 0 }
-                nativeMarkDialogAsRead(target, newest?.id ?: 0, newest?.date ?: 0)
-                generation++
-            },
+            onAutoMarkAsRead = markRead,
             onTypingActivity = { typing -> sendNativeTypingAction(target, cancel = !typing) },
             bottomBarMode = bottomBarMode,
             onJoinChannel = {
@@ -296,7 +295,6 @@ internal fun shouldAutoMarkDialogRead(
     onMarkRead: (() -> Unit)? = null,
     messageActions: ChatMessageActions? = null,
     pinnedMessageId: Int = 0,
-    pinnedMessagePreview: String = "",
     autoOpenSearch: Boolean = false,
     draftReloadNonce: Int = 0,
     onEnsureJumpTarget: (suspend (Int) -> Boolean)? = null,
@@ -412,39 +410,30 @@ internal fun shouldAutoMarkDialogRead(
     }
 
     val typingCallback by rememberUpdatedState(onTypingActivity)
-    var typingSent by remember(target) { mutableStateOf(false) }
+    /** 0 = no typing action outstanding. */
     var lastTypingSentMs by remember(target) { mutableLongStateOf(0L) }
-    // Keystroke-driven 4s throttle; cancels once after 6s of idle instead of looping forever.
-    LaunchedEffect(target, draft.text, draft.submission, business, bottomBarMode) {
-        if (business == null || bottomBarMode != ChatBottomBarMode.Normal || draft.text.isBlank() || draft.submission.isNotEmpty()) {
-            if (typingSent || lastTypingSentMs != 0L) {
-                typingSent = false
-                lastTypingSentMs = 0L
-                typingCallback?.invoke(false)
-            }
-            return@LaunchedEffect
-        }
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (typingDelayBeforeNextSend(now, lastTypingSentMs) == 0L) {
-            typingSent = true
-            lastTypingSentMs = now
-            typingCallback?.invoke(true)
-        }
-        delay(6_000L)
-        if (typingSent || lastTypingSentMs != 0L) {
-            typingSent = false
+    fun cancelTyping() {
+        if (lastTypingSentMs != 0L) {
             lastTypingSentMs = 0L
             typingCallback?.invoke(false)
         }
     }
-    DisposableEffect(target) {
-        onDispose {
-            if (typingSent) {
-                typingSent = false
-                lastTypingSentMs = 0L
-                typingCallback?.invoke(false)
-            }
+    // Keystroke-driven 4s throttle; cancels once after 6s of idle instead of looping forever.
+    LaunchedEffect(target, draft.text, draft.submission, business, bottomBarMode) {
+        if (business == null || bottomBarMode != ChatBottomBarMode.Normal || draft.text.isBlank() || draft.submission.isNotEmpty()) {
+            cancelTyping()
+            return@LaunchedEffect
         }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (typingDelayBeforeNextSend(now, lastTypingSentMs) == 0L) {
+            lastTypingSentMs = now
+            typingCallback?.invoke(true)
+        }
+        delay(6_000L)
+        cancelTyping()
+    }
+    DisposableEffect(target) {
+        onDispose { cancelTyping() }
     }
 
     LaunchedEffect(highlightMessageId) {
@@ -476,13 +465,12 @@ internal fun shouldAutoMarkDialogRead(
     }
     var lastAutoMarkedKey by remember(target) { mutableStateOf("") }
     val secretDialog = isSecretDialog(target.dialogId)
-    val latestVisibleId = if (secretDialog) {
-        messages.firstOrNull { it.id < 0 }?.id ?: 0
-    } else {
-        messages.firstOrNull { it.id > 0 }?.id ?: 0
-    }
+    val latestVisibleId = messages.newestReadable(secretDialog)?.id ?: 0
     val autoMarkCallback by rememberUpdatedState(onAutoMarkAsRead)
-    LaunchedEffect(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestVisibleId) {
+    // shouldAutoMarkDialogRead rejects any index > 1, so only 0 / 1 / "scrolled away" is a key; keying on the raw
+    // index recomposed this whole body for every item scrolled past.
+    val autoMarkIndexKey by remember(position) { derivedStateOf { position.firstVisibleItemIndex.coerceAtMost(2) } }
+    LaunchedEffect(autoMarkReadEnabled, mediaActiveForRead, hasNewer, autoMarkIndexKey, unreadCount, unreadMark, latestVisibleId) {
         val trigger = autoMarkCallback ?: return@LaunchedEffect
         if (shouldAutoMarkDialogRead(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestVisibleId, lastAutoMarkedKey)) {
             delay(600)
@@ -826,14 +814,12 @@ internal fun shouldAutoMarkDialogRead(
         )
     }
     if (messageActions != null) {
-        val mediaCaptionLimit = runCatching {
-            MessagesController.getInstance(target.account.slot).captionMaxLengthLimit
-        }.getOrDefault(1024)
+        val mediaCaptionLimit = serverCaptionLimit(target.account.slot)
         MessageActionDialogs(
             selectedMessage = actionTarget,
             actions = messageActions,
             canReply = draft.submission.isEmpty(),
-            onReply = { save(draft.copy(replyId = it.id, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0)) },
+            onReply = { save(draft.withReply(it.id)) },
             onFeedback = { feedback = it; actionError = null },
             onRefresh = onRefresh,
             onDismiss = { actionTarget = null },
@@ -961,7 +947,7 @@ internal fun shouldAutoMarkDialogRead(
     if (pinnedMessageId > 0) {
         val pinnedMsg = messages.firstOrNull { it.id == pinnedMessageId }
         val pinnedLabel = pinnedMsg?.text?.replace('\n', ' ')?.take(80)?.ifBlank { "媒体消息" }
-            ?: pinnedMessagePreview.ifBlank { "置顶消息 #$pinnedMessageId" }
+            ?: "置顶消息 #$pinnedMessageId"
         Surface(
             color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
             contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -1245,7 +1231,7 @@ internal fun shouldAutoMarkDialogRead(
                         buildList {
                             if (message.replyable && draft.submission.isEmpty()) {
                                 add(CustomAccessibilityAction("回复此消息") {
-                                    save(draft.copy(replyId = message.id, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0))
+                                    save(draft.withReply(message.id))
                                     true
                                 })
                             }
@@ -1458,7 +1444,7 @@ internal fun shouldAutoMarkDialogRead(
                                         if (message.replyable) {
                                             TextButton(
                                                 enabled = draft.submission.isEmpty(),
-                                                onClick = { save(draft.copy(replyId = message.id, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0)) },
+                                                onClick = { save(draft.withReply(message.id)) },
                                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                                 modifier = Modifier.minimumInteractiveComponentSize().heightIn(min = 36.dp)
                                             ) {
@@ -1839,15 +1825,13 @@ internal fun shouldAutoMarkDialogRead(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
-                        TextButton(enabled = draft.submission.isEmpty(), onClick = { save(draft.copy(replyId = 0, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0)) }) { Text("取消回复") }
+                        TextButton(enabled = draft.submission.isEmpty(), onClick = { save(draft.withReply(0)) }) { Text("取消回复") }
                     }
                 }
             }
             if (store.writeFailed) TextButton(onClick = { store.flush() }, modifier = Modifier.padding(horizontal = 12.dp)) { Text("草稿保存失败，点此重试") }
             if (tooLong) {
-                val activeLimit = if (draft.hasAttachments) runCatching {
-                    MessagesController.getInstance(target.account.slot).captionMaxLengthLimit
-                }.getOrDefault(1024) else 4096
+                val activeLimit = composerTextLimit(target.account.slot, draft.hasAttachments)
                 Text("草稿最多 $activeLimit 字符，原内容已保留", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
             actionError?.let { Text(it, Modifier.padding(horizontal = 12.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
@@ -1932,7 +1916,7 @@ internal fun shouldAutoMarkDialogRead(
                         },
                         onStickerSent = { msg ->
                             feedback = msg
-                            if (draft.replyId != 0 && draft.submission.isEmpty()) save(draft.copy(replyId = 0, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0))
+                            if (draft.replyId != 0 && draft.submission.isEmpty()) save(draft.withReply(0))
                             onRefresh()
                         },
                         onClose = { emojiPanelOpen = false },

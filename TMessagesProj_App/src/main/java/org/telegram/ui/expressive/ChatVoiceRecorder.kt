@@ -550,7 +550,6 @@ internal fun ChatVoiceRecorderBar(
     enabled: Boolean,
     voiceRestriction: String?,
     onVoiceReady: (DraftAttachment) -> Unit,
-    showIdleButton: Boolean = true,
     triggerRecordNonce: Int = 0,
     controller: VoiceRecorderController = rememberVoiceRecorderController(key, enabled, voiceRestriction, onVoiceReady)
 ) {
@@ -654,73 +653,6 @@ internal fun ChatVoiceRecorderBar(
                         }
                     ) { Text("加入语音草稿") }
                 }
-            }
-        }
-    }
-    if (showIdleButton && controller.recordedFile == null && !controller.stopping && (controller.holdActive || !controller.recording)) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (!controller.recording) {
-                FilledTonalButton(
-                    enabled = enabled && voiceRestriction == null,
-                    shape = RoundedCornerShape(16.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.heightIn(min = 36.dp),
-                    onClick = { controller.requestAndStartRecording() }
-                ) {
-                    Icon(ExpressiveIcons.Mic, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("录制语音", style = MaterialTheme.typography.labelMedium)
-                }
-            }
-            if (enabled && voiceRestriction == null) {
-                val density = androidx.compose.ui.platform.LocalDensity.current
-                val lockPx = with(density) { 72.dp.toPx() }
-                val cancelPx = with(density) { 96.dp.toPx() }
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.heightIn(min = 36.dp).pointerInput(key) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown()
-                            val downMs = android.os.SystemClock.uptimeMillis()
-                            controller.beginHold()
-                            var decided = RecordGesture.None
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                val dx = change.position.x - down.position.x
-                                val dy = change.position.y - down.position.y
-                                if (decided == RecordGesture.None) {
-                                    decided = classifyRecordGesture(dx, dy, lockPx, cancelPx)
-                                    when (decided) {
-                                        RecordGesture.Lock -> controller.lockHold()
-                                        RecordGesture.Cancel -> controller.cancelHold()
-                                        RecordGesture.None -> Unit
-                                    }
-                                }
-                                if (!change.pressed) break
-                                change.consume()
-                            }
-                            if (decided == RecordGesture.None) {
-                                controller.finishHold(android.os.SystemClock.uptimeMillis() - downMs)
-                            }
-                        }
-                    }
-                ) {
-                    Text(
-                        "按住说话",
-                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
-                }
-            }
-            if (voiceRestriction != null) {
-                Text(voiceRestriction, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

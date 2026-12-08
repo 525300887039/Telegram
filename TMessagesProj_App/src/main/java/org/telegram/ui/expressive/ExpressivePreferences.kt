@@ -61,15 +61,9 @@ internal fun currentExpressivePreferencesSnapshot(): ExpressivePrefsSnapshot {
     )
 }
 
+/** Reads the reactive store, so the calling composable recomposes when a preference changes. */
 @Composable
-internal fun rememberExpressivePreferences(): ExpressivePrefsSnapshot {
-    ExpressivePrefsReactiveStore.ensureLoaded()
-    return ExpressivePrefsSnapshot(
-        confirmBeforeSend = ExpressivePrefsReactiveStore.confirmBeforeSend,
-        autoDownloadMedia = ExpressivePrefsReactiveStore.autoDownloadMedia,
-        autoMarkRead = ExpressivePrefsReactiveStore.autoMarkRead
-    )
-}
+internal fun rememberExpressivePreferences(): ExpressivePrefsSnapshot = currentExpressivePreferencesSnapshot()
 
 internal fun readExpressiveConfirmBeforeSend(prefs: SharedPreferences): Boolean =
     prefs.getBoolean(EXPRESSIVE_PREF_CONFIRM_BEFORE_SEND, EXPRESSIVE_DEFAULT_CONFIRM_BEFORE_SEND)

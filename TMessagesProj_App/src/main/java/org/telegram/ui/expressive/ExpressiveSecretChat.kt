@@ -99,7 +99,7 @@ internal fun rememberSecretChatStarter(slot: Int, onCreated: (Long) -> Unit): (a
     return remember(slot) {
         { context, userId ->
             val user = MessagesController.getInstance(slot).getUser(userId)
-            val activity = context.findActivity()
+            val activity = AndroidUtilities.findActivity(context)
             if (user != null && activity != null) {
                 waiting = true
                 runCatching { SecretChatHelper.getInstance(slot).startSecretChat(activity, user) }

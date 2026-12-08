@@ -79,7 +79,7 @@ internal class CloudHistoryLoader(
  */
 internal suspend fun ensureMessageCached(key: ChatKey, msgId: Int): Boolean {
     if (msgId <= 0) return false
-    suspend fun cached() = loadCachedMessages(key, CacheQuery(anchorId = msgId, limit = 1)).any { it.id == msgId }
+    suspend fun cached() = loadCachedMessage(key, msgId) != null
     if (cached()) return true
     if (!permissionIdentityValid(key)) return false
     runCatching { fetchNativeCloudHistory(key, msgId + 1, 30, addOffset = -15) }

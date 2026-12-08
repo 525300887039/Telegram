@@ -397,8 +397,9 @@ internal fun ExpressiveShareSheetScreen(
     var loadingDialogs by remember(account) { mutableStateOf(false) }
     DisposableEffect(account) {
         val center = NotificationCenter.getInstance(account.slot)
-        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ ->
-            dialogsRevision++
+        // Typing / online pulses do not change the share targets; only names, pictures and chat info do.
+        val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
+            if (id != NotificationCenter.updateInterfaces || isInterfaceUpdate(id, args, PEER_INFO_UPDATE_MASK)) dialogsRevision++
         }
         center.addObserver(observer, NotificationCenter.dialogsNeedReload)
         center.addObserver(observer, NotificationCenter.updateInterfaces)

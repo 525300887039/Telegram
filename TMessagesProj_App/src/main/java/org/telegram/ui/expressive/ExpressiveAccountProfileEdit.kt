@@ -186,26 +186,7 @@ internal fun ExpressiveEditProfileScreen(
                                     }
                                     val uri = imagePicker.invoke()
                                     if (uri != null) {
-                                        val photoSize = withContext(Dispatchers.IO) {
-                                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-                                            val sample = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / 1024)
-                                            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                                            val raw = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-                                                ?: error("无法解码所选图片。")
-                                            // P0-11: honour EXIF rotation / mirroring before scaling.
-                                            val orientation = runCatching {
-                                                context.contentResolver.openInputStream(uri)?.use { AndroidUtilities.getImageOrientation(it) }
-                                            }.getOrNull()
-                                            val decoded = applyExifOrientation(raw, orientation?.first ?: 0, orientation?.second ?: 0)
-                                            try {
-                                                ImageLoader.scaleAndSaveImage(decoded, 800f, 800f, 80, false, 320, 320)
-                                                    ?: error("头像缩放保存失败。")
-                                            } finally {
-                                                if (decoded !== raw) raw.recycle()
-                                                decoded.recycle()
-                                            }
-                                        }
+                                        val photoSize = withContext(Dispatchers.IO) { prepareAvatarPhotoSize(context, uri) }
                                         controller.uploadAndApplyUserAvatar(photoSize.location)
                                         feedback = "新头像已提交上传，正在同步至服务器…"
                                         onProfileUpdated()

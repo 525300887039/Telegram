@@ -93,7 +93,7 @@ public final class LocalMessageArchive extends SQLiteOpenHelper {
             if (SharedConfig.keepDeletedMediaEnabled || reason == REASON_VIEW_ONCE) {
                 archiveMediaAsync(dialogId, message, reason == REASON_VIEW_ONCE);
             }
-            cleanupExpiredAsync();
+            cleanupExpiredThrottled();
         } catch (Exception e) {
             FileLog.e(e);
         }
@@ -227,6 +227,19 @@ public final class LocalMessageArchive extends SQLiteOpenHelper {
                 deleteFiles(paths);
             }
         });
+    }
+
+    private static final long CLEANUP_INTERVAL_MS = 10L * 60L * 1000L;
+    private volatile long lastCleanupRequestMs;
+
+    /** Retention is day-granular: while messages are being archived (one call per deleted message), one sweep per interval is enough. */
+    private void cleanupExpiredThrottled() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (lastCleanupRequestMs != 0 && now - lastCleanupRequestMs < CLEANUP_INTERVAL_MS) {
+            return;
+        }
+        lastCleanupRequestMs = now;
+        cleanupExpiredAsync();
     }
 
     public void cleanupExpiredAsync() {

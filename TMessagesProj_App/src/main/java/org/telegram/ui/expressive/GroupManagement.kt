@@ -107,33 +107,8 @@ internal class GroupManagementProvider(
     val toggleTopicPinned: suspend (Long, Boolean) -> Unit = { _, _ -> error("不支持置顶话题") }
 )
 
-private suspend fun sendManageRequest(key: ChatKey, request: TLObject, timeoutMillis: Long = 20_000): TLObject {
-    check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开管理页。" }
-    return withTimeout(timeoutMillis) {
-        suspendCancellableCoroutine { continuation ->
-            if (!permissionIdentityValid(key)) {
-                continuation.cancel()
-                return@suspendCancellableCoroutine
-            }
-            val manager = ConnectionsManager.getInstance(key.account.slot)
-            val reqId = manager.sendRequest(request, { response, error ->
-                AndroidUtilities.runOnUIThread {
-                    if (continuation.isActive) {
-                        if (!permissionIdentityValid(key)) {
-                            continuation.cancel()
-                        } else if (error != null || response == null) {
-                            val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                            continuation.resumeWithException(IllegalStateException("管理请求失败$detail，请重试。"))
-                        } else {
-                            continuation.resume(response)
-                        }
-                    }
-                }
-            })
-            continuation.invokeOnCancellation { manager.cancelRequest(reqId, true) }
-        }
-    }
-}
+private suspend fun sendManageRequest(key: ChatKey, request: TLObject, timeoutMillis: Long = 20_000): TLObject =
+    sendGuardedRpc(key.account.slot, request, "管理请求失败", "账号或锁定状态已变化，请重新打开管理页。", { permissionIdentityValid(key) }, timeoutMillis)
 
 internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManagementProvider {
     val slot = selection.account.slot

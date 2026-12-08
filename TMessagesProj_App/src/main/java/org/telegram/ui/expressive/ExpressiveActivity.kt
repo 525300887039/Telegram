@@ -101,9 +101,6 @@ class ExpressiveActivity : FragmentActivity() {
     private var lockRunnable: Runnable? = null
 
     private var attachmentContinuation: CancellableContinuation<List<Uri>>? = null
-    private var audioPermissionContinuation: CancellableContinuation<Boolean>? = null
-    private var notificationPermissionContinuation: CancellableContinuation<Boolean>? = null
-    private var cameraPermissionContinuation: CancellableContinuation<Boolean>? = null
     private var cameraCaptureContinuation: CancellableContinuation<Boolean>? = null
     private var multiPermissionContinuation: CancellableContinuation<Boolean>? = null
     private var rootComposeView: ComposeView? = null
@@ -129,24 +126,6 @@ class ExpressiveActivity : FragmentActivity() {
             }
         } else emptyList()
         if (cont?.isActive == true) cont.resumeWith(Result.success(uris))
-    }
-
-    private val audioPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val cont = audioPermissionContinuation
-        audioPermissionContinuation = null
-        if (cont?.isActive == true) cont.resumeWith(Result.success(granted))
-    }
-
-    private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val cont = notificationPermissionContinuation
-        notificationPermissionContinuation = null
-        if (cont?.isActive == true) cont.resumeWith(Result.success(granted))
-    }
-
-    private val cameraPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val cont = cameraPermissionContinuation
-        cameraPermissionContinuation = null
-        if (cont?.isActive == true) cont.resumeWith(Result.success(granted))
     }
 
     private val takePictureLauncher = registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
@@ -364,8 +343,9 @@ class ExpressiveActivity : FragmentActivity() {
                     LocalPermissionsRequester provides ::requestPermissions
                 ) {
                     ExpressiveLocaleProvider {
-                    val audioState by rememberGlobalAudioState()
-                    val showAudioBar = !locked && !passcodeLocked && audioState.active
+                    val audioState = rememberGlobalAudioState()
+                    val audioActive by remember(audioState) { derivedStateOf { audioState.value.active } }
+                    val showAudioBar = !locked && !passcodeLocked && audioActive
                     Box(Modifier.fillMaxSize()) {
                         Column(Modifier.fillMaxSize()) {
                             if (showAudioBar) {
@@ -511,9 +491,6 @@ class ExpressiveActivity : FragmentActivity() {
         ExpressiveHostBridge.clearCurrentActivity(this)
         cancelLockTimer()
         attachmentContinuation?.cancel(); attachmentContinuation = null
-        audioPermissionContinuation?.cancel(); audioPermissionContinuation = null
-        notificationPermissionContinuation?.cancel(); notificationPermissionContinuation = null
-        cameraPermissionContinuation?.cancel(); cameraPermissionContinuation = null
         cameraCaptureContinuation?.cancel(); cameraCaptureContinuation = null
         multiPermissionContinuation?.cancel(); multiPermissionContinuation = null
         hostScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
@@ -723,65 +700,15 @@ class ExpressiveActivity : FragmentActivity() {
         return uris.firstOrNull()
     }
 
-    private suspend fun requestAudioPermission(): Boolean {
-        if (hasRecordAudioPermission(this)) return true
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
-        return suspendCancellableCoroutine { cont ->
-            if (audioPermissionContinuation != null) {
-                cont.resumeWith(Result.success(false))
-                return@suspendCancellableCoroutine
-            }
-            audioPermissionContinuation = cont
-            cont.invokeOnCancellation { if (audioPermissionContinuation === cont) audioPermissionContinuation = null }
-            try {
-                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            } catch (_: Exception) {
-                audioPermissionContinuation = null
-                if (cont.isActive) cont.resumeWith(Result.success(false))
-            }
-        }
-    }
+    private suspend fun requestAudioPermission(): Boolean = requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO))
 
     private suspend fun requestNotificationPermission(): Boolean {
         if (hasPostNotificationsPermission(this)) return true
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return NotificationManagerCompat.from(this).areNotificationsEnabled()
-        return suspendCancellableCoroutine { cont ->
-            if (notificationPermissionContinuation != null) {
-                cont.resumeWith(Result.success(false))
-                return@suspendCancellableCoroutine
-            }
-            notificationPermissionContinuation = cont
-            cont.invokeOnCancellation { if (notificationPermissionContinuation === cont) notificationPermissionContinuation = null }
-            try {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } catch (_: Exception) {
-                notificationPermissionContinuation = null
-                if (cont.isActive) cont.resumeWith(Result.success(false))
-            }
-        }
+        return requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
     }
 
-    private suspend fun requestCameraPermission(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        ) {
-            return true
-        }
-        return suspendCancellableCoroutine { cont ->
-            if (cameraPermissionContinuation != null) {
-                cont.resumeWith(Result.success(false))
-                return@suspendCancellableCoroutine
-            }
-            cameraPermissionContinuation = cont
-            cont.invokeOnCancellation { if (cameraPermissionContinuation === cont) cameraPermissionContinuation = null }
-            try {
-                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-            } catch (_: Exception) {
-                cameraPermissionContinuation = null
-                if (cont.isActive) cont.resumeWith(Result.success(false))
-            }
-        }
-    }
+    private suspend fun requestCameraPermission(): Boolean = requestPermissions(arrayOf(Manifest.permission.CAMERA))
 
     private suspend fun captureCameraMedia(isVideo: Boolean): Uri? {
         val selection = activeChatSelection ?: error("请先选择会话。")

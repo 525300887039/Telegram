@@ -1,8 +1,6 @@
 package org.telegram.ui.expressive
 
-import android.app.Activity
 import android.content.Context
-import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.view.TextureView
@@ -34,6 +32,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.common.VideoSize
 import kotlinx.coroutines.delay
+import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.FileLoader
 import org.telegram.messenger.FileStreamLoadOperation
 import org.telegram.messenger.ImageLocation
@@ -67,15 +66,6 @@ internal fun startViewerDownload(slot: Int, row: CachedMessage) {
             loader.loadFile(ImageLocation.getForPhoto(size, media.photo), parent, "jpg", FileLoader.PRIORITY_HIGH, cacheType)
         }
     }
-}
-
-internal fun Context.findActivity(): Activity? {
-    var c: Context? = this
-    while (c is ContextWrapper) {
-        if (c is Activity) return c
-        c = c.baseContext
-    }
-    return null
 }
 
 internal fun formatVideoTime(ms: Long): String {
@@ -192,7 +182,7 @@ internal fun ExpressiveExoVideo(
         onDispose {
             player.removeListener(listener)
             player.release()
-            if (landscape) context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            if (landscape) AndroidUtilities.findActivity(context)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
     LaunchedEffect(active) { if (!active) player.pause() }
@@ -218,7 +208,7 @@ internal fun ExpressiveExoVideo(
         fullscreen = false
         if (landscape) {
             landscape = false
-            context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            AndroidUtilities.findActivity(context)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 
@@ -283,7 +273,7 @@ internal fun ExpressiveExoVideo(
                     Controls(Color.White)
                     TextButton(onClick = {
                         landscape = !landscape
-                        context.findActivity()?.requestedOrientation =
+                        AndroidUtilities.findActivity(context)?.requestedOrientation =
                             if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                     }) { Text(if (landscape) "竖屏" else "横屏", color = Color.White) }
                 }

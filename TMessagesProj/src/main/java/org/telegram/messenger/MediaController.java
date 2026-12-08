@@ -130,30 +130,23 @@ import java.util.concurrent.CountDownLatch;
 
 public class MediaController implements AudioManager.OnAudioFocusChangeListener, NotificationCenter.NotificationCenterDelegate, SensorEventListener {
 
-    private final Object expressiveOpusLock = new Object();
-
     private native int startRecord(String path, int sampleRate);
 
     private native int writeFrame(ByteBuffer frame, int len);
 
     private native void stopRecord();
 
+    // Fork: the Compose recorder serialises every call through ExpressiveOpusCoordinator.withNative.
     public int startOpusRecord(String path, int sampleRate) {
-        synchronized (expressiveOpusLock) {
-            return startRecord(path, sampleRate);
-        }
+        return startRecord(path, sampleRate);
     }
 
     public int writeOpusFrame(ByteBuffer frame, int len) {
-        synchronized (expressiveOpusLock) {
-            return writeFrame(frame, len);
-        }
+        return writeFrame(frame, len);
     }
 
     public void stopOpusRecord() {
-        synchronized (expressiveOpusLock) {
-            stopRecord();
-        }
+        stopRecord();
     }
 
     public static native boolean cropOpusFile(String source, String destination, long startMs, long endMs);

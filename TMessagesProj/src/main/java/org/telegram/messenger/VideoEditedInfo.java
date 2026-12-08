@@ -487,7 +487,7 @@ public class VideoEditedInfo {
                 serializedData.writeFloat(filterState.blurAngle);
 
                 for (int a = 0; a < 4; a++) {
-                    MediaController.CurvesValue curvesValue;
+                    MediaControllerCompat.CurvesValue curvesValue;
                     if (a == 0) {
                         curvesValue = filterState.curvesToolValue.luminanceCurve;
                     } else if (a == 1) {
@@ -615,7 +615,7 @@ public class VideoEditedInfo {
                             filterState.blurAngle = serializedData.readFloat(false);
 
                             for (int a = 0; a < 4; a++) {
-                                MediaController.CurvesValue curvesValue;
+                                MediaControllerCompat.CurvesValue curvesValue;
                                 if (a == 0) {
                                     curvesValue = filterState.curvesToolValue.luminanceCurve;
                                 } else if (a == 1) {

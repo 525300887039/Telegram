@@ -272,19 +272,42 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         await("older cloud exhausted") { has("已加载全部云端历史") && cloudLoader.exhausted }
         check(cloudOffsets.containsAll(listOf(0, 20, 10)))
 
-        // Helper to locate and open the "操作" menu on the bubble containing [messageText]
-        fun openMenuFor(messageText: String) {
-            val opButtons = nodes().filter { it.text?.toString() == "操作" }.sortedByDescending {
-                val r = android.graphics.Rect(); it.getBoundsInScreen(r); r.top
+        // Drag the reversed list back toward newer messages (undoes swipeTowardOlder).
+        fun swipeTowardNewer() {
+            val listBounds = android.graphics.Rect().also { nodes().first { n -> n.isScrollable }.getBoundsInScreen(it) }
+            val down = android.os.SystemClock.uptimeMillis()
+            for (step in 0..10) {
+                val y = listBounds.bottom - 80f - (listBounds.height() - 160f) * step / 10f
+                val action = if (step == 0) android.view.MotionEvent.ACTION_DOWN else android.view.MotionEvent.ACTION_MOVE
+                val ev = android.view.MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(), action, listBounds.exactCenterX(), y, 0)
+                sendPointerSync(ev); ev.recycle(); android.os.SystemClock.sleep(15)
             }
-            var targetOp = opButtons.firstOrNull { btn ->
+            val up = android.view.MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(), android.view.MotionEvent.ACTION_UP, listBounds.exactCenterX(), listBounds.top + 80f, 0)
+            sendPointerSync(up); up.recycle(); settle()
+        }
+
+        fun menuButtonFor(messageText: String): android.view.accessibility.AccessibilityNodeInfo? =
+            nodes().filter { it.text?.toString() == "操作" }.firstOrNull { btn ->
                 val parentText = generateSequence(btn.parent) { it.parent }.take(3).flatMap { p ->
                     (0 until p.childCount).mapNotNull { i -> p.getChild(i)?.text?.toString() }
                 }.toList()
                 parentText.any { it.contains(messageText) }
-            } ?: opButtons.first()
-            while (!targetOp.isClickable) targetOp = checkNotNull(targetOp.parent)
-            check(targetOp.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+            }
+
+        // Helper to locate and open the "操作" menu on the bubble containing [messageText]. The steps above
+        // scroll toward older history; on short or landscape screens (e.g. a 1600px-tall tablet) the target
+        // bubble then sits under the composer, so scroll it back instead of tapping another bubble's menu.
+        fun openMenuFor(messageText: String) {
+            var targetOp = menuButtonFor(messageText)
+            repeat(6) {
+                if (targetOp == null) {
+                    swipeTowardNewer()
+                    targetOp = menuButtonFor(messageText)
+                }
+            }
+            var node = checkNotNull(targetOp) { "No 操作 button found for \"$messageText\"" }
+            while (!node.isClickable) node = checkNotNull(node.parent)
+            check(node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
             settle()
         }
 

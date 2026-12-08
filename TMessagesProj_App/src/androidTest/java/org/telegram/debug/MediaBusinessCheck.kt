@@ -203,24 +203,32 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         tap("适合屏幕"); await("zoom reset") { has("1×") }
         capture("image")
         // Real (server-backed) video rows play through ExpressiveExoVideo since P2-B3.
-        tap("下一项"); await("local video") { has("播放视频") }
+        // On short landscape screens (e.g. a 1600px-tall tablet) its controls sit below the fold of the viewer's
+        // scrollable column, outside the accessibility tree; scroll down while waiting, as a user would. Only the
+        // vertical column offers ACTION_SCROLL_DOWN, so the horizontal media pager is not paged by mistake.
+        fun scrollViewerDown() {
+            val scrollDown = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
+            nodes().firstOrNull { n -> n.actionList.any { it.id == scrollDown } }?.performAction(scrollDown)
+        }
+        fun awaitControl(label: String, text: String) = await(label) { has(text) || run { scrollViewerDown(); false } }
+        tap("下一项"); awaitControl("local video", "播放视频")
         if (!skipVideoForEmulator) {
-        tap("播放视频"); await("video starts") { has("暂停播放") }
-        tap("暂停播放"); await("video pauses") { has("继续播放") }
+        tap("播放视频"); awaitControl("video starts", "暂停播放")
+        tap("暂停播放"); awaitControl("video pauses", "继续播放")
         val slider = nodes().first { it.contentDescription?.toString() == "播放进度" }
         val beforeSeek = slider.rangeInfo.current
         check(slider.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) { "Cannot seek with accessible slider" }
         await("seek changed playback position") { nodes().firstOrNull { it.contentDescription?.toString() == "播放进度" }?.rangeInfo?.current?.let { it > beforeSeek } == true }
         settle(); capture("video")
-        tap("继续播放"); await("video resumes") { has("暂停播放") }
+        tap("继续播放"); awaitControl("video resumes", "暂停播放")
         runOnMainSync { owner.registry.currentState = Lifecycle.State.STARTED }
-        await("lifecycle pause") { has("继续播放") }
+        awaitControl("lifecycle pause", "继续播放")
         runOnMainSync { owner.registry.currentState = Lifecycle.State.RESUMED }
         check(!has("暂停播放"))
         video.delete()
-        tap("继续播放"); await("missing video retry") { has("重试播放") }
+        tap("继续播放"); awaitControl("missing video retry", "重试播放")
         context.assets.open("expressive-local-video.mp4").use { input -> video.outputStream().use { input.copyTo(it) } }
-        tap("重试播放"); await("restored video plays") { has("暂停播放") }
+        tap("重试播放"); awaitControl("restored video plays", "暂停播放")
         } else {
             progress("BLOCKED API21 video playback: mediaserver goldfish_dma_write SIGSEGV; explicit test-only skip, see saved native crash evidence")
             capture("video")

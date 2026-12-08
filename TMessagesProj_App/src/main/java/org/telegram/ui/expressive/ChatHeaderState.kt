@@ -2,6 +2,7 @@ package org.telegram.ui.expressive
 
 import androidx.compose.runtime.*
 import org.telegram.messenger.*
+import org.telegram.tgnet.TLRPC
 
 internal data class ChatHeaderSubtitle(
     val text: String,
@@ -38,20 +39,29 @@ internal fun formatChatHeaderSubtitle(
     }
 }
 
+/** updateInterfaces masks that change the header subtitle: typing, online status, members. */
+internal val CHAT_HEADER_UPDATE_MASK: Int
+    get() = MessagesController.UPDATE_MASK_USER_PRINT or MessagesController.UPDATE_MASK_STATUS or
+        MessagesController.UPDATE_MASK_CHAT or MessagesController.UPDATE_MASK_CHAT_MEMBERS
+
+/** Whether a NotificationCenter event can change the header subtitle of [dialogId]. */
+internal fun isChatHeaderEvent(id: Int, args: Array<out Any?>, dialogId: Long): Boolean = when (id) {
+    NotificationCenter.updateInterfaces -> isInterfaceUpdate(id, args, CHAT_HEADER_UPDATE_MASK)
+    // Secret chats show the peer user's status; its id is not the dialog id, so accept every user load.
+    NotificationCenter.userInfoDidLoad -> isSecretDialog(dialogId) || dialogId > 0 && (args.getOrNull(0) as? Long) == dialogId
+    NotificationCenter.chatInfoDidLoad -> dialogId < 0 && ((args.getOrNull(0) as? TLRPC.ChatFull)?.id ?: -dialogId) == -dialogId
+    else -> false
+}
+
 @Composable
 internal fun rememberChatHeaderSubtitle(selection: ChatSelection, topicId: Long = 0L): ChatHeaderSubtitle {
-    var generation by remember(selection, topicId) { mutableIntStateOf(0) }
-    DisposableEffect(selection.account, selection.dialogId) {
-        val center = NotificationCenter.getInstance(selection.account.slot)
-        val events = intArrayOf(
-            NotificationCenter.updateInterfaces,
-            NotificationCenter.userInfoDidLoad,
-            NotificationCenter.chatInfoDidLoad
-        )
-        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> generation++ }
-        events.forEach { center.addObserver(observer, it) }
-        onDispose { events.forEach { center.removeObserver(observer, it) } }
-    }
+    val dialogId = selection.dialogId
+    val generation = rememberNotificationRevision(
+        selection.account.slot,
+        NotificationCenter.updateInterfaces,
+        NotificationCenter.userInfoDidLoad,
+        NotificationCenter.chatInfoDidLoad
+    ) { id, args -> isChatHeaderEvent(id, args, dialogId) }
     return remember(selection, topicId, generation) {
         if (!selection.account.isCurrent()) {
             ChatHeaderSubtitle("会话")

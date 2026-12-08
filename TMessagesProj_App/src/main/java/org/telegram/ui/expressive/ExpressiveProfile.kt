@@ -88,9 +88,15 @@ internal fun extractProfileLinks(text: String): List<ProfileLinkSpan> {
     return spans.sortedBy { it.start }
 }
 
+/** updateInterfaces masks that change something shown on a profile. */
+private val PROFILE_UPDATE_MASK: Int
+    get() = PEER_INFO_UPDATE_MASK or MessagesController.UPDATE_MASK_STATUS or MessagesController.UPDATE_MASK_CHAT_MEMBERS or
+        MessagesController.UPDATE_MASK_USER_PHONE or MessagesController.UPDATE_MASK_EMOJI_STATUS
+
 /** P1-12: loads full user / chat info + big avatar on entry and refreshes when native data arrives. */
 @Composable
 internal fun ProfileLiveEffect(selection: ChatSelection, onChanged: () -> Unit) {
+    // Typing pulses, read/new-message counters and send states do not change anything on the profile.
     val latest = rememberUpdatedState(onChanged)
     DisposableEffect(selection) {
         val slot = selection.account.slot
@@ -121,7 +127,9 @@ internal fun ProfileLiveEffect(selection: ChatSelection, onChanged: () -> Unit) 
             NotificationCenter.encryptedChatUpdated
         )
         val center = NotificationCenter.getInstance(slot)
-        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> latest.value() }
+        val obs = NotificationCenter.NotificationCenterDelegate { id, _, args ->
+            if (id != NotificationCenter.updateInterfaces || isInterfaceUpdate(id, args, PROFILE_UPDATE_MASK)) latest.value()
+        }
         events.forEach { center.addObserver(obs, it) }
         onDispose { events.forEach { center.removeObserver(obs, it) } }
     }

@@ -29,6 +29,30 @@ internal val CHAT_RELEVANT_UPDATE_MASK: Int
 internal fun isInterfaceUpdate(id: Int, args: Array<out Any?>, mask: Int): Boolean =
     id == NotificationCenter.updateInterfaces && ((args.getOrNull(0) as? Int ?: 0) and mask) != 0
 
+/**
+ * Revision counter bumped whenever one of [events] fires on [slot]'s NotificationCenter and [accept] (when
+ * given) returns true. Use it as a `remember` key to re-read controller state after those events.
+ */
+@Composable
+internal fun rememberNotificationRevision(
+    slot: Int,
+    vararg events: Int,
+    accept: ((id: Int, args: Array<out Any?>) -> Boolean)? = null
+): Int {
+    var revision by remember(slot) { mutableIntStateOf(0) }
+    val latestAccept by rememberUpdatedState(accept)
+    val eventList = events.toList()
+    DisposableEffect(slot, eventList) {
+        val center = NotificationCenter.getInstance(slot)
+        val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
+            if (latestAccept?.invoke(id, args) != false) revision++
+        }
+        eventList.forEach { center.addObserver(observer, it) }
+        onDispose { eventList.forEach { center.removeObserver(observer, it) } }
+    }
+    return revision
+}
+
 /** Pure classification used by the chat observer (P2-A1: no unbounded "else -> true" reloads). */
 internal fun classifyChatEvent(id: Int, args: Array<out Any?>, dialogId: Long): ChatEventKind {
     fun reloadIf(condition: Boolean) = if (condition) ChatEventKind.Reload else ChatEventKind.Ignore

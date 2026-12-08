@@ -234,4 +234,22 @@ class ExpressiveAuditP0P1Test {
         assertFalse(shouldUseNativeAudioPlayer(audioMsg(233, 9001L), hasLocalFile = false, accountActivated = true))
         assertFalse(shouldUseNativeAudioPlayer(null, hasLocalFile = true, accountActivated = true))
     }
+
+    @Test
+    fun chatHeader_reactsOnlyToSubtitleUpdatesAndOwnPeerLoads() {
+        val userDid = 42L
+        val chatDid = -100L
+        assertTrue(isChatHeaderEvent(NotificationCenter.updateInterfaces, arrayOf(MessagesController.UPDATE_MASK_USER_PRINT), userDid))
+        assertTrue(isChatHeaderEvent(NotificationCenter.updateInterfaces, arrayOf(MessagesController.UPDATE_MASK_STATUS), userDid))
+        assertTrue(isChatHeaderEvent(NotificationCenter.updateInterfaces, arrayOf(MessagesController.UPDATE_MASK_CHAT_MEMBERS), chatDid))
+        assertFalse(isChatHeaderEvent(NotificationCenter.updateInterfaces, arrayOf(MessagesController.UPDATE_MASK_NEW_MESSAGE), userDid))
+        assertFalse(isChatHeaderEvent(NotificationCenter.updateInterfaces, arrayOf(MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE), chatDid))
+        assertTrue(isChatHeaderEvent(NotificationCenter.userInfoDidLoad, arrayOf(userDid), userDid))
+        assertFalse(isChatHeaderEvent(NotificationCenter.userInfoDidLoad, arrayOf(7L), userDid))
+        assertFalse(isChatHeaderEvent(NotificationCenter.userInfoDidLoad, arrayOf(userDid), chatDid))
+        val full = TLRPC.TL_channelFull().apply { id = 100L }
+        assertTrue(isChatHeaderEvent(NotificationCenter.chatInfoDidLoad, arrayOf(full), chatDid))
+        assertFalse(isChatHeaderEvent(NotificationCenter.chatInfoDidLoad, arrayOf(TLRPC.TL_channelFull().apply { id = 5L }), chatDid))
+        assertFalse(isChatHeaderEvent(NotificationCenter.chatInfoDidLoad, arrayOf(full), userDid))
+    }
 }

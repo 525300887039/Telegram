@@ -197,7 +197,7 @@ internal fun GroupSettingsPanel(selection: ChatSelection, onDeleted: () -> Unit,
             if (id == NotificationCenter.chatInfoDidLoad) {
                 val loadedFull = args.firstOrNull() as? TLRPC.ChatFull
                 if (loadedFull == null || loadedFull.id == chatId) revision++
-            } else if (id == NotificationCenter.updateInterfaces) {
+            } else if (isInterfaceUpdate(id, args, PEER_INFO_UPDATE_MASK or MessagesController.UPDATE_MASK_CHAT_MEMBERS)) {
                 revision++
             }
         }
@@ -758,17 +758,13 @@ internal fun AddMembersDialog(selection: ChatSelection, onDone: (String) -> Unit
     val picked = remember { mutableStateListOf<Long>() }
     var busy by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf<String?>(null) }
-    var contactsRev by remember { mutableIntStateOf(0) }
-    DisposableEffect(slot) {
+    val contactsRev = rememberNotificationRevision(slot, NotificationCenter.contactsDidLoad)
+    LaunchedEffect(slot) {
         val contactsCtrl = ContactsController.getInstance(slot)
         runCatching {
             contactsCtrl.checkContacts()
             if (contactsCtrl.contacts.isNullOrEmpty()) contactsCtrl.loadContacts(false, 0)
         }
-        val nc = NotificationCenter.getInstance(slot)
-        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> contactsRev++ }
-        nc.addObserver(obs, NotificationCenter.contactsDidLoad)
-        onDispose { nc.removeObserver(obs, NotificationCenter.contactsDidLoad) }
     }
     val contacts = remember(contactsRev) {
         ContactsController.getInstance(slot).contacts.orEmpty().mapNotNull { c ->

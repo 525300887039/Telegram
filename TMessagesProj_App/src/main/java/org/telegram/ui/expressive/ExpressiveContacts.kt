@@ -51,6 +51,10 @@ internal fun splitContactName(first: String, last: String): Pair<String, String>
     return if (f.isEmpty()) l to "" else f to l
 }
 
+/** updateInterfaces masks that change a contact row: name, avatar, phone, last seen. */
+private val CONTACT_ROW_UPDATE_MASK: Int
+    get() = PEER_INFO_UPDATE_MASK or MessagesController.UPDATE_MASK_STATUS or MessagesController.UPDATE_MASK_USER_PHONE
+
 @Composable
 internal fun ExpressiveContactsTab(
     account: DialogAccount?,
@@ -83,14 +87,10 @@ internal fun ExpressiveContactsTab(
             }
         }
     }
-    DisposableEffect(account) {
-        val center = NotificationCenter.getInstance(account.slot)
-        val events = intArrayOf(NotificationCenter.contactsDidLoad, NotificationCenter.updateInterfaces)
-        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> generation++ }
-        events.forEach { center.addObserver(observer, it) }
-        onDispose { events.forEach { center.removeObserver(observer, it) } }
-    }
-    val contacts = remember(account, generation) {
+    val notifyRevision = rememberNotificationRevision(
+        account.slot, NotificationCenter.contactsDidLoad, NotificationCenter.updateInterfaces
+    ) { id, args -> id != NotificationCenter.updateInterfaces || isInterfaceUpdate(id, args, CONTACT_ROW_UPDATE_MASK) }
+    val contacts = remember(account, generation, notifyRevision) {
         if (!account.isCurrent()) emptyList()
         else {
             val controller = MessagesController.getInstance(account.slot)

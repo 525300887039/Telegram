@@ -159,15 +159,11 @@ internal fun ExpressiveCreateGroupScreen(
 ) {
     val scope = rememberCoroutineScope()
     // P2-A6: refresh the picker when the contact list finishes loading / syncing.
-    var contactsRevision by remember(account) { mutableIntStateOf(0) }
-    DisposableEffect(account) {
-        val center = NotificationCenter.getInstance(account.slot)
-        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> contactsRevision++ }
-        center.addObserver(obs, NotificationCenter.contactsDidLoad)
+    val contactsRevision = rememberNotificationRevision(account.slot, NotificationCenter.contactsDidLoad)
+    LaunchedEffect(account) {
         if (!ContactsController.getInstance(account.slot).contactsLoaded) {
             runCatching { ContactsController.getInstance(account.slot).loadContacts(true, 0) }
         }
-        onDispose { center.removeObserver(obs, NotificationCenter.contactsDidLoad) }
     }
     val contacts = remember(account, contactsRevision) { loadLocalSelectableContacts(account) }
     var inviteWarning by remember { mutableStateOf<String?>(null) }

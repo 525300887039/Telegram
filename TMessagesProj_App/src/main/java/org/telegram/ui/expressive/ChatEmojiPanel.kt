@@ -166,29 +166,58 @@ private fun docToStickerChoice(slot: Int, doc: TLRPC.Document): StickerChoice {
         id = doc.id,
         emoji = alt,
         title = FileLoader.getDocumentFileName(doc).ifBlank { "贴纸 $alt" },
-        thumbFile = resolveStickerThumbFile(slot, doc),
+        // thumbFile is resolved lazily per visible grid cell (on IO), not for every sticker of every pack.
         document = doc
     )
 }
 
-private fun docToGifChoice(slot: Int, doc: TLRPC.Document, titleOverride: String = "", queryId: Long = 0L, resultId: String = ""): GifChoice {
-    val dur = doc.attributes.filterIsInstance<TLRPC.TL_documentAttributeVideo>().firstOrNull()?.duration?.toInt() ?: 0
+private fun resolveGifThumbFile(slot: Int, doc: TLRPC.Document): File? {
     val bestThumb = FileLoader.getClosestPhotoSizeWithSize(doc.thumbs, 240, false, null, true)
-    val thumb = (if (bestThumb != null && bestThumb !is TLRPC.TL_photoStrippedSize && bestThumb !is TLRPC.TL_photoPathSize) {
+    return (if (bestThumb != null && bestThumb !is TLRPC.TL_photoStrippedSize && bestThumb !is TLRPC.TL_photoPathSize) {
         localAttachment(slot, bestThumb, FileLoader.MEDIA_DIR_CACHE)
     } else null) ?: doc.thumbs.orEmpty().firstNotNullOfOrNull { size ->
         if (size is TLRPC.TL_photoStrippedSize || size is TLRPC.TL_photoPathSize) null
         else localAttachment(slot, size, FileLoader.MEDIA_DIR_CACHE)
     } ?: localAttachment(slot, doc, FileLoader.MEDIA_DIR_DOCUMENT)
+}
+
+/** [resolveThumb] = false leaves thumbFile to the grid cell, which resolves it on IO when visible. */
+private fun docToGifChoice(slot: Int, doc: TLRPC.Document, titleOverride: String = "", queryId: Long = 0L, resultId: String = "", resolveThumb: Boolean = true): GifChoice {
+    val dur = doc.attributes.filterIsInstance<TLRPC.TL_documentAttributeVideo>().firstOrNull()?.duration?.toInt() ?: 0
     return GifChoice(
         id = doc.id,
         title = titleOverride.ifBlank { FileLoader.getDocumentFileName(doc) }.ifBlank { "GIF 动图" },
         durationSec = dur,
-        thumbFile = thumb,
+        thumbFile = if (resolveThumb) resolveGifThumbFile(slot, doc) else null,
         document = doc,
         inlineQueryId = queryId,
         inlineResultId = resultId
     )
+}
+
+/**
+ * Local thumbnail of a visible panel cell: [known] if the choice already carries one, otherwise resolved
+ * from [document] on IO and re-checked after downloads ([mediaRevision]). Asks [prefetch] once if missing.
+ */
+@Composable
+private fun rememberPanelThumb(
+    known: File?,
+    document: TLRPC.Document?,
+    mediaRevision: Int,
+    prefetch: (TLRPC.Document?) -> Unit,
+    resolve: (TLRPC.Document) -> File?
+): File? {
+    val prefetched = remember { booleanArrayOf(false) }
+    val thumb by produceState(known, known, mediaRevision) {
+        if (value == null) {
+            value = document?.let { doc -> withContext(Dispatchers.IO) { resolve(doc) } }
+            if (value == null && !prefetched[0]) {
+                prefetched[0] = true
+                prefetch(document)
+            }
+        }
+    }
+    return thumb
 }
 
 /**
@@ -334,7 +363,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
             else {
                 runCatching { mediaData.getRecentGifs() }
                     .getOrDefault(emptyList())
-                    .map { doc -> docToGifChoice(key.account.slot, doc) }
+                    .map { doc -> docToGifChoice(key.account.slot, doc, resolveThumb = false) }
             }
         },
         sendGif = { choice, replyId ->
@@ -699,13 +728,11 @@ internal fun ChatEmojiStickerPanel(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(stickers, key = { it.id }) { sticker ->
-                            LaunchedEffect(sticker.id, sticker.thumbFile == null) {
-                                if (sticker.thumbFile == null) {
-                                    provider.prefetchThumb(sticker.document)
-                                }
+                            val thumbFile = rememberPanelThumb(sticker.thumbFile, sticker.document, mediaRevision, provider.prefetchThumb) {
+                                resolveStickerThumbFile(slot, it)
                             }
-                            val bitmap by produceState<android.graphics.Bitmap?>(null, sticker.thumbFile) {
-                                value = sticker.thumbFile?.let { file ->
+                            val bitmap by produceState<android.graphics.Bitmap?>(null, thumbFile) {
+                                value = thumbFile?.let { file ->
                                     runCatching { ExpressiveBitmapCache.getOrDecode(file, 160, decoder = ::decodePanelPreview)?.asAndroidBitmap() }.getOrNull()
                                 }
                             }
@@ -776,13 +803,11 @@ internal fun ChatEmojiStickerPanel(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(displayGifs, key = { "${it.id}:${it.inlineResultId}" }) { gif ->
-                            LaunchedEffect(gif.id, gif.thumbFile == null) {
-                                if (gif.thumbFile == null) {
-                                    provider.prefetchThumb(gif.document)
-                                }
+                            val thumbFile = rememberPanelThumb(gif.thumbFile, gif.document, mediaRevision, provider.prefetchThumb) {
+                                resolveGifThumbFile(slot, it)
                             }
-                            val bitmap by produceState<android.graphics.Bitmap?>(null, gif.thumbFile) {
-                                value = gif.thumbFile?.let { file ->
+                            val bitmap by produceState<android.graphics.Bitmap?>(null, thumbFile) {
+                                value = thumbFile?.let { file ->
                                     runCatching { ExpressiveBitmapCache.getOrDecode(file, 220, decoder = ::decodePanelPreview)?.asAndroidBitmap() }.getOrNull()
                                 }
                             }

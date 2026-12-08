@@ -1,0 +1,167 @@
+# 真机测试环境与约束
+
+本文是在主力平板上做回归和真实账号验收的固定流程。核心原则：真实账号只读，所有可写的自动化只在未登录的 Debug 隔离包里跑。示例命令按 Windows PowerShell 写，在仓库根目录 `C:\D-backup\code\tg\Telegram` 执行。
+
+## 1. 构建
+
+根目录没有 `gradlew.bat`，Gradle 一律这样调用：
+
+```powershell
+java -classpath gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain <tasks> --no-daemon --console=plain "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+```
+
+- `adb`、`java`、`node` 已在 PATH 中。
+- 严禁执行 `:TMessagesProj:clean`，严禁修改 `TMessagesProj/jni/`。
+
+常用任务：
+
+| 用途 | 任务 |
+| --- | --- |
+| JVM 双 ABI 单测 | `:TMessagesProj_App:testArm64DebugUnitTest :TMessagesProj_App:testAfatDebugUnitTest` |
+| Debug 隔离包 + 仪器化测试包 | `:TMessagesProj_App:assembleArm64Debug :TMessagesProj_App:assembleArm64DebugAndroidTest` |
+| Release 正式包 | `:TMessagesProj_App:assembleArm64Release` |
+
+## 2. 设备
+
+主力测试真机为 Lenovo TB321FU（Android 16 / API 36 / arm64-v8a / 1600×2560，平时横屏使用，当前方向为 2560×1600，400dpi）。它通过无线 ADB 连接，地址是 `192.168.8.215:<动态端口>`，端口每次都可能变化。同一台电脑上常常还连着 MuMu 模拟器（`127.0.0.1:16384`），所以每条命令都必须带 `-s <serial>`。
+
+每次开始前先取当前 serial：
+
+```powershell
+adb devices -l
+$serial = (adb devices | Select-String '^192\.168\.8\.215:\d+\s+device' | Select-Object -First 1).Line.Split()[0]
+```
+
+无线 ADB 真机上不要运行 `docs/design/check-cached-chat.mjs` 或 `docs/design/check-expressive-layout.mjs`。它们会执行 `svc wifi disable`，无线 ADB 会立即断开。
+
+## 3. 双包隔离
+
+两个包在同一台平板上共存：
+
+| | Release 正式包 | Debug 隔离测试包 |
+| --- | --- | --- |
+| 包名 | `org.telegram.messenger` | `org.telegram.messenger.beta`（测试包 `org.telegram.messenger.beta.test`） |
+| 变体 | arm64Release | arm64Debug + arm64DebugAndroidTest |
+| 账号 | 已登录真实账号 | 保持未登录 |
+| 允许的安装 | 只能 `adb -s $serial install -r TMessagesProj_App/build/outputs/apk/arm64/release/app.apk` | `install -r -t` 两个 APK |
+| 允许的测试 | 只读 UAT、3 次冷启动、Release 性能基准、logcat 零崩溃核查 | 全量仪器化回归 |
+
+平板上的 `org.telegram.messenger.web` 不属于本流程，不要对它做任何操作。
+
+Release 正式包有以下禁止事项：
+
+- 严禁 `pm clear`、卸载、`install -d` 降级。
+- 严禁自动化对真实账号做任何写操作：发消息、删消息、投票、转发、解封、拨号、改资料等。
+- 只读浏览时不要点开有未读消息的会话，打开会话会把已读状态同步到服务器。
+
+## 4. 上真机前必跑
+
+1. JVM 双 ABI 单测：`:TMessagesProj_App:testArm64DebugUnitTest :TMessagesProj_App:testAfatDebugUnitTest`。
+2. 编译 `:TMessagesProj_App:assembleArm64Release`，再跑 Release R8 跨模块符号检查，结果必须是 0 stripped symbols：
+
+   ```powershell
+   node docs/design/check-r8-cross-module-symbols.mjs --variant arm64Release
+   ```
+
+   脚本读取 AGP 内置 Kotlin 的输出目录 `TMessagesProj_App/build/intermediates/built_in_kotlinc/arm64Release/compileArm64ReleaseKotlin/classes`，通过时会打印实际读取的目录。旧目录 `build/tmp/kotlin-classes/` 里可能留着旧工具链编出的过期 class，拿它来比对会把旧签名误报成被裁掉的成员，所以要核对打印的目录是本次编译的。
+
+3. 跑任何真机 UI 自动化之前，先确认平板前台没有被其他应用占用，并且屏幕亮着、已经解锁：
+
+   ```powershell
+   adb -s $serial shell dumpsys activity activities | Select-String topResumedActivity
+   adb -s $serial shell dumpsys power | Select-String mWakefulness
+   ```
+
+   `mWakefulness` 必须是 `Awake`。这台平板的锁屏设有密码，息屏锁定后，仪器化会在第一步就以 `Timed out: debug page` 失败（三项一起失败就先查这个）。自动化不能也不应绕过锁屏，需要人工解锁。
+
+## 5. Debug 隔离包全量回归
+
+```powershell
+adb -s $serial install -r -t TMessagesProj_App/build/outputs/apk/arm64/debug/app.apk
+adb -s $serial install -r -t TMessagesProj_App/build/outputs/apk/androidTest/arm64/debug/TMessagesProj_App-arm64-debug-androidTest.apk
+$suites = 'default','fixture','restore','history','business','transfers','transfer-restore','permissions','navigation','route-a','daily','screens','adaptive'
+foreach ($s in $suites) {
+    $extra = if ($s -eq 'default') { @() } else { @('-e', 'chat', $s) }
+    $out = adb -s $serial shell am instrument -w @extra org.telegram.messenger.beta.test/org.telegram.debug.ReadOnlyDialogsCheck
+    "$s  " + ($out | Select-String -Pattern '^(PASS|FAIL)' | Select-Object -First 1)
+}
+```
+
+Runner 是 `org.telegram.messenger.beta.test/org.telegram.debug.ReadOnlyDialogsCheck`，不带 `-e chat` 时跑的是 default。失败时测试会把截图写到应用私有目录，用下面的命令取出：
+
+```powershell
+adb -s $serial exec-out run-as org.telegram.messenger.beta cat files/readonly-failure.png > failure.png
+```
+
+这台平板横屏只有 1600px 高，部分控件会落在可滚动区域之外。`route-a` 和 `business` 已改成先滚动再查找；新写的检查也要按这个方式处理，不能假设目标已经在屏幕上。
+
+## 6. Release 正式包只读验收
+
+### 6.1 覆盖安装前核对版本
+
+```powershell
+adb -s $serial shell dumpsys package org.telegram.messenger | Select-String versionCode
+Get-Content TMessagesProj_App/build/outputs/apk/arm64/release/output-metadata.json | Select-String versionCode
+```
+
+- 新包的 versionCode 必须大于或等于已安装版本，否则 `install -r` 会以 `INSTALL_FAILED_VERSION_DOWNGRADE` 失败。失败后不要降级，也不要卸载。
+- 跨版本升级（比如 12.10.1 → 13.4.4）会迁移真实账号的本地数据库。升级后不卸载就退不回旧版，所以先征得账号主人同意。
+- 签名不一致时会以 `INSTALL_FAILED_UPDATE_INCOMPATIBLE` 失败，此时同样停止，不要卸载。
+
+### 6.2 冷启动 3 次
+
+```powershell
+$t0 = (adb -s $serial shell date +%s).Trim() + '.000'
+$act = (adb -s $serial shell cmd package resolve-activity --brief org.telegram.messenger | Select-Object -Last 1).Trim()
+1..3 | ForEach-Object {
+    adb -s $serial shell am force-stop org.telegram.messenger
+    Start-Sleep 2
+    adb -s $serial shell am start -W -n $act | Select-String 'TotalTime|WaitTime'
+    Start-Sleep 5
+}
+```
+
+### 6.3 Release 性能基准
+
+```powershell
+$perf = ([uri]"$env:TEMP\tg-perf\").AbsoluteUri
+node docs/design/bench-expressive-perf.mjs adb $serial org.telegram.messenger $perf --x=0.25
+```
+
+- 运行前，应用要停在会话列表首页。
+- 结果必须写到临时目录。脚本默认写入的 `docs/design/evidence/telegram-adaptive-perf/` 是已入库目录，不要覆盖。
+- 横屏平板是多栏布局，屏幕中间是空白的会话详情区，所以要用 `--x=0.25` 把滑动位置放到左侧会话列表上。脚本会按当前屏幕方向换算坐标；如果一帧都没渲染，脚本会直接报错，这时说明滑动位置不对。
+- 门槛：P90 ≤ 16.6ms，P95 ≤ 22ms，jank < 5%。脚本只对非 debuggable 包下结论。
+
+### 6.4 只读 UAT
+
+- 只查看会话列表、设置页（含去广告开关是否存在，不切换）、没有未读的会话（例如收藏夹）。
+- 每一步都只用系统返回键退出。
+
+### 6.5 零崩溃核查
+
+不要用 `logcat -c` 清空系统日志，而是按冷启动前记录的 `$t0` 只看之后的日志：
+
+```powershell
+adb -s $serial logcat -b crash -d -T $t0 | Select-String 'Process: org\.telegram\.messenger,'
+adb -s $serial logcat -b main,system -d -T $t0 | Select-String 'ANR in org\.telegram\.messenger |FATAL EXCEPTION'
+```
+
+这台平板的崩溃缓冲会被厂商服务 `vendor.qti.qvirt-service_rs` 的链接错误刷屏（那是系统问题，不算我们的崩溃），旧记录可能很快被挤掉。所以再查一次持久保存的 dropbox 记录，核对测试开始之后有没有本包的条目：
+
+```powershell
+adb -s $serial shell dumpsys dropbox --print data_app_crash data_app_anr data_app_native_crash | Select-String '^\d{4}-\d\d-\d\d |^Process: org\.telegram\.messenger\s*$'
+```
+
+三条命令都不应出现 `org.telegram.messenger` 的条目。注意只看本包，`.beta`、`.web` 的条目要分开判断。
+
+## 7. 证据存放
+
+- 含真实聊天内容的截图、`uiautomator dump` 产生的 XML 和 logcat，只能放在临时目录（如 `$env:TEMP`），不入仓。
+- 在平板上生成的文件（例如 `/sdcard/*.xml`、`/sdcard/*.png`），取回后立即删除。
+- 仓库里只记录不含真实内容的结论数字。
+
+## 8. 通过 ssh 远程执行时
+
+- 把 bash 脚本通过标准输入交给 ssh 执行时（例如 `ssh host bash <<'SH'`），脚本里的 `adb shell` 会把后面剩下的脚本当作自己的输入读走，导致后续命令不执行。每条 `adb` 命令都要加上 `< /dev/null`。PowerShell 7 没有这个问题。
+- 长时间的 Gradle 构建和全量回归不要挂在一次 ssh 会话上，交给能跨会话保持的后台任务执行。

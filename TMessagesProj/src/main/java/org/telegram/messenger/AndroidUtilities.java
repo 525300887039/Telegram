@@ -4153,65 +4153,6 @@ public class AndroidUtilities {
         return key_hash;
     }
 
-    public static void openDocument(MessageObject message, Activity activity, Object parentFragment) {
-        if (message == null || activity == null) {
-            return;
-        }
-        TLRPC.Document document = message.getDocument();
-        if (document == null) {
-            return;
-        }
-        File f = null;
-        String fileName = message.messageOwner.media != null ? FileLoader.getAttachFileName(document) : "";
-        if (message.messageOwner.attachPath != null && message.messageOwner.attachPath.length() != 0) {
-            f = new File(message.messageOwner.attachPath);
-        }
-        if (f == null || !f.exists()) {
-            f = FileLoader.getInstance(UserConfig.selectedAccount).getPathToMessage(message.messageOwner);
-        }
-        if (f != null && f.exists()) {
-            String realMimeType = null;
-            try {
-                Intent intent = new Intent(Intent.ACTION_VIEW);
-                intent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                MimeTypeMap myMime = MimeTypeMap.getSingleton();
-                int idx = fileName.lastIndexOf('.');
-                if (idx != -1) {
-                    String ext = fileName.substring(idx + 1);
-                    realMimeType = myMime.getMimeTypeFromExtension(ext.toLowerCase());
-                    if (realMimeType == null) {
-                        realMimeType = document.mime_type;
-                        if (realMimeType == null || realMimeType.length() == 0) {
-                            realMimeType = null;
-                        }
-                    }
-                }
-                if (Build.VERSION.SDK_INT >= 24) {
-                    intent.setDataAndType(FileProvider.getUriForFile(activity, ApplicationLoader.getApplicationId() + ".provider", f), realMimeType != null ? realMimeType : "text/plain");
-                } else {
-                    intent.setDataAndType(Uri.fromFile(f), realMimeType != null ? realMimeType : "text/plain");
-                }
-                if (realMimeType != null) {
-                    try {
-                        activity.startActivityForResult(intent, 500);
-                    } catch (Exception e) {
-                        if (Build.VERSION.SDK_INT >= 24) {
-                            intent.setDataAndType(FileProvider.getUriForFile(activity, ApplicationLoader.getApplicationId() + ".provider", f), "text/plain");
-                        } else {
-                            intent.setDataAndType(Uri.fromFile(f), "text/plain");
-                        }
-                        activity.startActivityForResult(intent, 500);
-                    }
-                } else {
-                    activity.startActivityForResult(intent, 500);
-                }
-            } catch (Exception e) {
-                FileLog.e(e);
-                ExpressiveHostBridge.showToast(LocaleController.formatString("NoHandleAppInstalled", R.string.NoHandleAppInstalled, document.mime_type));
-            }
-        }
-    }
-
     public static boolean openForView(File f, String fileName, String mimeType, final Activity activity, ThemePalette.ResourcesProvider resourcesProvider, boolean restrict) {
         if (f != null && f.exists()) {
             String realMimeType = null;

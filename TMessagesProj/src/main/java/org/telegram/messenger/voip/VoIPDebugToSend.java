@@ -35,7 +35,7 @@ public class VoIPDebugToSend {
     public void push(long callId, long access_hash, Instance.FinalState state, String logPath) {
         if (TextUtils.isEmpty(state.debugLog)) {
             try {
-                state.debugLog = getStringFromFile(VoIPController.getLogFilePath("" + callId, true));
+                state.debugLog = getStringFromFile(VoIPService.getVoipLogFilePath("" + callId, true));
             } catch (Exception e) {
                 e.printStackTrace();
             }

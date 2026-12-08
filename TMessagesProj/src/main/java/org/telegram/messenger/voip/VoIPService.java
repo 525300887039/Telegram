@@ -5814,7 +5814,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		return new File(logsDir, name + ".txt").getAbsolutePath();
 	}
 
-	private static String getVoipLogFilePath(String name, boolean stats) {
+	static String getVoipLogFilePath(String name, boolean stats) {
 		File logsDir = new File(ApplicationLoader.getFilesDirFixed(), "logs");
 		logsDir.mkdirs();
 		return new File(logsDir, (stats ? "voip_stats_" : "voip_") + name + ".txt").getAbsolutePath();

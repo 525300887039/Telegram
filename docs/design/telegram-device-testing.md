@@ -2,6 +2,8 @@
 
 本文是在主力平板上做回归和真实账号验收的固定流程。核心原则：真实账号只读，所有可写的自动化只在未登录的 Debug 隔离包里跑。示例命令按 Windows PowerShell 写，在仓库根目录 `C:\D-backup\code\tg\Telegram` 执行。
 
+验收记录：[13.4.4 / c8f58e1e7](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)。
+
 ## 1. 构建
 
 根目录没有 `gradlew.bat`，Gradle 一律这样调用：
@@ -10,16 +12,17 @@
 java -classpath gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain <tasks> --no-daemon --console=plain "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
 ```
 
-- `adb`、`java`、`node` 已在 PATH 中。
+- `adb`、`java`、`node` 已在 PATH 中。Gradle 还需要 `ANDROID_HOME` 或根目录 `local.properties` 中的 `sdk.dir` 指向本机 SDK；仅把 `adb` 加入 PATH 不够。
 - 严禁执行 `:TMessagesProj:clean`，严禁修改 `TMessagesProj/jni/`。
 
 常用任务：
 
 | 用途 | 任务 |
 | --- | --- |
-| JVM 双 ABI 单测 | `:TMessagesProj_App:testArm64DebugUnitTest :TMessagesProj_App:testAfatDebugUnitTest` |
+| JVM 双变体单测 | `:TMessagesProj_App:testArm64DebugUnitTest :TMessagesProj_App:testAfatDebugUnitTest` |
 | Debug 隔离包 + 仪器化测试包 | `:TMessagesProj_App:assembleArm64Debug :TMessagesProj_App:assembleArm64DebugAndroidTest` |
-| Release 正式包 | `:TMessagesProj_App:assembleArm64Release` |
+| 平板 Release 正式包 | `:TMessagesProj_App:assembleArm64Release` |
+| 通用 Release 包（完整验收时另建，不装到平板） | `:TMessagesProj_App:assembleAfatRelease` |
 
 ## 2. 设备
 
@@ -56,14 +59,18 @@ Release 正式包有以下禁止事项：
 
 ## 4. 上真机前必跑
 
-1. JVM 双 ABI 单测：`:TMessagesProj_App:testArm64DebugUnitTest :TMessagesProj_App:testAfatDebugUnitTest`。
-2. 编译 `:TMessagesProj_App:assembleArm64Release`，再跑 Release R8 跨模块符号检查，结果必须是 0 stripped symbols：
+1. JVM 双变体单测：`:TMessagesProj_App:testArm64DebugUnitTest :TMessagesProj_App:testAfatDebugUnitTest`。需要重新执行而非复用缓存时，在每个单测任务后分别加 `--rerun`。
+2. 平板测试先构建 `arm64Release`；完整验收必须同时构建 `arm64Release` 和 `afatRelease`，不能直接使用上次留下的 APK。对本次构建的变体运行 R8 检查，结果必须是 `0 stripped symbols`：
 
    ```powershell
    node docs/design/check-r8-cross-module-symbols.mjs --variant arm64Release
+   # 以下仅用于双变体完整验收
+   node docs/design/check-r8-cross-module-symbols.mjs --variant afatRelease
    ```
 
-   脚本读取 AGP 内置 Kotlin 的输出目录 `TMessagesProj_App/build/intermediates/built_in_kotlinc/arm64Release/compileArm64ReleaseKotlin/classes`，通过时会打印实际读取的目录。旧目录 `build/tmp/kotlin-classes/` 里可能留着旧工具链编出的过期 class，拿它来比对会把旧签名误报成被裁掉的成员，所以要核对打印的目录是本次编译的。
+   脚本只读取 `TMessagesProj_App/build/intermediates/built_in_kotlinc/` 下对应变体的 class。若目录缺失，按报错提示重新构建，不要使用旧工具链残留的 `build/tmp/kotlin-classes/`。
+
+   完整验收时，分别核对 `TMessagesProj_App/build/outputs/apk/{arm64,afat}/release/` 下的 `output-metadata.json` 和 `app.apk`。两个 APK 的 `versionName` 必须与 `gradle.properties` 中的 `APP_VERSION_NAME` 一致，`versionCode` 按[构建插件](../../buildSrc/src/main/kotlin/org/telegram/plugin/TelegramBuildAppPlugin.kt)计算，当前两者均为 `APP_VERSION_CODE × 10 + 9`。用 `apksigner verify --verbose --print-certs` 逐包验签，核对签名者和体积（arm64 ≤ 38 MiB，afat ≤ 65 MiB）。版本不符时停止验收，重新构建对应变体。
 
 3. 跑任何真机 UI 自动化之前，先确认平板前台没有被其他应用占用，并且屏幕亮着、已经解锁：
 
@@ -150,10 +157,13 @@ adb -s $serial logcat -b main,system -d -T $t0 | Select-String 'ANR in org\.tele
 这台平板的崩溃缓冲会被厂商服务 `vendor.qti.qvirt-service_rs` 的链接错误刷屏（那是系统问题，不算我们的崩溃），旧记录可能很快被挤掉。所以再查一次持久保存的 dropbox 记录，核对测试开始之后有没有本包的条目：
 
 ```powershell
-adb -s $serial shell dumpsys dropbox --print data_app_crash data_app_anr data_app_native_crash | Select-String '^\d{4}-\d\d-\d\d |^Process: org\.telegram\.messenger\s*$'
+# 多个过滤条件取交集；把三个互斥标签拼在同一条命令里会漏报。
+foreach ($tag in 'data_app_crash','data_app_anr','data_app_native_crash') {
+    adb -s $serial shell dumpsys dropbox --print $tag | Select-String '^\d{4}-\d\d-\d\d |^Process: org\.telegram\.messenger\s*$'
+}
 ```
 
-三条命令都不应出现 `org.telegram.messenger` 的条目。注意只看本包，`.beta`、`.web` 的条目要分开判断。
+测试时段内不应出现 `org.telegram.messenger` 的崩溃或 ANR 条目。注意只看本包，`.beta`、`.web` 的条目要分开判断。
 
 ## 7. 证据存放
 

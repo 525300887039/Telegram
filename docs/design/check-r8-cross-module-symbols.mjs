@@ -7,7 +7,7 @@
  * reflective bridge entry points have matching ProGuard `-keep` rules.
  *
  * Usage (after `:TMessagesProj_App:assembleAfatRelease`):
- *   node docs/design/check-r8-cross-module-symbols.mjs
+ *   node docs/design/check-r8-cross-module-symbols.mjs --variant afatRelease
  */
 
 import { execFileSync } from 'node:child_process';
@@ -18,15 +18,10 @@ const ROOT = process.cwd();
 const variantIdx = process.argv.indexOf('--variant');
 const requestedVariant = variantIdx >= 0 && process.argv[variantIdx + 1] ? process.argv[variantIdx + 1] : null;
 const APP_BUILD = path.join(ROOT, 'TMessagesProj_App', 'build');
-// AGP's built-in Kotlin writes to intermediates/built_in_kotlinc. tmp/kotlin-classes is the old Kotlin Gradle
-// plugin location and keeps classes from whatever build last used that toolchain, so it can be stale.
+// Never fall back to tmp/kotlin-classes: it can survive a toolchain upgrade with stale signatures.
 function kotlinClassesRoot(variant) {
   const task = `compile${variant.charAt(0).toUpperCase() + variant.slice(1)}Kotlin`;
-  const candidates = [
-    path.join(APP_BUILD, 'intermediates', 'built_in_kotlinc', variant, task, 'classes'),
-    path.join(APP_BUILD, 'tmp', 'kotlin-classes', variant),
-  ];
-  return candidates.find((dir) => fs.existsSync(dir)) ?? candidates[0];
+  return path.join(APP_BUILD, 'intermediates', 'built_in_kotlinc', variant, task, 'classes');
 }
 const VARIANT = requestedVariant
   || (fs.existsSync(kotlinClassesRoot('arm64Release')) ? 'arm64Release' : 'afatRelease');

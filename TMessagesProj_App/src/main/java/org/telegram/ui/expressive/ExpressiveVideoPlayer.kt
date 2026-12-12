@@ -74,6 +74,9 @@ internal fun formatVideoTime(ms: Long): String {
     else String.format(Locale.ROOT, "%d:%02d", total / 60, total % 60)
 }
 
+internal fun canPauseVideo(playWhenReady: Boolean, state: Int): Boolean =
+    playWhenReady && (state == Player.STATE_BUFFERING || state == Player.STATE_READY)
+
 @Composable
 internal fun ExpressiveExoVideo(
     slot: Int,
@@ -83,7 +86,7 @@ internal fun ExpressiveExoVideo(
     forceSecure: Boolean = false
 ) {
     val context = LocalContext.current
-    val uri = remember(row.id, row.media?.file) { resolveVideoPlaybackUri(slot, row, SharedConfig.streamMedia) }
+    val uri = remember(slot, row.id, row.media?.file) { resolveVideoPlaybackUri(slot, row, SharedConfig.streamMedia) }
     if (uri == null) {
         Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -108,6 +111,7 @@ internal fun ExpressiveExoVideo(
             }
     }
     var isPlaying by remember(player) { mutableStateOf(false) }
+    var canPause by remember(player) { mutableStateOf(false) }
     var ratio by remember(player) { mutableFloatStateOf(if (row.media?.width ?: 0 > 0 && row.media?.height ?: 0 > 0) row.media!!.width.toFloat() / row.media.height else 16f / 9f) }
     var positionMs by remember(player) { mutableLongStateOf(0L) }
     var durationMs by remember(player) { mutableLongStateOf(0L) }
@@ -135,6 +139,11 @@ internal fun ExpressiveExoVideo(
         }
     }
     fun togglePlay() {
+        if (!active || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+            SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) {
+            player.pause()
+            return
+        }
         when {
             error != null || (localFile != null && !localFile.isFile) -> {
                 if (localFile != null && !localFile.isFile) { player.pause(); error = "本机文件已移除，恢复后重试"; return }
@@ -145,7 +154,7 @@ internal fun ExpressiveExoVideo(
                 val resume = player.currentPosition.takeIf { durationMs <= 0 || it < durationMs - 1000 } ?: 0L
                 player.stop(); player.prepare(); player.seekTo(resume); player.play(); started = true
             }
-            player.isPlaying -> player.pause()
+            canPauseVideo(player.playWhenReady, player.playbackState) -> player.pause()
             else -> {
                 pauseGlobalAudioIfPlaying()
                 if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
@@ -156,6 +165,9 @@ internal fun ExpressiveExoVideo(
     }
     DisposableEffect(player) {
         val listener = object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                canPause = canPauseVideo(playWhenReady, player.playbackState)
+            }
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 if (playing) pauseGlobalAudioIfPlaying()
@@ -168,6 +180,8 @@ internal fun ExpressiveExoVideo(
             }
             override fun onPlaybackStateChanged(state: Int) {
                 buffering = state == Player.STATE_BUFFERING
+                if (state == Player.STATE_ENDED) player.pause()
+                canPause = canPauseVideo(player.playWhenReady, state)
                 if (player.duration > 0) durationMs = player.duration
             }
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -185,7 +199,7 @@ internal fun ExpressiveExoVideo(
             if (landscape) AndroidUtilities.findActivity(context)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
-    LaunchedEffect(active) { if (!active) player.pause() }
+    LaunchedEffect(player, active) { if (!active) player.pause() }
     LaunchedEffect(player, isPlaying) {
         while (true) {
             positionMs = player.currentPosition
@@ -227,11 +241,11 @@ internal fun ExpressiveExoVideo(
             )
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium) }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = { togglePlay() }) {
+                TextButton(enabled = active, onClick = { togglePlay() }) {
                     Text(
                         when {
                             error != null -> "重试播放"
-                            isPlaying -> "暂停播放"
+                            canPause -> "暂停播放"
                             started -> "继续播放"
                             else -> "播放视频"
                         },

@@ -26,6 +26,30 @@ public final class ExpressiveEntryIntent {
         return intent;
     }
 
+    // The launcher is exported. Only this process can issue an answer action for its live call.
+    private static final String ANSWER_TOKEN = java.util.UUID.randomUUID().toString();
+
+    public static Intent createCallAnswerIntent(Context context, int account, long callId) {
+        return createMainIntent(context).setAction("voip_answer")
+                .putExtra("currentAccount", account).putExtra("call_id", callId)
+                .putExtra("expressiveAnswerToken", ANSWER_TOKEN);
+    }
+
+    public static boolean isCallAnswerIntent(Intent intent) {
+        return "voip_answer".equals(intent.getAction()) && ANSWER_TOKEN.equals(intent.getStringExtra("expressiveAnswerToken"));
+    }
+
+    /** Bind notification taps to the login that posted them, not just its reusable slot. */
+    public static void putNotificationTarget(Intent intent, int slot, long userId, int loginTime, int messageId, long topicId) {
+        intent.putExtra("currentAccount", slot);
+        intent.putExtra("expressiveAccountKey", slot + ":" + userId + ":" + loginTime);
+        if (intent.hasExtra("storyId") || intent.hasExtra("oauth_url")) return;
+        if (intent.hasExtra("chatId") && topicId > 0) intent.putExtra("topicId", topicId);
+        if (messageId > 0 && (intent.hasExtra("chatId") || intent.hasExtra("userId"))) {
+            intent.putExtra("messageId", messageId);
+        }
+    }
+
     @SuppressWarnings("unchecked")
     public static Class<? extends Activity> getMainActivityClass() {
         try {

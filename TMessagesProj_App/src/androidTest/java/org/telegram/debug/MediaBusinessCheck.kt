@@ -17,6 +17,8 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.*
+import org.telegram.messenger.MessageObject
+import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.UserConfig
 import org.telegram.tgnet.TLRPC
 import java.io.File
@@ -67,6 +69,93 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         File(targetContext.filesDir, "business-$name.png").outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }; shot.recycle()
     }
     try {
+        progress("opening a chat must not publish a restored draft or typing status")
+        val syncs = mutableListOf<String>()
+        val typing = mutableListOf<Boolean>()
+        val events = NotificationCenter(key.account.slot)
+        var directToken = ""
+        val probe = ChatBusiness({ native }, { null }, { _, token, _ -> directToken = token }, {},
+            syncNativeDraft = { text, _ -> syncs.add(text) }, notifications = events)
+        var probeRows by mutableStateOf(emptyList<CachedMessage>())
+        var scheduledLoads = 0
+        val scheduled = ScheduledMessagesProvider(load = { scheduledLoads++; emptyList() })
+        fun showComposer() = runOnMainSync {
+            checkNotNull(composeView(activity.window.decorView)).setContent {
+                MaterialExpressiveTheme {
+                    Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                        CachedChatBody(key, Result.success(probeRows), store, business = probe, scheduledProvider = scheduled,
+                            onTypingActivity = { typing.add(it) }, onRefresh = {})
+                    }
+                }
+            }
+        }
+        fun closeComposer() = runOnMainSync { checkNotNull(composeView(activity.window.decorView)).setContent {} }
+        store.write(key, LocalChatDraft("本机未发送"))
+        showComposer()
+        await("restored local draft") { nodes().any { it.text?.toString() == "本机未发送" } }
+        closeComposer(); settle()
+        check(syncs.isEmpty() && typing.isEmpty()) { "Passive open triggered sync=$syncs typing=$typing" }
+        progress("direct send: returning from dispatch without a matching row must retain the draft")
+        store.write(key, LocalChatDraft(native.text))
+        showComposer()
+        await("direct send action") { hasDescription("发送") }
+        tapDescription("发送")
+        await("direct dispatch returned") { directToken.isNotEmpty() }
+        settle()
+        val pending = store.read(key)
+        check(pending.submission == directToken && pending.text == native.text) { "Direct send unlocked without a local handoff" }
+        closeComposer(); settle()
+        progress("unconfirmed direct send: another device's outgoing message is not an acknowledgement")
+        showComposer()
+        await("pending draft restored") { nodes().any { it.text?.toString() == pending.text } }
+        runOnMainSync { probeRows = listOf(CachedMessage(31, "另一台设备发出", 20, true, true)) }
+        settle()
+        check(store.read(key).submission == pending.submission) { "Unrelated outgoing row unlocked the composer" }
+        check(has("保留提交副本，写新草稿"))
+        runOnMainSync {
+            val source = TLRPC.TL_message().apply { params = hashMapOf("expressive_submission" to directToken) }
+            probeRows = listOf(CachedMessage(-33, pending.text, 21, true, true, source = source, sendState = 2))
+        }
+        settle()
+        check(store.read(key).submission == directToken) { "A failed row unlocked the composer" }
+        runOnMainSync {
+            val source = TLRPC.TL_message().apply { params = hashMapOf("expressive_submission" to pending.submission) }
+            probeRows = listOf(CachedMessage(-33, pending.text, 21, true, true, source = source, sendState = 1))
+        }
+        await("matching handoff unlocks composer") { store.read(key).submission.isEmpty() && searchText().isEmpty() }
+        closeComposer(); settle()
+        progress("isolated native queue: scheduled album needs both distinct items and the right dialog")
+        val photo = DraftAttachment(image.path, image.name, "image/png", MediaKind.Photo, image.length())
+        val album = LocalChatDraft("相册", submission = "scheduled-album").withAttachments(listOf(photo, photo.copy(name = "2.png")))
+        store.write(key, album)
+        showComposer()
+        await("album lock") { has("保留提交副本，写新草稿") }
+        fun queued(id: Int, dialog: Long = key.dialogId, slot: Int = key.account.slot) = runOnMainSync {
+            val message = TLRPC.TL_message().apply {
+                this.id = id; dialog_id = dialog; out = true; send_state = 1; message = "本机入队"
+                peer_id = TLRPC.TL_peerChannel().apply { channel_id = -dialog }
+                params = hashMapOf("expressive_submission" to album.submission)
+            }
+            val row = MessageObject(slot, message, false, false)
+            events.postNotificationName(NotificationCenter.didReceiveNewMessages, dialog, arrayListOf(row), true, 1)
+        }
+        queued(-55); queued(-55); queued(-56, -88); queued(-56, slot = 1)
+        settle()
+        check(store.read(key).submission == album.submission)
+        queued(-56)
+        await("scheduled album handoff") { store.read(key).submission.isEmpty() && store.read(key).allAttachments.isEmpty() }
+        settle()
+        val beforeAck = scheduledLoads
+        fun ack() = runOnMainSync {
+            events.postNotificationName(NotificationCenter.messageReceivedByServer, -56, 23, null, key.dialogId, 0L, 0, true)
+        }
+        ack()
+        await("refresh scheduled queue after server acknowledgement") { scheduledLoads > beforeAck }
+        closeComposer(); settle()
+        val afterClose = scheduledLoads
+        ack(); settle()
+        check(scheduledLoads == afterClose)
+        prefs.edit().clear().commit()
         progress("draft snapshot, conflict, permission, handoff persistence and duplicate prevention")
         val nativeTl = TLRPC.TL_draftMessage().apply { message = "native"; date = 5 }
         val snapshot = nativeDraftSnapshot(nativeTl)
@@ -97,17 +186,23 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
             restriction = null
             check(runCatching { submitChatDraft(key, native.copy(token = "old"), draft, store, business) }.isFailure)
             check(runCatching { submitChatDraft(key, native, draft.copy(text = "conflict"), store, business) }.isFailure)
+            val stale = draft.copy(entitySpans = listOf(ComposerEntitySpan(0, 2, ComposerFormatStyle.Bold)))
+            check(runCatching { submitChatDraft(key, native, stale, store, business) }.isFailure)
             check(sends == 0 && store.read(key).submission.isEmpty())
             rejectBeforeDispatch = true
             check(runCatching { submitChatDraft(key, native, draft, store, business) }.isFailure)
             check(store.read(key) == draft && sends == 0)
             rejectBeforeDispatch = false
+            store.write(key, draft.copy(anchor = 32, offset = 17))
             val submitted = submitChatDraft(key, native, draft, store, business)
+            check(submitted.anchor == 32 && submitted.offset == 17)
             check(sends == 1 && submitted.text == draft.text && submitted.submission.isNotBlank())
             check(runCatching { submitChatDraft(key, native, draft, store, business) }.isFailure && sends == 1)
             val reopened = ChatDraftStore(prefs)
             check(reopened.read(key) == submitted)
-            check(reopened.nextDraft(key).text.isEmpty())
+            check(runCatching { reopened.nextDraft(key, "unrelated") }.isFailure)
+            check(reopened.read(key) == submitted)
+            check(reopened.nextDraft(key, submitted.submission).text.isEmpty())
             check(prefs.all.keys.any { it.contains(":sent:${submitted.submission}") })
             check(store.read(key.copy(account = key.account.copy(loginTime = 88))) == LocalChatDraft())
         }
@@ -220,11 +315,17 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         check(slider.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) { "Cannot seek with accessible slider" }
         await("seek changed playback position") { nodes().firstOrNull { it.contentDescription?.toString() == "播放进度" }?.rangeInfo?.current?.let { it > beforeSeek } == true }
         settle(); capture("video")
-        tap("继续播放"); awaitControl("video resumes", "暂停播放")
+        val resume = nodes().first { it.text?.toString() == "继续播放" }
+        val button = generateSequence(resume) { it.parent }.first { it.isClickable }
+        check(button.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        awaitControl("video resumes", "暂停播放")
         runOnMainSync { owner.registry.currentState = Lifecycle.State.STARTED }
         awaitControl("lifecycle pause", "继续播放")
+        tap("继续播放")
+        check(has("继续播放") && !has("暂停播放")) { "Video restarted while the host was paused" }
         runOnMainSync { owner.registry.currentState = Lifecycle.State.RESUMED }
-        check(!has("暂停播放"))
+        settle()
+        check(has("继续播放") && !has("暂停播放"))
         video.delete()
         tap("继续播放"); awaitControl("missing video retry", "重试播放")
         context.assets.open("expressive-local-video.mp4").use { input -> video.outputStream().use { input.copyTo(it) } }

@@ -4,12 +4,20 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
+import androidx.collection.LongSparseArray
 import org.telegram.messenger.ExpressiveEntryIntent
+import org.telegram.messenger.MessageObject
+import org.telegram.messenger.NotificationCenter
+import org.telegram.messenger.NotificationsController
+import org.telegram.tgnet.TLRPC
 import org.telegram.messenger.R
 import org.telegram.ui.expressive.ExpressiveActivity
 import org.telegram.ui.expressive.ExpressiveIncomingAction
 import org.telegram.ui.expressive.ExpressiveLauncher
 import org.telegram.ui.expressive.parseExpressiveIntent
+import org.telegram.ui.expressive.DialogAccount
+import org.telegram.ui.expressive.savedRoute
+import org.telegram.ui.expressive.restorePendingRoute
 import org.telegram.ui.expressive.parseExpressiveProxyUri
 import org.telegram.ui.expressive.parseExpressiveUri
 import org.telegram.ui.expressive.address
@@ -79,6 +87,71 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
     )
     check(openChatGroup is ExpressiveIncomingAction.OpenChatById && openChatGroup.dialogId == -123456L)
 
+    val otherAccount = Intent("com.tmessages.openchat1003").apply {
+        putExtra("chatId", 123456L)
+        putExtra("currentAccount", 2)
+        putExtra("topicId", 42L)
+        putExtra("messageId", 81)
+    }
+    val other = parseExpressiveIntent(otherAccount)
+    check(other is ExpressiveIncomingAction.OpenChatById && other.accountSlot == 2 &&
+        other.topicId == 42L && other.anchorMessageId == 81) { "Signed-out notification was redirected to the selected account: $other" }
+    check(parseExpressiveIntent(otherAccount.putExtra("currentAccount", -1)) == null)
+    check(parseExpressiveIntent(otherAccount.putExtra("currentAccount", "bad")) == null)
+    val grouped = parseExpressiveIntent(Intent("com.tmessages.openchat1004").putExtra("currentAccount", 2))
+    check(grouped is ExpressiveIncomingAction.SwitchAccount && grouped.accountSlot == 2)
+    val owner = DialogAccount(2, 222, 37)
+    val tap = Intent("com.tmessages.openchat1005").putExtra("chatId", 123456L)
+    ExpressiveEntryIntent.putNotificationTarget(tap, owner.slot, owner.userId, owner.loginTime, 81, 42L)
+    val posted = parseExpressiveIntent(tap) as ExpressiveIncomingAction.OpenChatById
+    check(posted.matches(owner) && !posted.matches(owner.copy(loginTime = 38)) && !posted.matches(owner.copy(userId = 333)))
+    val restored = restorePendingRoute(posted.savedRoute()) as ExpressiveIncomingAction.OpenChatById
+    check(restored.copy(token = posted.token) == posted && restored.topicId == 42L && restored.anchorMessageId == 81)
+    val summary = Intent("com.tmessages.openchat1006")
+    ExpressiveEntryIntent.putNotificationTarget(summary, owner.slot, owner.userId, owner.loginTime, 81, 42L)
+    val summaryRoute = parseExpressiveIntent(summary) as ExpressiveIncomingAction.SwitchAccount
+    check(!summary.hasExtra("messageId") && !summary.hasExtra("topicId"))
+    check(restorePendingRoute(summaryRoute.savedRoute())?.matches(owner) == true)
+    check(restorePendingRoute(Bundle()) == null)
+    check(parseExpressiveIntent(Intent("com.tmessages.openchat1007").putExtra("chatId", 92).putExtra("topicId", 31))
+        .let { it is ExpressiveIncomingAction.OpenChatById && it.dialogId == -92L && it.topicId == 31L })
+    report("notification target, account reuse, grouped tap and pending route recreation")
+    report("restore: skip the visible topic, deduplicate pushes by channel/message or random id")
+    fun push(channel: Long, id: Int, topic: Int, random: Long = 0): MessageObject {
+        val row = TLRPC.TL_message().apply {
+            this.id = id
+            dialog_id = -channel
+            peer_id = TLRPC.TL_peerChannel().apply { channel_id = channel }
+            reply_to = TLRPC.TL_messageReplyHeader().apply { forum_topic = true; reply_to_top_id = topic }
+            random_id = random
+        }
+        return MessageObject(0, row, "fixture", "fixture", null, false, false, true, false)
+    }
+    val controller = NotificationsController(0)
+    val loaded = java.util.concurrent.CountDownLatch(1)
+    val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> loaded.countDown() }
+    val center = NotificationCenter.getInstance(0)
+    try {
+        runOnMainSync {
+            center.addObserver(observer, NotificationCenter.dialogsUnreadCounterChanged)
+            controller.setOpenedDialogId(-9101, 70)
+            controller.processLoadedUnreadMessages(LongSparseArray(), null, arrayListOf(
+                push(9101, 8, 70), push(9101, 7, 71), push(9101, 7, 71), push(9102, 7, 71),
+                push(9102, 0, 71, 123), push(9102, 0, 71, 123), push(9102, 0, 71, 124)
+            ), null, null, null, null)
+        }
+        check(loaded.await(5, java.util.concurrent.TimeUnit.SECONDS)) { "Missing restored notification count" }
+        val topicKey = NotificationsController.getSharedPrefKey(-9101, 1)
+        val dialogKey = NotificationsController.getSharedPrefKey(-5005, 0)
+        check(controller.totalUnreadCount == 4 && topicKey == "-9101_1" && dialogKey == "-5005") {
+            "Restored count=${controller.totalUnreadCount}, topic=$topicKey, dialog=$dialogKey"
+        }
+    } finally {
+        runOnMainSync {
+            center.removeObserver(observer, NotificationCenter.dialogsUnreadCounterChanged)
+            center.removeObserver(controller, NotificationCenter.fileLoaded)
+        }
+    }
     val historyIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/telegram")).apply {
         addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
     }

@@ -4125,6 +4125,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         ArrayList<TLRPC.MessageEntity> entities = sendMessageParams.entities;
         TLRPC.ReplyMarkup replyMarkup = sendMessageParams.replyMarkup;
         HashMap<String, String> params = sendMessageParams.params;
+        final boolean clearDraft = retryMessageObject == null && (params == null || !params.containsKey("expressive_keep_draft"));
         boolean notify = sendMessageParams.notify;
         int scheduleDate = sendMessageParams.scheduleDate;
         int scheduleRepeatPeriod = sendMessageParams.scheduleRepeatPeriod;
@@ -5031,7 +5032,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         TLRPC.TL_messages_sendMedia reqSend = new TLRPC.TL_messages_sendMedia();
                         reqSend.ephemeralReceiverBotId = ephemeralReceiverBotId;
                         reqSend.message = message;
-                        reqSend.clear_draft = retryMessageObject == null;
+                        reqSend.clear_draft = clearDraft;
                         reqSend.silent = newMsg.silent;
                         reqSend.peer = sendToPeer;
                         reqSend.random_id = newMsg.random_id;
@@ -5086,14 +5087,14 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             reqSend.suggested_post = retryMessageObject.messageOwner.suggested_post;
                         }
                         performSendMessageRequest(reqSend, newMsgObj, null, null, parentObject, params, scheduleDate != 0);
-                        if (retryMessageObject == null) {
+                        if (clearDraft) {
                             getMediaDataController().cleanDraft(peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, false);
                         }
                     } else {
                         final TLRPC.TL_messages_sendMessage reqSend = new TLRPC.TL_messages_sendMessage();
                         reqSend.ephemeralReceiverBotId = ephemeralReceiverBotId;
                         reqSend.message = message;
-                        reqSend.clear_draft = retryMessageObject == null;
+                        reqSend.clear_draft = clearDraft;
                         reqSend.silent = newMsg.silent;
                         reqSend.peer = sendToPeer;
                         reqSend.random_id = newMsg.random_id;
@@ -5146,7 +5147,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         reqSend.invert_media = newMsg.invert_media;
                         applyMonoForumPeerId(reqSend, sendMessageParams.monoForumPeer);
                         performSendMessageRequest(reqSend, newMsgObj, null, null, parentObject, params, scheduleDate != 0);
-                        if (retryMessageObject == null) {
+                        if (clearDraft) {
                             getMediaDataController().cleanDraft(peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, false);
                         }
                     }
@@ -5177,7 +5178,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         reqSend.media = new TLRPC.TL_decryptedMessageMediaEmpty();
                     }
                     getSecretChatHelper().performSendEncryptedRequest(reqSend, newMsgObj.messageOwner, encryptedChat, null, null, newMsgObj);
-                    if (retryMessageObject == null) {
+                    if (clearDraft) {
                         getMediaDataController().cleanDraft(peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, false);
                     }
                 }
@@ -5185,7 +5186,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 final TLRPC.TL_messages_sendMessage reqSend = new TLRPC.TL_messages_sendMessage();
                 reqSend.ephemeralReceiverBotId = ephemeralReceiverBotId;
                 reqSend.message = "";
-                reqSend.clear_draft = retryMessageObject == null;
+                reqSend.clear_draft = clearDraft;
                 reqSend.silent = newMsg.silent;
                 reqSend.peer = sendToPeer;
                 reqSend.random_id = newMsg.random_id;
@@ -5227,7 +5228,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 reqSend.invert_media = newMsg.invert_media;
                 applyMonoForumPeerId(reqSend, sendMessageParams.monoForumPeer);
                 performSendMessageRequest(reqSend, newMsgObj, null, null, parentObject, params, scheduleDate != 0);
-                if (retryMessageObject == null) {
+                if (clearDraft) {
                     getMediaDataController().cleanDraft(peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, false);
                 }
             } else if (type >= 1 && type <= 3 || type >= 5 && type <= 8 || type == 9 && encryptedChat != null || type == 10 || type == MEDIA_TYPE_DICE || type == MEDIA_TYPE_STORY) {
@@ -6029,7 +6030,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         request.files.add(encryptedFile);
                         performSendDelayedMessage(delayedMessage);
                     }
-                    if (retryMessageObject == null) {
+                    if (clearDraft) {
                         getMediaDataController().cleanDraft(peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, false);
                     }
                 }
@@ -6113,7 +6114,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 }
                 reqSend.query_id = Utilities.parseLong(params.get("query_id"));
                 reqSend.id = params.get("id");
-                if (retryMessageObject == null) {
+                if (clearDraft) {
                     reqSend.clear_draft = true;
                     getMediaDataController().cleanDraft(peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, false);
                 }

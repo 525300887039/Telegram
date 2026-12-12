@@ -2,9 +2,36 @@ package org.telegram.ui.expressive
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import org.telegram.messenger.voip.VoIPGroupNotification
+import org.telegram.messenger.voip.VoIPPreNotificationService
 import org.telegram.messenger.voip.VoIPService
+import org.telegram.tgnet.tl.TL_phone
 
 class ExpressiveCallStateTest {
+    @Test
+    fun answerRequiresTheSameLiveIncomingCallAfterPermissionPrompt() {
+        fun waiting(id: Long) = VoIPPreNotificationService.State(1, 77, TL_phone.phoneCallRequested().apply { this.id = id })
+        val first = waiting(88)
+        assertEquals(true, first.matchesIncomingCall(1, 88))
+        assertEquals(false, first.matchesIncomingCall(2, 88))
+        assertEquals(false, waiting(89).matchesIncomingCall(1, 88))
+        assertEquals(false, waiting(0).matchesIncomingCall(1, 0))
+        first.destroy()
+        assertEquals(false, first.matchesIncomingCall(1, 88))
+    }
+
+
+    @Test
+    fun groupInviteActionsAreBoundToOneLiveInvite() {
+        val invite = VoIPGroupNotification.State(1, 7, 85, 11, false, null, arrayListOf())
+        assertEquals(true, invite.matchesInvite(1, 85, 11))
+        assertEquals(false, invite.matchesInvite(0, 85, 11))
+        assertEquals(false, invite.matchesInvite(1, 86, 11))
+        assertEquals(false, invite.matchesInvite(1, 85, 12))
+        assertEquals(false, invite.matchesIncomingCall(1, 85))
+        invite.destroy()
+        assertEquals(false, invite.matchesInvite(1, 85, 11))
+    }
 
     @Test
     fun formatCallDurationFormatsMinutesAndHours() {

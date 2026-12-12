@@ -327,6 +327,11 @@ class ExpressivePhase8And9Test {
     @Test
     fun autoMarkReadAndScheduleOptions_validateAllEdgeCases() {
         assertTrue(shouldAutoMarkDialogRead(true, true, false, 0, 5, false, 100, ""))
+        assertFalse(shouldAutoMarkDialogRead(true, true, false, 0, 5, false, 0, ""))
+        assertTrue(shouldAutoMarkDialogRead(true, true, false, 0, 5, false, -21, ""))
+        val pending = CachedMessage(-30, "pending", 123, true, true, sendState = 1)
+        val delivered = pending.copy(id = -29, sendState = 0)
+        assertEquals(delivered, listOf(pending, delivered).newestReadable(secret = true))
         assertFalse(shouldAutoMarkDialogRead(false, true, false, 0, 5, false, 100, ""))
         assertFalse(shouldAutoMarkDialogRead(true, false, false, 0, 5, false, 100, ""))
         assertFalse(shouldAutoMarkDialogRead(true, true, true, 0, 5, false, 100, ""))

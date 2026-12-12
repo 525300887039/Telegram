@@ -68,7 +68,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
     check(store.flush())
     val readMany = store.read(key)
     check(readMany.allAttachments.size == MAX_DRAFT_ATTACHMENTS && readMany.attachment == many.first() && readMany.submission == "sub-1")
-    val cleared = store.nextDraft(key)
+    val cleared = store.nextDraft(key, readMany.submission)
     check(cleared.allAttachments.isEmpty() && cleared.attachment == null && cleared.submission.isEmpty())
     check(store.submittedCopies(key).any { it.contains("img_1.jpg") && it.contains("img_10.jpg") })
     prefs.edit().clear().commit()

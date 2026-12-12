@@ -18121,6 +18121,7 @@ public class MessagesController extends BaseController implements NotificationCe
                             FileLog.e("set VoIPService.callIShouldHavePutIntoIntent = " + call);
                             Intent intent = new Intent(ApplicationLoader.applicationContext, VoIPService.class);
                             intent.putExtra("is_outgoing", false);
+                            intent.putExtra("call_id", call.id);
                             intent.putExtra("user_id", call.participant_id == getUserConfig().getClientUserId() ? call.admin_id : call.participant_id);
                             intent.putExtra("account", currentAccount);
                             intent.putExtra("notifications_disabled", notificationsDisabled);
@@ -18144,7 +18145,8 @@ public class MessagesController extends BaseController implements NotificationCe
                             if (svc != null && svc.getAccount() == currentAccount && call != null) {
                                 svc.onCallUpdated(call);
                             } else {
-                                if (call instanceof TL_phone.TL_phoneCallDiscarded) {
+                                VoIPPreNotificationService.State pending = VoIPPreNotificationService.getState();
+                                if (call instanceof TL_phone.TL_phoneCallDiscarded && pending != null && pending.matchesIncomingCall(currentAccount, call.id)) {
                                     VoIPPreNotificationService.dismiss(ApplicationLoader.applicationContext, false);
                                 }
                                 if (VoIPService.callIShouldHavePutIntoIntent != null) {

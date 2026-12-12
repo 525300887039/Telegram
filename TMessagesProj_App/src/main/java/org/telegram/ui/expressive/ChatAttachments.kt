@@ -136,6 +136,9 @@ internal data class DraftAttachment(
 
 internal const val MAX_DRAFT_ATTACHMENTS = 10
 
+internal fun LocalChatDraft.canAddCapture(): Boolean = submission.isEmpty() &&
+    allAttachments.size < MAX_DRAFT_ATTACHMENTS && allAttachments.all { it.kind == MediaKind.Photo || it.kind == MediaKind.Video }
+
 internal val LocalAttachmentPicker = staticCompositionLocalOf<(suspend (MediaKind) -> Uri?)?> { null }
 internal val LocalMultiAttachmentPicker = staticCompositionLocalOf<(suspend (MediaKind) -> List<Uri>)?> { null }
 internal fun attachmentIntent(kind: MediaKind) = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -379,17 +382,32 @@ internal fun rememberAttachmentPickerController(
     val current by rememberUpdatedState(draft)
     var selecting by remember(key) { mutableStateOf(false) }
     var error by remember(key) { mutableStateOf<String?>(null) }
-    // P2-A6: a photo/video taken right before the process was killed is attached once the chat is back.
-    LaunchedEffect(key, recoveredCapture) {
-        if (current.submission.isNotEmpty()) return@LaunchedEffect
-        val (uri, isVideo) = recoveredCapture?.invoke(key.account.slot, key.dialogId) ?: return@LaunchedEffect
-        runCatching {
-            importAttachment(context, key, uri, if (isVideo) MediaKind.Video else MediaKind.Photo)
-        }.onSuccess { imported ->
-            onDraft(current.withAttachments(current.allAttachments + imported))
-        }.onFailure { error = it.message ?: "恢复拍摄内容失败。" }
+    fun captureAllowed() = current.canAddCapture() && UserConfig.selectedAccount == key.account.slot && permissionIdentityValid(key)
+    suspend fun addCapture(uri: Uri, isVideo: Boolean) {
+        val imported = importAttachment(context, key, uri, if (isVideo) MediaKind.Video else MediaKind.Photo)
+        if (!captureAllowed()) {
+            File(imported.path).delete()
+            error("账号或草稿已变化，拍摄内容未加入。")
+        }
+        onDraft(current.withAttachments(current.allAttachments + imported))
+    }
+    fun removeCapture(uri: Uri) {
         uri.lastPathSegment?.takeIf { it.startsWith("camera_") }?.let { name ->
-            withContext(Dispatchers.IO) { runCatching { File(context.filesDir, "cache/expressive-camera/$name").delete() } }
+            File(context.filesDir, "cache/expressive-camera/$name").delete()
+        }
+    }
+    // Consume only after import: clearing the CompositionLocal earlier cancels this effect during the copy.
+    LaunchedEffect(key, recoveredCapture, draft.canAddCapture()) {
+        val capture = recoveredCapture ?: return@LaunchedEffect
+        if (capture.target != key.cameraTarget || !captureAllowed()) return@LaunchedEffect
+        try {
+            addCapture(capture.uri, capture.isVideo)
+            capture.onConsumed()
+            removeCapture(capture.uri)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            error = failure.message ?: "恢复拍摄内容失败。"
         }
     }
     var previewIndex by remember(key) { mutableStateOf<Int?>(null) }
@@ -444,23 +462,15 @@ internal fun rememberAttachmentPickerController(
                 error = null
                 scope.launch {
                     try {
-                        val uri = cameraCapturer.invoke(isVideo)
+                        check(current.canAddCapture()) { "请先移除非照片/视频附件或为相册留出空位。" }
+                        val uri = cameraCapturer.invoke(key, isVideo)
                         if (uri != null) {
-                            val kind = if (isVideo) MediaKind.Video else MediaKind.Photo
-                            val imported = try {
-                                importAttachment(context, key, uri, kind)
+                            try {
+                                addCapture(uri, isVideo)
                             } finally {
-                                // P2-A4: the camera temp file is no longer needed once copied (or on failure).
-                                uri.lastPathSegment?.takeIf { it.startsWith("camera_") }?.let { name ->
-                                    withContext(Dispatchers.IO) { runCatching { File(context.filesDir, "cache/expressive-camera/$name").delete() } }
-                                }
+                                removeCapture(uri)
                             }
-                            if (current.submission.isNotEmpty()) {
-                                File(imported.path).delete()
-                                error("草稿已提交，拍摄内容未加入。")
-                            }
-                            onDraft(current.withAttachments(listOf(imported)))
-                            previewIndex = 0
+                            previewIndex = current.allAttachments.size
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled

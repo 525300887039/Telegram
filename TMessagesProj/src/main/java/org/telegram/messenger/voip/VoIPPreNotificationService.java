@@ -60,6 +60,9 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
         }
 
         @Override
+        public int getAccount() { return currentAccount; }
+
+        @Override
         public TLRPC.User getUser() {
             return MessagesController.getInstance(currentAccount).getUser(userId);
         }
@@ -89,12 +92,12 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
 
         @Override
         public void acceptIncomingCall() {
-            answer(ApplicationLoader.applicationContext);
+            if (this == currentState && !destroyed) answer(ApplicationLoader.applicationContext);
         }
 
         @Override
         public void declineIncomingCall() {
-            decline(ApplicationLoader.applicationContext, VoIPService.DISCARD_REASON_HANGUP);
+            if (this == currentState && !destroyed) decline(ApplicationLoader.applicationContext, VoIPService.DISCARD_REASON_HANGUP);
         }
 
         @Override
@@ -199,7 +202,7 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
 
         final Intent endIntent = new Intent(context, VoIPActionsReceiver.class);
         endIntent.setAction(context.getPackageName() + ".DECLINE_CALL");
-        endIntent.putExtra("call_id", call_id);
+        endIntent.putExtra("call_id", call_id).putExtra("currentAccount", account);
         CharSequence endTitle = LocaleController.getString(R.string.VoipDeclineCall);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             endTitle = new SpannableString(endTitle);
@@ -210,23 +213,11 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
                 context,
                 0,
                 endIntent,
-                PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT
             );
-
-        final Intent answerIntent = new Intent(context, VoIPActionsReceiver.class);
-        answerIntent.setAction(context.getPackageName() + ".ANSWER_CALL");
-        answerIntent.putExtra("call_id", call_id);
-        CharSequence answerTitle = LocaleController.getString(R.string.VoipAnswerCall);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            answerTitle = new SpannableString(answerTitle);
-            ((SpannableString) answerTitle).setSpan(new ForegroundColorSpan(0xFF00AA00), 0, answerTitle.length(), 0);
-        }
-        final PendingIntent answerPendingIntent =
-            PendingIntent.getActivity(
-                context,
-                0,
-                ExpressiveEntryIntent.createMainIntent(context).setAction("voip_answer"),
-                PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT
+        final PendingIntent answerPendingIntent = PendingIntent.getActivity(
+                context, 0, ExpressiveEntryIntent.createCallAnswerIntent(context, account, call_id),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT
             );
 
         builder.setPriority(Notification.PRIORITY_MAX);
@@ -245,12 +236,13 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
 
         final Intent hideIntent = new Intent(ApplicationLoader.applicationContext, VoIPActionsReceiver.class);
         hideIntent.setAction(context.getPackageName() + ".HIDE_CALL");
+        hideIntent.putExtra("call_id", call_id).putExtra("currentAccount", account);
         final PendingIntent hidePendingIntent =
             PendingIntent.getBroadcast(
                 ApplicationLoader.applicationContext,
                 0,
                 hideIntent,
-                PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT
             );
         builder.setDeleteIntent(hidePendingIntent);
 
@@ -400,6 +392,7 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
             return;
         }
 
+        VoIPGroupNotification.hide(context);
         dismiss(context, false);
 
         pendingVoIP = intent;
@@ -412,9 +405,6 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
         currentState = new State(account, user_id, call);
 
         acknowledge(context, account, call, () -> {
-            pendingVoIP = intent;
-            pendingCall = call;
-
             final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
             nm.notify(VoIPService.ID_INCOMING_CALL_PRENOTIFICATION, makeNotification(context, account, user_id, call.id, video));
             startRinging(context, account, user_id);
@@ -426,11 +416,7 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
             if (BuildVars.LOGS_ENABLED) {
                 FileLog.w("Call " + call.id + " was discarded before the voip pre notification started, stopping");
             }
-            pendingVoIP = null;
-            pendingCall = null;
-            if (currentState != null) {
-                currentState.destroy();
-            }
+            dismiss(context, false);
             return;
         }
         if (Build.VERSION.SDK_INT >= 19 && XiaomiUtilities.isMIUI() && !XiaomiUtilities.isCustomPermissionGranted(XiaomiUtilities.OP_SHOW_WHEN_LOCKED)) {
@@ -438,11 +424,7 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
                 if (BuildVars.LOGS_ENABLED) {
                     FileLog.e("MIUI: no permission to show when locked but the screen is locked. ¯\\_(ツ)_/¯");
                 }
-                pendingVoIP = null;
-                pendingCall = null;
-                if (currentState != null) {
-                    currentState.destroy();
-                }
+                dismiss(context, false);
                 return;
             }
         }
@@ -451,17 +433,13 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
         req.peer.id = call.id;
         req.peer.access_hash = call.access_hash;
         ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+            if (pendingCall != call) return;
             if (BuildVars.LOGS_ENABLED) {
                 FileLog.w("(VoIPPreNotification) receivedCall response = " + response);
             }
             if (error != null) {
                 if (BuildVars.LOGS_ENABLED) {
                     FileLog.e("error on receivedCall: " + error);
-                }
-                pendingVoIP = null;
-                pendingCall = null;
-                if (currentState != null) {
-                    currentState.destroy();
                 }
                 dismiss(context, false);
             } else if (whenAcknowledged != null) {
@@ -493,31 +471,38 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
     }
 
     public static void answer(Context context) {
+        answer(context, false);
+    }
+
+    public static void answer(Context context, boolean audioOnly) {
         FileLog.d("VoIPPreNotification.answer()");
-        if (pendingVoIP == null) {
+        if (pendingVoIP == null || pendingCall == null) {
             FileLog.d("VoIPPreNotification.answer(): pending intent is not found");
             return;
         }
         final int account = pendingVoIP.getIntExtra("account", UserConfig.selectedAccount);
-        if (VoIPService.getSharedInstance() != null) {
-            currentState = null;
-            VoIPService.getSharedInstance().acceptIncomingCall();
+        VoIPService service = VoIPService.getSharedInstance();
+        if (service != null) {
+            if (!service.matchesIncomingCall(account, pendingCall.id)) return;
+            if (audioOnly) {
+                service.videoCall = false;
+                service.setVideoState(false, Instance.VIDEO_STATE_INACTIVE);
+            }
+            service.acceptIncomingCall();
         } else {
             pendingVoIP.putExtra("openFragment", true);
             if (
                 Build.VERSION.SDK_INT >= 23 && (
                     context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
-                    isVideo() && context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+                    !audioOnly && isVideo() && context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
                 )
             ) {
                 // Keep currentState so the pending call stays visible; the host requests the missing
                 // permissions for the "voip_answer" action and then answers again.
                 try {
-                    Intent main = ExpressiveEntryIntent.createMainIntent(context)
-                        .setAction("voip_answer")
-                        .putExtra("currentAccount", account)
+                    Intent main = ExpressiveEntryIntent.createCallAnswerIntent(context, account, pendingCall.id)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    PendingIntent.getActivity(context, 0, main, PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_ONE_SHOT).send();
+                    PendingIntent.getActivity(context, 0, main, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT | PendingIntent.FLAG_ONE_SHOT).send();
                 } catch (Exception x) {
                     if (BuildVars.LOGS_ENABLED) {
                         FileLog.e("Error starting main activity", x);
@@ -525,7 +510,7 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
                 }
                 return;
             }
-            currentState = null;
+            pendingVoIP.putExtra("audio_only", audioOnly);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(pendingVoIP);
             } else {
@@ -585,18 +570,22 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
 
     public static void dismiss(Context context, boolean answered) {
         FileLog.d("VoIPPreNotification.dismiss()");
+        int account = currentState != null ? currentState.getAccount() : -1;
+        if (!answered && pendingCall != null && VoIPService.callIShouldHavePutIntoIntent != null &&
+                pendingCall.id == VoIPService.callIShouldHavePutIntoIntent.id) {
+            VoIPService.callIShouldHavePutIntoIntent = null;
+        }
         pendingVoIP = null;
         pendingCall = null;
         if (currentState != null) {
             currentState.destroy();
+            currentState = null;
         }
         final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         nm.cancel(VoIPService.ID_INCOMING_CALL_PRENOTIFICATION);
         stopRinging();
-        if (!answered) {
-            for (int i = 0; i < UserConfig.MAX_ACCOUNT_COUNT; ++i) {
-                MessagesController.getInstance(i).ignoreSetOnline = false;
-            }
+        if (!answered && account >= 0) {
+            MessagesController.getInstance(account).ignoreSetOnline = false;
         }
     }
 

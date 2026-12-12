@@ -40,6 +40,18 @@ class ExpressiveAuditP0Test {
     }
 
     @Test
+    fun explicitEmojiReplacementConsumesSelectionEvenWhenTextIsIdentical() {
+        val text = "中".repeat(4094) + "😀"
+        val composing = TextFieldValue(text, TextRange(4096, 4094), composition = TextRange(4090, 4094))
+        val (next, cursor) = insertAtSelection(text, composing.selection, "😀")
+        assertEquals(4096, next.length)
+        val rewritten = syncComposerValue(composing, next, composing.selection, cursor)
+        assertEquals(TextRange(4096), rewritten.selection)
+        assertNull(rewritten.composition)
+        assertSame(rewritten, syncComposerValue(rewritten, next, TextRange.Zero))
+    }
+
+    @Test
     fun insertAtSelection_insertsAtCursorAndReplacesRange() {
         assertEquals("ab😀cd" to TextRange(4), insertAtSelection("abcd", TextRange(2), "😀"))
         assertEquals("a!d" to TextRange(2), insertAtSelection("abcd", TextRange(3, 1), "!"))

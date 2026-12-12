@@ -293,6 +293,29 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
             matches && searchText() == saved.text
         }
         capture("restored")
+        progress("explicit notification anchor is consumed once, even when still in the latest page")
+        val jump = CachedHistory(read)
+        runBlocking { jump.open(190) }
+        check(jump.hasNewer && jump.messages.first().id == 190)
+        val jumpPosition = LazyListState()
+        runOnMainSync {
+            checkNotNull(composeView(activity.window.decorView)).setContent {
+                MaterialExpressiveTheme {
+                    val scope = rememberCoroutineScope()
+                    Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                        CachedChatBody(key, Result.success(jump.messages), store, loading = jump.loading,
+                            hasNewer = jump.hasNewer, position = jumpPosition, initialAnchorId = 190,
+                            onLatest = { scope.launch { jump.open() } }, onRefresh = {})
+                    }
+                }
+            }
+        }
+        await("explicit target wins over the saved position") { store.read(key).anchor == 190 && has("最新消息") }
+        tap("最新消息")
+        await("latest does not restore the notification target again") {
+            !jump.hasNewer && jumpPosition.firstVisibleItemIndex == 0 && store.read(key).anchor == 237
+        }
+        check(store.read(key).text == saved.text)
         progress("PASS: bounded pages, updates/deletes, position, rich text, media and draft preserved")
     } finally {
         runOnMainSync { checkNotNull(composeView(activity.window.decorView)).setContent { Text("检查完成") } }

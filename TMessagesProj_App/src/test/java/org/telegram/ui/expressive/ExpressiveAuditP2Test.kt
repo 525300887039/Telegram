@@ -1,5 +1,6 @@
 package org.telegram.ui.expressive
 
+import androidx.media3.common.Player
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,6 +13,27 @@ import java.util.Calendar
 import java.util.TimeZone
 
 class ExpressiveAuditP2Test {
+
+    @Test
+    fun cameraRecoveryIsBoundToLoginAndThread() {
+        val key = ChatKey(DialogAccount(1, 23, 45), -50, 67)
+        assertEquals(key.cameraTarget, key.copy().cameraTarget)
+        assertFalse(key.cameraTarget == key.copy(topicId = 68).cameraTarget)
+        assertFalse(key.cameraTarget == key.copy(isCommentThread = true).cameraTarget)
+        assertFalse(key.cameraTarget == key.copy(account = key.account.copy(loginTime = 46)).cameraTarget)
+        assertFalse(key.cameraTarget == key.copy(account = key.account.copy(userId = 24)).cameraTarget)
+    }
+
+    @Test
+    fun cameraDoesNotReplaceAnIncompatibleOrFullDraft() {
+        val photo = DraftAttachment("a", "photo.jpg", "image/jpeg", MediaKind.Photo, 1)
+        val draft = LocalChatDraft(attachment = photo)
+        assertTrue(draft.canAddCapture())
+        assertTrue(draft.withAttachments(listOf(photo, photo.copy(kind = MediaKind.Video))).canAddCapture())
+        assertFalse(draft.withAttachments(List(MAX_DRAFT_ATTACHMENTS) { photo }).canAddCapture())
+        assertFalse(draft.withAttachments(listOf(photo.copy(kind = MediaKind.Document))).canAddCapture())
+        assertFalse(draft.copy(submission = "pending").canAddCapture())
+    }
 
     // ---- P2-A3 / A4 / A5 ----
     @Test
@@ -71,6 +93,16 @@ class ExpressiveAuditP2Test {
     }
 
     // ---- P2-B3 video / viewer ----
+    @Test
+    fun bufferingPlaybackCanStillBePaused() {
+        assertTrue(canPauseVideo(true, Player.STATE_BUFFERING))
+        assertTrue(canPauseVideo(true, Player.STATE_READY))
+        assertFalse(canPauseVideo(false, Player.STATE_BUFFERING))
+        assertFalse(canPauseVideo(false, Player.STATE_READY))
+        assertFalse(canPauseVideo(true, Player.STATE_ENDED))
+        assertFalse(canPauseVideo(true, Player.STATE_IDLE))
+    }
+
     @Test
     fun videoTime_formatsHours() {
         assertEquals("0:00", formatVideoTime(-5))

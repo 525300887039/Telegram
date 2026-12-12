@@ -88,7 +88,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
                 val submitted = submitChatDraft(key, native, draft, store, business)
                 check(submitted.attachment == imported && submitted.submission.isNotBlank() && sends == 1)
                 check(runCatching { submitChatDraft(key, native, draft, store, business) }.isFailure && sends == 1)
-                val next = store.nextDraft(key)
+                val next = store.nextDraft(key, submitted.submission)
                 check(next.attachment == null && store.submittedCopies(key).any { it.contains(imported.name) })
                 sends = 0
                 File(imported.path).delete()
@@ -208,7 +208,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransferRestore() {
         val business = ChatBusiness({ NativeDraft() }, { null }, { _, _, _ -> sends++ }, {})
         check(runCatching { submitChatDraft(key, NativeDraft(), restored, store, business) }.isFailure && sends == 0)
     }
-    check(store.nextDraft(key).attachment == null && store.submittedCopies(key).any { it.contains("sample.txt") })
+    check(store.nextDraft(key, restored.submission).attachment == null && store.submittedCopies(key).any { it.contains("sample.txt") })
     prefs.edit().clear().commit(); attachmentDirectory(fixtureContext, key).deleteRecursively()
     sendStatus(0, Bundle().apply { putString("stream", "Transfers: fresh process restored attachment bytes, caption and submission lock; duplicate handoff rejected\n") })
 }

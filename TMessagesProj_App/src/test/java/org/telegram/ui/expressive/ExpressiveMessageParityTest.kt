@@ -10,6 +10,83 @@ import org.telegram.messenger.FileLoader
 import org.telegram.tgnet.TLRPC
 
 class ExpressiveMessageParityTest {
+    @Test
+    fun draftSyncOnlyReplacesUnchangedCloudContentAfterAnEdit() {
+        var native = NativeDraft("A", token = "one")
+        val written = mutableListOf<String>()
+        val business = ChatBusiness({ native }, { null }, { _, _, _ -> error("unexpected send") }, {},
+            syncNativeDraft = { text, _ -> written.add(text) })
+        val a = LocalChatDraft("A")
+        val b = a.copy(text = "B")
+        business.syncEditedDraft(LocalChatDraft())
+        business.draftChanged(LocalChatDraft(), b)
+        business.syncEditedDraft(b)
+        business.draftChanged(a, b)
+        native = native.copy(token = "two")
+        business.syncEditedDraft(b)
+        business.draftChanged(a, a.copy(anchor = 88))
+        business.syncEditedDraft(b)
+        assertTrue(written.isEmpty())
+        business.draftChanged(a, b)
+        business.draftChanged(b, b.copy(text = "BC"))
+        business.syncEditedDraft(b.copy(text = "BC"))
+        business.syncEditedDraft(b.copy(text = "BC"))
+        assertEquals(listOf("BC"), written)
+        native = native.copy(simple = false)
+        business.draftChanged(a, b)
+        business.syncEditedDraft(b)
+        assertEquals(1, written.size)
+    }
+
+    @Test
+    fun cachedAlbumRequiresDistinctSuccessfulRowsFromThisSubmission() {
+        val photo = DraftAttachment("a", "a.jpg", "image/jpeg", MediaKind.Photo, 1)
+        val pending = LocalChatDraft(submission = "batch", attachments = listOf(photo, photo.copy(path = "b")))
+        fun item(id: Int, token: String = "batch") = CachedMessage(id, "", 1, true, true, sendState = 1,
+            source = TLRPC.TL_message().apply { params = hashMapOf("expressive_submission" to token) })
+        val first = item(-10)
+        val other = item(-11)
+        assertFalse(pending.hasCachedHandoff(listOf(first, first, item(0), item(-12, "other"),
+            other.copy(sendState = 2), other.copy(mine = false))))
+        assertTrue(pending.hasCachedHandoff(listOf(first, other)))
+        assertFalse(pending.copy(submission = "").hasCachedHandoff(listOf(item(-1, ""), item(-2, ""))))
+    }
+
+    @Test
+    fun mediaHandoffConsumesOnlyItsOriginalSimpleCaption() {
+        var native = NativeDraft("caption", token = "first")
+        var clears = 0
+        val business = ChatBusiness({ native }, { null }, { _, _, _ -> }, {}, clearNativeDraft = { clears++ })
+        val image = DraftAttachment("a", "a.jpg", "image/jpeg", MediaKind.Photo, 1)
+        val pending = LocalChatDraft(native.text, submission = "album", attachment = image)
+        business.expectHandoff(pending, native)
+        business.consumeCaption("other")
+        native = native.copy(token = "edited")
+        business.consumeCaption("album")
+        business.expectHandoff(pending, native.copy(simple = false))
+        business.consumeCaption("album")
+        assertEquals(0, clears)
+        business.expectHandoff(pending, native)
+        business.consumeCaption("album")
+        business.consumeCaption("album")
+        assertEquals(1, clears)
+    }
+
+    @Test
+    fun retryRequiresTheSameFailedOutgoingSubmissionAndRandomId() {
+        fun row(random: Long, token: String) = CachedMessage(-7, "same", 12, true, true, sendState = 2,
+            source = TLRPC.TL_message().apply {
+                message = "same"; random_id = random; params = hashMapOf("expressive_submission" to token)
+            })
+        val original = row(9, "a")
+        assertTrue(sameFailedSubmission(original, row(9, "a")))
+        assertFalse(sameFailedSubmission(original, row(10, "a")))
+        assertFalse(sameFailedSubmission(original, row(9, "b")))
+        assertFalse(sameFailedSubmission(original, original.copy(sendState = 1)))
+        assertFalse(sameFailedSubmission(original, original.copy(mine = false)))
+        assertFalse(sameFailedSubmission(row(0, "a"), row(0, "a")))
+    }
+
 
     @Test
     fun item1_distinguishesAutoDeleteFromSecretMediaAndExpiry() {

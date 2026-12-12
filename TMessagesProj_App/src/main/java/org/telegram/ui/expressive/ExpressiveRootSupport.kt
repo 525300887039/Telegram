@@ -19,7 +19,7 @@ internal class ExpressiveHostCallbacks(
     val onFinishHost: () -> Unit = {},
     val onSwitchAccount: (Int) -> Unit = {},
     val onStartCall: (ChatSelection, Boolean) -> Unit = { _, _ -> },
-    val onAnswerIncomingCall: () -> Unit = {},
+    val onAnswerIncomingCall: (Int, Long) -> Unit = { _, _ -> },
     val onOpenUrl: (String) -> Unit = {},
     val onDarkThemeChanged: (Boolean) -> Unit = {},
     val onMarkHealthy: () -> Unit = {}

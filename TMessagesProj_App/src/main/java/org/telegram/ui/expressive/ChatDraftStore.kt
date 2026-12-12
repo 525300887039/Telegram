@@ -20,11 +20,6 @@ internal data class ChatSelection(
     val initialTopicId: Long = 0L
 )
 
-/** Live chat/topic shown on screen; drives notification suppression and the header typing state. */
-internal object ExpressiveActiveChatState {
-    var dialogId by androidx.compose.runtime.mutableLongStateOf(0L)
-    var topicId by androidx.compose.runtime.mutableLongStateOf(0L)
-}
 
 /**
  * [isCommentThread]: [topicId] is a channel post's discussion root message id (comment thread) rather
@@ -149,9 +144,9 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         ).apply()
     }
 
-    fun nextDraft(key: ChatKey): LocalChatDraft {
+    fun nextDraft(key: ChatKey, expectedSubmission: String): LocalChatDraft {
         val previous = read(key)
-        check(previous.submission.isNotEmpty())
+        check(expectedSubmission.isNotEmpty() && previous.submission == expectedSubmission) { "提交记录已变化，请刷新核对。" }
         // Retain every submitted copy until this login identity is removed, including uncertain handoffs.
         prefs.edit().putString("${key.storageKey}:sent:${previous.submission}", prefs.getString(key.storageKey, null)).apply()
         check(flush()) { "提交副本保存失败，原草稿保留。" }

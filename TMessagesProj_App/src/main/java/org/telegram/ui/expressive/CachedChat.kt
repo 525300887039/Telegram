@@ -57,7 +57,7 @@ internal fun typingDelayBeforeNextSend(nowMs: Long, lastSentMs: Long, intervalMs
 
 /** Newest delivered message: secret chats use negative local ids, cloud chats positive server ids. */
 internal fun List<CachedMessage>.newestReadable(secret: Boolean): CachedMessage? =
-    firstOrNull { if (secret) it.id < 0 else it.id > 0 }
+    firstOrNull { if (secret) it.id < 0 && it.sendState == MessageObject.MESSAGE_SEND_STATE_SENT else it.id > 0 }
 
 internal fun shouldAutoMarkDialogRead(
     enabled: Boolean,
@@ -69,7 +69,7 @@ internal fun shouldAutoMarkDialogRead(
     latestMessageId: Int,
     lastAutoMarkedKey: String
 ): Boolean {
-    if (!enabled || !mediaActive || hasNewer) return false
+    if (!enabled || !mediaActive || hasNewer || latestMessageId == 0) return false
     if (firstVisibleItemIndex > 1) return false
     if (unreadCount <= 0 && !unreadMark) return false
     val markKey = "$latestMessageId:$unreadCount:$unreadMark"
@@ -79,6 +79,7 @@ internal fun shouldAutoMarkDialogRead(
 @Composable internal fun ColumnScope.CachedChat(
     selection: ChatSelection,
     store: ChatDraftStore,
+    nav: ExpressiveNavState,
     autoOpenSearch: Boolean = false,
     draftReloadNonce: Int = 0,
     onOpenReactionRank: ((List<CachedMessage>) -> Unit)? = null,
@@ -94,18 +95,6 @@ internal fun shouldAutoMarkDialogRead(
     var mediaRevision by remember(selection) { mutableIntStateOf(0) }
     var generation by rememberChatNotificationGeneration(account, selection.dialogId) { mediaRevision++ }
     var topicId by rememberSaveable(selection) { mutableLongStateOf(selection.initialTopicId) }
-    SideEffect {
-        ExpressiveActiveChatState.dialogId = selection.dialogId
-        ExpressiveActiveChatState.topicId = topicId
-    }
-    DisposableEffect(selection) {
-        onDispose {
-            if (ExpressiveActiveChatState.dialogId == selection.dialogId) {
-                ExpressiveActiveChatState.dialogId = 0L
-                ExpressiveActiveChatState.topicId = 0L
-            }
-        }
-    }
     val active = remember(generation, account) { account.isCurrent() }
     if (!active) { LaunchedEffect(Unit) { onAccountGone() }; return }
     val topicsController = MessagesController.getInstance(account.slot).topicsController
@@ -121,6 +110,10 @@ internal fun shouldAutoMarkDialogRead(
     val target = ChatKey(account, selection.dialogId, topicId)
     val context = LocalContext.current
     key(target) {
+        DisposableEffect(target) {
+            nav.visibleChat = target
+            onDispose { if (nav.visibleChat == target) nav.visibleChat = null }
+        }
         val history = remember(target) { CachedHistory { query -> loadCachedMessages(target, query) } }
         val scope = rememberCoroutineScope()
         val metadata = remember(target) { PermissionMetadata() }
@@ -137,6 +130,15 @@ internal fun shouldAutoMarkDialogRead(
         }
         val messageActions = remember(target) { nativeChatMessageActions(target, context) }
         val mediaActive = LocalChatMediaActive.current
+        DisposableEffect(target, mediaActive) {
+            val nc = if (mediaActive && account.slot == UserConfig.selectedAccount && account.isCurrent()) {
+                NotificationsController.getInstance(account.slot)
+            } else null
+            nc?.setOpenedDialogId(target.dialogId, target.topicId)
+            if (target.topicId == 0L) nc?.removeNotificationsForDialog(target.dialogId)
+            else nc?.removeNotificationsForTopic(target.dialogId, target.topicId)
+            onDispose { nc?.setOpenedDialogId(0, 0) }
+        }
         LaunchedEffect(target, mediaActive) { if (mediaActive && !permissions.ready) permissions.load() }
         DisposableEffect(permissions) { onDispose { permissions.close() } }
         DisposableEffect(cloudHistory) { onDispose { cloudHistory.close() } }
@@ -197,9 +199,9 @@ internal fun shouldAutoMarkDialogRead(
                 chat != null && ChatObject.isChannelAndNotMegaGroup(chat)
             }
         }
-        val markRead: () -> Unit = {
+        fun markRead(automatic: Boolean) {
             val newest = history.messages.newestReadable(isSecretDialog(target.dialogId))
-            nativeMarkDialogAsRead(target, newest?.id ?: 0, newest?.date ?: 0)
+            nativeMarkDialogAsRead(target, newest?.id ?: 0, newest?.date ?: 0, automatic)
             generation++
         }
         CachedChatBody(
@@ -227,7 +229,7 @@ internal fun shouldAutoMarkDialogRead(
             },
             unreadCount = unreadCount,
             unreadMark = unreadMark,
-            onMarkRead = markRead,
+            onMarkRead = { markRead(automatic = false) },
             messageActions = messageActions,
             pinnedMessageId = pinnedMessageId,
             autoOpenSearch = autoOpenSearch,
@@ -248,7 +250,7 @@ internal fun shouldAutoMarkDialogRead(
             onRegisterBackHandler = onRegisterBackHandler,
             confirmBeforeSend = livePrefs.confirmBeforeSend,
             autoMarkReadEnabled = livePrefs.autoMarkRead,
-            onAutoMarkAsRead = markRead,
+            onAutoMarkAsRead = { markRead(automatic = true) },
             onTypingActivity = { typing -> sendNativeTypingAction(target, cancel = !typing) },
             bottomBarMode = bottomBarMode,
             onJoinChannel = {
@@ -365,7 +367,12 @@ internal fun shouldAutoMarkDialogRead(
     var externalSendNonce by remember(target) { mutableIntStateOf(0) }
     var externalDraftToSend by remember(target) { mutableStateOf<LocalChatDraft?>(null) }
     val composeContext = LocalContext.current
-    fun save(next: LocalChatDraft) { store.write(target, next); draft = next }
+    var textEditRevision by remember(target) { mutableIntStateOf(0) }
+    fun save(next: LocalChatDraft) {
+        business?.draftChanged(draft, next)
+        store.write(target, next)
+        draft = next
+    }
     val composerCursor = remember(target) { ComposerCursorState() }
     LaunchedEffect(draftReloadNonce) {
         if (draftReloadNonce > 0) {
@@ -375,22 +382,18 @@ internal fun shouldAutoMarkDialogRead(
         }
     }
 
-    // Debounced native draft sync (1.5s) and flush on dispose (respects non-simple native draft guard).
-    val latestDraft by rememberUpdatedState(draft)
+    // A scroll, restore or close must never upload a cached draft from an earlier visit.
     val latestBusiness by rememberUpdatedState(business)
     LaunchedEffect(draft.text, draft.replyId, draft.submission, business, sendReviewActive) {
         if (business?.syncNativeDraft != null && draft.submission.isEmpty() && !sendReviewActive) {
             delay(1500)
-            business.syncNativeDraft.invoke(draft.text, draft.replyId)
+            business.syncEditedDraft(draft)
         }
     }
     DisposableEffect(target) {
         onDispose {
             store.flush()
-            val d = latestDraft
-            if (d.submission.isEmpty()) {
-                latestBusiness?.syncNativeDraft?.invoke(d.text, d.replyId)
-            }
+            latestBusiness?.syncEditedDraft(draft)
         }
     }
 
@@ -418,9 +421,13 @@ internal fun shouldAutoMarkDialogRead(
             typingCallback?.invoke(false)
         }
     }
-    // Keystroke-driven 4s throttle; cancels once after 6s of idle instead of looping forever.
-    LaunchedEffect(target, draft.text, draft.submission, business, bottomBarMode) {
-        if (business == null || bottomBarMode != ChatBottomBarMode.Normal || draft.text.isBlank() || draft.submission.isNotEmpty()) {
+    // Only actual input should advertise typing, not restoration, importing a draft or returning to the app.
+    val hostActive = LocalChatMediaActive.current
+    LaunchedEffect(textEditRevision, draft.submission, hostActive, bottomBarMode) {
+        if (!hostActive || draft.submission.isNotEmpty() || bottomBarMode != ChatBottomBarMode.Normal) {
+            textEditRevision = 0
+        }
+        if (textEditRevision == 0 || draft.text.isBlank()) {
             cancelTyping()
             return@LaunchedEffect
         }
@@ -457,9 +464,12 @@ internal fun shouldAutoMarkDialogRead(
         }
     }
 
-    val mediaActiveForRead = LocalChatMediaActive.current
-    LaunchedEffect(target, scheduledProvider, mediaActiveForRead, scheduledRefreshNonce) {
-        if (scheduledProvider != null && mediaActiveForRead) {
+    var positionRestored by remember(target, initialAnchorId) { mutableStateOf(false) }
+    var returningToLatest by remember(target, initialAnchorId) { mutableStateOf(false) }
+    val positionReady = positionRestored && !returningToLatest && pendingJumpId == null && !loading && result?.isSuccess == true
+    val mediaActiveForRead = hostActive && viewer == null && positionReady
+    LaunchedEffect(target, scheduledProvider, hostActive, scheduledRefreshNonce) {
+        if (scheduledProvider != null && hostActive) {
             runCatching { scheduledProvider.load() }.onSuccess { scheduledItems = it }
         }
     }
@@ -471,57 +481,71 @@ internal fun shouldAutoMarkDialogRead(
     // index recomposed this whole body for every item scrolled past.
     val autoMarkIndexKey by remember(position) { derivedStateOf { position.firstVisibleItemIndex.coerceAtMost(2) } }
     LaunchedEffect(autoMarkReadEnabled, mediaActiveForRead, hasNewer, autoMarkIndexKey, unreadCount, unreadMark, latestVisibleId) {
-        val trigger = autoMarkCallback ?: return@LaunchedEffect
+        if (autoMarkCallback == null) return@LaunchedEffect
         if (shouldAutoMarkDialogRead(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestVisibleId, lastAutoMarkedKey)) {
             delay(600)
             if (shouldAutoMarkDialogRead(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestVisibleId, lastAutoMarkedKey)) {
-                lastAutoMarkedKey = "$latestVisibleId:$unreadCount:$unreadMark"
-                runCatching { trigger() }
+                val trigger = autoMarkCallback ?: return@LaunchedEffect
+                runCatching { trigger() }.onSuccess { lastAutoMarkedKey = "$latestVisibleId:$unreadCount:$unreadMark" }
             }
         }
     }
 
-    // Auto-unlock composer once a real submission is confirmed in local/server messages (keeps safety banner on crash/error or mock tests).
-    var preSubmissionIds by remember(target) { mutableStateOf<Set<Int>?>(null) }
-    LaunchedEffect(draft.submission) {
-        if (draft.submission.isEmpty()) {
-            preSubmissionIds = null
-        } else if (preSubmissionIds == null) {
-            preSubmissionIds = messages.map { it.id }.toSet()
+    // Scheduled messages and fast sends can leave the local history window before its next query.
+    var handoff by remember(target) { mutableStateOf("") }
+    val center = business?.notifications
+    DisposableEffect(target, center) {
+        var observed = ""
+        val ids = mutableSetOf<Int>()
+        val observer = NotificationCenter.NotificationCenterDelegate { event, slot, args ->
+            if (slot != target.account.slot) return@NotificationCenterDelegate
+            if (event == NotificationCenter.messageReceivedByServer) {
+                if (args.getOrNull(3) == target.dialogId && args.getOrNull(6) == true) scheduledRefreshNonce++
+                return@NotificationCenterDelegate
+            }
+            val token = draft.submission
+            if (token.isEmpty() || args.getOrNull(0) != target.dialogId) return@NotificationCenterDelegate
+            if (observed != token) { observed = token; ids.clear() }
+            for (row in args.getOrNull(1) as? List<*> ?: return@NotificationCenterDelegate) {
+                val item = row as? MessageObject ?: continue
+                if (item.currentAccount != slot || item.dialogId != target.dialogId) continue
+                val msg = item.messageOwner ?: continue
+                if (msg.out && msg.id != 0 && msg.params?.get("expressive_submission") == token &&
+                    msg.send_state != MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) ids.add(msg.id)
+            }
+            if (ids.size >= draft.allAttachments.size.coerceAtLeast(1)) {
+                handoff = token
+                if (args.getOrNull(2) == true) scheduledRefreshNonce++
+            }
+        }
+        center?.addObserver(observer, NotificationCenter.didReceiveNewMessages)
+        center?.addObserver(observer, NotificationCenter.messageReceivedByServer)
+        onDispose {
+            center?.removeObserver(observer, NotificationCenter.didReceiveNewMessages)
+            center?.removeObserver(observer, NotificationCenter.messageReceivedByServer)
         }
     }
-    LaunchedEffect(messages, draft.submission, business) {
+    LaunchedEffect(messages, draft.submission, business, handoff) {
         val token = draft.submission
-        val baseline = preSubmissionIds
-        if (token.isNotEmpty() && business != null) {
-            val confirmed = messages.any { msg ->
-                val tokenMatch = msg.source?.params?.get("expressive_submission") == token &&
-                    msg.sendState != MessageObject.MESSAGE_SEND_STATE_SEND_ERROR
-                val freshSent = baseline != null && msg.mine && msg.id > 0 &&
-                    msg.sendState == MessageObject.MESSAGE_SEND_STATE_SENT && msg.id !in baseline
-                tokenMatch || freshSent
-            }
-            if (confirmed) {
-                runCatching { store.nextDraft(target) }.onSuccess { next ->
-                    draft = next
-                    preSubmissionIds = null
-                }
-            }
-        }
+        if (business == null || token.isEmpty()) return@LaunchedEffect
+        if (handoff != token && !draft.hasCachedHandoff(messages)) return@LaunchedEffect
+        runCatching {
+            draft = store.nextDraft(target, token)
+            business.consumeCaption(token)
+        }.onFailure { actionError = it.message }
     }
 
-    // Auto-scroll to bottom when new message arrives and user is already at bottom (or just sent a message)
+    // Paging toward the present is not a new message. Never interrupt a gesture or a requested jump.
     var prevTopId by remember(target) { mutableIntStateOf(0) }
-    LaunchedEffect(messages.firstOrNull()?.id) {
+    var previouslyHadNewer by remember(target) { mutableStateOf(hasNewer) }
+    LaunchedEffect(messages.firstOrNull()?.id, hasNewer) {
         val top = messages.firstOrNull()
-        val topId = top?.id ?: 0
-        // P2-A6: even our own new message only scrolls when the user is already near the bottom.
-        if (prevTopId != 0 && topId != 0 && topId != prevTopId && !hasNewer &&
-            (position.firstVisibleItemIndex <= 1 || (top?.mine == true && position.firstVisibleItemIndex <= 2))
-        ) {
-            position.animateScrollToItem(0)
-        }
-        prevTopId = topId
+        val follow = positionReady && !hasNewer && !previouslyHadNewer && !position.isScrollInProgress &&
+            prevTopId != 0 && top != null && top.id != prevTopId &&
+            (position.firstVisibleItemIndex <= 1 || (top.mine && position.firstVisibleItemIndex <= 2))
+        prevTopId = top?.id ?: 0
+        previouslyHadNewer = hasNewer
+        if (follow) position.animateScrollToItem(0)
     }
 
     // A jump target that never shows up (deleted / inaccessible) must not stay pending forever.
@@ -546,6 +570,7 @@ internal fun shouldAutoMarkDialogRead(
 
     fun jumpToMessage(msgId: Int) {
         if (msgId == 0) return
+        pendingJumpId = null
         val idx = displayItems.indexOfFirst { msgId in it.allIds }
         if (idx >= 0) {
             highlightMessageId = msgId
@@ -555,8 +580,9 @@ internal fun shouldAutoMarkDialogRead(
             if (onEnsureJumpTarget != null && msgId > 0) {
                 scope.launch {
                     val found = runCatching { onEnsureJumpTarget(msgId) }.getOrDefault(false)
+                    if (!isActive || pendingJumpId != msgId) return@launch
                     if (!found) {
-                        if (pendingJumpId == msgId) pendingJumpId = null
+                        pendingJumpId = null
                         feedback = "目标消息已被删除或无法访问。"
                     } else {
                         onJumpToMessage(msgId)
@@ -580,7 +606,7 @@ internal fun shouldAutoMarkDialogRead(
             is MessageEntityClick.BotCommand -> {
                 if (draft.submission.isEmpty()) {
                     val nextText = if (draft.text.isBlank()) click.command else "${draft.text.trimEnd()} ${click.command}"
-                    if (nextText.length <= 4096) {
+                    if (nextText.length <= composerTextLimit(target.account.slot, draft.hasAttachments)) {
                         composerCursor.pendingSelection = TextRange(nextText.length)
                         save(draft.copy(text = nextText))
                     }
@@ -644,10 +670,21 @@ internal fun shouldAutoMarkDialogRead(
             position.animateScrollToItem(focusedMatchIndex + if (hasNewer) 1 else 0)
         }
     }
-    var positionRestored by remember(target) { mutableStateOf(false) }
-    LaunchedEffect(result) {
-        if (!positionRestored && result?.isSuccess == true && displayItems.isNotEmpty()) {
-            // P1-2: an explicit anchor (reply link / notification / search) wins over the saved scroll anchor.
+    fun returnToLatest() {
+        if (loading || onLatest == null) return
+        pendingJumpId = null
+        highlightMessageId = null
+        returningToLatest = true
+        onLatest()
+    }
+    LaunchedEffect(result, hasNewer, loading, returningToLatest, initialAnchorId) {
+        if (loading || result?.isSuccess != true || displayItems.isEmpty()) return@LaunchedEffect
+        if (returningToLatest) {
+            if (hasNewer) return@LaunchedEffect
+            position.scrollToItem(0)
+            returningToLatest = false
+            positionRestored = true
+        } else if (!positionRestored) {
             val explicit = initialAnchorId > 0 && displayItems.any { initialAnchorId in it.allIds }
             val anchorId = if (explicit) initialAnchorId else draft.anchor
             val index = displayItems.indexOfFirst { anchorId in it.allIds }
@@ -664,8 +701,8 @@ internal fun shouldAutoMarkDialogRead(
             displayItems.getOrNull(idx)?.lead?.date?.let(::formatChatDatePill).orEmpty()
         }
     }
-    LaunchedEffect(positionRestored) {
-        if (positionRestored) snapshotFlow {
+    LaunchedEffect(position, positionReady) {
+        if (positionReady) snapshotFlow {
             val visible = position.layoutInfo.visibleItemsInfo
             val first = visible.firstOrNull { it.index == position.firstVisibleItemIndex }
             val scrollOffset = position.firstVisibleItemScrollOffset
@@ -681,16 +718,18 @@ internal fun shouldAutoMarkDialogRead(
             // Patch only the position onto the *stored* draft: the in-memory copy may be stale if the draft
             // changed underneath (native draft sync, another pane), and must not clobber that text.
             if (id is Int) {
-                val current = runCatching { store.read(target) }.getOrDefault(draft)
-                if (current.anchor != id || current.offset != offset) save(current.copy(anchor = id, offset = offset))
+                val current = runCatching { store.read(target) }.getOrNull() ?: return@collectLatest
+                if (current.anchor != id || current.offset != offset) {
+                    draft = current.copy(anchor = id, offset = offset)
+                    store.write(target, draft)
+                }
             }
         }
     }
-    DisposableEffect(target) { onDispose { store.flush() } }
     val requestOlder by rememberUpdatedState(onOlder)
     val requestNewer by rememberUpdatedState(onNewer)
-    LaunchedEffect(position, messages.size, hasOlder, hasNewer, loading, result?.isFailure) {
-        if (!loading && result?.isSuccess == true) snapshotFlow {
+    LaunchedEffect(position, messages.size, hasOlder, hasNewer, positionReady) {
+        if (positionReady) snapshotFlow {
             val visible = position.layoutInfo.visibleItemsInfo
             // Trigger only at an edge the user reaches; buttons also support accessibility navigation.
             (!position.isScrollInProgress && visible.any { it.key == "older" }) to
@@ -880,7 +919,7 @@ internal fun shouldAutoMarkDialogRead(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (onLatest != null && hasNewer) {
                     TextButton(
-                        onClick = { positionRestored = false; save(draft.copy(anchor = 0, offset = 0)); onLatest() },
+                        onClick = ::returnToLatest,
                         enabled = !loading,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) { Text("最新消息") }
@@ -1480,7 +1519,7 @@ internal fun shouldAutoMarkDialogRead(
                                         )
                                     }
                                 }
-                                if (business != null && message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR &&
+                                if (business != null && message.mine && message.id < 0 && message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR &&
                                     message.source?.params?.containsKey("expressive_submission") == true) {
                                     FilledTonalButton(
                                         enabled = retrying == null,
@@ -1637,9 +1676,7 @@ internal fun shouldAutoMarkDialogRead(
                     SmallFloatingActionButton(
                         onClick = {
                             if (hasNewer && onLatest != null) {
-                                positionRestored = false
-                                save(draft.copy(anchor = 0, offset = 0))
-                                onLatest()
+                                returnToLatest()
                             } else {
                                 scope.launch { scrollToIndex(0) }
                             }
@@ -1847,6 +1884,7 @@ internal fun shouldAutoMarkDialogRead(
                     onDraft = ::save,
                     onRefresh = onRefresh,
                     onSendReviewChange = { sendReviewActive = it },
+                    onTextEdited = { textEditRevision++ },
                     hasStickerProvider = stickerProvider != null,
                     emojiPanelOpen = emojiPanelOpen,
                     onToggleEmojiPanel = {
@@ -1863,7 +1901,6 @@ internal fun shouldAutoMarkDialogRead(
                     externalSendNonce = externalSendNonce,
                     externalDraftToSend = externalDraftToSend,
                     onExternalSendConsumed = { externalDraftToSend = null },
-                    onScheduledSubmitted = { scheduledRefreshNonce++ },
                     cursorState = composerCursor
                 )
             } else {
@@ -1904,13 +1941,14 @@ internal fun shouldAutoMarkDialogRead(
                     ChatEmojiStickerPanel(
                         provider = stickerProvider,
                         onInsertEmoji = { emoji ->
-                            if (draft.submission.isEmpty() && draft.text.length + emoji.length <= 4096) {
-                                if (business != null) {
-                                    val (nextText, nextSel) = insertAtSelection(draft.text, composerCursor.selection, emoji)
+                            if (draft.submission.isEmpty()) {
+                                val selection = if (business == null) TextRange(draft.text.length) else composerCursor.selection
+                                val (nextText, nextSel) = insertAtSelection(draft.text, selection, emoji)
+                                tooLong = nextText.length > composerTextLimit(target.account.slot, draft.hasAttachments)
+                                if (!tooLong) {
                                     composerCursor.pendingSelection = nextSel
+                                    if (nextText != draft.text) textEditRevision++
                                     save(draft.copy(text = nextText, entitySpans = adjustEntitySpansForTextEdit(draft.text, nextText, draft.entitySpans)))
-                                } else {
-                                    save(draft.copy(text = draft.text + emoji))
                                 }
                             }
                         },

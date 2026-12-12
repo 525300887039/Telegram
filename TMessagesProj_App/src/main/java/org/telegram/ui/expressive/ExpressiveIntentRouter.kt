@@ -2,6 +2,7 @@ package org.telegram.ui.expressive
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
@@ -12,13 +13,22 @@ import kotlin.math.abs
 internal sealed interface ExpressiveIncomingAction {
     val token: Long
 
+    sealed interface AccountTarget : ExpressiveIncomingAction {
+        val accountSlot: Int
+        val accountKey: String?
+
+        fun matches(account: DialogAccount): Boolean =
+            accountSlot == account.slot && (accountKey == null || accountKey == account.key)
+    }
+
     data class OpenChatById(
-        val accountSlot: Int,
+        override val accountSlot: Int,
         val dialogId: Long,
         val anchorMessageId: Int = 0,
         val topicId: Long = 0L,
+        override val accountKey: String? = null,
         override val token: Long = System.nanoTime()
-    ) : ExpressiveIncomingAction
+    ) : AccountTarget
 
     data class OpenUsername(
         val username: String,
@@ -79,15 +89,17 @@ internal sealed interface ExpressiveIncomingAction {
     ) : ExpressiveIncomingAction
 
     data class VoipCall(
-        val autoAnswer: Boolean,
+        val accountSlot: Int = -1,
+        val callId: Long = 0,
         override val token: Long = System.nanoTime()
     ) : ExpressiveIncomingAction
 
     /** Aggregated multi-chat notification: carries only the target account. */
     data class SwitchAccount(
-        val accountSlot: Int,
+        override val accountSlot: Int,
+        override val accountKey: String? = null,
         override val token: Long = System.nanoTime()
-    ) : ExpressiveIncomingAction
+    ) : AccountTarget
 
     data class UnsupportedNotice(
         val message: String,
@@ -119,10 +131,29 @@ private val RESERVED_TME_PATHS = setOf(
 private val USERNAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]{3,63}$")
 
 internal fun parseExpressiveAction(action: String?): ExpressiveIncomingAction? = when (action) {
-    "voip" -> ExpressiveIncomingAction.VoipCall(autoAnswer = false)
-    "voip_answer" -> ExpressiveIncomingAction.VoipCall(autoAnswer = true)
+    "voip" -> ExpressiveIncomingAction.VoipCall()
     "new_dialog" -> ExpressiveIncomingAction.OpenContacts()
     else -> null
+}
+
+// Save only the pending route, never an arbitrary Intent, share payload or call action.
+internal fun ExpressiveIncomingAction.AccountTarget.savedRoute() = Bundle().apply {
+    putInt("slot", accountSlot)
+    putString("accountKey", accountKey)
+    if (this@savedRoute is ExpressiveIncomingAction.OpenChatById) {
+        putLong("dialog", dialogId)
+        putLong("topic", topicId)
+        putInt("message", anchorMessageId)
+    }
+}
+
+internal fun restorePendingRoute(state: Bundle): ExpressiveIncomingAction.AccountTarget? {
+    val slot = state.getInt("slot", -1)
+    if (slot !in 0 until UserConfig.MAX_ACCOUNT_COUNT) return null
+    val key = state.getString("accountKey")
+    val dialog = state.getLong("dialog")
+    return if (dialog == 0L) ExpressiveIncomingAction.SwitchAccount(slot, key)
+    else ExpressiveIncomingAction.OpenChatById(slot, dialog, state.getInt("message"), state.getLong("topic"), key)
 }
 
 internal fun parseExpressiveIntent(intent: Intent?): ExpressiveIncomingAction? {
@@ -135,30 +166,36 @@ internal fun parseExpressiveIntent(intent: Intent?): ExpressiveIncomingAction? {
     }
 
     if (action != null && action.startsWith("com.tmessages.openchat")) {
-        val rawSlot = intent.getIntExtra("currentAccount", UserConfig.selectedAccount)
-        val slot = if (UserConfig.isValidAccount(rawSlot)) rawSlot else UserConfig.selectedAccount
+        val explicitSlot = intent.hasExtra("currentAccount")
+        val slot = if (explicitSlot) intent.getIntExtra("currentAccount", -1) else UserConfig.selectedAccount
+        if (slot !in 0 until UserConfig.MAX_ACCOUNT_COUNT) return null
+        val key = if (intent.hasExtra("expressiveAccountKey")) intent.getStringExtra("expressiveAccountKey") ?: return null else null
         val userId = intent.getLongExtra("userId", intent.getIntExtra("userId", 0).toLong())
         val chatId = intent.getLongExtra("chatId", intent.getIntExtra("chatId", 0).toLong())
         val encId = intent.getIntExtra("encId", 0)
-        val topicId = intent.getLongExtra("topicId", 0L)
-        val messageId = intent.getIntExtra("messageId", intent.getIntExtra("message_id", 0))
+        val topicId = intent.getLongExtra("topicId", intent.getIntExtra("topicId", 0).toLong()).coerceAtLeast(0L)
+        val messageId = intent.getIntExtra("messageId", intent.getIntExtra("message_id", 0)).coerceAtLeast(0)
         if (encId != 0) {
             // P2-B6: secret chat notifications open the encrypted dialog.
-            return ExpressiveIncomingAction.OpenChatById(slot, DialogObject.makeEncryptedDialogId(encId.toLong()), messageId, 0L)
+            return ExpressiveIncomingAction.OpenChatById(slot, DialogObject.makeEncryptedDialogId(encId.toLong()), messageId, 0L, key)
         }
-        if (userId != 0L) {
-            return ExpressiveIncomingAction.OpenChatById(slot, userId, messageId, topicId)
+        if (userId > 0L) {
+            return ExpressiveIncomingAction.OpenChatById(slot, userId, messageId, 0L, key)
         }
-        if (chatId != 0L) {
-            return ExpressiveIncomingAction.OpenChatById(slot, -abs(chatId), messageId, topicId)
+        if (chatId != 0L && chatId != Long.MIN_VALUE) {
+            return ExpressiveIncomingAction.OpenChatById(slot, -abs(chatId), messageId, topicId, key)
         }
         // P1-9: grouped notifications only carry currentAccount — open that account's chat list.
-        if (intent.hasExtra("currentAccount") && UserConfig.isValidAccount(rawSlot)) {
-            return ExpressiveIncomingAction.SwitchAccount(rawSlot)
-        }
-        return null
+        return if (explicitSlot) ExpressiveIncomingAction.SwitchAccount(slot, key) else null
     }
 
+    if (action == "voip_answer") {
+        if (!ExpressiveEntryIntent.isCallAnswerIntent(intent) || intent.hasExtra("group_call_invite_msg_id")) return null
+        val slot = intent.getIntExtra("currentAccount", -1)
+        val callId = intent.getLongExtra("call_id", 0)
+        if (slot !in 0 until UserConfig.MAX_ACCOUNT_COUNT || callId == 0L) return null
+        return ExpressiveIncomingAction.VoipCall(slot, callId)
+    }
     parseExpressiveAction(action)?.let { return it }
 
     if (action == Intent.ACTION_VIEW) {

@@ -75,6 +75,11 @@ internal sealed interface ExpressiveDestination {
 /** Strongly-typed navigation back stack for Expressive screens and future dual-pane layouts. */
 internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
     var homeTab by mutableStateOf(initialTab)
+    var visibleChat by mutableStateOf<ChatKey?>(null)
+
+    fun topicFor(selection: ChatSelection): Long = visibleChat?.takeIf {
+        it.account == selection.account && it.dialogId == selection.dialogId
+    }?.topicId ?: selection.initialTopicId
     val backStack = mutableStateListOf<ExpressiveDestination>(ExpressiveDestination.Home)
 
     val current: ExpressiveDestination

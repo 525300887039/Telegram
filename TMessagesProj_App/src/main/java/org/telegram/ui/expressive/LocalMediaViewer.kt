@@ -95,6 +95,7 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
 ) {
     val items = remember(messages, selected) { viewerItems(messages, selected) }
     val active = LocalChatMediaActive.current
+    val hostOwner = LocalLifecycleOwner.current
     LaunchedEffect(active) { if (!active) onClose() }
     val scope = rememberCoroutineScope()
     var current by rememberSaveable(selected) { mutableIntStateOf(selected) }
@@ -175,7 +176,8 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                 ) { page ->
                 val row = items[page]
                 val isCurrentPage = page == pagerState.currentPage
-                CompositionLocalProvider(LocalChatMediaActive provides (active && isCurrentPage)) {
+                // The dialog has its own view tree; playback must observe the original host's pause.
+                CompositionLocalProvider(LocalLifecycleOwner provides hostOwner, LocalChatMediaActive provides (active && isCurrentPage)) {
                 Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 key(row.id) {
                     val active = active && isCurrentPage
@@ -551,11 +553,15 @@ internal fun LocalPlayback(
             }
         }
     }
-    fun pause() { if (prepared) runCatching { player?.pause() }; playing = false }
     fun release() { player?.release(); player = null; prepared = false; preparing = false; playing = false }
+    fun pause() {
+        // A pending prepare callback must not start playback again after a rapid page or lifecycle switch.
+        if (preparing) release() else if (prepared) runCatching { player?.pause() }
+        playing = false
+    }
     val focus = remember(file) { AudioManager.OnAudioFocusChangeListener { if (it < 0) pause() } }
     fun play() {
-        if (!active || org.telegram.messenger.SharedConfig.appLocked || org.telegram.messenger.SharedConfig.isWaitingForPasscodeEnter) { pause(); return }
+        if (!active || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) { pause(); return }
         if (!file.isFile || file.length() == 0L) {
             release(); error = "本机文件已移除，恢复后重试"; audio.abandonAudioFocus(focus); return
         }

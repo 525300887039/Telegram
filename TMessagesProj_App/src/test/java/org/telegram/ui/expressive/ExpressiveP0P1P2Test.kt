@@ -114,14 +114,11 @@ class ExpressiveP0P1P2Test {
     }
 
     @Test
-    fun parseExpressiveAction_routesVoipAndAnswerIntents() {
+    fun parseExpressiveAction_neverAnswersAnUnboundCall() {
         val viewVoip = parseExpressiveAction("voip") as? ExpressiveIncomingAction.VoipCall
         assertNotNull(viewVoip)
-        assertFalse(viewVoip!!.autoAnswer)
-
-        val answerVoip = parseExpressiveAction("voip_answer") as? ExpressiveIncomingAction.VoipCall
-        assertNotNull(answerVoip)
-        assertTrue(answerVoip!!.autoAnswer)
+        assertEquals(0L, viewVoip!!.callId)
+        assertNull(parseExpressiveAction("voip_answer"))
 
         assertTrue(parseExpressiveAction("new_dialog") is ExpressiveIncomingAction.OpenContacts)
         assertNull(parseExpressiveAction("unknown_action"))

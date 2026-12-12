@@ -24,6 +24,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.BuildConfig
@@ -46,7 +47,7 @@ internal fun ExpressiveRootScreen(
     inChat: Boolean,
     onInChatChanged: (Boolean) -> Unit,
     pendingIncomingAction: ExpressiveIncomingAction?,
-    onConsumeIncomingAction: () -> Unit,
+    onConsumeIncomingAction: (Long) -> Boolean,
     onRegisterChatBackHandler: ((() -> Boolean)?) -> Unit,
     onImeVisibleChanged: (Boolean) -> Unit,
     callbacks: ExpressiveHostCallbacks
@@ -131,22 +132,23 @@ internal fun ExpressiveRootScreen(
     var pendingLoginToken by remember { mutableStateOf<ByteArray?>(null) }
     var lastHandledActionToken by remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(pendingIncomingAction, passcodeLocked, activeAccount) {
+    val foreground = LocalChatMediaActive.current
+    LaunchedEffect(pendingIncomingAction, passcodeLocked, activeAccount, foreground) {
         val pendingAction = pendingIncomingAction
         // P0-9: calls may be answered while the passcode lock is shown (chat content stays behind the gate).
         if (pendingAction is ExpressiveIncomingAction.VoipCall && pendingAction.token != lastHandledActionToken) {
+            if (!foreground || !onConsumeIncomingAction(pendingAction.token)) return@LaunchedEffect
             lastHandledActionToken = pendingAction.token
-            onConsumeIncomingAction()
-            if (pendingAction.autoAnswer) callbacks.onAnswerIncomingCall()
+            if (pendingAction.callId != 0L) callbacks.onAnswerIncomingCall(pendingAction.accountSlot, pendingAction.callId)
             return@LaunchedEffect
         }
-        if (passcodeLocked) return@LaunchedEffect
+        if (passcodeLocked || !foreground) return@LaunchedEffect
         val action = pendingIncomingAction ?: return@LaunchedEffect
         if (action.token == lastHandledActionToken) return@LaunchedEffect
 
         if (action is ExpressiveIncomingAction.OpenSettings && action.proxyUri != null) {
             lastHandledActionToken = action.token
-            onConsumeIncomingAction()
+            onConsumeIncomingAction(action.token)
             val parsed = parseExpressiveProxyUri(action.proxyUri)
             if (parsed != null) {
                 pendingProxyPreview = parsed
@@ -164,50 +166,55 @@ internal fun ExpressiveRootScreen(
 
         if (action is ExpressiveIncomingAction.UnsupportedNotice) {
             lastHandledActionToken = action.token
-            onConsumeIncomingAction()
+            onConsumeIncomingAction(action.token)
             Toast.makeText(context, action.message, Toast.LENGTH_SHORT).show()
             return@LaunchedEffect
         }
 
-        val acc = activeAccount
-        if (acc == null) {
-            lastHandledActionToken = action.token
-            onConsumeIncomingAction()
-            Toast.makeText(context, "请先登录账号后再打开该内容", Toast.LENGTH_SHORT).show()
-            return@LaunchedEffect
-        }
-
-        if (action is ExpressiveIncomingAction.SwitchAccount) {
-            lastHandledActionToken = action.token
-            onConsumeIncomingAction()
-            if (action.accountSlot != acc.slot && UserConfig.isValidAccount(action.accountSlot) &&
-                UserConfig.getInstance(action.accountSlot).isClientActivated) {
-                callbacks.onSwitchAccount(action.accountSlot)
+        if (action is ExpressiveIncomingAction.AccountTarget) {
+            val slot = action.accountSlot
+            val config = if (UserConfig.isValidAccount(slot)) UserConfig.getInstance(slot) else null
+            val target = config?.let { DialogAccount(slot, it.clientUserId, it.loginTime) }
+            if (target == null || !action.matches(target)) {
+                lastHandledActionToken = action.token
+                onConsumeIncomingAction(action.token)
+                Toast.makeText(context, "目标账号已退出或重新登录，请从会话列表打开。", Toast.LENGTH_SHORT).show()
+                return@LaunchedEffect
+            }
+            if (target != activeAccount) {
+                callbacks.onSwitchAccount(slot)
                 nav.clearForAccountChange()
+                return@LaunchedEffect
+            }
+            // Resolve inside this effect: pausing, relocking or a second tap cancels the old lookup.
+            val sel = if (action is ExpressiveIncomingAction.OpenChatById) {
+                resolveDialogSelectionById(target, action.dialogId, action.anchorMessageId, action.topicId)
+            } else null
+            coroutineContext.ensureActive()
+            if (!target.isCurrent() || slot != UserConfig.selectedAccount || isExpressivePasscodeLocked()) return@LaunchedEffect
+            if (!onConsumeIncomingAction(action.token)) return@LaunchedEffect
+            lastHandledActionToken = action.token
+            if (action is ExpressiveIncomingAction.OpenChatById && sel == null) {
+                Toast.makeText(context, "未在本地缓存找到该会话", Toast.LENGTH_SHORT).show()
+                return@LaunchedEffect
             }
             hideKeyboardNow()
             onInChatChanged(false)
             realDialogs = true
-            nav.homeTab = HomeTab.Chats
+            if (sel == null) nav.resetToHome(HomeTab.Chats) else {
+                nav.homeTab = HomeTab.Chats
+                nav.popToChatOrOpen(sel, initialAnchorId = sel.initialAnchorId)
+            }
             return@LaunchedEffect
         }
 
-        if (action is ExpressiveIncomingAction.OpenChatById && action.accountSlot != acc.slot) {
-            if (UserConfig.isValidAccount(action.accountSlot) && UserConfig.getInstance(action.accountSlot).isClientActivated) {
-                callbacks.onSwitchAccount(action.accountSlot)
-                // P0-10: never keep the previous account's back stack after a notification-driven switch.
-                nav.clearForAccountChange()
-                return@LaunchedEffect
-            } else {
-                lastHandledActionToken = action.token
-                onConsumeIncomingAction()
-                Toast.makeText(context, "目标账号未登录，无法打开对话", Toast.LENGTH_SHORT).show()
-                return@LaunchedEffect
-            }
-        }
-
         lastHandledActionToken = action.token
-        onConsumeIncomingAction()
+        onConsumeIncomingAction(action.token)
+        val acc = activeAccount
+        if (acc == null) {
+            Toast.makeText(context, "请先登录账号后再打开该内容", Toast.LENGTH_SHORT).show()
+            return@LaunchedEffect
+        }
 
         when (action) {
             is ExpressiveIncomingAction.OpenShare -> {
@@ -233,18 +240,7 @@ internal fun ExpressiveRootScreen(
                 onInChatChanged(false)
                 nav.resetToHome(HomeTab.Contacts)
             }
-            is ExpressiveIncomingAction.OpenChatById -> scope.launch {
-                val sel = resolveDialogSelectionById(acc, action.dialogId, action.anchorMessageId, action.topicId)
-                if (sel != null) {
-                    hideKeyboardNow()
-                    onInChatChanged(false)
-                    realDialogs = true
-                    nav.homeTab = HomeTab.Chats
-                    nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
-                } else {
-                    Toast.makeText(context, "未在本地缓存找到该会话", Toast.LENGTH_SHORT).show()
-                }
-            }
+            is ExpressiveIncomingAction.AccountTarget -> Unit
             is ExpressiveIncomingAction.OpenUsername -> scope.launch {
                 runCatching { resolveUsernameSelection(acc, action.username) }
                     .onSuccess { sel ->
@@ -312,7 +308,6 @@ internal fun ExpressiveRootScreen(
             is ExpressiveIncomingAction.OpenStickerSet -> pendingStickerSet = action
             is ExpressiveIncomingAction.AcceptLoginToken -> pendingLoginToken = action.loginToken
             is ExpressiveIncomingAction.VoipCall -> Unit
-            is ExpressiveIncomingAction.SwitchAccount -> Unit
             is ExpressiveIncomingAction.UnsupportedNotice -> Unit
         }
     }
@@ -502,7 +497,7 @@ internal fun ExpressiveRootScreen(
                                 Column {
                                     Text(sel.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     // P1-1: typing state of the forum topic currently opened inside this chat.
-                                    val headerTopicId = if (ExpressiveActiveChatState.dialogId == sel.dialogId) ExpressiveActiveChatState.topicId else 0L
+                                    val headerTopicId = nav.topicFor(sel)
                                     val liveHeader = rememberChatHeaderSubtitle(sel, headerTopicId)
                                     Text(
                                         liveHeader.text,
@@ -948,6 +943,7 @@ internal fun ExpressiveRootScreen(
                                     key(reading, destination.initialAnchorId) {
                                         CachedChat(
                                             selection = reading.copy(initialAnchorId = destination.initialAnchorId),
+                                            nav = nav,
                                             store = chatDrafts,
                                             autoOpenSearch = destination.autoOpenSearch,
                                             draftReloadNonce = draftReloadNonce,

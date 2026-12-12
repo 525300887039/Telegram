@@ -293,40 +293,12 @@ public class NotificationsController extends BaseController implements Notificat
         }
     }
 
-    private static final LongSparseArray<String> sharedPrefCachedKeys = new LongSparseArray<>();
-
     public static String getSharedPrefKey(long dialog_id, long topicId) {
-        return getSharedPrefKey(dialog_id, topicId, false);
+        return topicId == 0 ? String.valueOf(dialog_id) : dialog_id + "_" + topicId;
     }
 
     public static String getSharedPrefKey(long dialog_id, long topicId, boolean backgroundThread) {
-        if (backgroundThread) {
-            String key;
-            if (topicId != 0) {
-                key = String.format(Locale.US, "%d_%d", dialog_id, topicId);
-            } else {
-                key = String.valueOf(dialog_id);
-            }
-            return key;
-        }
-//        if (BuildVars.DEBUG_PRIVATE_VERSION) {
-//            if (Thread.currentThread() != Looper.getMainLooper().getThread()) {
-//                throw new IllegalStateException("Not on main thread!");
-//            }
-//        }
-        long hash = dialog_id + ((long) topicId << 12);
-        int index = sharedPrefCachedKeys.indexOfKey(hash);
-        if (index >= 0) {
-            return sharedPrefCachedKeys.valueAt(index);
-        }
-        String key;
-        if (topicId != 0) {
-            key = String.format(Locale.US, "%d_%d", dialog_id, topicId);
-        } else {
-            key = String.valueOf(dialog_id);
-        }
-        sharedPrefCachedKeys.put(hash, key);
-        return key;
+        return getSharedPrefKey(dialog_id, topicId);
     }
 
     public void muteUntil(long did, long topicId, int selectedTimeInSeconds) {
@@ -437,6 +409,7 @@ public class NotificationsController extends BaseController implements Notificat
             pushMessagesDict.clear();
             fcmRandomMessagesDict.clear();
             pushDialogs.clear();
+            pushDialogsOverrideMention.clear();
             wearNotificationsIds.clear();
             lastWearNotifiedMessageId.clear();
             openedInBubbleDialogs.clear();
@@ -493,6 +466,28 @@ public class NotificationsController extends BaseController implements Notificat
         inChatSoundEnabled = value;
     }
 
+    private static long pushBucket(MessageObject message) {
+        return message.isStoryReactionPush ? message.getDialogId() : -message.messageOwner.peer_id.channel_id;
+    }
+
+    private void removePushIndex(MessageObject message) {
+        if (message.getId() == 0) {
+            long randomId = message.messageOwner.random_id;
+            if (fcmRandomMessagesDict.get(randomId) == message) fcmRandomMessagesDict.remove(randomId);
+            return;
+        }
+        long bucket = pushBucket(message);
+        SparseArray<MessageObject> rows = pushMessagesDict.get(bucket);
+        if (rows != null && rows.get(message.getId()) == message) {
+            rows.remove(message.getId());
+            if (rows.size() == 0) pushMessagesDict.remove(bucket);
+        }
+    }
+
+    private boolean isShowingChat(long dialogId, long topicId) {
+        return ApplicationLoader.isScreenOn && openedDialogId == dialogId && (openedTopicId == 0 || openedTopicId == topicId);
+    }
+
     public void setOpenedDialogId(long dialog_id, long topicId) {
         notificationsQueue.postRunnable(() -> {
             openedDialogId = dialog_id;
@@ -517,6 +512,13 @@ public class NotificationsController extends BaseController implements Notificat
             }
             lastOnlineFromOtherDevice = time;
         });
+    }
+
+    public void removeNotificationsForTopic(long dialogId, long topicId) {
+        if (topicId <= 0 || dialogId >= 0) return;
+        LongSparseIntArray history = new LongSparseIntArray();
+        history.put(-dialogId, Integer.MAX_VALUE);
+        removeHistoryNotifications(history, topicId);
     }
 
     public void removeNotificationsForDialog(long did) {
@@ -633,8 +635,8 @@ public class NotificationsController extends BaseController implements Notificat
                     NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.pushMessagesUpdated);
                 });
             }
-            if (old_unread_count != total_unread_count) {
-                if (!notifyCheck) {
+            if (old_unread_count != total_unread_count || !popupArrayRemove.isEmpty()) {
+                if (!notifyCheck || delayedPushMessages.isEmpty()) {
                     delayedPushMessages.clear();
                     showOrUpdateNotification(notifyCheck);
                 } else {
@@ -654,6 +656,10 @@ public class NotificationsController extends BaseController implements Notificat
     }
 
     public void removeDeletedHisoryFromNotifications(LongSparseIntArray deletedMessages) {
+        removeHistoryNotifications(deletedMessages, 0);
+    }
+
+    private void removeHistoryNotifications(LongSparseIntArray deletedMessages, long topicId) {
         ArrayList<MessageObject> popupArrayRemove = new ArrayList<>(0);
         notificationsQueue.postRunnable(() -> {
             int old_unread_count = total_unread_count;
@@ -672,13 +678,11 @@ public class NotificationsController extends BaseController implements Notificat
                 for (int c = 0; c < pushMessages.size(); c++) {
                     MessageObject messageObject = pushMessages.get(c);
                     if (messageObject.getDialogId() == dialogId && messageObject.getId() <= id) {
-                        SparseArray<MessageObject> sparseArray = pushMessagesDict.get(dialogId);
-                        if (sparseArray != null) {
-                            sparseArray.remove(messageObject.getId());
-                            if (sparseArray.size() == 0) {
-                                pushMessagesDict.remove(dialogId);
-                            }
+                        if (topicId != 0 && (messageObject.isStoryReactionPush || messageObject.isOauthPush ||
+                                MessageObject.getTopicId(currentAccount, messageObject.messageOwner, getMessagesController().isForum(messageObject)) != topicId)) {
+                            continue;
                         }
+                        removePushIndex(messageObject);
                         delayedPushMessages.remove(messageObject);
                         pushMessages.remove(messageObject);
                         c--;
@@ -711,7 +715,7 @@ public class NotificationsController extends BaseController implements Notificat
                     pushDialogsOverrideMention.remove(dialogId);
                 }
             }
-            if (popupArrayRemove.isEmpty()) {
+            if (!popupArrayRemove.isEmpty()) {
                 AndroidUtilities.runOnUIThread(() -> {
                     for (int a = 0, size = popupArrayRemove.size(); a < size; a++) {
                         popupMessages.remove(popupArrayRemove.get(a));
@@ -719,8 +723,9 @@ public class NotificationsController extends BaseController implements Notificat
                     NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.pushMessagesUpdated);
                 });
             }
-            if (old_unread_count != total_unread_count) {
-                if (!notifyCheck) {
+            // A forum counts as one dialog even when the visible topic changes.
+            if (old_unread_count != total_unread_count || !popupArrayRemove.isEmpty()) {
+                if (!notifyCheck || delayedPushMessages.isEmpty()) {
                     delayedPushMessages.clear();
                     showOrUpdateNotification(notifyCheck);
                 } else {
@@ -896,21 +901,7 @@ public class NotificationsController extends BaseController implements Notificat
                                 personalCount--;
                             }
                             popupArrayRemove.add(messageObject);
-                            long did;
-                            if (messageObject.isStoryReactionPush) {
-                                did = messageObject.getDialogId();
-                            } else if (messageObject.messageOwner.peer_id.channel_id != 0) {
-                                did = -messageObject.messageOwner.peer_id.channel_id;
-                            } else {
-                                did = 0;
-                            }
-                            SparseArray<MessageObject> sparseArray = pushMessagesDict.get(did);
-                            if (sparseArray != null) {
-                                sparseArray.remove(messageObject.getId());
-                                if (sparseArray.size() == 0) {
-                                    pushMessagesDict.remove(did);
-                                }
-                            }
+                            removePushIndex(messageObject);
                             delayedPushMessages.remove(messageObject);
                             pushMessages.remove(a);
                             a--;
@@ -942,21 +933,7 @@ public class NotificationsController extends BaseController implements Notificat
                             if (isPersonalMessage(messageObject)) {
                                 personalCount--;
                             }
-                            long did;
-                            if (messageObject.isStoryReactionPush) {
-                                did = messageObject.getDialogId();
-                            } else if (messageObject.messageOwner.peer_id.channel_id != 0) {
-                                did = -messageObject.messageOwner.peer_id.channel_id;
-                            } else {
-                                did = 0;
-                            }
-                            SparseArray<MessageObject> sparseArray = pushMessagesDict.get(did);
-                            if (sparseArray != null) {
-                                sparseArray.remove(messageObject.getId());
-                                if (sparseArray.size() == 0) {
-                                    pushMessagesDict.remove(did);
-                                }
-                            }
+                            removePushIndex(messageObject);
                             pushMessages.remove(a);
                             delayedPushMessages.remove(messageObject);
                             popupArrayRemove.add(messageObject);
@@ -1032,15 +1009,7 @@ public class NotificationsController extends BaseController implements Notificat
                 ArrayList<MessageObject> messages = editedMessages.valueAt(a);
                 for (int b = 0, N2 = messages.size(); b < N2; b++) {
                     MessageObject messageObject = messages.get(b);
-                    long did;
-                    if (messageObject.isStoryReactionPush) {
-                        did = messageObject.getDialogId();
-                    } else if (messageObject.messageOwner.peer_id.channel_id != 0) {
-                        did = -messageObject.messageOwner.peer_id.channel_id;
-                    } else {
-                        did = 0;
-                    }
-                    SparseArray<MessageObject> sparseArray = pushMessagesDict.get(did);
+                    SparseArray<MessageObject> sparseArray = pushMessagesDict.get(pushBucket(messageObject));
                     if (sparseArray == null) {
                         break;
                     }
@@ -1108,7 +1077,7 @@ public class NotificationsController extends BaseController implements Notificat
 
         ArrayList<MessageObject> popupArrayAdd = new ArrayList<>(0);
         notificationsQueue.postRunnable(() -> {
-            boolean added = false;
+            MessageObject firstAdded = null;
             boolean edited = false;
             boolean storiesUpdated = false;
 
@@ -1145,7 +1114,7 @@ public class NotificationsController extends BaseController implements Notificat
                         oldNotification.date = oldNotification.getLeastDate();
                         getMessagesStorage().putStoryPushMessage(oldNotification);
                     } else {
-                        added = true;
+                        if (firstAdded == null) firstAdded = messageObject;
                         storiesUpdated = true;
                         notification = new StoryNotification(dialogId, messageObject.localName, id, date);
                         notification.hidden = messageObject.isStoryPushHidden;
@@ -1182,34 +1151,32 @@ public class NotificationsController extends BaseController implements Notificat
                 } else {
                     isChannel = false;
                 }
-                long did;
-                if (messageObject.isStoryReactionPush) {
-                    did = messageObject.getDialogId();
-                } else if (messageObject.messageOwner.peer_id.channel_id != 0) {
-                    did = -messageObject.messageOwner.peer_id.channel_id;
-                } else {
-                    did = 0;
-                }
+                long did = pushBucket(messageObject);
                 SparseArray<MessageObject> sparseArray = pushMessagesDict.get(did);
-                MessageObject oldMessageObject = sparseArray != null ? sparseArray.get(mid) : null;
+                MessageObject oldMessageObject = mid != 0 && sparseArray != null ? sparseArray.get(mid) : null;
                 if (oldMessageObject == null && messageObject.messageOwner.random_id != 0) {
                     oldMessageObject = fcmRandomMessagesDict.get(messageObject.messageOwner.random_id);
-                    if (oldMessageObject != null) {
-                        fcmRandomMessagesDict.remove(messageObject.messageOwner.random_id);
-                    }
+                    if (oldMessageObject != null && oldMessageObject.getDialogId() != dialogId) oldMessageObject = null;
                 }
                 if (oldMessageObject != null) {
                     if (oldMessageObject.isFcmMessage()) {
-                        if (sparseArray == null) {
-                            sparseArray = new SparseArray<>();
-                            pushMessagesDict.put(did, sparseArray);
+                        if (mid != 0) {
+                            if (sparseArray == null) {
+                                sparseArray = new SparseArray<>();
+                                pushMessagesDict.put(did, sparseArray);
+                            }
+                            sparseArray.put(mid, messageObject);
+                            if (oldMessageObject.getId() == 0) removePushIndex(oldMessageObject);
+                        } else if (randomId != 0) {
+                            fcmRandomMessagesDict.put(randomId, messageObject);
                         }
-                        sparseArray.put(mid, messageObject);
                         int idxOld = pushMessages.indexOf(oldMessageObject);
                         if (idxOld >= 0) {
                             pushMessages.set(idxOld, messageObject);
                             popup = addToPopupMessages(popupArrayAdd, messageObject, dialogId, isChannel, preferences);
                         }
+                        int delayed = delayedPushMessages.indexOf(oldMessageObject);
+                        if (delayed >= 0) delayedPushMessages.set(delayed, messageObject);
                         if (isFcm && (edited = messageObject.localEdit)) {
                             getMessagesStorage().putPushMessage(messageObject);
                         }
@@ -1231,7 +1198,7 @@ public class NotificationsController extends BaseController implements Notificat
 
                 long originalDialogId = dialogId;
                 long topicId = MessageObject.getTopicId(currentAccount, messageObject.messageOwner, getMessagesController().isForum(messageObject));
-                if (dialogId == openedDialogId && ApplicationLoader.isScreenOn && !messageObject.isStoryReactionPush && !messageObject.isOauthPush) {
+                if (isShowingChat(dialogId, topicId) && !messageObject.isStoryReactionPush && !messageObject.isOauthPush) {
                     if (!isFcm) {
                         playInChatSound();
                     }
@@ -1249,12 +1216,6 @@ public class NotificationsController extends BaseController implements Notificat
                     }
                     dialogId = messageObject.getFromChatId();
                 }
-                if (isPersonalMessage(messageObject)) {
-                    personalCount++;
-                }
-                added = true;
-
-                boolean isChat = DialogObject.isChatDialog(dialogId);
                 int index = settingsCache.indexOfKey(dialogId);
                 boolean value;
                 if (index >= 0 && topicId == 0) {
@@ -1273,13 +1234,14 @@ public class NotificationsController extends BaseController implements Notificat
                         value = notifyOverride != 2;
                     }
 
-                    settingsCache.put(dialogId, value);
+                    if (topicId == 0) settingsCache.put(dialogId, value);
                 }
 
                 if (BuildVars.LOGS_ENABLED) {
                     FileLog.d("NotificationsController: process new messages, value is " + value + " ("+dialogId+", "+isChannel+", "+messageObject.isReactionPush+", "+messageObject.isStoryReactionPush+")");
                 }
-                if (value) {
+                if (value && appendMessage(messageObject)) {
+                    if (firstAdded == null) firstAdded = messageObject;
                     if (!isFcm) {
                         popup = addToPopupMessages(popupArrayAdd, messageObject, dialogId, isChannel, preferences);
                     }
@@ -1287,7 +1249,6 @@ public class NotificationsController extends BaseController implements Notificat
                         hasScheduled = messageObject.messageOwner.from_scheduled;
                     }
                     delayedPushMessages.add(messageObject);
-                    appendMessage(messageObject);
                     if (mid != 0) {
                         if (sparseArray == null) {
                             sparseArray = new SparseArray<>();
@@ -1309,7 +1270,7 @@ public class NotificationsController extends BaseController implements Notificat
                 }
             }
 
-            if (added) {
+            if (firstAdded != null) {
                 notifyCheck = isLast;
             }
 
@@ -1325,11 +1286,11 @@ public class NotificationsController extends BaseController implements Notificat
                     }
                     delayedPushMessages.clear();
                     showOrUpdateNotification(notifyCheck);
-                } else if (added) {
+                } else if (firstAdded != null) {
                     if (BuildVars.LOGS_ENABLED) {
                         FileLog.d("NotificationsController processNewMessages: added branch");
                     }
-                    MessageObject messageObject = messageObjects.get(0);
+                    MessageObject messageObject = firstAdded;
                     long dialog_id = messageObject.getDialogId();
                     long topicId = MessageObject.getTopicId(currentAccount, messageObject.messageOwner, getMessagesController().isForum(dialog_id));
                     Boolean isChannel;
@@ -1374,7 +1335,7 @@ public class NotificationsController extends BaseController implements Notificat
                         }
                         pushDialogs.put(dialog_id, newCount);
                     }
-                    if (old_unread_count != total_unread_count || storiesUpdated) {
+                    if (old_unread_count != total_unread_count || storiesUpdated || !delayedPushMessages.isEmpty()) {
                         delayedPushMessages.clear();
                         if (BuildVars.LOGS_ENABLED) {
                             FileLog.d("NotificationsController processNewMessages: added branch: " + notifyCheck);
@@ -1401,17 +1362,17 @@ public class NotificationsController extends BaseController implements Notificat
         });
     }
 
-    private void appendMessage(MessageObject messageObject) {
-        for (int i = 0; i < pushMessages.size(); i++) {
-            if (
-                pushMessages.get(i).getId() == messageObject.getId() &&
-                pushMessages.get(i).getDialogId() == messageObject.getDialogId() &&
-                pushMessages.get(i).isStoryPush == messageObject.isStoryPush
-            ) {
-                return;
+    private boolean appendMessage(MessageObject messageObject) {
+        for (MessageObject old : pushMessages) {
+            if (old.getId() == messageObject.getId() && old.getDialogId() == messageObject.getDialogId() &&
+                    old.isStoryPush == messageObject.isStoryPush &&
+                    (old.getId() != 0 || old.messageOwner.random_id == messageObject.messageOwner.random_id)) {
+                return false;
             }
         }
+        if (isPersonalMessage(messageObject)) personalCount++;
         pushMessages.add(0, messageObject);
+        return true;
     }
 
     public int getTotalUnreadCount() {
@@ -1490,19 +1451,7 @@ public class NotificationsController extends BaseController implements Notificat
                             pushMessages.remove(a);
                             a--;
                             delayedPushMessages.remove(messageObject);
-                            long did;
-                            if (messageObject.messageOwner.peer_id.channel_id != 0) {
-                                did = -messageObject.messageOwner.peer_id.channel_id;
-                            } else {
-                                did = 0;
-                            }
-                            SparseArray<MessageObject> sparseArray = pushMessagesDict.get(did);
-                            if (sparseArray != null) {
-                                sparseArray.remove(messageObject.getId());
-                                if (sparseArray.size() == 0) {
-                                    pushMessagesDict.remove(did);
-                                }
-                            }
+                            removePushIndex(messageObject);
                             popupArrayToRemove.add(messageObject);
                         }
                     }
@@ -1525,8 +1474,9 @@ public class NotificationsController extends BaseController implements Notificat
                     NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.pushMessagesUpdated);
                 });
             }
-            if (old_unread_count != total_unread_count) {
-                if (!notifyCheck) {
+            if (old_unread_count != total_unread_count || !popupArrayToRemove.isEmpty() ||
+                    (notifyCheck && !delayedPushMessages.isEmpty())) {
+                if (!notifyCheck || delayedPushMessages.isEmpty()) {
                     delayedPushMessages.clear();
                     showOrUpdateNotification(notifyCheck);
                 } else {
@@ -1552,6 +1502,9 @@ public class NotificationsController extends BaseController implements Notificat
 
         notificationsQueue.postRunnable(() -> {
             pushDialogs.clear();
+            pushDialogsOverrideMention.clear();
+            fcmRandomMessagesDict.clear();
+            delayedPushMessages.clear();
             pushMessages.clear();
             pushMessagesDict.clear();
             storyPushMessages.clear();
@@ -1572,20 +1525,12 @@ public class NotificationsController extends BaseController implements Notificat
                             message.silent && (message.action instanceof TLRPC.TL_messageActionContactSignUp || message.action instanceof TLRPC.TL_messageActionUserJoined)) {
                         continue;
                     }
-                    long did;
-                    if (message.peer_id.channel_id != 0) {
-                        did = -message.peer_id.channel_id;
-                    } else {
-                        did = 0;
-                    }
+                    long did = -message.peer_id.channel_id;
                     SparseArray<MessageObject> sparseArray = pushMessagesDict.get(did);
                     if (sparseArray != null && sparseArray.indexOfKey(message.id) >= 0) {
                         continue;
                     }
                     MessageObject messageObject = new MessageObject(currentAccount, message, false, false);
-                    if (isPersonalMessage(messageObject)) {
-                        personalCount++;
-                    }
                     long dialog_id = messageObject.getDialogId();
                     long original_dialog_id = dialog_id;
                     long topicId = MessageObject.getTopicId(currentAccount, messageObject.messageOwner, getMessagesController().isForum(messageObject));
@@ -1603,9 +1548,9 @@ public class NotificationsController extends BaseController implements Notificat
                         } else {
                             value = notifyOverride != 2;
                         }
-                        settingsCache.put(dialog_id, value);
+                        if (topicId == 0) settingsCache.put(dialog_id, value);
                     }
-                    if (!value || dialog_id == openedDialogId && ApplicationLoader.isScreenOn) {
+                    if (!value || isShowingChat(original_dialog_id, topicId) || !appendMessage(messageObject)) {
                         continue;
                     }
                     if (sparseArray == null) {
@@ -1613,7 +1558,6 @@ public class NotificationsController extends BaseController implements Notificat
                         pushMessagesDict.put(did, sparseArray);
                     }
                     sparseArray.put(message.id, messageObject);
-                    appendMessage(messageObject);
                     if (original_dialog_id != dialog_id) {
                         Integer current = pushDialogsOverrideMention.get(original_dialog_id);
                         pushDialogsOverrideMention.put(original_dialog_id, current == null ? 1 : current + 1);
@@ -1654,12 +1598,9 @@ public class NotificationsController extends BaseController implements Notificat
                 for (int a = 0; a < push.size(); a++) {
                     MessageObject messageObject = push.get(a);
                     int mid = messageObject.getId();
-                    if (pushMessagesDict.indexOfKey(mid) >= 0) {
-                        continue;
-                    }
-                    if (isPersonalMessage(messageObject)) {
-                        personalCount++;
-                    }
+                    long did = pushBucket(messageObject);
+                    SparseArray<MessageObject> sparseArray = pushMessagesDict.get(did);
+                    if (mid != 0 && sparseArray != null && sparseArray.indexOfKey(mid) >= 0) continue;
                     long dialogId = messageObject.getDialogId();
                     long originalDialogId = dialogId;
                     long topicId = MessageObject.getTopicId(currentAccount, messageObject.messageOwner, getMessagesController().isForum(messageObject));
@@ -1678,21 +1619,12 @@ public class NotificationsController extends BaseController implements Notificat
                         } else {
                             value = notifyOverride != 2;
                         }
-                        settingsCache.put(dialogId, value);
+                        if (topicId == 0) settingsCache.put(dialogId, value);
                     }
-                    if (!value || dialogId == openedDialogId && ApplicationLoader.isScreenOn) {
+                    if (!value || isShowingChat(originalDialogId, topicId) || !appendMessage(messageObject)) {
                         continue;
                     }
                     if (mid != 0) {
-                        long did;
-                        if (messageObject.isStoryReactionPush) {
-                            did = messageObject.getDialogId();
-                        } else if (messageObject.messageOwner.peer_id.channel_id != 0) {
-                            did = -messageObject.messageOwner.peer_id.channel_id;
-                        } else {
-                            did = 0;
-                        }
-                        SparseArray<MessageObject> sparseArray = pushMessagesDict.get(did);
                         if (sparseArray == null) {
                             sparseArray = new SparseArray<>();
                             pushMessagesDict.put(did, sparseArray);
@@ -1701,12 +1633,12 @@ public class NotificationsController extends BaseController implements Notificat
                     } else if (randomId != 0) {
                         fcmRandomMessagesDict.put(randomId, messageObject);
                     }
-                    appendMessage(messageObject);
                     if (originalDialogId != dialogId) {
                         Integer current = pushDialogsOverrideMention.get(originalDialogId);
                         pushDialogsOverrideMention.put(originalDialogId, current == null ? 1 : current + 1);
                     }
 
+                    dialogId = originalDialogId;
                     Integer currentCount = pushDialogs.get(dialogId);
                     int newCount = currentCount != null ? currentCount + 1 : 1;
 
@@ -3333,6 +3265,8 @@ public class NotificationsController extends BaseController implements Notificat
             notificationManager.cancel(notificationId);
             pushMessages.clear();
             pushMessagesDict.clear();
+            fcmRandomMessagesDict.clear();
+            personalCount = 0;
             lastWearNotifiedMessageId.clear();
             for (int a = 0; a < wearNotificationsIds.size(); a++) {
                 long did = wearNotificationsIds.keyAt(a);
@@ -4627,7 +4561,8 @@ public class NotificationsController extends BaseController implements Notificat
                     intent.putExtra("encId", DialogObject.getEncryptedChatId(dialog_id));
                 }
             }
-            intent.putExtra("currentAccount", currentAccount);
+            ExpressiveEntryIntent.putNotificationTarget(intent, currentAccount, getUserConfig().getClientUserId(),
+                    getUserConfig().loginTime, mid, topicId);
             PendingIntent contentIntent = PendingIntent.getActivity(ApplicationLoader.applicationContext, 0, intent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
 
             mBuilder.setContentTitle(name)
@@ -5573,10 +5508,8 @@ public class NotificationsController extends BaseController implements Notificat
                 intent.putExtra("chatId", -dialogId);
             }
             FileLog.d("show extra notifications chatId " + dialogId + " topicId " + topicId);
-            if (topicId != 0) {
-                intent.putExtra("topicId", topicId);
-            }
-            intent.putExtra("currentAccount", currentAccount);
+            ExpressiveEntryIntent.putNotificationTarget(intent, currentAccount, getUserConfig().getClientUserId(),
+                    getUserConfig().loginTime, maxId, topicId);
             PendingIntent contentIntent = PendingIntent.getActivity(ApplicationLoader.applicationContext, 0, intent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
 
             NotificationCompat.WearableExtender wearableExtender = new NotificationCompat.WearableExtender();

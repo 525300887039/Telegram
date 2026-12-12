@@ -42,6 +42,10 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     val nav = ExpressiveNavState()
     check(nav.current == ExpressiveDestination.Home && !nav.canPop)
     nav.openChat(sel)
+    nav.visibleChat = ChatKey(account, sel.dialogId, 42)
+    check(nav.topicFor(sel) == 42L)
+    check(nav.topicFor(sel.copy(account = account.copy(loginTime = 43))) == 0L)
+    check(nav.topicFor(sel.copy(dialogId = -3001L, initialTopicId = 17)) == 17L)
     check(nav.current is ExpressiveDestination.Chat && nav.canPop)
     nav.push(ExpressiveDestination.Profile(sel))
     nav.push(ExpressiveDestination.GroupManagement(sel, ManageSection.Topics))
@@ -284,7 +288,15 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     await("settings mounted") { has("测试账号一") && has("外观与主题") && has("编辑资料") && has("退出当前账号") }
     val attWithWf = DraftAttachment("/tmp/voice.ogg", "voice.ogg", "audio/ogg", MediaKind.Voice, 256L, byteArrayOf(1, 5, 9))
     check(DraftAttachment.fromJson(attWithWf.json()) == attWithWf)
-    check((parseExpressiveIntent(android.content.Intent("voip_answer")) as? ExpressiveIncomingAction.VoipCall)?.autoAnswer == true)
+    check(parseExpressiveIntent(android.content.Intent("voip_answer")) == null) { "Unbound action can answer an unrelated call" }
+    val untrusted = android.content.Intent("voip_answer").putExtra("currentAccount", 1).putExtra("call_id", 79L)
+    check(parseExpressiveIntent(untrusted) == null)
+    fun answer(slot: Int, id: Long) = org.telegram.messenger.ExpressiveEntryIntent.createCallAnswerIntent(activity, slot, id)
+    val answer = parseExpressiveIntent(answer(1, 79)) as ExpressiveIncomingAction.VoipCall
+    check(answer.accountSlot == 1 && answer.callId == 79L)
+    check(parseExpressiveIntent(answer(-1, 79)) == null && parseExpressiveIntent(answer(1, 0)) == null)
+    check(parseExpressiveIntent(answer(1, 79).putExtra("group_call_invite_msg_id", 123)) == null)
+    check(parseExpressiveIntent(answer(1, 79).addFlags(android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)) == null)
     capture("settings")
     var scrollAttempts = 0
     while (!has("发送前二次确认") && scrollAttempts++ < 4) scrollDown()

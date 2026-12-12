@@ -65,6 +65,13 @@ public class VoIPGroupNotification {
         }
 
         @Override
+        public int getAccount() { return currentAccount; }
+
+        public boolean matchesInvite(int account, long callId, int messageId) {
+            return !destroyed && currentAccount == account && callId != 0 && call_id == callId && msg_id == messageId;
+        }
+
+        @Override
         public TLRPC.User getUser() {
             return MessagesController.getInstance(currentAccount).getUser(dialogId);
         }
@@ -91,12 +98,12 @@ public class VoIPGroupNotification {
 
         @Override
         public void acceptIncomingCall() {
-            answer(ApplicationLoader.applicationContext, currentAccount, msg_id);
+            if (this == currentState) answer(ApplicationLoader.applicationContext, currentAccount, msg_id);
         }
 
         @Override
         public void declineIncomingCall() {
-            decline(ApplicationLoader.applicationContext, currentAccount, msg_id);
+            if (this == currentState) decline(ApplicationLoader.applicationContext, currentAccount, msg_id);
         }
 
         @Override
@@ -125,29 +132,29 @@ public class VoIPGroupNotification {
         }
     }
 
-    public static long currentCallId;
+    private static long currentCallId;
+    private static int inviteAccount = -1;
+    private static int inviteMessageId;
     public static State currentState;
-    private static HashSet<Integer> ignoreCalls;
+    private static HashSet<String> ignoreCalls;
     private static Runnable missRunnable;
     public static void request(Context context, int account, long dialogId, String names, long call_id, int msg_id, boolean video) {
-        if (Build.VERSION.SDK_INT < 26 || currentCallId == call_id || currentState != null && currentState.call_id == call_id) return;
+        if (Build.VERSION.SDK_INT < 26 || call_id == 0 || (inviteAccount == account && currentCallId == call_id)) return;
 
-        if (VoIPService.getSharedInstance() != null) {
-            if (currentState != null) {
-                hide(context);
-            }
-            return;
-        }
+        if (VoIPService.getSharedInstance() != null || VoIPPreNotificationService.getState() != null) return;
         if (MessagesController.getInstance(account).config.callRequestsDisabled.get()) return;
-        if (ignoreCalls != null && ignoreCalls.contains(msg_id))
-            return;
-
+        if (ignoreCalls != null && ignoreCalls.contains(account + ":" + call_id)) return;
+        hide(context);
+        inviteAccount = account;
+        inviteMessageId = msg_id;
         currentCallId = call_id;
         final TL_phone.getGroupCall req = new TL_phone.getGroupCall();
         req.call = new TLRPC.TL_inputGroupCallInviteMessage();
         req.call.msg_id = msg_id;
         req.limit = 3;
         ConnectionsManager.getInstance(account).sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+            if (inviteAccount != account || currentCallId != call_id || inviteMessageId != msg_id ||
+                    VoIPService.getSharedInstance() != null || VoIPPreNotificationService.getState() != null) return;
             if (res instanceof TL_phone.groupCall) {
                 final TL_phone.groupCall r = (TL_phone.groupCall) res;
                 MessagesController.getInstance(account).putUsers(r.users, false);
@@ -157,7 +164,7 @@ public class VoIPGroupNotification {
                 showNotification(context, account, call_id, msg_id, dialogId, names);
             } else {
                 if (ignoreCalls == null) ignoreCalls = new HashSet<>();
-                ignoreCalls.add(msg_id);
+                ignoreCalls.add(account + ":" + call_id);
             }
         }));
     }
@@ -243,7 +250,7 @@ public class VoIPGroupNotification {
                 context,
                 0,
                 endIntent,
-                PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT
             );
 
         final Intent answerIntent = new Intent(context, VoIPActionsReceiver.class);
@@ -280,6 +287,7 @@ public class VoIPGroupNotification {
 
         final Intent hideIntent = new Intent(ApplicationLoader.applicationContext, VoIPActionsReceiver.class);
         hideIntent.setAction(context.getPackageName() + ".HIDE_CALL");
+        hideIntent.putExtra("call_id", call_id);
         hideIntent.putExtra("group_call_invite_msg_id", msg_id);
         hideIntent.putExtra("currentAccount", account);
         final PendingIntent hidePendingIntent =
@@ -287,7 +295,7 @@ public class VoIPGroupNotification {
                 ApplicationLoader.applicationContext,
                 0,
                 hideIntent,
-                PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT
             );
         builder.setDeleteIntent(hidePendingIntent);
 
@@ -314,45 +322,27 @@ public class VoIPGroupNotification {
         if (missRunnable != null) {
             AndroidUtilities.cancelRunOnUIThread(missRunnable);
         }
-        AndroidUtilities.runOnUIThread(missRunnable = () -> decline(context, account, msg_id), MessagesController.getInstance(account).callRingTimeout);
+        State invite = currentState;
+        AndroidUtilities.runOnUIThread(missRunnable = () -> {
+            if (invite == currentState) decline(context, account, msg_id);
+        }, MessagesController.getInstance(account).callRingTimeout);
     }
 
     public static void open(Context context, int account, int msg_id) {
-        if (missRunnable != null) {
-            AndroidUtilities.cancelRunOnUIThread(missRunnable);
-        }
-        VoIPPreNotificationService.stopRinging();
-        if (currentState == null || currentState.msg_id != msg_id) {
-            return;
-        }
+        if (currentState == null || currentState.currentAccount != account || currentState.msg_id != msg_id) return;
+        if (missRunnable != null) AndroidUtilities.cancelRunOnUIThread(missRunnable);
         final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         nm.cancel(VoIPService.ID_INCOMING_CALL_PRENOTIFICATION);
         VoIPPreNotificationService.stopRinging();
     }
 
     public static void answer(Context context, int account, int msg_id) {
-        if (missRunnable != null) {
-            AndroidUtilities.cancelRunOnUIThread(missRunnable);
-        }
-        VoIPPreNotificationService.stopRinging();
-        if (currentState == null || currentState.msg_id != msg_id) {
-            return;
-        }
-        currentState = null;
-        currentCallId = 0;
-        final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        nm.cancel(VoIPService.ID_INCOMING_CALL_PRENOTIFICATION);
+        hide(context, account, msg_id);
     }
 
     public static void decline(Context context, int account, int msg_id) {
-        if (missRunnable != null) {
-            AndroidUtilities.cancelRunOnUIThread(missRunnable);
-        }
-        currentState = null;
-        currentCallId = 0;
-        final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        nm.cancel(VoIPService.ID_INCOMING_CALL_PRENOTIFICATION);
-        VoIPPreNotificationService.stopRinging();
+        if (currentState == null || currentState.currentAccount != account || currentState.msg_id != msg_id) return;
+        hide(context, account, msg_id);
 
         final TL_phone.declineConferenceCallInvite req = new TL_phone.declineConferenceCallInvite();
         req.msg_id = msg_id;
@@ -364,34 +354,21 @@ public class VoIPGroupNotification {
     }
 
     public static void hide(Context context) {
+        currentCallId = 0;
+        inviteAccount = -1;
+        inviteMessageId = 0;
         if (currentState == null) return;
-        hide(context, currentState.currentAccount, currentState.msg_id);
-    }
-    public static void hide(Context context, int currentAccount, int msg_id) {
-        if (currentState == null || currentState.currentAccount != currentAccount || currentState.msg_id != msg_id) {
-            return;
-        }
-        if (missRunnable != null) {
-            AndroidUtilities.cancelRunOnUIThread(missRunnable);
-        }
+        open(context, currentState.currentAccount, currentState.msg_id);
+        currentState.destroy();
         currentState = null;
-        currentCallId = 0;
-        final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        nm.cancel(VoIPService.ID_INCOMING_CALL_PRENOTIFICATION);
-        VoIPPreNotificationService.stopRinging();
     }
-    public static void hideByCallId(Context context, int currentAccount, long call_id) {
-        if (currentState == null || currentState.currentAccount != currentAccount || currentState.call_id != call_id) {
-            return;
-        }
-        if (missRunnable != null) {
-            AndroidUtilities.cancelRunOnUIThread(missRunnable);
-        }
-        currentState = null;
-        currentCallId = 0;
-        final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        nm.cancel(VoIPService.ID_INCOMING_CALL_PRENOTIFICATION);
-        VoIPPreNotificationService.stopRinging();
+
+    public static void hide(Context context, int account, int msg_id) {
+        if (inviteAccount == account && inviteMessageId == msg_id) hide(context);
+    }
+
+    public static void hideByCallId(Context context, int account, long call_id) {
+        if (inviteAccount == account && currentCallId == call_id) hide(context);
     }
 
 }

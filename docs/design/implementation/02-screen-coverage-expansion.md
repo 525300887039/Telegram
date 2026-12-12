@@ -1,5 +1,7 @@
 # 阶段 2 实现文档：扩展新版页面覆盖面
 
+> 历史方案。阶段 02 的导航设计基于旧 Debug 宿主。 [当前基线](../README.md) · [阶段索引](README.md)
+
 - **阶段定位**：将 Expressive 界面从“仅有会话列表 + 聊天页”扩展到完整的高频闭环页面，减少日常使用中向原版 UI 的来回割裂跳转。
 - **前置依赖**：阶段 1（[01-daily-chat-experience.md](01-daily-chat-experience.md)）完成，特别是 `ChatSelection`、`DialogListActions` 与返回栈钩子就绪。
 - **对应设计基线**：HTML [v0.4 群组/话题/频道管理原型](../../../designs/tg-expressive/v4/README.md)，总计划 [expressive-redesign-plan.md](../expressive-redesign-plan.md) 的 F01 / F04 / F05 / F06 / F07 / F12 / F13 / F15 模块。
@@ -9,7 +11,7 @@
 ## 1. 现状缺口与路由重构前置
 
 ### 1.1 当前页面覆盖缺口
-当前 [ExpressiveDebugFragment.kt](../../../TMessagesProj_App/src/debug/java/org/telegram/debug/ExpressiveDebugFragment.kt) 仅通过两个状态变量（`inChat: Boolean`、`cachedChat: ChatSelection?`）驱动单级页面切换：
+当前 [ExpressiveDebugFragment.kt](https://github.com/525300887039/Telegram/blob/7ac635f5ca42d9a19c3fefa29701576c91f6bf16/TMessagesProj_App/src/debug/java/org/telegram/debug/ExpressiveDebugFragment.kt) 仅通过两个状态变量（`inChat: Boolean`、`cachedChat: ChatSelection?`）驱动单级页面切换：
 - 底部导航栏「联系人」「设置」点击后直接调用 `presentFragment(ContactsActivity(...))` / `presentFragment(SettingsActivity())` 跳回原版；
 - 聊天顶部头像/标题不可点击，没有会话/群组/频道资料页、共享媒体页、成员/话题管理页或频道评论区。
 

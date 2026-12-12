@@ -1,5 +1,7 @@
 # 08 · 日常主力可用性闭环与频道/社交体验精修（Phase 8 & Phase 9）
 
+> 历史方案。对应提交 `ffe462d97`，文内 Phase 8 和 9 属于同一份方案。 [当前基线](../README.md) · [阶段索引](README.md)
+
 本阶段承接 `29aaea1e7`（`feat(expressive): eliminate legacy chat fallbacks and add 11-item message parity`），将 Expressive 客户端从“功能完备”推进到“日常主力顺手可用”：在不修改 `TMessagesProj/` 底层模块的前提下，全部能力收敛在 `TMessagesProj_App/` 内完成。
 
 ---

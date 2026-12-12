@@ -1,5 +1,7 @@
 # 阶段 7 架构实施方案：彻底清除“请在原会话”残留与 11 类消息/交互平替（Parity）
 
+> 历史方案。对应提交 `29aaea1e7`，下文的问题列表描述修改前的状态。 [当前基线](../README.md) · [阶段索引](README.md)
+
 - **前置基线**：`aa7ae535b`（已完成 `restriction_reason` 平台与 `ignoreRestrictionReasons` 过滤、以及 `ApplicationLoaderImpl.isStandalone() = true` 修复）。
 - **背景问题**：独立 Expressive 客户端已全面承载对话列表与聊天页，原版旧 Java UI（`org.telegram.ui`）已在 v2.0.0 物理移除，“原会话”在运行时已不存在。然而当前 `TMessagesProj_App/src/main/java/org/telegram/ui/expressive/` 中仍有 **11 类消息读取、渲染占位与发送/转发拦截**残留了硬编码屏蔽或 `"请在原会话..."` 回退提示。
 - **目标**：以“零 `请在原会话` 残留 + 全消息形态可阅读 + 不破坏隐私安全与并发状态机红线”为标准，将全部 11 类项目按 **Part A（1–6 项：消息阅读与内容渲染）** 与 **Part B（7–11 项：发送、草稿、转发与限额交互）** 完整落地，并通过 JVM 单测、`androidTest` 编译对齐、R8 跨模块符号检查与真机（`TB321FU`）实测验收。

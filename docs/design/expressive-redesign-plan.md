@@ -1,8 +1,8 @@
 # TG Expressive 全量界面重构计划
 
-状态：按本计划分批推进。HTML v0.1–v0.5、独立 Android 样例和 Telegram debug 只读接入已形成阶段交付；用户已通过当前只读阶段，账号验证转后续真机，不再等待模拟器登录。当前进度与证据见 [核心方向记录](core-directions.md)及 [只读接入记录](telegram-readonly-dialogs.md)。Figma 原生回填、功能细项审计、后续业务接入和完整适配仍待完成。
+> 这是早期设计计划，保留当时的进度和验收范围。独立版已移除旧 UI。当前版本见[项目现状](README.md)，后续实现见[阶段 01–10](implementation/README.md)。
 
-最新启动接入：[桌面启动与新版导航](telegram-launcher-navigation.md) 已构建，普通桌面登录后进入新版真实列表，保留原生登录与未重构功能入口；对应模拟器与合成检查范围见记录。
+当时已交付 HTML v0.1–v0.5、独立 Android 样例和 Debug 只读接入，账号验证转到真机。参见[核心方向记录](core-directions.md)、[只读接入记录](telegram-readonly-dialogs.md)和[桌面启动与新版导航](telegram-launcher-navigation.md)。这些记录不代表 Figma 原生交付、逐项审计或全设备适配已完成。
 
 主方案：Figma Design + Figma AI Agent + Google 官方 Material 3 Design Kit（含 Expressive 更新）。
 

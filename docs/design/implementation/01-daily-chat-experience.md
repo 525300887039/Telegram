@@ -1,5 +1,7 @@
 # 阶段 1 实现文档：日常聊天体验补齐
 
+> 历史方案。本阶段使用 Debug 专用入口；阶段 03 已迁入 `src/main`。 [当前基线](../README.md) · [阶段索引](README.md)
+
 - **阶段定位**：将 Expressive 新界面从“可看、可搜、可单条收发”补齐到“高频日常沟通接近主力可用”。
 - **前置基线**：`7ac635f5c`（`milestone/expressive-reactions-search-release`），代码仍位于 `TMessagesProj_App/src/debug/java/org/telegram/debug/`，保持对 Release 零侵入。
 - **对应设计基线**：HTML [v0.2](../../../designs/tg-expressive/v2/README.md) / [v0.3](../../../designs/tg-expressive/v3/README.md) / [v0.5](../../../designs/tg-expressive/v5/README.md) 流程，[路线 A 扩展记录](../telegram-route-a-plus.md)。

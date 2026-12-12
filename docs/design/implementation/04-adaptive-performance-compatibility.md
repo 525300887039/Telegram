@@ -1,5 +1,7 @@
 # 阶段 4 实现文档：大屏适配、性能与兼容性补齐
 
+> 历史方案。本阶段以 API 21 为兼容目标，当前独立版最低支持 API 23。 [当前基线](../README.md) · [阶段索引](README.md)
+
 - **阶段定位**：消除大屏/折叠屏体验空白、补齐高帧率滚动与内存性能债务、完成 API 21 低版本回归复测与 TalkBack 无障碍达标，达到全场景高品质交付标准。
 - **前置依赖**：阶段 2 的统一导航栈（`ExpressiveNavigation.kt`）就绪后可启动大屏双栏；性能优化与 API 21 回归可在阶段 3 Release 化前后并行推进。
 - **对应历史债务**：
@@ -16,7 +18,7 @@
 - **修改**：`ExpressiveHomeFragment.kt`（现 `ExpressiveDebugFragment.kt`）、`ExpressiveNavigation.kt`、`CachedChat.kt`、`ReadOnlyDialogs.kt`、`LaunchActivity.java`（平板容器协作）
 
 ### 1.2 解决宿主平板双栏冲突（关键前置）
-目前 [LaunchActivity.java](../../../TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java#L947) 在 `AndroidUtilities.isTablet() == true` 时将屏幕硬切为左侧 `actionBarLayout` + 右侧 `rightActionBarLayout`，且 `isExpressiveHomeAllowed`（line 1187）要求右侧栈为空。若直接把 Expressive 页面塞入窄左侧栏，无法渲染真正的自适应双栏。
+目前 [LaunchActivity.java](https://github.com/525300887039/Telegram/blob/7ac635f5ca42d9a19c3fefa29701576c91f6bf16/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java#L947) 在 `AndroidUtilities.isTablet() == true` 时将屏幕硬切为左侧 `actionBarLayout` + 右侧 `rightActionBarLayout`，且 `isExpressiveHomeAllowed`（line 1187）要求右侧栈为空。若直接把 Expressive 页面塞入窄左侧栏，无法渲染真正的自适应双栏。
 
 **协调方案**：
 - 在 `LaunchActivity` 中新增窄范围门禁：当 `SharedConfig.expressiveUiEnabled` 开启且顶层 Fragment 为 `ExpressiveHomeFragment`（`launcherHome == true`）时，允许其占据全宽主容器（由 Compose 自身根据实时窗口宽度驱动单栏/双栏），当用户点击“原版功能”或打开外部原生 Fragment 时恢复原有平板双栏布局；
@@ -43,7 +45,7 @@
 ### 2.1 现有源码审查发现的 3 个确定性性能瓶颈
 
 1. **瓶颈 A：头像与媒体缩略图无内存缓存（高频滑动重复磁盘 IO + 解码）**
-   - 现状：[ExpressiveDesign.kt:188-190](../../../TMessagesProj_App/src/debug/java/org/telegram/debug/ExpressiveDesign.kt#L188-L190) 中 `ExpressiveAvatar` 每次进入组合都经 `produceState` 调 `decodeCachedImage(avatarFile, 256)`；`CachedMessageContent.kt` 媒体图同样缺少进程内复用缓存。
+   - 现状：[ExpressiveDesign.kt:188-190](https://github.com/525300887039/Telegram/blob/7ac635f5ca42d9a19c3fefa29701576c91f6bf16/TMessagesProj_App/src/debug/java/org/telegram/debug/ExpressiveDesign.kt#L188-L190) 中 `ExpressiveAvatar` 每次进入组合都经 `produceState` 调 `decodeCachedImage(avatarFile, 256)`；`CachedMessageContent.kt` 媒体图同样缺少进程内复用缓存。
    - **优化实现**：新增 `ExpressiveBitmapCache.kt`：
      - 基于 `android.util.LruCache<String, ImageBitmap>`，容量取 `min(24 MiB, maxMemory / 16)`；
      - 缓存键为 `"${file.absolutePath}:${file.lastModified()}:$maxPx"`；
@@ -51,7 +53,7 @@
      - 在 `ExpressiveHomeFragment.onLowMemory` / 账号登出时执行 `evictAll()` 防止内存驻留。
 
 2. **瓶颈 B：全局 `NotificationCenter` 监听过于粗粒度导致主线程全量重算**
-   - 现状：[ReadOnlyDialogs.kt:30-36](../../../TMessagesProj_App/src/debug/java/org/telegram/debug/ReadOnlyDialogs.kt#L30-L36) 与 [CachedChat.kt:83-94](../../../TMessagesProj_App/src/debug/java/org/telegram/debug/CachedChat.kt#L83-L94) 每次 `updateInterfaces` 或 `dialogsNeedReload` 都无条件 `generation++`；在 `ReadOnlyDialogs.kt:88-105` 中，每次 `generation` 变化都会在主线程对全部会话逐一执行 `localAvatarFile(...)`（触发磁盘 `File.isFile && File.length()`）与 `formatDialogPreview(...)`。
+   - 现状：[ReadOnlyDialogs.kt:30-36](https://github.com/525300887039/Telegram/blob/7ac635f5ca42d9a19c3fefa29701576c91f6bf16/TMessagesProj_App/src/debug/java/org/telegram/debug/ReadOnlyDialogs.kt#L30-L36) 与 [CachedChat.kt:83-94](https://github.com/525300887039/Telegram/blob/7ac635f5ca42d9a19c3fefa29701576c91f6bf16/TMessagesProj_App/src/debug/java/org/telegram/debug/CachedChat.kt#L83-L94) 每次 `updateInterfaces` 或 `dialogsNeedReload` 都无条件 `generation++`；在 `ReadOnlyDialogs.kt:88-105` 中，每次 `generation` 变化都会在主线程对全部会话逐一执行 `localAvatarFile(...)`（触发磁盘 `File.isFile && File.length()`）与 `formatDialogPreview(...)`。
    - **优化实现**：
      - **事件节流合并**：引入 `120ms` 合并窗口（`Channel.CONFLATED` + `delay(120)`），将短时间内密集到达的 `updateInterfaces` / `fileLoaded` 合并为单次 UI 刷新；
      - **精准过滤事件**：在 `CachedChat` 中解析 `didReceiveNewMessages` / `messagesDeleted` / `chatInfoDidLoad` 的 `args[0]`（dialogId/chatId），忽略无关会话通知；
@@ -92,7 +94,7 @@
    ```
 3. **重点核查项**：
    - `CoreLibraryDesugaring` 下 `java.time` / Lambda / 集合 API 在 ART 5.0 零 `NoSuchMethodError` / `VerifyError`；
-   - `Build.VERSION.SDK_INT < 26` 状态栏与导航栏黑色兜底边距（[ExpressiveDebugFragment.kt:140-142](../../../TMessagesProj_App/src/debug/java/org/telegram/debug/ExpressiveDebugFragment.kt#L140-L142)）在新建的资料页、管理页、设置页均生效；
+   - `Build.VERSION.SDK_INT < 26` 状态栏与导航栏黑色兜底边距（[ExpressiveDebugFragment.kt:140-142](https://github.com/525300887039/Telegram/blob/7ac635f5ca42d9a19c3fefa29701576c91f6bf16/TMessagesProj_App/src/debug/java/org/telegram/debug/ExpressiveDebugFragment.kt#L140-L142)）在新建的资料页、管理页、设置页均生效；
    - `compose_panel_shadow.png` 迁入 `src/main/res` 后在 API 21 Release 与 Debug 下均能正确解码且无 NPE；
    - API 21 无动态取色时 `ExpressiveLightColors` / `ExpressiveDarkColors` 回退配色正确且对比度达标；
    - 若条件允许，在 API 23–26 真机上抽测视频播放，将“模拟器 goldfish_dma_write 崩溃”与真机播放能力清晰区分记录。
@@ -103,7 +105,7 @@
 
 ### 4.1 TalkBack 与触达区域审计
 1. **触达区域达标（`>= 48.dp`）**：
-   - 核查并修复当前气泡底栏中 `heightIn(min = 32.dp)` 的小按钮（如 [CachedChat.kt:574-589](../../../TMessagesProj_App/src/debug/java/org/telegram/debug/CachedChat.kt#L574-L589)「回复到草稿」「操作」按钮、Reaction 胶囊芯片、折叠置顶条）：在保持视觉紧凑的同时使用 `minimumInteractiveComponentSize()` 或合并为气泡长按/辅助操作（`customActions`），确保无障碍触达全部 `>= 48dp` 且窄屏不重叠。
+   - 核查并修复当前气泡底栏中 `heightIn(min = 32.dp)` 的小按钮（如 [CachedChat.kt:574-589](https://github.com/525300887039/Telegram/blob/7ac635f5ca42d9a19c3fefa29701576c91f6bf16/TMessagesProj_App/src/debug/java/org/telegram/debug/CachedChat.kt#L574-L589)「回复到草稿」「操作」按钮、Reaction 胶囊芯片、折叠置顶条）：在保持视觉紧凑的同时使用 `minimumInteractiveComponentSize()` 或合并为气泡长按/辅助操作（`customActions`），确保无障碍触达全部 `>= 48dp` 且窄屏不重叠。
 2. **语义合并与朗读顺序**：
    - 会话行：`semantics(mergeDescendants = true)`，按「名称、置顶/静音状态、未读数、最新消息预览、时间」自然朗读，并注册 `CustomAccessibilityAction`（如“置顶会话”“标为已读”）；
    - 消息气泡：`semantics(mergeDescendants = true)`，按「发送者（我/对方）、回复上下文、正文或媒体摘要、表情反应、时间与发送状态」朗读，注册自定义无障碍动作（回复、更多操作、切换反应）；

@@ -1,6 +1,8 @@
 # 10 · 全量审计修复与主力体验完整度实现文档（P0 / P1 / P2）
 
-本文档承接 [09-daily-driver-completeness-p0-p1-p2.md](09-daily-driver-completeness-p0-p1-p2.md)（基线提交 `802cf0ec4`，当前 `master` 本地领先 `origin/master` 1 个提交），针对独立版 Compose Material 3 Expressive 客户端（53 个 `.kt` 源码文件）与 `TMessagesProj` 底层桥接开展全量源码审计后，系统性整理出 **11 项 P0 阻断与安全缺陷、12 项 P1 交互断层与假开关缺陷、6 项 P2-A 性能与稳定性加固、8 项 P2-B 日常主力缺失能力补齐**，给出可直接落地的工程方案、分阶段实施路线与验收门禁。
+> 历史方案。下文的 38 项单测和 7 项真机检查是 `802cf0ec4` 的历史基线。13.4.4 的结果见[验收报告](../evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)。 [当前基线](../README.md) · [阶段索引](README.md)
+
+本文档承接 [09-daily-driver-completeness-p0-p1-p2.md](09-daily-driver-completeness-p0-p1-p2.md)（基线提交 `802cf0ec4`），针对独立版 Compose Material 3 Expressive 客户端（53 个 `.kt` 源码文件）与 `TMessagesProj` 底层桥接开展全量源码审计后，系统性整理出 **11 项 P0 阻断与安全缺陷、12 项 P1 交互断层与假开关缺陷、6 项 P2-A 性能与稳定性加固、8 项 P2-B 日常主力缺失能力补齐**，给出可直接落地的工程方案、分阶段实施路线与验收门禁。
 
 ---
 

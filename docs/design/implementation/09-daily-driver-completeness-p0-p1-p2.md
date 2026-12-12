@@ -1,5 +1,7 @@
 # 09 · 日常主力体验完整度补齐（P0 / P1 / P2 专项实现文档）
 
+> 历史方案。对应提交 `802cf0ec4`，下文的问题列表描述修改前的状态。 [当前基线](../README.md) · [阶段索引](README.md)
+
 本文档承接 [08-expressive-daily-driver-and-channel-polish.md](08-expressive-daily-driver-and-channel-polish.md)（基线提交 `ffe462d97`），系统化梳理独立版 Telegram Expressive 客户端在代码审计中发现的 **P0 阻断项、P1 高频日常摩擦项、P2 细节收口项**，并给出可逐项落地实施、单元测试与真机回归的完整工程方案。
 
 ---

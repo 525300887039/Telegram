@@ -1,5 +1,7 @@
 # 阶段 5 架构实施方案：彻底物理剥离原版旧 Java UI（Expressive Standalone）
 
+> 历史方案。旧 Java UI 已在 `release/v2.0.0-standalone` 移除。 [当前基线](../README.md) · [阶段索引](README.md)
+
 - **前置基线**：`edc1f8bd4`（`release/v1.0.0-expressive`），Expressive UI 已完成全量日常聊天、大屏三栏、深度路由与真账号 UAT。
 - **目标**：将本仓库演进为**完全独立的纯 Compose Material 3 Expressive 客户端**，物理删除 `TMessagesProj/src/main/java/org/telegram/ui/` 下的原版旧 Java UI（含 `LaunchActivity`、`MainTabsActivity`、`DialogsActivity`、`ChatActivity`、`LoginActivity` 等），仅保留底层 MTProto 协议栈（`org.telegram.tgnet` + C++ `libtmessages.so`）与数据/网络业务层（`org.telegram.messenger`）。
 

@@ -1,5 +1,7 @@
 # 阶段 6 架构实施方案：工程加固、深度瘦身与体验收口（P0 / P1 / P2 → `release/v2.1.0-standalone`）
 
+> 历史方案。阶段成果见 `release/v2.1.0-standalone`，包体数据不用于判断新版 APK 是否达标。 [当前基线](../README.md) · [阶段索引](README.md)
+
 - **前置基线**：`d5b8fa4eb`（`release/v2.0.0-standalone`），六阶段旧 UI 剥离（Phase A → F）已全部收官：
   - `org.telegram.ui` 1,474 个旧 Java 文件与 4,736 个孤立旧资源已物理清除；
   - `afatRelease` 安装包为 `58.42 MB`（`61,255,280 bytes`），较 `76.19 MB` 基线下降 `23.3%`；
@@ -46,10 +48,10 @@ flowchart LR
      - 构建 `:TMessagesProj_App:assembleArm64Release :TMessagesProj_App:assembleAfatRelease`；
      - 对 `arm64Release` 与 `afatRelease` 双变体运行 `check-r8-cross-module-symbols.mjs --variant <name>`；
      - 对两份产物执行 `apksigner verify`、统计字节数并上传 `telegram-arm64-release`。
-2. **增强 [check-r8-cross-module-symbols.mjs](../../check-r8-cross-module-symbols.mjs)**
+2. **增强 [check-r8-cross-module-symbols.mjs](../check-r8-cross-module-symbols.mjs)**
    - 支持 `--variant <arm64Release|afatRelease>` 参数（默认 `afatRelease`，不存在时可回退扫描可用 Release Kotlin 编译目录）。
 3. **清理历史脚本残留入口**
-   - 将 [check-cached-chat.mjs](../../check-cached-chat.mjs)、[check-expressive-layout.mjs](../../check-expressive-layout.mjs)、[check-telegram-expressive.mjs](../../check-telegram-expressive.mjs) 中的 `org.telegram.ui.LaunchActivity` 替换为 `org.telegram.ui.expressive.ExpressiveActivity`。
+   - 将 [check-cached-chat.mjs](../check-cached-chat.mjs)、[check-expressive-layout.mjs](../check-expressive-layout.mjs)、[check-telegram-expressive.mjs](../check-telegram-expressive.mjs) 中的 `org.telegram.ui.LaunchActivity` 替换为 `org.telegram.ui.expressive.ExpressiveActivity`。
 - **P0 验收标准**：`node --check` 全过；推送到 `origin` 后 GitHub Actions 成功跳过 `tools` 报错进入 SDK 安装与 Gradle 编译。
 
 ---
@@ -112,7 +114,7 @@ flowchart LR
 ### 5.1 构建、JVM 单测与 R8 审计
 - **全量构建与 JVM 单测**（`:TMessagesProj_App:testArm64DebugUnitTest`、`:TMessagesProj_App:testAfatDebugUnitTest`、`:TMessagesProj_App:assembleArm64Debug`、`:TMessagesProj_App:assembleArm64DebugAndroidTest`、`:TMessagesProj_App:assembleArm64Release`、`:TMessagesProj_App:assembleAfatRelease`）：`BUILD SUCCESSFUL`（退出码 `0`）。
   - `testArm64DebugUnitTest` & `testAfatDebugUnitTest`：**3 个测试类共 8 个用例双变体全部通过**（`ExpressiveCallStateTest` 2、`ExpressiveChatPresentationTest` 3、`ExpressiveDialogModelsTest` 3；0 失败、0 错误、0 跳过）。
-- **R8 跨模块符号检查**（[check-r8-cross-module-symbols.mjs](../../check-r8-cross-module-symbols.mjs)）：
+- **R8 跨模块符号检查**（[check-r8-cross-module-symbols.mjs](../check-r8-cross-module-symbols.mjs)）：
   - `arm64Release` 与 `afatRelease` 均通过（各审计 `1400 Expressive .class -> 305 TMessagesProj classes, 896 member refs, 3 reflective bridge signatures: 0 stripped symbols`）。
   - 6 个 `.mjs` 脚本 `node --check` 全部退出码 `0`。
 - **签名验证（`apksigner verify`）**：`arm64/release/app.apk` 与 `afat/release/app.apk` 均通过 V1 + V2 签名校验（SHA-256 `a08d7dc323ddf71ef3201944397e0d3cce7d40847263e11f328b68bbe19229ab`）。

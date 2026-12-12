@@ -1,5 +1,7 @@
 # 阶段 3 实现文档：工程化推进到“正式可用”与 Release 化
 
+> 历史方案。本阶段的旧 UI 回退方案已在阶段 05 移除。 [当前基线](../README.md) · [阶段索引](README.md)
+
 - **阶段定位**：打通“本地开发里程碑 → 远端 CI 护航 → 真机端到端验收 → 从 `src/debug` 迁入正式 Release（带受控开关与崩溃熔断）”的全工程链路，使 Expressive 界面达到主力机正式安装可用标准。
 - **前置基线**：
   - 本地 `master` 当前位于 `7ac635f5c`（领先 `origin/master` 4 个里程碑提交）；
@@ -72,11 +74,11 @@
      ```
    - 初期正式版默认 `false`（由用户在原版 `SettingsActivity` 顶层开关手动开启体验，或经完整 UAT 后再决定是否改为默认 `true`）；Debug 变体可保持默认 `true` 便于持续开发。
 2. **宿主钩子去 `BuildConfig.DEBUG` 限制**：
-   - 修改 [MainTabsActivity.java](../../../TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java#L283-L294)：
+   - 修改 [MainTabsActivity.java](https://github.com/525300887039/Telegram/blob/7ac635f5ca42d9a19c3fefa29701576c91f6bf16/TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java#L283-L294)：
      - 删除 `if (!BuildConfig.DEBUG) return;`，替换为 `if (!SharedConfig.expressiveUiEnabled) return;`；
      - 反射目标更新为 `org.telegram.ui.expressive.ExpressiveLauncher`；
      - 保留 `catch (ClassNotFoundException ignored)`，确保未包含 Expressive 模块的马甲模块（`TMessagesProj_AppHuawei`、`TMessagesProj_AppStandalone`、`TMessagesProj_AppHockeyApp`）继续零侵入运行原版。
-   - 修改 [LaunchActivity.java](../../../TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java#L1558-L1572)：
+   - 修改 [LaunchActivity.java](https://github.com/525300887039/Telegram/blob/7ac635f5ca42d9a19c3fefa29701576c91f6bf16/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java#L1558-L1572)：
      - 保持 `org.telegram.messenger.DEBUG_EXPRESSIVE` Intent 仅在 `BuildConfig.DEBUG` 下响应，防止正式版被外部 Intent 调起调试模式。
 3. **启动崩溃自动熔断机制（防锁死保护）**：
    - 在 `ExpressiveLauncher` 接入进程级保护：

@@ -1,5 +1,7 @@
 # Expressive 媒体收发接入里程碑
 
+> 历史快照：`milestone/expressive-media-transfers`（`18f503029`）。本页的 APK、API 21 检查和未完成项仅针对当时的 Debug 包。请从[项目现状](README.md)查看当前版本和验收范围。
+
 本快照保存 Telegram Material 3 Expressive 重设计截至媒体选择、发送和下载接入阶段的源码、设计原型、测试驱动及验证证据。它是可继续开发的 debug 里程碑，不是完整功能或生产发布验收。
 
 后续开发：[桌面启动与新版导航接入](telegram-launcher-navigation.md)，使普通桌面启动在登录后进入新版真实列表；本里程碑本身仍保留原专用 debug 入口的历史行为。

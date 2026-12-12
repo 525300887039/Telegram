@@ -127,7 +127,9 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
         }
         return MessageObject(0, row, "fixture", "fixture", null, false, false, true, false)
     }
-    val controller = NotificationsController(0)
+    val controller = object : NotificationsController(0) {
+        override fun isGlobalNotificationsEnabled(type: Int) = type != NotificationsController.TYPE_REACTIONS_STORIES
+    }
     val loaded = java.util.concurrent.CountDownLatch(1)
     val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> loaded.countDown() }
     val center = NotificationCenter.getInstance(0)
@@ -146,6 +148,17 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
         check(controller.totalUnreadCount == 4 && topicKey == "-9101_1" && dialogKey == "-5005") {
             "Restored count=${controller.totalUnreadCount}, topic=$topicKey, dialog=$dialogKey"
         }
+        report("mixed batch: count each distinct scheduled row, not regular rows or muted story reactions")
+        fun scheduled(channel: Long, id: Int) = push(channel, id, 0).apply { messageOwner.from_scheduled = true }
+        val processed = java.util.concurrent.CountDownLatch(1)
+        runOnMainSync {
+            controller.processNewMessages(arrayListOf(
+                push(9105, 11, 0), scheduled(9103, 11), scheduled(9103, 11),
+                scheduled(9103, -12).apply { isStoryReactionPush = true }, scheduled(9104, 11)
+            ), true, false, processed)
+        }
+        check(processed.await(5, java.util.concurrent.TimeUnit.SECONDS)) { "Missing mixed batch result" }
+        check(controller.totalUnreadCount == 6) { "Mixed batch added ${controller.totalUnreadCount - 4} instead of 2" }
     } finally {
         runOnMainSync {
             center.removeObserver(observer, NotificationCenter.dialogsUnreadCounterChanged)

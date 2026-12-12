@@ -484,8 +484,9 @@ public class NotificationsController extends BaseController implements Notificat
         }
     }
 
-    private boolean isShowingChat(long dialogId, long topicId) {
-        return ApplicationLoader.isScreenOn && openedDialogId == dialogId && (openedTopicId == 0 || openedTopicId == topicId);
+    private boolean isShowingChat(MessageObject message, long topicId) {
+        return !message.isStoryReactionPush && !message.isOauthPush && ApplicationLoader.isScreenOn &&
+                openedDialogId == message.getDialogId() && (openedTopicId == 0 || openedTopicId == topicId);
     }
 
     public void setOpenedDialogId(long dialog_id, long topicId) {
@@ -1077,7 +1078,7 @@ public class NotificationsController extends BaseController implements Notificat
 
         ArrayList<MessageObject> popupArrayAdd = new ArrayList<>(0);
         notificationsQueue.postRunnable(() -> {
-            MessageObject firstAdded = null;
+            boolean added = false;
             boolean edited = false;
             boolean storiesUpdated = false;
 
@@ -1114,7 +1115,7 @@ public class NotificationsController extends BaseController implements Notificat
                         oldNotification.date = oldNotification.getLeastDate();
                         getMessagesStorage().putStoryPushMessage(oldNotification);
                     } else {
-                        if (firstAdded == null) firstAdded = messageObject;
+                        added = true;
                         storiesUpdated = true;
                         notification = new StoryNotification(dialogId, messageObject.localName, id, date);
                         notification.hidden = messageObject.isStoryPushHidden;
@@ -1177,18 +1178,13 @@ public class NotificationsController extends BaseController implements Notificat
                         }
                         int delayed = delayedPushMessages.indexOf(oldMessageObject);
                         if (delayed >= 0) delayedPushMessages.set(delayed, messageObject);
-                        if (isFcm && (edited = messageObject.localEdit)) {
+                        if (isFcm && messageObject.localEdit) {
+                            edited = true;
                             getMessagesStorage().putPushMessage(messageObject);
                         }
                     }
                     if (BuildVars.LOGS_ENABLED) {
                         FileLog.d("skipped message because old message with same dialog and message ids exist: did=" + did + ", mid="+mid);
-                    }
-                    continue;
-                }
-                if (edited) {
-                    if (BuildVars.LOGS_ENABLED) {
-                        FileLog.d("skipped message because edited");
                     }
                     continue;
                 }
@@ -1198,7 +1194,7 @@ public class NotificationsController extends BaseController implements Notificat
 
                 long originalDialogId = dialogId;
                 long topicId = MessageObject.getTopicId(currentAccount, messageObject.messageOwner, getMessagesController().isForum(messageObject));
-                if (isShowingChat(dialogId, topicId) && !messageObject.isStoryReactionPush && !messageObject.isOauthPush) {
+                if (isShowingChat(messageObject, topicId)) {
                     if (!isFcm) {
                         playInChatSound();
                     }
@@ -1216,9 +1212,10 @@ public class NotificationsController extends BaseController implements Notificat
                     }
                     dialogId = messageObject.getFromChatId();
                 }
-                int index = settingsCache.indexOfKey(dialogId);
+                boolean cacheable = topicId == 0 && !messageObject.isReactionPush && !messageObject.isStoryReactionPush;
+                int index = cacheable ? settingsCache.indexOfKey(dialogId) : -1;
                 boolean value;
-                if (index >= 0 && topicId == 0) {
+                if (index >= 0) {
                     value = settingsCache.valueAt(index);
                 } else {
                     int notifyOverride = getNotifyOverride(preferences, dialogId, topicId);
@@ -1234,20 +1231,20 @@ public class NotificationsController extends BaseController implements Notificat
                         value = notifyOverride != 2;
                     }
 
-                    if (topicId == 0) settingsCache.put(dialogId, value);
+                    if (cacheable) settingsCache.put(dialogId, value);
                 }
 
                 if (BuildVars.LOGS_ENABLED) {
                     FileLog.d("NotificationsController: process new messages, value is " + value + " ("+dialogId+", "+isChannel+", "+messageObject.isReactionPush+", "+messageObject.isStoryReactionPush+")");
                 }
                 if (value && appendMessage(messageObject)) {
-                    if (firstAdded == null) firstAdded = messageObject;
+                    added = true;
                     if (!isFcm) {
                         popup = addToPopupMessages(popupArrayAdd, messageObject, dialogId, isChannel, preferences);
                     }
-                    if (!hasScheduled) {
-                        hasScheduled = messageObject.messageOwner.from_scheduled;
-                    }
+                    // Regular rows get their absolute unread counts from storage, even in a mixed batch.
+                    hasScheduled |= messageObject.messageOwner.from_scheduled;
+                    if (isFcm || messageObject.messageOwner.from_scheduled) incrementPushCount(originalDialogId);
                     delayedPushMessages.add(messageObject);
                     if (mid != 0) {
                         if (sparseArray == null) {
@@ -1270,7 +1267,7 @@ public class NotificationsController extends BaseController implements Notificat
                 }
             }
 
-            if (firstAdded != null) {
+            if (added) {
                 notifyCheck = isLast;
             }
 
@@ -1279,74 +1276,15 @@ public class NotificationsController extends BaseController implements Notificat
                     popupMessages.addAll(0, popupArrayAdd);
                 });
             }
-            if (isFcm || hasScheduled) {
-                if (edited) {
-                    if (BuildVars.LOGS_ENABLED) {
-                        FileLog.d("NotificationsController processNewMessages: edited branch, showOrUpdateNotification " + notifyCheck);
-                    }
-                    delayedPushMessages.clear();
-                    showOrUpdateNotification(notifyCheck);
-                } else if (firstAdded != null) {
-                    if (BuildVars.LOGS_ENABLED) {
-                        FileLog.d("NotificationsController processNewMessages: added branch");
-                    }
-                    MessageObject messageObject = firstAdded;
-                    long dialog_id = messageObject.getDialogId();
-                    long topicId = MessageObject.getTopicId(currentAccount, messageObject.messageOwner, getMessagesController().isForum(dialog_id));
-                    Boolean isChannel;
-                    if (messageObject.isFcmMessage()) {
-                        isChannel = messageObject.localChannel;
-                    } else {
-                        isChannel = null;
-                    }
-                    int old_unread_count = total_unread_count;
-
-                    int notifyOverride = getNotifyOverride(preferences, dialog_id, topicId);
-                    boolean canAddValue;
-                    if (notifyOverride == -1) {
-                        canAddValue = isGlobalNotificationsEnabled(dialog_id, isChannel, messageObject.isReactionPush, messageObject.isStoryReactionPush);
-                    } else {
-                        canAddValue = notifyOverride != 2;
-                    }
-
-                    Integer currentCount = pushDialogs.get(dialog_id);
-                    int newCount = currentCount != null ? currentCount + 1 : 1;
-
-                    if (notifyCheck && !canAddValue) {
-                        Integer override = pushDialogsOverrideMention.get(dialog_id);
-                        if (override != null && override != 0) {
-                            canAddValue = true;
-                            newCount = override;
-                        }
-                    }
-                    canAddValue = canAddValue && !messageObject.isStoryPush;
-
-                    if (canAddValue) {
-                        if (getMessagesController().isCommunity(dialog_id)) {
-
-                        } else if (getMessagesController().isForum(dialog_id)) {
-                            total_unread_count -= currentCount != null && currentCount > 0 ? 1 : 0;
-                            total_unread_count += newCount > 0 ? 1 : 0;
-                        } else {
-                            if (currentCount != null) {
-                                total_unread_count -= currentCount;
-                            }
-                            total_unread_count += newCount;
-                        }
-                        pushDialogs.put(dialog_id, newCount);
-                    }
-                    if (old_unread_count != total_unread_count || storiesUpdated || !delayedPushMessages.isEmpty()) {
-                        delayedPushMessages.clear();
-                        if (BuildVars.LOGS_ENABLED) {
-                            FileLog.d("NotificationsController processNewMessages: added branch: " + notifyCheck);
-                        }
-                        showOrUpdateNotification(notifyCheck);
-                        int pushDialogsCount = pushDialogs.size();
-                        AndroidUtilities.runOnUIThread(() -> {
-                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.notificationsCountUpdated, currentAccount);
-                            getNotificationCenter().postNotificationName(NotificationCenter.dialogsUnreadCounterChanged, pushDialogsCount);
-                        });
-                    }
+            if ((isFcm || hasScheduled) && (added || edited)) {
+                delayedPushMessages.clear();
+                showOrUpdateNotification(added && notifyCheck);
+                if (added) {
+                    int pushDialogsCount = pushDialogs.size();
+                    AndroidUtilities.runOnUIThread(() -> {
+                        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.notificationsCountUpdated, currentAccount);
+                        getNotificationCenter().postNotificationName(NotificationCenter.dialogsUnreadCounterChanged, pushDialogsCount);
+                    });
                     notifyCheck = false;
                     if (showBadgeNumber) {
                         setBadge(getTotalAllUnreadCount());
@@ -1360,6 +1298,15 @@ public class NotificationsController extends BaseController implements Notificat
                 countDownLatch.countDown();
             }
         });
+    }
+
+    private void incrementPushCount(long dialogId) {
+        Integer count = pushDialogs.get(dialogId);
+        int previous = count == null ? 0 : count;
+        pushDialogs.put(dialogId, previous + 1);
+        if (!getMessagesController().isCommunity(dialogId) && (previous == 0 || !getMessagesController().isForum(dialogId))) {
+            total_unread_count++;
+        }
     }
 
     private boolean appendMessage(MessageObject messageObject) {
@@ -1550,7 +1497,7 @@ public class NotificationsController extends BaseController implements Notificat
                         }
                         if (topicId == 0) settingsCache.put(dialog_id, value);
                     }
-                    if (!value || isShowingChat(original_dialog_id, topicId) || !appendMessage(messageObject)) {
+                    if (!value || isShowingChat(messageObject, topicId) || !appendMessage(messageObject)) {
                         continue;
                     }
                     if (sparseArray == null) {
@@ -1608,9 +1555,10 @@ public class NotificationsController extends BaseController implements Notificat
                     if (messageObject.messageOwner.mentioned) {
                         dialogId = messageObject.getFromChatId();
                     }
-                    int index = settingsCache.indexOfKey(dialogId);
+                    boolean cacheable = topicId == 0 && !messageObject.isReactionPush && !messageObject.isStoryReactionPush;
+                    int index = cacheable ? settingsCache.indexOfKey(dialogId) : -1;
                     boolean value;
-                    if (index >= 0 && topicId == 0) {
+                    if (index >= 0) {
                         value = settingsCache.valueAt(index);
                     } else {
                         int notifyOverride = getNotifyOverride(preferences, dialogId, topicId);
@@ -1619,9 +1567,9 @@ public class NotificationsController extends BaseController implements Notificat
                         } else {
                             value = notifyOverride != 2;
                         }
-                        if (topicId == 0) settingsCache.put(dialogId, value);
+                        if (cacheable) settingsCache.put(dialogId, value);
                     }
-                    if (!value || isShowingChat(originalDialogId, topicId) || !appendMessage(messageObject)) {
+                    if (!value || isShowingChat(messageObject, topicId) || !appendMessage(messageObject)) {
                         continue;
                     }
                     if (mid != 0) {
@@ -1637,25 +1585,7 @@ public class NotificationsController extends BaseController implements Notificat
                         Integer current = pushDialogsOverrideMention.get(originalDialogId);
                         pushDialogsOverrideMention.put(originalDialogId, current == null ? 1 : current + 1);
                     }
-
-                    dialogId = originalDialogId;
-                    Integer currentCount = pushDialogs.get(dialogId);
-                    int newCount = currentCount != null ? currentCount + 1 : 1;
-
-                    if (getMessagesController().isCommunity(dialogId)) {
-
-                    } else if (getMessagesController().isForum(dialogId)) {
-                        if (currentCount != null) {
-                            total_unread_count -= currentCount > 0 ? 1 : 0;
-                        }
-                        total_unread_count += newCount > 0 ? 1 : 0;
-                    } else {
-                        if (currentCount != null) {
-                            total_unread_count -= currentCount;
-                        }
-                        total_unread_count += newCount;
-                    }
-                    pushDialogs.put(dialogId, newCount);
+                    incrementPushCount(originalDialogId);
                 }
             }
 
@@ -4212,7 +4142,7 @@ public class NotificationsController extends BaseController implements Notificat
             int notifyOverride = getNotifyOverride(preferences, override_dialog_id, topicId);
             boolean value;
             if (notifyOverride == -1) {
-                value = isGlobalNotificationsEnabled(dialog_id, isChannel, lastMessageObject.isReactionPush, lastMessageObject.isReactionPush);
+                value = isGlobalNotificationsEnabled(dialog_id, isChannel, lastMessageObject.isReactionPush, lastMessageObject.isStoryReactionPush);
             } else {
                 value = notifyOverride != 2;
             }

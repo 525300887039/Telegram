@@ -2,7 +2,7 @@
 
 本文是在主力平板上做回归和真实账号验收的固定流程。核心原则：真实账号只读，所有可写的自动化只在未登录的 Debug 隔离包里跑。示例命令按 Windows PowerShell 写，在仓库根目录 `C:\D-backup\code\tg\Telegram` 执行。
 
-验收记录：[13.4.4 / c8f58e1e7](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)。
+13.4.4 验收记录：[第二阶段：消息与日常体验](evidence/telegram-tablet-tb321fu/13.4.4-46de590fc.md) · [第一阶段：正式包只读与性能](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)。
 
 ## 1. 构建
 
@@ -13,6 +13,7 @@ java -classpath gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapp
 ```
 
 - `adb`、`java`、`node` 已在 PATH 中。Gradle 还需要 `ANDROID_HOME` 或根目录 `local.properties` 中的 `sdk.dir` 指向本机 SDK；仅把 `adb` 加入 PATH 不够。
+- 只有 Gradle 退出码为 0 且日志包含 `BUILD SUCCESSFUL` 才能安装。失败后输出目录可能仍有旧 APK，文件存在不能证明构建成功。
 - 严禁执行 `:TMessagesProj:clean`，严禁修改 `TMessagesProj/jni/`。
 
 常用任务：
@@ -83,18 +84,43 @@ Release 正式包有以下禁止事项：
 
 ## 5. Debug 隔离包全量回归
 
+先确认目标为已解锁的 TB321FU，且 Beta 的所有账号槽位均未登录。检查本地两个 `output-metadata.json` 的 `applicationId` 与下方包名一致，再覆盖安装。安装失败、设备端哈希不符或用例没有对应的 `PASS` 行时停止。仪器化即使打印 `FAIL`，ADB 也可能返回 0。
+
 ```powershell
-adb -s $serial install -r -t TMessagesProj_App/build/outputs/apk/arm64/debug/app.apk
-adb -s $serial install -r -t TMessagesProj_App/build/outputs/apk/androidTest/arm64/debug/TMessagesProj_App-arm64-debug-androidTest.apk
+$apks = 'TMessagesProj_App/build/outputs/apk'
+$packages = [ordered]@{
+    'org.telegram.messenger.beta' = "$apks/arm64/debug/app.apk"
+    'org.telegram.messenger.beta.test' = "$apks/androidTest/arm64/debug/TMessagesProj_App-arm64-debug-androidTest.apk"
+}
+foreach ($pkg in $packages.Keys) {
+    $apk = $packages[$pkg]
+    $metadata = Join-Path (Split-Path $apk) 'output-metadata.json'
+    $info = Get-Content -Raw -LiteralPath $metadata -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if ($info.applicationId -cne $pkg) { throw "Unexpected APK: $apk" }
+    $hash = (Get-FileHash -LiteralPath $apk -Algorithm SHA256 -ErrorAction Stop).Hash
+    adb -s $serial install -r -t $apk
+    if ($LASTEXITCODE -ne 0) { throw "Install failed: $pkg" }
+    $path = adb -s $serial shell pm path $pkg | Select-Object -First 1
+    if ($LASTEXITCODE -ne 0 -or $path -notmatch '^package:(/.+\.apk)$') { throw "No APK: $pkg" }
+    $installed = adb -s $serial shell sha256sum $($Matches[1])
+    if ($LASTEXITCODE -ne 0 -or $installed -notmatch "^$hash\s") { throw "SHA-256 mismatch: $pkg" }
+}
 $suites = 'default','fixture','restore','history','business','transfers','transfer-restore','permissions','navigation','route-a','daily','screens','adaptive'
 foreach ($s in $suites) {
     $extra = if ($s -eq 'default') { @() } else { @('-e', 'chat', $s) }
-    $out = adb -s $serial shell am instrument -w @extra org.telegram.messenger.beta.test/org.telegram.debug.ReadOnlyDialogsCheck
-    "$s  " + ($out | Select-String -Pattern '^(PASS|FAIL)' | Select-Object -First 1)
+    $out = @(adb -s $serial shell am instrument -w @extra org.telegram.messenger.beta.test/org.telegram.debug.ReadOnlyDialogsCheck)
+    $expected = if ($s -eq 'default') { 'PASS fixture UI:' } else { "PASS cached chat $($s):" }
+    $pass = @($out -match '^PASS ')
+    if ($LASTEXITCODE -ne 0 -or $pass.Count -ne 1 -or !$pass[0].StartsWith($expected) -or
+        $out -cmatch '^(FAIL|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS: Error)|\b(BLOCKED|SKIPPED)\b|Process crashed|Exception|Throwable') {
+        $out
+        throw "Instrumentation failed: $s"
+    }
+    $pass[0]
 }
 ```
 
-Runner 是 `org.telegram.messenger.beta.test/org.telegram.debug.ReadOnlyDialogsCheck`，不带 `-e chat` 时跑的是 default。失败时测试会把截图写到应用私有目录，用下面的命令取出：
+Runner 是 `org.telegram.messenger.beta.test/org.telegram.debug.ReadOnlyDialogsCheck`，不带 `-e chat` 时跑的是 default。部分失败路径会把截图写到应用私有目录。取回前核对文件时间，避免误用上次的截图：
 
 ```powershell
 adb -s $serial exec-out run-as org.telegram.messenger.beta cat files/readonly-failure.png > failure.png

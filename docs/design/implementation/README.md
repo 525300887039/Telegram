@@ -2,7 +2,7 @@
 
 这十份文档从[路线 A 扩展](../telegram-route-a-plus.md)（`7ac635f5c`）开始，记录各阶段的设计、改动范围和当时的验收要求。下表按实际提交整理，方便回查代码。**提交记录不等于逐项验收结论。**
 
-查看[当前项目基线](../README.md) · [真机测试流程](../telegram-device-testing.md) · [13.4.4 验收报告](../evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)
+查看[当前项目基线](../README.md) · [真机测试流程](../telegram-device-testing.md) · [13.4.4 第一阶段](../evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md) · [13.4.4 第二阶段](../evidence/telegram-tablet-tb321fu/13.4.4-46de590fc.md)
 
 | 阶段 | 主要内容 | 对应提交或标签 |
 | --- | --- | --- |

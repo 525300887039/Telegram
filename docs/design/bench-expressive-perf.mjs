@@ -58,16 +58,26 @@ for (let i = 0; i < 5; i++) {
 const gfx = sh('dumpsys', 'gfxinfo', pkg, 'framestats');
 const mem = sh('dumpsys', 'meminfo', pkg);
 
-const totalFrames = Number((gfx.match(/Total frames rendered:\s*(\d+)/) || [])[1] || 0);
-const jankyFrames = Number((gfx.match(/Janky frames:\s*(\d+)/) || [])[1] || 0);
-const p50 = Number((gfx.match(/50th percentile:\s*(\d+)ms/) || [])[1] || 0);
-const p90 = Number((gfx.match(/90th percentile:\s*(\d+)ms/) || [])[1] || 0);
-const p95 = Number((gfx.match(/95th percentile:\s*(\d+)ms/) || [])[1] || 0);
-const jankPct = totalFrames > 0 ? Number(((jankyFrames / totalFrames) * 100).toFixed(2)) : 0;
+function metric(text, pattern) {
+    const value = Number(text.match(pattern)?.[1]);
+    assert.ok(Number.isSafeInteger(value), `Missing or invalid dumpsys metric: ${pattern}`);
+    return value;
+}
 
-const javaHeapKb = Number((mem.match(/Java Heap:\s*(\d+)/) || [])[1] || 0);
-const graphicsKb = Number((mem.match(/Graphics:\s*(\d+)/) || [])[1] || 0);
-const totalPssKb = Number((mem.match(/TOTAL PSS:\s*(\d+)/) || [])[1] || 0);
+// gfxinfo repeats the counters per window; never fill a missing process metric from a window.
+const frames = gfx.split(/^ *(?:Profile data in ms:|Window:)/m, 1)[0];
+const totalFrames = metric(frames, /^Total frames rendered: +(\d+) *$/m);
+assert.ok(totalFrames > 0, `No frames rendered during the swipes at x=${cx} on ${width}x${height}: wrong orientation or --x?`);
+const jankyFrames = metric(frames, /^Janky frames: +(\d+)(?= |$)/m);
+const p50 = metric(frames, /^50th percentile: +(\d+)ms *$/m);
+const p90 = metric(frames, /^90th percentile: +(\d+)ms *$/m);
+const p95 = metric(frames, /^95th percentile: +(\d+)ms *$/m);
+assert.ok(jankyFrames <= totalFrames && p50 <= p90 && p90 <= p95, 'Inconsistent gfxinfo counters or percentiles');
+const jankPct = jankyFrames / totalFrames * 100;
+
+const javaHeapKb = metric(mem, /^ *Java Heap: +(\d+)(?= |$)/m);
+const graphicsKb = metric(mem, /^ *Graphics: +(\d+)(?= |$)/m);
+const totalPssKb = metric(mem, /^ *TOTAL PSS: +(\d+)(?= |$)/m);
 
 const summary = {
     serial,
@@ -77,7 +87,7 @@ const summary = {
     debuggable: isDebuggable,
     totalFrames,
     jankyFrames,
-    jankPct,
+    jankPct: Number(jankPct.toFixed(2)),
     p50Ms: p50,
     p90Ms: p90,
     p95Ms: p95,
@@ -96,9 +106,7 @@ writeFileSync(new URL('perf-summary.json', dir), JSON.stringify(summary, null, 2
 writeFileSync(new URL('gfxinfo.txt', dir), gfx);
 writeFileSync(new URL('meminfo.txt', dir), mem);
 console.log(JSON.stringify(summary, null, 2));
-// A run whose swipes missed every scrollable surface renders no frames and would otherwise pass silently.
-assert.ok(totalFrames > 0, `No frames rendered during the swipes at x=${cx} on ${width}x${height}: wrong orientation or --x?`);
-if (!isDebuggable && totalFrames > 0) {
+if (!isDebuggable) {
     assert.ok(summary.gates.p90Pass && summary.gates.p95Pass && summary.gates.jankPass,
-        `Performance gate failed: P90=${p90}ms, P95=${p95}ms, jank=${jankPct}%`);
+        `Performance gate failed: P90=${p90}ms, P95=${p95}ms, jank=${summary.jankPct}%`);
 }

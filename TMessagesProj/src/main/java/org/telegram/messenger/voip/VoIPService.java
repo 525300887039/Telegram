@@ -819,7 +819,19 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		if (currentAccount == -1) {
 			throw new IllegalStateException("No account specified when starting VoIP service");
 		}
-		if (intent.hasExtra("call_id") && (callIShouldHavePutIntoIntent == null ||
+		if (intent.hasExtra("group_call_invite_msg_id")) {
+			// Resolve the same live invite in-process; a delayed service start must not join its replacement.
+			VoIPGroupNotification.State invite = VoIPGroupNotification.resolveJoin(intent);
+			if (invite == null || !invite.isCurrentLogin() || !ExpressiveHostBridge.isForeground() ||
+					SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter || AndroidUtilities.needShowPasscode(false) ||
+					callIShouldHavePutIntoIntent != null || VoIPPreNotificationService.getState() != null ||
+					!hasRuntimePermission(Manifest.permission.RECORD_AUDIO)) {
+				stopSelf(startId);
+				return START_NOT_STICKY;
+			}
+			joinConference = invite.inputGroupCall;
+			joinConferenceCall = invite.getGroupCall();
+		} else if (intent.hasExtra("call_id") && (callIShouldHavePutIntoIntent == null ||
 				callIShouldHavePutIntoIntent.id != intent.getLongExtra("call_id", 0) ||
 				callIShouldHavePutIntoIntent.participant_id != UserConfig.getInstance(currentAccount).getClientUserId())) {
 			stopSelf(startId);
@@ -868,7 +880,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		scheduleDate = intent.getIntExtra("scheduleDate", 0);
 
 		isOutgoing = intent.getBooleanExtra("is_outgoing", false);
-		videoCall = intent.getBooleanExtra("video_call", false);
+		videoCall = intent.getBooleanExtra("video_call", false) && (joinConference == null || hasRuntimePermission(Manifest.permission.CAMERA));
 		isVideoAvailable = intent.getBooleanExtra("can_video_call", false);
 		notificationsDisabled = intent.getBooleanExtra("notifications_disabled", false);
 		instantAccept = intent.getBooleanExtra("accept", false);
@@ -1614,7 +1626,10 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	public void removeExtraRemoteSink(TLRPC.GroupCallParticipant participant, boolean presentation, VideoSink sink) {
-		final String endpointId = presentation ? participant.presentationEndpoint : participant.videoEndpoint;
+		removeExtraRemoteSink(presentation ? participant.presentationEndpoint : participant.videoEndpoint, sink);
+	}
+
+	public void removeExtraRemoteSink(String endpointId, VideoSink sink) {
 		final ProxyVideoSink proxy = remoteSinks.get(endpointId);
 		if (proxy == null) {
 			return;
@@ -1761,7 +1776,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			lastGroupCallUpdate = call;
 			return;
 		}
-		if (groupCall.call instanceof TLRPC.TL_groupCallDiscarded) {
+		if (call instanceof TLRPC.TL_groupCallDiscarded || groupCall.call instanceof TLRPC.TL_groupCallDiscarded) {
 			hangUp(2);
 			return;
 		}
@@ -2686,7 +2701,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 
 						MessagesController.getInstance(currentAccount).processUpdates(updates, false);
 						AndroidUtilities.runOnUIThread(() -> {
-							if (conference == null) return;
+							if (sharedInstance != this || conference == null || isFinished() || currentState == STATE_HANGING_UP) return;
 							conference.joined();
 							for (TL_update.TL_updateGroupCallChainBlocks upd : blockUpdates) {
 								conference.applyUpdate(0, upd, true, null);
@@ -2903,6 +2918,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 						});
 					} else {
 						AndroidUtilities.runOnUIThread(() -> {
+							if (sharedInstance != this || isFinished() || currentState == STATE_HANGING_UP) return;
 							if ("JOIN_AS_PEER_INVALID".equals(error.text)) {
 								hangUp(2);
 							} else if ("GROUPCALL_SSRC_DUPLICATE_MUCH".equals(error.text)) {
@@ -2924,7 +2940,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				conference.reset();
 			}
 			conference.requestLastBlock(() -> {
-				if (conference == null) {
+				if (sharedInstance != this || conference == null || isFinished() || currentState == STATE_HANGING_UP) {
 					return;
 				}
 				conference.generateAddSelfBlock();
@@ -5560,7 +5576,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		int type = getCurrentForegroundType(this, gotMediaProjection);
 		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
 			// Only claim the camera type for video calls or when a camera capturer is actually running.
-			boolean wantsCamera = videoCall || groupCall != null || captureDevice[CAPTURE_DEVICE_CAMERA] != 0;
+			boolean wantsCamera = videoCall || (groupCall != null && !isConference()) || captureDevice[CAPTURE_DEVICE_CAMERA] != 0 || videoState[CAPTURE_DEVICE_CAMERA] == Instance.VIDEO_STATE_ACTIVE;
 			if (!wantsCamera) {
 				type &= ~ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
 			}

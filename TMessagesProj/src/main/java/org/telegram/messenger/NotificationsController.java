@@ -976,7 +976,7 @@ public class NotificationsController extends BaseController implements Notificat
                             messageObject.getDialogId() == editedMessages.keyAt(i) && messageObject.messageOwner.action instanceof TLRPC.TL_messageActionConferenceCall) {
                         final TLRPC.TL_messageActionConferenceCall action = (TLRPC.TL_messageActionConferenceCall) messageObject.messageOwner.action;
                         if (action.active || action.missed) {
-                            VoIPGroupNotification.hide(ApplicationLoader.applicationContext, currentAccount, messageObject.getId());
+                            VoIPGroupNotification.hide(ApplicationLoader.applicationContext, currentAccount, action.call_id, messageObject.getId());
                         }
                     }
                 }
@@ -1029,7 +1029,8 @@ public class NotificationsController extends BaseController implements Notificat
                 if (messageObject != null && messageObject.currentAccount == currentAccount && messageObject.messageOwner != null &&
                         !messageObject.isOutOwner() && messageObject.messageOwner.action instanceof TLRPC.TL_messageActionConferenceCall) {
                     final TLRPC.TL_messageActionConferenceCall action = (TLRPC.TL_messageActionConferenceCall) messageObject.messageOwner.action;
-                    if (!action.active && !action.missed && (getConnectionsManager().getCurrentTime() - messageObject.messageOwner.date) < getMessagesController().callRingTimeout / 1000L) {
+                    long ageMs = (getConnectionsManager().getCurrentTime() - (long) messageObject.messageOwner.date) * 1000;
+                    if (!action.active && !action.missed && ageMs < getMessagesController().callRingTimeout) {
                         final HashSet<Long> ids = new HashSet<>();
                         ids.add(messageObject.getDialogId());
                         for (final TLRPC.Peer peer : action.other_participants) {
@@ -1040,11 +1041,11 @@ public class NotificationsController extends BaseController implements Notificat
                             if (names.length() > 0) names.append(", ");
                             names.append(DialogObject.getShortName(currentAccount, id));
                         }
-                        VoIPGroupNotification.request(ApplicationLoader.applicationContext, currentAccount, messageObject.getDialogId(), names.toString(), action.call_id, messageObject.getId(), action.video);
+                        VoIPGroupNotification.request(ApplicationLoader.applicationContext, currentAccount, messageObject.getDialogId(), names.toString(), action.call_id, messageObject.getId(), action.video, ageMs);
                         messageObjects.remove(i);
                         i--;
                     } else {
-                        VoIPGroupNotification.hide(ApplicationLoader.applicationContext, currentAccount, messageObject.getId());
+                        VoIPGroupNotification.hide(ApplicationLoader.applicationContext, currentAccount, action.call_id, messageObject.getId());
                     }
                 }
             }

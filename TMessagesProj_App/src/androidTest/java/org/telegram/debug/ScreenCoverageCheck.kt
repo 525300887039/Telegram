@@ -13,8 +13,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import org.telegram.messenger.ChatObject
 import org.telegram.messenger.ExpressiveHostBridge
 import org.telegram.messenger.SharedConfig
+import org.telegram.messenger.voip.VoIPGroupNotification
+import org.telegram.messenger.voip.VoIPService
+import org.telegram.tgnet.TLRPC
 import java.io.File
 
 /**
@@ -298,6 +302,49 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     val answer = parseExpressiveIntent(answer(1, 79)) as ExpressiveIncomingAction.VoipCall
     check(answer.accountSlot == 1 && answer.callId == 79L)
     check(parseExpressiveIntent(answer(-1, 79)) == null && parseExpressiveIntent(answer(1, 0)) == null)
+    runBlocking(Dispatchers.Main) {
+        check(VoIPService.getSharedState() == null)
+        fun fixture() = VoIPGroupNotification.State(1, 9000000001L, 123, 7, 85, 11, true, Long.MAX_VALUE,
+            TLRPC.TL_groupCall().apply { id = 85; conference = true }, arrayListOf())
+        val invite = fixture()
+        val group = ChatObject.Call().apply {
+            isConference = true
+            call = TLRPC.TL_groupCall().apply { id = 85; access_hash = 9000000001L; invite_link = "https://t.me/call/fixture" }
+        }
+        check(group.getInputGroupCall().slug == "fixture" && group.getInputGroupCall(false).id == 85L)
+        group.call.invite_link = "https://t.me/"
+        check(group.getInputGroupCall(true) == null && group.getInputGroupCall().access_hash == 9000000001L)
+        val intent = invite.answerIntent(activity)
+        check(parseExpressiveIntent(intent) == null)
+        VoIPGroupNotification.currentState = invite
+        try {
+            val incoming = mapVoipCallState(invite.callState, false, true, "fixture", 7, false, false, 0, owner = invite)
+            check(incoming.callId == 85L) { "Conference overlay lost the invitation ID: ${incoming.callId}" }
+            check(VoIPService.getSharedState() === invite && hasActiveExpressiveCall())
+            val target = parseExpressiveIntent(intent) as ExpressiveIncomingAction.VoipCall
+            check(target.invite === invite && target.matches(invite, DialogAccount(1, 9000000001L, 123), false))
+            check(parseExpressiveIntent(invite.answerIntent(activity).putExtra("group_call_invite_msg_id", 12)) == null)
+            check(parseExpressiveIntent(invite.answerIntent(activity).putExtra("currentAccount", 2)) == null)
+            check(parseExpressiveIntent(invite.answerIntent(activity).putExtra("call_id", 86L)) == null)
+            check(parseExpressiveIntent(invite.answerIntent(activity).putExtra("groupInviteToken", "stale")) == null)
+            // Construct and resolve the service command, never dispatch it or request permissions.
+            val join = invite.joinIntent(activity, false)
+            check(join.component?.className == VoIPService::class.java.name && join.getBooleanExtra("video_call", false))
+            check(VoIPGroupNotification.resolveJoin(join) === invite)
+            val audio = invite.joinIntent(activity, true)
+            check(!audio.getBooleanExtra("video_call", true) && VoIPGroupNotification.resolveJoin(audio) === invite)
+            check(VoIPGroupNotification.resolveJoin(invite.joinIntent(activity, false).putExtra("account", 0)) == null)
+            check(VoIPGroupNotification.resolveJoin(invite.joinIntent(activity, false).putExtra("joinConference", byteArrayOf())) == null)
+            VoIPGroupNotification.currentState = fixture()
+            check(parseExpressiveIntent(intent) == null && VoIPGroupNotification.resolveJoin(join) == null)
+            VoIPGroupNotification.currentState = invite
+            invite.destroy()
+            check(parseExpressiveIntent(intent) == null && VoIPGroupNotification.resolveJoin(join) == null)
+        } finally {
+            VoIPGroupNotification.currentState = null
+        }
+    }
+    progress("group invitation: identity, answer routing, service command, audio fallback and stale actions; no service start")
     check(parseExpressiveIntent(answer(1, 79).putExtra("group_call_invite_msg_id", 123)) == null)
     check(parseExpressiveIntent(answer(1, 79).addFlags(android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)) == null)
     capture("settings")

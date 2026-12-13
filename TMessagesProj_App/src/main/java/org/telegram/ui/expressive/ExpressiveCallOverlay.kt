@@ -28,6 +28,8 @@ import android.os.Build
 import kotlinx.coroutines.launch
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.withResumed
 import kotlinx.coroutines.delay
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.ContactsController
@@ -35,9 +37,11 @@ import org.telegram.messenger.MessagesController
 import org.telegram.messenger.UserConfig
 import org.telegram.messenger.voip.Instance
 import org.telegram.messenger.voip.VideoCapturerDevice
+import org.telegram.messenger.voip.VoIPGroupNotification
 import org.telegram.messenger.voip.VoIPPreNotificationService
 import org.telegram.messenger.voip.VoIPService
 import org.telegram.messenger.voip.VoIPServiceState
+import org.telegram.tgnet.TLRPC
 import org.webrtc.RendererCommon
 import org.telegram.messenger.voip.render.TextureViewRenderer
 import java.util.Locale
@@ -67,9 +71,10 @@ internal data class ExpressiveCallUiState(
     val isFrontCamera: Boolean = true,
     /** P2-B7: 4-emoji end-to-end key visualisation (empty until keys are exchanged). */
     val emojiKey: List<String> = emptyList(),
-    val owner: VoIPServiceState? = null
+    val owner: VoIPServiceState? = null,
+    val conferenceEndpoint: String? = null
 ) {
-    val callId = owner?.privateCall?.id ?: 0L
+    val callId = owner?.privateCall?.id ?: owner?.groupCall?.id ?: 0L
 }
 
 /** P2-B7: latest signal strength reported by VoIPService.StateListener.onSignalBarsCountChanged. */
@@ -172,7 +177,16 @@ internal fun requiredCallPermissions(video: Boolean, isGranted: (String) -> Bool
 private fun Context.isPermissionGranted(permission: String): Boolean =
     ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
-private fun currentCall(): VoIPServiceState? = VoIPService.getSharedInstance() ?: VoIPPreNotificationService.getState()
+private fun currentCall(): VoIPServiceState? = VoIPService.getSharedState()
+
+internal fun ExpressiveIncomingAction.VoipCall.matches(call: VoIPServiceState?, identity: DialogAccount, locked: Boolean): Boolean {
+    if (identity.slot != accountSlot || identity.userId <= 0 || call == null) return false
+    if (invite != null) {
+        return !locked && call === invite && invite.matchesInvite(accountSlot, callId, invite.msg_id) &&
+            invite.matchesLogin(identity.userId, identity.loginTime)
+    }
+    return call.matchesIncomingCall(accountSlot, callId) && call.privateCall?.participant_id == identity.userId
+}
 
 internal fun hasActiveExpressiveCall(): Boolean = currentCall()?.callState?.let {
     it != VoIPService.STATE_ENDED && it != VoIPService.STATE_FAILED && it != VoIPService.STATE_BUSY && it != VoIPService.STATE_HANGING_UP
@@ -180,32 +194,45 @@ internal fun hasActiveExpressiveCall(): Boolean = currentCall()?.callState?.let 
 
 internal suspend fun acceptExpressiveIncomingCall(
     activity: FragmentActivity,
-    account: Int,
-    callId: Long,
+    target: ExpressiveIncomingAction.VoipCall,
     requestPermissions: (suspend (Array<String>) -> Boolean)?
 ): Boolean {
-    val call = currentCall()?.takeIf { it.matchesIncomingCall(account, callId) } ?: return false
+    val account = target.accountSlot
     if (!UserConfig.isValidAccount(account)) return false
     val config = UserConfig.getInstance(account)
     val identity = DialogAccount(account, config.clientUserId, config.loginTime)
-    if (call.privateCall?.participant_id != identity.userId) return false
+    fun matchingCall() = currentCall()?.takeIf { target.matches(it, identity, isExpressivePasscodeLocked()) }
+    val call = matchingCall() ?: return false
     val isVideo = call.isCallingVideo
     val needed = requiredCallPermissions(isVideo) { activity.isPermissionGranted(it) }
-    var audioOnlyFallback = false
     if (needed.isNotEmpty()) {
         requestPermissions?.invoke(needed)
-        if (!activity.isPermissionGranted(Manifest.permission.RECORD_AUDIO)) {
-            Toast.makeText(activity, "未获得麦克风权限，无法接听通话。", Toast.LENGTH_SHORT).show()
-            return false
-        }
-        if (isVideo && !activity.isPermissionGranted(Manifest.permission.CAMERA)) {
-            audioOnlyFallback = true
-            Toast.makeText(activity, "未获得相机权限，将以语音模式接听。", Toast.LENGTH_SHORT).show()
+        // ActivityResult may be delivered before the host resumes. Never start the conference from the background.
+        if (target.invite != null) {
+            if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return false
+            activity.withResumed { }
         }
     }
-    // The pre-notification may have handed this same call to the service during the permission prompt.
-    val live = currentCall()?.takeIf { it.matchesIncomingCall(account, callId) } ?: return false
-    if (!identity.isCurrent() || live.privateCall?.participant_id != identity.userId) return false
+    // A private pre-notification may have handed this same call to the service during the permission prompt.
+    val live = matchingCall() ?: return false
+    if (!identity.isCurrent() || activity.isFinishing) return false
+    if (!activity.isPermissionGranted(Manifest.permission.RECORD_AUDIO)) {
+        Toast.makeText(activity, "未获得麦克风权限，无法接听通话。", Toast.LENGTH_SHORT).show()
+        return false
+    }
+    val audioOnlyFallback = isVideo && !activity.isPermissionGranted(Manifest.permission.CAMERA)
+    if (audioOnlyFallback) Toast.makeText(activity, "未获得相机权限，将以语音模式接听。", Toast.LENGTH_SHORT).show()
+    if (live is VoIPGroupNotification.State) {
+        if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+            VoIPService.callIShouldHavePutIntoIntent != null || VoIPPreNotificationService.getState() != null) return false
+        return try {
+            // Only the service that takes over this exact invite may dismiss the notification.
+            ContextCompat.startForegroundService(activity, live.joinIntent(activity, audioOnlyFallback)) != null
+        } catch (_: RuntimeException) {
+            Toast.makeText(activity, "无法加入群组通话，请重试。", Toast.LENGTH_SHORT).show()
+            false
+        }
+    }
     if (live is VoIPService) {
         if (audioOnlyFallback) {
             live.videoCall = false
@@ -261,19 +288,27 @@ internal suspend fun startExpressiveVoipCall(
     }
 }
 
+internal fun conferenceCamera(participants: List<TLRPC.GroupCallParticipant>?, selfId: Long) = participants?.firstOrNull {
+    !it.self && !it.left && it.peer != null && it.peer.user_id > 0 && it.peer.user_id != selfId &&
+        it.video?.paused == false && !it.videoEndpoint.isNullOrEmpty() && it.videoEndpoint == it.video.endpoint
+}
+
 private fun snapshotActiveCallState(): ExpressiveCallUiState? {
     val service = VoIPService.getSharedInstance()
     if (service != null) {
         val state = service.getCallState()
         if (state != VoIPService.STATE_ENDED) {
             val user = service.getUser()
-            val name = user?.let { ContactsController.formatName(it.first_name, it.last_name) }.orEmpty()
+            val name = if (service.isConference) "群组通话" else user?.let { ContactsController.formatName(it.first_name, it.last_name) }.orEmpty()
             val localActive = service.getVideoState(false) == Instance.VIDEO_STATE_ACTIVE
-            val remoteActive = service.getRemoteVideoState() == Instance.VIDEO_STATE_ACTIVE
+            val endpoint = if (service.isConference && state == VoIPService.STATE_ESTABLISHED) {
+                conferenceCamera(service.groupParticipants, service.selfId)?.videoEndpoint
+            } else null
+            val remoteActive = if (service.isConference) endpoint != null else service.getRemoteVideoState() == Instance.VIDEO_STATE_ACTIVE
             return mapVoipCallState(
                 callState = state,
                 isOutgoing = service.isOutgoing(),
-                isVideo = service.videoCall || localActive || remoteActive,
+                isVideo = (!service.isConference && service.videoCall) || localActive || remoteActive,
                 peerName = name,
                 peerId = user?.id ?: 0L,
                 muted = service.isMicMute(),
@@ -285,14 +320,15 @@ private fun snapshotActiveCallState(): ExpressiveCallUiState? {
                 signalBars = expressiveSignalBars,
                 owner = service
             ).let { mapped ->
-                if (state == VoIPService.STATE_ESTABLISHED || state == VoIPService.STATE_RECONNECTING) {
+                if (service.isConference) mapped.copy(conferenceEndpoint = endpoint)
+                else if (state == VoIPService.STATE_ESTABLISHED || state == VoIPService.STATE_RECONNECTING) {
                     mapped.copy(emojiKey = computeCallEmojiKey(runCatching { service.getEncryptionKey() }.getOrNull(), runCatching { service.getGA() }.getOrNull()))
                 } else mapped
             }
         }
     }
-    val preState = VoIPPreNotificationService.getState()
-    if (preState != null) {
+    val preState = currentCall()
+    if (preState != null && preState !is VoIPService) {
         val state = preState.getCallState()
         if (state != VoIPService.STATE_ENDED) {
             val user = preState.getUser()
@@ -320,17 +356,19 @@ internal fun audioRouteLabel(route: Int): String = when (route) {
 }
 
 @Composable
-internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, onCallPresenceChanged: (Boolean) -> Unit = {}) {
+internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, passcodeLocked: Boolean = false, onCallPresenceChanged: (Boolean) -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val permissionsRequester = LocalPermissionsRequester.current
     var callUi by remember { mutableStateOf(snapshotActiveCallState()) }
-    val owner = callUi?.owner
+    // Never cover the passcode keypad with a conference invitation that requires unlocking.
+    val visible = callUi?.takeUnless { passcodeLocked && it.owner is VoIPGroupNotification.State }
+    val owner = visible?.owner
     var expanded by remember(owner) { mutableStateOf(true) }
     var revision by remember { mutableIntStateOf(0) }
     var routeDialogOpen by remember(owner) { mutableStateOf(false) }
     var pausedByMinimize by remember(owner) { mutableStateOf(false) }
-    val callPresent = callUi != null && callUi?.phase != ExpressiveCallPhase.Ended
+    val callPresent = visible != null && visible.phase != ExpressiveCallPhase.Ended
     LaunchedEffect(callPresent, expanded) { onCallPresenceChanged(callPresent && expanded) }
     DisposableEffect(Unit) { onDispose { onCallPresenceChanged(false) } }
 
@@ -375,7 +413,7 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, onCallPresence
         }
     }
 
-    val state = callUi ?: return
+    val state = visible ?: return
     // Collapse the full-screen overlay on system back instead of leaving the screen.
     val backOwner = context as? androidx.activity.ComponentActivity
     val backEnabled = expanded && state.phase != ExpressiveCallPhase.Incoming
@@ -490,10 +528,20 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, onCallPresence
     var localRenderer by remember { mutableStateOf<TextureViewRenderer?>(null) }
 
     // Separate sinks so toggling the local camera never interrupts the remote picture.
-    DisposableEffect(liveService, showVideoCanvas, remoteRenderer) {
+    val endpoint = state.conferenceEndpoint
+    DisposableEffect(liveService, showVideoCanvas, remoteRenderer, endpoint) {
         val svc = liveService
-        if (svc != null && showVideoCanvas) svc.setRemoteSink(remoteRenderer, false)
-        onDispose { svc?.setRemoteSink(null, false) }
+        val renderer = remoteRenderer
+        if (svc != null && svc.isConference) {
+            val participant = svc.groupParticipants?.firstOrNull { endpoint != null && it.videoEndpoint == endpoint && it.video != null }
+            val attached = participant != null && renderer != null && svc === currentCall() &&
+                svc.addExtraRemoteSink(participant, false, renderer)
+            // ChatObject mutates the participant in place; detach the original endpoint, not its replacement.
+            onDispose { if (attached) svc.removeExtraRemoteSink(endpoint, renderer) }
+        } else {
+            if (showVideoCanvas) svc?.setRemoteSink(renderer, false)
+            onDispose { svc?.setRemoteSink(null, false) }
+        }
     }
     DisposableEffect(liveService, showVideoCanvas, localRenderer) {
         val svc = liveService
@@ -526,7 +574,7 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, onCallPresence
                     },
                     onRelease = { view ->
                         if (remoteRenderer === view) {
-                            liveService?.setRemoteSink(null, false)
+                            if (liveService?.isConference == false) liveService.setRemoteSink(null, false)
                             remoteRenderer = null
                         }
                         runCatching { view.release() }
@@ -601,7 +649,11 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, onCallPresence
                         }
                     }
                     Text(
-                        if (state.isVideo) "Telegram Expressive 视频通话" else "Telegram Expressive 语音通话",
+                        when {
+                            owner?.isConference == true -> if (state.isVideo) "群组视频通话" else "群组语音通话"
+                            state.isVideo -> "Telegram Expressive 视频通话"
+                            else -> "Telegram Expressive 语音通话"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -643,14 +695,20 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, onCallPresence
                             )
                         }
                     }
-                    if (state.phase == ExpressiveCallPhase.Incoming) {
+                    if (state.phase == ExpressiveCallPhase.Incoming && owner != null) {
+                        val target = ExpressiveIncomingAction.VoipCall(owner.account, state.callId, owner as? VoIPGroupNotification.State)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    currentCall()?.takeIf { it.matchesIncomingCall(owner?.account ?: -1, state.callId) }?.declineIncomingCall()
+                                    val live = currentCall()
+                                    if (owner is VoIPGroupNotification.State) {
+                                        if (live === owner) owner.declineIncomingCall()
+                                    } else if (live?.matchesIncomingCall(owner.account, state.callId) == true) {
+                                        live.declineIncomingCall()
+                                    }
                                     revision++
                                 },
                                 shape = RoundedCornerShape(18.dp),
@@ -661,9 +719,8 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, onCallPresence
                             Button(
                                 onClick = {
                                     val activity = context as? FragmentActivity ?: return@Button
-                                    val account = owner?.account ?: return@Button
                                     scope.launch {
-                                        acceptExpressiveIncomingCall(activity, account, state.callId, permissionsRequester)
+                                        acceptExpressiveIncomingCall(activity, target, permissionsRequester)
                                         revision++
                                     }
                                 },
@@ -682,7 +739,7 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, onCallPresence
                             FilterChip(
                                 selected = state.muted,
                                 onClick = {
-                                    svc?.setMicMute(!state.muted, false, true)
+                                    if (svc != null && svc === currentCall()) svc.setMicMute(!state.muted, false, true)
                                     revision++
                                 },
                                 label = { Text(if (state.muted) "已静音" else "静音") },
@@ -728,7 +785,8 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, onCallPresence
                                             scope.launch {
                                                 val granted = context.isPermissionGranted(Manifest.permission.CAMERA) ||
                                                     (permissionsRequester?.invoke(arrayOf(Manifest.permission.CAMERA)) ?: false)
-                                                if (svc !== currentCall() || svc.callState != VoIPService.STATE_ESTABLISHED) return@launch
+                                                if (svc !== currentCall() || svc.callState != VoIPService.STATE_ESTABLISHED ||
+                                                    (svc.isConference && isExpressivePasscodeLocked())) return@launch
                                                 if (!granted) {
                                                     Toast.makeText(context, "未获得相机权限，无法开启视频画面。", Toast.LENGTH_SHORT).show()
                                                 } else {

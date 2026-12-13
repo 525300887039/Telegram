@@ -276,9 +276,9 @@ class ExpressiveActivity : FragmentActivity() {
                                 startExpressiveVoipCall(this@ExpressiveActivity, selection, video, ::requestPermissions)
                             }
                         },
-                        onAnswerIncomingCall = { account, callId ->
+                        onAnswerIncomingCall = { call ->
                             hostScope.launch {
-                                acceptExpressiveIncomingCall(this@ExpressiveActivity, account, callId, ::requestPermissions)
+                                acceptExpressiveIncomingCall(this@ExpressiveActivity, call, ::requestPermissions)
                             }
                         },
                         onOpenUrl = { url ->
@@ -375,7 +375,7 @@ class ExpressiveActivity : FragmentActivity() {
                                 )
                             }
                         }
-                        ExpressiveCallOverlay(onCallPresenceChanged = ::setCallWindowFlags)
+                        ExpressiveCallOverlay(passcodeLocked = locked, onCallPresenceChanged = ::setCallWindowFlags)
                     }
                     }
                 }

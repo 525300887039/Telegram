@@ -55,6 +55,7 @@ import org.telegram.messenger.support.LongSparseLongArray;
 import org.telegram.messenger.utils.EphemeralMessagesHelper;
 import org.telegram.messenger.voip.GroupCallMessagesController;
 import org.telegram.messenger.voip.VoIPDebugToSend;
+import org.telegram.messenger.voip.VoIPGroupNotification;
 import org.telegram.messenger.voip.VoIPPreNotificationService;
 import org.telegram.messenger.voip.VoIPService;
 import org.telegram.tgnet.ConnectionsManager;
@@ -13751,6 +13752,7 @@ public class MessagesController extends BaseController implements NotificationCe
         } else {
             getConnectionsManager().cleanup(type == 2);
         }
+        VoIPGroupNotification.onLogout(ApplicationLoader.applicationContext, currentAccount);
         getUserConfig().clearConfig();
         SharedPrefsHelper.cleanupAccount(currentAccount);
 
@@ -17878,7 +17880,7 @@ public class MessagesController extends BaseController implements NotificationCe
                                     updateGroupCall.call.id = call.call.id;
                                     updateGroupCall.call.access_hash = call.call.access_hash;
                                     call.processGroupCallUpdate(updateGroupCall);
-                                    if (VoIPService.getSharedInstance() != null) {
+                                    if (VoIPService.getSharedInstance() != null && VoIPService.getSharedInstance().getAccount() == currentAccount) {
                                         VoIPService.getSharedInstance().onGroupCallUpdated(updateGroupCall.call);
                                     }
                                 }
@@ -17899,7 +17901,7 @@ public class MessagesController extends BaseController implements NotificationCe
                                 updateGroupCall.call.id = call.call.id;
                                 updateGroupCall.call.access_hash = call.call.access_hash;
                                 call.processGroupCallUpdate(updateGroupCall);
-                                if (VoIPService.getSharedInstance() != null) {
+                                if (VoIPService.getSharedInstance() != null && VoIPService.getSharedInstance().getAccount() == currentAccount) {
                                     VoIPService.getSharedInstance().onGroupCallUpdated(updateGroupCall.call);
                                 }
                             }
@@ -18018,8 +18020,9 @@ public class MessagesController extends BaseController implements NotificationCe
                         if (call != null) {
                             call.processParticipantsUpdate(update, false);
                         }
-                        if (VoIPService.getSharedInstance() != null) {
-                            VoIPService.getSharedInstance().onGroupCallParticipantsUpdate(update);
+                        VoIPService service = VoIPService.getSharedInstance();
+                        if (service != null && service.getAccount() == currentAccount) {
+                            service.onGroupCallParticipantsUpdate(update);
                         }
                     } else if (baseUpdate instanceof TL_update.TL_updateGroupCall) {
                         TL_update.TL_updateGroupCall update = (TL_update.TL_updateGroupCall) baseUpdate;
@@ -18040,8 +18043,12 @@ public class MessagesController extends BaseController implements NotificationCe
                                 loadFullChat(-did, 0, true);
                             }
                         }
-                        if (VoIPService.getSharedInstance() != null) {
-                            VoIPService.getSharedInstance().onGroupCallUpdated(update.call);
+                        if (update.call instanceof TLRPC.TL_groupCallDiscarded) {
+                            VoIPGroupNotification.hideByCallId(ApplicationLoader.applicationContext, currentAccount, update.call.id);
+                        }
+                        VoIPService service = VoIPService.getSharedInstance();
+                        if (service != null && service.getAccount() == currentAccount) {
+                            service.onGroupCallUpdated(update.call);
                         }
                     } else if (baseUpdate instanceof TL_update.TL_updatePhoneCall) {
                         TL_update.TL_updatePhoneCall upd = (TL_update.TL_updatePhoneCall) baseUpdate;
@@ -18364,7 +18371,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         loadingArePaidReactionsAnonymous = false;
                     } else if (baseUpdate instanceof TL_update.TL_updateGroupCallChainBlocks) {
                         final VoIPService service = VoIPService.getSharedInstance();
-                        if (service != null && service.conference != null) {
+                        if (service != null && service.getAccount() == currentAccount && service.conference != null) {
                             service.conference.applyUpdate(null, (TL_update.TL_updateGroupCallChainBlocks) baseUpdate, true, null);
                         }
                     } else if (baseUpdate instanceof TL_update.TL_updateChatParticipantRank) {

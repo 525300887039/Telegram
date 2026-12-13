@@ -341,6 +341,7 @@ public class PushListenerController {
                     }
                     if (dialogId != 0) {
                         if ("CONF_CALL_REQUEST".equals(loc_key) || "CONF_VIDEOCALL_REQUEST".equals(loc_key)) {
+                            if (owner.loginTime != loginTime || owner.getClientUserId() != userId) return;
                             final long call_id = custom.getLong("call_id");
                             final int msg_id = custom.getInt("msg_id");
                             String[] args;
@@ -353,10 +354,11 @@ public class PushListenerController {
                             } else {
                                 args = null;
                             }
-                            if ((System.currentTimeMillis() - time) < MessagesController.getInstance(account).callRingTimeout) {
-                                VoIPGroupNotification.request(ApplicationLoader.applicationContext, account, dialogId, args != null && args.length > 2 ? args[2] : null, call_id, msg_id, "CONF_VIDEOCALL_REQUEST".equals(loc_key));
+                            long ageMs = System.currentTimeMillis() - time;
+                            if (ageMs < MessagesController.getInstance(account).callRingTimeout) {
+                                VoIPGroupNotification.request(ApplicationLoader.applicationContext, account, dialogId, args != null && args.length > 2 ? args[2] : null, call_id, msg_id, "CONF_VIDEOCALL_REQUEST".equals(loc_key), ageMs);
                             } else {
-                                VoIPGroupNotification.hide(ApplicationLoader.applicationContext, account, msg_id);
+                                VoIPGroupNotification.hide(ApplicationLoader.applicationContext, account, call_id, msg_id);
                             }
                         } else if ("READ_HISTORY".equals(loc_key)) {
                             int max_id = custom.getInt("max_id");

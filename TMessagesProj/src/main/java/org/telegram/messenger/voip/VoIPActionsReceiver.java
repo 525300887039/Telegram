@@ -16,12 +16,11 @@ public class VoIPActionsReceiver extends BroadcastReceiver {
 		int account = intent.getIntExtra("currentAccount", -1);
 		long callId = intent.getLongExtra("call_id", 0);
 		if (intent.hasExtra("group_call_invite_msg_id")) {
-			int messageId = intent.getIntExtra("group_call_invite_msg_id", 0);
 			VoIPGroupNotification.State group = VoIPGroupNotification.currentState;
-			if (group == null || !group.matchesInvite(account, callId, messageId)) return;
+			if (group == null || !group.matchesAction(intent)) return;
 			if ((pkg + ".DECLINE_CALL").equals(action)) group.declineIncomingCall();
 			else if ((pkg + ".ANSWER_CALL").equals(action)) group.acceptIncomingCall();
-			else if ((pkg + ".HIDE_CALL").equals(action)) VoIPGroupNotification.hide(context, account, messageId);
+			else if ((pkg + ".HIDE_CALL").equals(action)) VoIPGroupNotification.hide(context);
 			return;
 		}
 		VoIPService service = VoIPService.getSharedInstance();

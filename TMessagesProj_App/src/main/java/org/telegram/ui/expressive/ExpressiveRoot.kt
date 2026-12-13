@@ -135,11 +135,11 @@ internal fun ExpressiveRootScreen(
     val foreground = LocalChatMediaActive.current
     LaunchedEffect(pendingIncomingAction, passcodeLocked, activeAccount, foreground) {
         val pendingAction = pendingIncomingAction
-        // P0-9: calls may be answered while the passcode lock is shown (chat content stays behind the gate).
+        // Private calls keep their lock-screen controls. A group invitation requires an unlocked host.
         if (pendingAction is ExpressiveIncomingAction.VoipCall && pendingAction.token != lastHandledActionToken) {
-            if (!foreground || !onConsumeIncomingAction(pendingAction.token)) return@LaunchedEffect
+            if (!foreground || (passcodeLocked && pendingAction.invite != null) || !onConsumeIncomingAction(pendingAction.token)) return@LaunchedEffect
             lastHandledActionToken = pendingAction.token
-            if (pendingAction.callId != 0L) callbacks.onAnswerIncomingCall(pendingAction.accountSlot, pendingAction.callId)
+            if (pendingAction.callId != 0L) callbacks.onAnswerIncomingCall(pendingAction)
             return@LaunchedEffect
         }
         if (passcodeLocked || !foreground) return@LaunchedEffect

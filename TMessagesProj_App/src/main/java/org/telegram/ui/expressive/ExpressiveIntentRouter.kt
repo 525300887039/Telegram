@@ -6,6 +6,7 @@ import android.os.Bundle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
+import org.telegram.messenger.voip.VoIPGroupNotification
 import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 import kotlin.math.abs
@@ -91,6 +92,7 @@ internal sealed interface ExpressiveIncomingAction {
     data class VoipCall(
         val accountSlot: Int = -1,
         val callId: Long = 0,
+        val invite: VoIPGroupNotification.State? = null,
         override val token: Long = System.nanoTime()
     ) : ExpressiveIncomingAction
 
@@ -131,7 +133,7 @@ private val RESERVED_TME_PATHS = setOf(
 private val USERNAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]{3,63}$")
 
 internal fun parseExpressiveAction(action: String?): ExpressiveIncomingAction? = when (action) {
-    "voip" -> ExpressiveIncomingAction.VoipCall()
+    "voip", "voip_chat" -> ExpressiveIncomingAction.VoipCall()
     "new_dialog" -> ExpressiveIncomingAction.OpenContacts()
     else -> null
 }
@@ -190,11 +192,14 @@ internal fun parseExpressiveIntent(intent: Intent?): ExpressiveIncomingAction? {
     }
 
     if (action == "voip_answer") {
-        if (!ExpressiveEntryIntent.isCallAnswerIntent(intent) || intent.hasExtra("group_call_invite_msg_id")) return null
+        if (!ExpressiveEntryIntent.isCallAnswerIntent(intent)) return null
         val slot = intent.getIntExtra("currentAccount", -1)
         val callId = intent.getLongExtra("call_id", 0)
         if (slot !in 0 until UserConfig.MAX_ACCOUNT_COUNT || callId == 0L) return null
-        return ExpressiveIncomingAction.VoipCall(slot, callId)
+        val invite = if (intent.hasExtra("group_call_invite_msg_id") || intent.hasExtra("groupInviteToken")) {
+            VoIPGroupNotification.currentState?.takeIf { it.matchesAction(intent) } ?: return null
+        } else null
+        return ExpressiveIncomingAction.VoipCall(slot, callId, invite)
     }
     parseExpressiveAction(action)?.let { return it }
 

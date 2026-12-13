@@ -1286,16 +1286,17 @@ public class ChatObject {
         }
 
         public TLRPC.InputGroupCall getInputGroupCall() {
-            return getInputGroupCall(isConference);
+            // Message invitations need not include a public link.
+            TLRPC.InputGroupCall slug = isConference ? getInputGroupCall(true) : null;
+            return slug != null ? slug : getInputGroupCall(false);
         }
         public TLRPC.InputGroupCall getInputGroupCall(boolean bySlug) {
             if (call == null) return null;
             if (bySlug) {
-                if (call.invite_link == null) {
-                    return null;
-                }
-                TLRPC.TL_inputGroupCallSlug inputGroupCall = new TLRPC.TL_inputGroupCallSlug();
+                if (call.invite_link == null || call.invite_link.isEmpty()) return null;
                 List<String> segments = Uri.parse(call.invite_link).getPathSegments();
+                if (segments.isEmpty()) return null;
+                TLRPC.TL_inputGroupCallSlug inputGroupCall = new TLRPC.TL_inputGroupCallSlug();
                 inputGroupCall.slug = segments.get(segments.size() - 1);
                 return inputGroupCall;
             } else {

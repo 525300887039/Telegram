@@ -25,6 +25,8 @@ public class WearReplyReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         ApplicationLoader.postInitApplication();
+        int currentAccount = ExpressiveEntryIntent.unlockedNotificationAccount(intent);
+        if (currentAccount < 0) return;
         Bundle remoteInput = RemoteInput.getResultsFromIntent(intent);
         if (remoteInput == null) {
             return;
@@ -36,9 +38,8 @@ public class WearReplyReceiver extends BroadcastReceiver {
         long dialogId = intent.getLongExtra("dialog_id", 0);
         int maxId = intent.getIntExtra("max_id", 0);
         long topicId = intent.getLongExtra("topic_id", 0);
-        int currentAccount = intent.getIntExtra("currentAccount", 0);
         int[] voiceMsgIds = intent.getIntArrayExtra("voice_msg_ids");
-        if (dialogId == 0 || maxId == 0 || !UserConfig.isValidAccount(currentAccount)) {
+        if (dialogId == 0 || maxId <= 0 || topicId < 0 || DialogObject.isEncryptedDialog(dialogId)) {
             return;
         }
         AccountInstance accountInstance = AccountInstance.getInstance(currentAccount);
@@ -48,6 +49,7 @@ public class WearReplyReceiver extends BroadcastReceiver {
                 Utilities.globalQueue.postRunnable(() -> {
                     TLRPC.User user1 = accountInstance.getMessagesStorage().getUserSync(dialogId);
                     AndroidUtilities.runOnUIThread(() -> {
+                        if (user1 == null || ExpressiveEntryIntent.unlockedNotificationAccount(intent) != currentAccount) return;
                         accountInstance.getMessagesController().putUser(user1, true);
                         sendMessage(accountInstance, text, dialogId, topicId, maxId, voiceMsgIds);
                     });
@@ -60,6 +62,7 @@ public class WearReplyReceiver extends BroadcastReceiver {
                 Utilities.globalQueue.postRunnable(() -> {
                     TLRPC.Chat chat1 = accountInstance.getMessagesStorage().getChatSync(-dialogId);
                     AndroidUtilities.runOnUIThread(() -> {
+                        if (chat1 == null || ExpressiveEntryIntent.unlockedNotificationAccount(intent) != currentAccount) return;
                         accountInstance.getMessagesController().putChat(chat1, true);
                         sendMessage(accountInstance, text, dialogId, topicId, maxId, voiceMsgIds);
                     });

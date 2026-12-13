@@ -1,0 +1,156 @@
+package org.telegram.messenger
+
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import androidx.collection.LongSparseArray
+import org.json.JSONObject
+import org.telegram.SQLite.SQLiteDatabase
+import org.telegram.SQLite.SQLiteException
+import org.telegram.tgnet.TLRPC
+import java.io.File
+
+internal fun NotificationsController.readFixtureThrough(topic: Long, remaining: Int) =
+    removeReadNotifications(-9110, topic, 18, remaining)
+
+internal fun checkPushIdentity(context: Context) {
+    val users = longArrayOf(123, 5_000_000_001, 0, 0)
+    fun slot(raw: Any?) = PushListenerController.resolvePushAccount(raw, users)
+    check(slot(123) == 0 && slot("5000000001") == 1 && slot(5_000_000_001) == 1)
+    check(listOf(null, JSONObject.NULL, true, 123.0, 0, -1, 999, "123oops", "bad123", "9223372036854775808").all { slot(it) == -1 })
+    check(PushListenerController.resolvePushAccount(null, longArrayOf(0, 123, 0)) == 1)
+    check(PushListenerController.resolvePushAccount(123, longArrayOf(123, 123)) == -1)
+    check(PushListenerController.resolvePushAccount(null, longArrayOf(0, 0)) == -1)
+
+    fun tag(account: Int, dialog: Long) = NotificationsController.dialogNotificationTag(account, dialog)
+    check(setOf(tag(0, 0), tag(0, 123), tag(1, 123), tag(0, 4_294_967_418)).size == 4)
+    fun action(account: Int = 0, login: Int = 37, dialog: Long = -77, topic: Long = 1, id: Int = 2) =
+        Intent(context, WearReplyReceiver::class.java).apply {
+            ExpressiveEntryIntent.bindNotificationAction(this, account, users[account], login, dialog, topic, id)
+        }
+    val first = action()
+    check(ExpressiveEntryIntent.matchesNotificationOwner(first, 0, 123, 37))
+    check(!ExpressiveEntryIntent.matchesNotificationOwner(first, 0, 123, 38))
+    check(!ExpressiveEntryIntent.matchesNotificationOwner(first, 0, 124, 37))
+    check(ExpressiveEntryIntent.notificationAccount(first) == -1) // Signed-out fixture.
+    val pending = arrayListOf<PendingIntent>()
+    try {
+        fun token(intent: Intent) = PendingIntent.getBroadcast(context, 0, intent,
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT).also { pending.add(it) }
+        val original = token(first)
+        check(token(action()) == original)
+        for (intent in listOf(action(1), action(login = 38), action(dialog = -78), action(topic = 2), action(id = 3))) {
+            check(!first.filterEquals(intent) && token(intent) != original)
+        }
+    } finally {
+        pending.forEach { it.cancel() }
+    }
+}
+
+/** Exercise the production schema and codecs without opening an account database. */
+internal fun checkPushStorage(cache: File): Pair<ArrayList<MessageObject>, Collection<NotificationsController.StoryNotification>> {
+    val file = File.createTempFile("expressive-push-", ".db", cache)
+    val db = SQLiteDatabase(file.absolutePath)
+    try {
+        MessagesStorage.createTables(db)
+        fun sql(statement: String) = db.executeFast(statement).stepThis().dispose()
+        val now = System.currentTimeMillis() / 1000 * 1000
+        fun story(dialog: Long, id: Int, date: Long, live: Boolean = false) =
+            MessagesStorage.writeStoryPush(db, dialog, id, date, null, !live, live)
+        story(-9120, 27, now - 4000)
+        story(-9120, 28, now - 3000)
+        story(-9120, 29, now, live = true)
+        story(-9121, 27, now - 2000)
+        story(-9121, 28, now - 1000)
+        story(-9121, 29, now, live = true)
+        story(-9122, 29, now - 86401000)
+        sql("CREATE TRIGGER reject_update BEFORE INSERT ON story_pushes BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        check(runCatching { story(-9120, 28, now) }.exceptionOrNull() is SQLiteException)
+        sql("DROP TRIGGER reject_update")
+        MessagesStorage.deleteStoryPushes(db, -9120, 0, 27)
+        check(db.executeInt("SELECT COUNT(*) FROM story_pushes WHERE uid = -9120 AND sid = 28 AND date = ?", now - 3000) == 1)
+
+        fun preview(dialog: Long, id: Int, random: Long, reaction: Boolean = false) {
+            val row = TLRPC.TL_message().apply {
+                this.id = id
+                dialog_id = dialog
+                peer_id = TLRPC.TL_peerChannel().apply { channel_id = -dialog }
+                message = "push"
+                date = (now / 1000).toInt() - 10
+                random_id = random
+                reply_to = TLRPC.TL_messageReplyHeader().apply { forum_topic = true; reply_to_top_id = 70 }
+            }
+            val push = MessageObject(0, row, "preview", "fixture", null, false, false, true, false)
+            push.isStoryReactionPush = reaction
+            MessagesStorage.writePushMessage(db, push)
+        }
+        sql("INSERT INTO randoms_v2 VALUES(811, -1, -9110), (913, -2, ${DialogObject.makeEncryptedDialogId(3)})")
+        val secret = NotificationsController.globalSecretChatId
+        val chat = DialogObject.makeEncryptedDialogId(3)
+        sql("INSERT INTO randoms_v2 VALUES(912, -2, -9110)")
+        sql("INSERT INTO messages_v2(uid, mid, out, read_state, date) VALUES($chat, -2, 0, 0, 1), ($chat, -3, 0, 0, 2)")
+        val unread = MessagesStorage.queryUnreadNotifications(db, LongSparseArray<Int>().apply { put(chat, 2) })
+        try {
+            check(unread.next() && unread.intValue(3) == -3 && unread.isNull(7))
+            check(unread.next() && unread.longValue(5) == chat && unread.longValue(7) == 913L && !unread.next())
+        } finally {
+            unread.dispose()
+        }
+        check(MessagesStorage.hasRandomMessage(db, -9110, 811) && !MessagesStorage.hasRandomMessage(db, -9111, 811))
+        check(MessagesStorage.hasRandomMessage(db, secret, 913) && !MessagesStorage.hasRandomMessage(db, secret, 811))
+        check(!MessagesStorage.hasRandomMessage(db, DialogObject.makeEncryptedDialogId(4), 913))
+        preview(secret, 0, 913)
+        preview(-9110, 0, 811)
+        preview(-9111, 0, 811)
+        preview(-9111, 0, 812)
+        preview(-9111, 0, 812)
+        preview(-9111, 0, 813)
+        preview(-9111, 18, 813)
+        preview(-9111, -29, 0, reaction = true)
+        preview(-9110, 18, 0)
+        preview(-9110, 19, 0)
+        preview(-9120, 29, 0)
+        check(db.executeInt("SELECT COUNT(*) FROM unread_push_messages WHERE uid = -9111") == 4)
+        val stories = hashMapOf<Long, NotificationsController.StoryNotification>()
+        val first = MessagesStorage.readPushMessages(db, 0, stories)
+        check(first.none { it.dialogId == secret })
+        check(first.count { it.isLiveStoryPush } == 2 && first.any { it.id == 18 && it.dialogId == -9110L })
+        check(first.single { it.isStoryReactionPush }.id == -29 && first.none { it.isReactionPush })
+        check(stories.keys == setOf(-9120L, -9121L) && stories.values.all { it.hidden })
+        check(stories.getValue(-9120).dateByIds.keys == setOf(28) && stories.getValue(-9121).dateByIds.keys == setOf(27, 28))
+        sql("INSERT INTO messages_v2(uid, mid, date) VALUES(-9110, 19, ${now / 1000})")
+        sql("INSERT INTO dialogs(did, inbox_max) VALUES(-9110, 18)")
+        MessagesStorage.deleteStoryPushes(db, -9121, 29, 29)
+        stories.clear()
+        val rows = MessagesStorage.readPushMessages(db, 0, stories)
+        check(rows.none { it.dialogId == -9110L } && rows.single { it.isLiveStoryPush }.dialogId == -9120L)
+        val previews = rows.filter { it.dialogId == -9111L && !it.isStoryReactionPush }
+        check(previews.size == 3 && previews.map { it.messageOwner.random_id }.toSet() == setOf(811L, 812L, 813L))
+        check(previews.all { it.messageOwner.reply_to.reply_to_top_id == 70 && it.messageText == "preview" })
+        check(previews.single { it.id == 18 }.messageOwner.random_id == 813L)
+        preview(-9112, -29, 0, reaction = true)
+        MessagesStorage.deleteStoryReactionPushes(db, -9111)
+        check(db.executeInt("SELECT COUNT(*) FROM unread_push_messages WHERE uid = -9111") == 3)
+        check(db.executeInt("SELECT COUNT(*) FROM unread_push_messages WHERE uid = -9112 AND is_reaction = 2") == 1)
+        MessagesStorage.deleteStoryReactionPushes(db, 0)
+        check(db.executeInt("SELECT COUNT(*) FROM unread_push_messages WHERE is_reaction = 2") == 0)
+        check(MessagesController.unreadAfterRead(2, 19, 18, 1) == 1)
+        check(MessagesController.unreadAfterRead(4, 33, 18, 2) == 2)
+        check(MessagesController.unreadAfterRead(2, 19, 19, 0) == 0)
+        preview(-9111, 19, 0)
+        preview(-9111, -29, 0, reaction = true)
+        preview(-9112, 18, 0)
+        MessagesStorage.deleteReadPushes(db, -9111, 71, 18)
+        check(db.executeInt("SELECT COUNT(*) FROM unread_push_messages WHERE uid = -9111") == 5)
+        MessagesStorage.deleteReadPushes(db, -9111, 70, 18)
+        val kept = MessagesStorage.readPushMessages(db, 0, hashMapOf()).filter { it.dialogId == -9111L }
+        check(kept.map { it.id }.sorted() == listOf(-29, 0, 0, 19))
+        check(db.executeInt("SELECT COUNT(*) FROM unread_push_messages WHERE uid = -9112 AND mid = 18") == 1)
+        MessagesStorage.deleteReadPushes(db, -9111, 0, 19)
+        check(db.executeInt("SELECT COUNT(*) FROM unread_push_messages WHERE uid = -9111") == 3)
+        return rows to stories.values
+    } finally {
+        db.close()
+        file.delete()
+    }
+}

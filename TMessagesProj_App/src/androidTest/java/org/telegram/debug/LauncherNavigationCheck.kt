@@ -6,6 +6,9 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.collection.LongSparseArray
 import org.telegram.messenger.ExpressiveEntryIntent
+import org.telegram.messenger.checkPushIdentity
+import org.telegram.messenger.checkPushStorage
+import org.telegram.messenger.readFixtureThrough
 import org.telegram.messenger.MessageObject
 import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.NotificationsController
@@ -115,7 +118,8 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
     check(restorePendingRoute(Bundle()) == null)
     check(parseExpressiveIntent(Intent("com.tmessages.openchat1007").putExtra("chatId", 92).putExtra("topicId", 31))
         .let { it is ExpressiveIncomingAction.OpenChatById && it.dialogId == -92L && it.topicId == 31L })
-    report("notification target, account reuse, grouped tap and pending route recreation")
+    checkPushIdentity(targetContext)
+    report("notification target, 64-bit push accounts, distinct unsent reply actions, grouped tap and route recreation")
     report("restore: skip the visible topic, deduplicate pushes by channel/message or random id")
     fun push(channel: Long, id: Int, topic: Int, random: Long = 0): MessageObject {
         val row = TLRPC.TL_message().apply {
@@ -128,7 +132,13 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
         return MessageObject(0, row, "fixture", "fixture", null, false, false, true, false)
     }
     val controller = object : NotificationsController(0) {
-        override fun isGlobalNotificationsEnabled(type: Int) = type != NotificationsController.TYPE_REACTIONS_STORIES
+        var allowStoryReactions = false
+        override fun isGlobalNotificationsEnabled(type: Int) = allowStoryReactions || type != NotificationsController.TYPE_REACTIONS_STORIES
+        // Signed-out system delivery would dismiss and erase the very rows this fixture is checking.
+        var renders = 0
+        var alerted = false
+        override fun showOrUpdateNotification(notifyAboutLast: Boolean) { renders++; alerted = notifyAboutLast }
+        init { showBadgeNumber = false }
     }
     val loaded = java.util.concurrent.CountDownLatch(1)
     val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> loaded.countDown() }
@@ -159,6 +169,158 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
         }
         check(processed.await(5, java.util.concurrent.TimeUnit.SECONDS)) { "Missing mixed batch result" }
         check(controller.totalUnreadCount == 6) { "Mixed batch added ${controller.totalUnreadCount - 4} instead of 2" }
+        report("restore: same random id in two dialogs, promote each placeholder once, reject other accounts")
+        val reloaded = java.util.concurrent.CountDownLatch(1)
+        val onReload = NotificationCenter.NotificationCenterDelegate { _, _, _ -> reloaded.countDown() }
+        val foreign = push(9112, 17, 0).apply { currentAccount = 1; messageOwner.from_scheduled = true }
+        try {
+            runOnMainSync {
+                center.addObserver(onReload, NotificationCenter.dialogsUnreadCounterChanged)
+                controller.setOpenedDialogId(0, 0)
+                controller.processLoadedUnreadMessages(LongSparseArray(), null, arrayListOf(
+                    push(9110, 0, 70, 811), push(9111, 0, 70, 811), foreign
+                ), null, null, null, null)
+            }
+            check(reloaded.await(5, java.util.concurrent.TimeUnit.SECONDS)) { "Missing second restore" }
+        } finally {
+            runOnMainSync { center.removeObserver(onReload, NotificationCenter.dialogsUnreadCounterChanged) }
+        }
+        val before = controller.totalUnreadCount
+        fun deliver(vararg rows: MessageObject) {
+            val done = java.util.concurrent.CountDownLatch(1)
+            runOnMainSync { controller.processNewMessages(arrayListOf(*rows), true, false, done) }
+            check(done.await(5, java.util.concurrent.TimeUnit.SECONDS)) { "Missing promotion result" }
+        }
+        fun promoted(channel: Long) = MessageObject(0, push(channel, 18, 70, 811).messageOwner.apply {
+            message = "actual row"; from_scheduled = true
+        }, false, false)
+        val renders = controller.renders
+        deliver(promoted(9110), promoted(9111), promoted(9110))
+        val after = controller.totalUnreadCount
+        deliver(foreign, scheduled(9113, 19).apply { currentAccount = 1 })
+        check(before == 2 && after == 2 && controller.totalUnreadCount == 2) {
+            "Expected two dialogs; restored=$before, promoted=$after, after foreign=${controller.totalUnreadCount}"
+        }
+        check(controller.renders == renders + 1 && !controller.alerted) { "Promoted notification was stale or alerted again" }
+        val promotedRows = controller.pushMessagesSnapshot
+        check(promotedRows.size == 2 && promotedRows.all { !it.isFcmMessage && it.id == 18 && it.currentAccount == 0 })
+        check(promotedRows.map { it.dialogId }.toSet() == setOf(-9110L, -9111L))
+        controller.processEditedMessages(LongSparseArray<ArrayList<MessageObject>>().apply {
+            put(-9110L, arrayListOf(promoted(9110).apply { currentAccount = 1 }))
+        })
+        deliver(promoted(9111))
+        check(controller.pushMessagesSnapshot.none { it.currentAccount != 0 }) { "Foreign edit replaced a local row" }
+        controller.removeNotificationsForTopic(-9110, 70)
+        deliver(promoted(9111))
+        check(controller.totalUnreadCount == 1) { "Removing a topic also affected another dialog" }
+        deliver(promoted(9110))
+        check(controller.totalUnreadCount == 2) { "Removed notification left a stale index" }
+        report("live stories: deletion and read ranges stay in one dialog")
+        fun live(channel: Long) = push(channel, 29, 0).apply {
+            isLiveStoryPush = true
+            messageOwner.date = (System.currentTimeMillis() / 1000).toInt()
+        }
+        deliver(live(9120), live(9121), live(9121))
+        controller.processDeleteStory(-9120, 29)
+        deliver(promoted(9111))
+        check(controller.pushMessagesSnapshot.filter { it.isLiveStoryPush }.map { it.dialogId } == listOf(-9121L)) {
+            "Deleting one live story removed its neighbor"
+        }
+        deliver(live(9120))
+        controller.processReadStories(-9121, 29)
+        deliver(promoted(9111))
+        check(controller.pushMessagesSnapshot.filter { it.isLiveStoryPush }.map { it.dialogId } == listOf(-9120L)) {
+            "Reading one live story affected a different dialog or left a stale index"
+        }
+        deliver(push(9120, 29, 0), live(9120))
+        check(controller.pushMessagesSnapshot.count { it.dialogId == -9120L && it.id == 29 } == 2)
+        controller.processReadMessages(null, -9120, 0, 29, false)
+        deliver(foreign)
+        check(controller.pushMessagesSnapshot.single { it.dialogId == -9120L }.isLiveStoryPush)
+        check(controller.totalUnreadCount == 2) { "A story changed the chat unread count" }
+
+        report("temporary SQLite: exact preview matches, random IDs, failed writes, live and grouped story restore")
+        val (stored, stories) = checkPushStorage(targetContext.cacheDir)
+        runOnMainSync { controller.processLoadedUnreadMessages(LongSparseArray(), null, stored, null, null, null, stories) }
+        deliver(foreign)
+        check(controller.pushMessagesSnapshot.count { it.dialogId == -9120L && it.id == 29 } == 2)
+        check(controller.totalUnreadCount == 4) { "Live story counted as an unread message on restore" }
+        val other = stories.single { it.date == stories.maxOf { s -> s.date } }
+        val oldest = other.date
+        val initialRenders = controller.renders
+        controller.processIgnoreStories(-9120)
+        controller.processReadStories(-9121, 27)
+        deliver(foreign)
+        check(other.date == oldest + 1000 && controller.renders == initialRenders + 2 && !controller.alerted) {
+            "Grouped story read lost newer rows or affected another dialog"
+        }
+        check(!controller.pushMessagesSnapshot.single { it.dialogId == -9120L }.isLiveStoryPush)
+        controller.processDeleteStory(-9121, 27)
+        controller.processDeleteStory(-9121, 28)
+        controller.processIgnoreStories(-9121)
+        deliver(foreign)
+        check(controller.renders == initialRenders + 3 && controller.totalUnreadCount == 4)
+        report("live and grouped stories: same-ID chat row preserved; scoped ignore, partial read and delete passed")
+        controller.allowStoryReactions = true
+        runOnMainSync { controller.processLoadedUnreadMessages(LongSparseArray(), null, stored, null, null, null, null) }
+        deliver(foreign)
+        check(controller.pushMessagesSnapshot.single { it.isStoryReactionPush }.id == -29)
+        check(controller.totalUnreadCount == 4) { "Story reaction counted as unread chat: ${controller.totalUnreadCount}" }
+        fun reaction(channel: Long) = scheduled(channel, -29).apply { isStoryReactionPush = true }
+        deliver(reaction(9112))
+        controller.processIgnoreStoryReactions(-9111)
+        deliver(foreign)
+        check(controller.pushMessagesSnapshot.single { it.isStoryReactionPush }.dialogId == -9112L)
+        deliver(reaction(9111))
+        check(controller.pushMessagesSnapshot.count { it.isStoryReactionPush } == 2)
+        controller.processIgnoreStoryReactions(0)
+        controller.processIgnoreStories(-9120)
+        deliver(foreign)
+        check(controller.pushMessagesSnapshot.none { it.isStoryReactionPush || it.isLiveStoryPush })
+        check(controller.totalUnreadCount == 4)
+        report("story reactions: scoped and global dismissal preserve the chat count")
+        val secret = org.telegram.messenger.DialogObject.makeEncryptedDialogId(3)
+        fun encrypted(dialog: Long, id: Int) = TLRPC.TL_message().apply {
+            this.id = id
+            dialog_id = dialog
+            peer_id = TLRPC.TL_peerUser().apply { user_id = 121 }
+            message = "fixture"
+            random_id = 913
+        }
+        val anonymous = MessageObject(0, encrypted(NotificationsController.globalSecretChatId, 0), "fixture", "", null, true, false, false, false)
+        runOnMainSync { controller.processLoadedUnreadMessages(LongSparseArray(), null, arrayListOf(anonymous, push(9110, 0, 0, 913)), null, null, null, null) }
+        deliver(foreign)
+        val beforeSecret = controller.renders
+        deliver(MessageObject(0, encrypted(secret, -2), false, false))
+        check(controller.renders == beforeSecret + 1 && !controller.alerted)
+        val resolved = controller.pushMessagesSnapshot
+        check(resolved.size == 2 && resolved.single { it.dialogId == secret }.id == -2 && resolved.any { it.dialogId == -9110L }) {
+            "Anonymous secret preview survived promotion: ${resolved.size} rows"
+        }
+        check(controller.totalUnreadCount == 2)
+        controller.removeNotificationsForDialog(secret)
+        deliver(foreign)
+        check(controller.totalUnreadCount == 1 && controller.pushMessagesSnapshot.single().dialogId == -9110L)
+        runOnMainSync {
+            controller.setOpenedDialogId(secret, 0)
+            controller.processLoadedUnreadMessages(LongSparseArray(), null, arrayListOf(anonymous), null, null, null, null)
+        }
+        deliver(MessageObject(0, encrypted(secret, -2), false, false))
+        check(controller.totalUnreadCount == 0 && controller.pushMessagesSnapshot.isEmpty())
+        report("anonymous encrypted preview respects the resolved chat and preserves unrelated channel pushes")
+        runOnMainSync {
+            controller.setOpenedDialogId(0, 0)
+            controller.processLoadedUnreadMessages(LongSparseArray(), null, arrayListOf(
+                push(9110, 17, 71), push(9110, 18, 70), push(9110, 19, 70), push(9110, 0, 70, 921)
+            ), null, null, null, null)
+        }
+        controller.readFixtureThrough(70, -1)
+        deliver(foreign)
+        check(controller.totalUnreadCount == 3 && controller.pushMessagesSnapshot.map { it.id }.sorted() == listOf(0, 17, 19))
+        controller.readFixtureThrough(0, 0)
+        deliver(foreign)
+        check(controller.totalUnreadCount == 2 && controller.pushMessagesSnapshot.map { it.id }.sorted() == listOf(0, 19))
+        report("bounded notification read retains newer messages, unresolved previews and sibling topics")
     } finally {
         runOnMainSync {
             center.removeObserver(observer, NotificationCenter.dialogsUnreadCounterChanged)

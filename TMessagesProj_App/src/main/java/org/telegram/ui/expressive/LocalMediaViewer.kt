@@ -179,7 +179,7 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                 // The dialog has its own view tree; playback must observe the original host's pause.
                 CompositionLocalProvider(LocalLifecycleOwner provides hostOwner, LocalChatMediaActive provides (active && isCurrentPage)) {
                 Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                key(row.id) {
+                key(accountSlot, row.source?.dialog_id, row.id) {
                     val active = active && isCurrentPage
                     val media = checkNotNull(row.media)
                     val rowExportable = media.file != null && canExport(row)

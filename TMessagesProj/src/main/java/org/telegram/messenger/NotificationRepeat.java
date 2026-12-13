@@ -22,10 +22,15 @@ public class NotificationRepeat extends IntentService {
         if (intent == null) {
             return;
         }
-        final int currentAccount = intent.getIntExtra("currentAccount", UserConfig.selectedAccount);
-        if (!UserConfig.isValidAccount(currentAccount)) {
+        ApplicationLoader.postInitApplication();
+        int currentAccount = ExpressiveEntryIntent.notificationAccount(intent);
+        if (currentAccount < 0) {
             return;
         }
-        AndroidUtilities.runOnUIThread(() -> NotificationsController.getInstance(currentAccount).repeatNotificationMaybe());
+        AndroidUtilities.runOnUIThread(() -> {
+            if (ExpressiveEntryIntent.notificationAccount(intent) == currentAccount) {
+                NotificationsController.getInstance(currentAccount).repeatNotificationMaybe();
+            }
+        });
     }
 }

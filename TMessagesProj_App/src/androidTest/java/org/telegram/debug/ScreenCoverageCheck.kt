@@ -11,6 +11,9 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import org.telegram.messenger.ExpressiveHostBridge
 import org.telegram.messenger.SharedConfig
 import java.io.File
 
@@ -324,4 +327,38 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     while (!has("对话文件夹") && scrollAttempts++ < 6) scrollDown()
     await("folders bridge visible") { has("对话文件夹") }
     check(openedNativeSetting.isEmpty())
+    progress("camera: unconsumed result survives a second activity recreation without launching a camera")
+    val file = File(targetContext.filesDir, "cache/expressive-camera/camera_${java.util.UUID.randomUUID()}.jpg")
+    val target = ChatKey(account, sel.dialogId, 42).cameraTarget
+    val host = ExpressiveActivity::class.java
+    // Seed only the pending result fields; no permission prompt, account, camera intent or media capture.
+    val result = host.getDeclaredMethod("onCameraResult", Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+    val captures = host.getDeclaredField("recoveredCameraCaptures").apply { isAccessible = true }
+    fun captureOf(owner: Activity) = runBlocking(Dispatchers.Main) {
+        (captures.get(owner) as List<*>).singleOrNull() as? RecoveredCameraCapture
+    }
+    fun recreate(old: Activity): ExpressiveActivity {
+        runBlocking(Dispatchers.Main) { old.recreate() }
+        await("recreated host") { runBlocking(Dispatchers.Main) {
+            ExpressiveHostBridge.getCurrentActivity()?.let { it !== old && it.hasWindowFocus() } == true
+        } }
+        return ExpressiveHostBridge.getCurrentActivity() as ExpressiveActivity
+    }
+    try {
+        file.parentFile!!.mkdirs()
+        file.writeText("fixture")
+        runBlocking(Dispatchers.Main) {
+            host.getDeclaredField("pendingCameraPath").apply { isAccessible = true }.set(activity, file.path)
+            host.getDeclaredField("pendingCameraTarget").apply { isAccessible = true }.set(activity, target)
+        }
+        val first = recreate(activity)
+        runBlocking(Dispatchers.Main) { result.invoke(first, true) }
+        val ready = checkNotNull(captureOf(first))
+        check(ready.target == target && ready.uri.lastPathSegment == file.name && !ready.isVideo)
+        val second = recreate(first)
+        val restored = checkNotNull(captureOf(second)) { "Unconsumed camera result lost on second recreation" }
+        check(restored.uri == ready.uri && restored.target == target && !restored.isVideo)
+        runBlocking(Dispatchers.Main) { restored.onConsumed() }
+        check(!file.exists() && captureOf(recreate(second)) == null) { "Consumed camera result replayed" }
+    } finally { file.delete() }
 }

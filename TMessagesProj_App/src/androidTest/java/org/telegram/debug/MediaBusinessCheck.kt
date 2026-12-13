@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -90,6 +91,27 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
             }
         }
         fun closeComposer() = runOnMainSync { checkNotNull(composeView(activity.window.decorView)).setContent {} }
+        if (!skipVideoForEmulator) {
+            progress("local video: switching account with the same file and id must discard the previous player")
+            val row = CachedMessage(22, "video", 1, false, true, source = TLRPC.TL_message(),
+                media = CachedMedia(MediaKind.Video, "local", file = video))
+            var slot by mutableIntStateOf(0)
+            runOnMainSync {
+                checkNotNull(composeView(activity.window.decorView)).setContent {
+                    MaterialExpressiveTheme { Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                        Text("slot $slot")
+                        ExpressiveExoVideo(slot, row, active = true, modifier = Modifier.width(380.dp))
+                    } }
+                }
+            }
+            await("first player") { has("播放视频") }
+            tap("播放视频"); await("active player") { has("暂停播放") }
+            runOnMainSync { slot = 1 }
+            await("second account") { has("slot 1") }
+            settle()
+            check(has("播放视频") && !has("暂停播放") && !has("继续播放")) { "Same-file player survived the account change" }
+            closeComposer(); settle()
+        }
         store.write(key, LocalChatDraft("本机未发送"))
         showComposer()
         await("restored local draft") { nodes().any { it.text?.toString() == "本机未发送" } }
@@ -130,19 +152,32 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         store.write(key, album)
         showComposer()
         await("album lock") { has("保留提交副本，写新草稿") }
-        fun queued(id: Int, dialog: Long = key.dialogId, slot: Int = key.account.slot) = runOnMainSync {
+        fun queued(id: Int, dialog: Long = key.dialogId, slot: Int = key.account.slot, index: Int = if (id == -55) 0 else 1) = runOnMainSync {
             val message = TLRPC.TL_message().apply {
                 this.id = id; dialog_id = dialog; out = true; send_state = 1; message = "本机入队"
                 peer_id = TLRPC.TL_peerChannel().apply { channel_id = -dialog }
-                params = hashMapOf("expressive_submission" to album.submission)
+                params = hashMapOf("expressive_submission" to album.submission, "expressive_album_index" to index.toString())
             }
             val row = MessageObject(slot, message, false, false)
             events.postNotificationName(NotificationCenter.didReceiveNewMessages, dialog, arrayListOf(row), true, 1)
         }
         queued(-55); queued(-55); queued(-56, -88); queued(-56, slot = 1)
+        queued(23, index = 0)
         settle()
-        check(store.read(key).submission == album.submission)
+        check(store.read(key).submission == album.submission) { "A remapped album item unlocked both slots" }
+        runOnMainSync {
+            events.postNotificationName(NotificationCenter.messageSendError, -55)
+            events.postNotificationName(NotificationCenter.messageSendError, 23)
+        }
         queued(-56)
+        settle()
+        check(store.read(key).submission == album.submission) { "Failed album member remained counted" }
+        runOnMainSync { events.postNotificationName(NotificationCenter.messagesDeleted, arrayListOf(-56), 77L, true) }
+        queued(-55)
+        settle()
+        check(store.read(key).submission == album.submission) { "Cancelled album member remained counted" }
+        queued(-56)
+        progress("album: id remap, failure and cancellation cannot complete a partial handoff")
         await("scheduled album handoff") { store.read(key).submission.isEmpty() && store.read(key).allAttachments.isEmpty() }
         settle()
         val beforeAck = scheduledLoads
@@ -193,6 +228,13 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
             check(runCatching { submitChatDraft(key, native, draft, store, business) }.isFailure)
             check(store.read(key) == draft && sends == 0)
             rejectBeforeDispatch = false
+            val interrupted = ChatBusiness({ native }, { null }, { _, _, _ -> throw CancellationException("interrupted") }, {})
+            check(runCatching { submitChatDraft(key, native, draft, store, interrupted) }.exceptionOrNull() is CancellationException)
+            val uncertain = ChatDraftStore(prefs).read(key)
+            check(uncertain.submission.isNotBlank() && uncertain.text == draft.text)
+            check(runCatching { submitChatDraft(key, native, draft, store, business) }.isFailure && sends == 0)
+            store.nextDraft(key, uncertain.submission)
+            progress("interrupted dispatch survives reopen and cannot be sent again automatically")
             store.write(key, draft.copy(anchor = 32, offset = 17))
             val submitted = submitChatDraft(key, native, draft, store, business)
             check(submitted.anchor == 32 && submitted.offset == 17)
@@ -209,7 +251,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         sends = 0; prefs.edit().clear().commit()
         progress("same UI: native draft import, cancel, stale confirmation, send once and original-message retry")
         val failed = CachedMessage(-5, "失败样本", 1700000000, true, true,
-            source = TLRPC.TL_message().apply { params = hashMapOf("expressive_submission" to "fixture") }, sendState = 2)
+            source = TLRPC.TL_message().apply { id = -5; dialog_id = key.dialogId; random_id = 75; params = hashMapOf("expressive_submission" to "fixture") }, sendState = 2)
         runOnMainSync {
             checkNotNull(composeView(activity.window.decorView)).setContent {
                 MaterialExpressiveTheme {

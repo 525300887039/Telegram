@@ -1740,58 +1740,90 @@ public class MessagesStorage extends BaseController {
         });
     }
 
-    public void putStoryPushMessage(NotificationsController.StoryNotification push) {
+    public void putStoryPushMessage(MessageObject row) {
+        final long dialogId = row.getDialogId();
+        final int id = row.getId();
+        final long date = row.messageOwner.date * 1000L;
+        final String name = row.localName;
+        final boolean hidden = row.isStoryPushHidden, live = row.isLiveStoryPush;
         storageQueue.postRunnable(() -> {
             try {
-                database.executeFast("DELETE FROM story_pushes WHERE uid = " + push.dialogId).stepThis().dispose();
-                SQLitePreparedStatement state = database.executeFast("REPLACE INTO story_pushes VALUES(?, ?, ?, ?, ?, ?)");
-                for (Map.Entry<Integer, Pair<Long, Long>> e : push.dateByIds.entrySet()) {
-                    int id = e.getKey();
-                    long date = e.getValue().first;
-                    long expire_date = e.getValue().second;
-                    state.requery();
-                    state.bindLong(1, push.dialogId);
-                    state.bindInteger(2, id);
-                    state.bindLong(3, date);
-                    if (push.localName == null) {
-                        push.localName = "";
-                    }
-                    state.bindString(4, push.localName);
-                    state.bindInteger(5, push.hidden ? 1 : 0);
-                    state.bindLong(6, expire_date);
-                    state.step();
-                }
-                state.dispose();
+                writeStoryPush(database, dialogId, id, date, name, hidden, live);
             } catch (Exception e) {
                 checkSQLException(e);
             }
         });
     }
 
-    public void deleteStoryPushMessage(long dialogId) {
+    // Replace one story atomically; never delete its siblings or iterate a mutable notification on the storage queue.
+    static void writeStoryPush(SQLiteDatabase db, long dialogId, int id, long date, String name, boolean hidden, boolean live) throws SQLiteException {
+        SQLitePreparedStatement state = db.executeFast("REPLACE INTO story_pushes (uid, sid, date, localName, flags, expire_date, live) VALUES(?, ?, ?, ?, ?, ?, ?)");
+        try {
+            state.bindLong(1, dialogId);
+            state.bindInteger(2, id);
+            state.bindLong(3, date);
+            state.bindString(4, name == null ? "" : name);
+            state.bindInteger(5, hidden ? 1 : 0);
+            state.bindLong(6, date + 86400000L);
+            state.bindInteger(7, live ? 1 : 0);
+            state.step();
+        } finally {
+            state.dispose();
+        }
+    }
+
+    static void deleteStoryPushes(SQLiteDatabase db, long dialogId, int minId, int maxId) throws SQLiteException {
+        db.executeFast("DELETE FROM story_pushes WHERE uid = " + dialogId + " AND sid BETWEEN " + minId + " AND " + maxId).stepThis().dispose();
+    }
+
+    public void deleteStoryPushes(long dialogId, int minId, int maxId) {
         storageQueue.postRunnable(() -> {
             try {
-                database.executeFast("DELETE FROM story_pushes WHERE uid = " + dialogId).stepThis().dispose();
+                deleteStoryPushes(database, dialogId, minId, maxId);
             } catch (Exception e) {
                 checkSQLException(e);
             }
         });
     }
 
-    public void deleteAllStoryPushMessages() {
+    public void deleteExpiredStoryPushes(long now) {
         storageQueue.postRunnable(() -> {
             try {
-                database.executeFast("DELETE FROM story_pushes").stepThis().dispose();
+                database.executeFast("DELETE FROM story_pushes WHERE expire_date <= " + now).stepThis().dispose();
             } catch (Exception e) {
                 checkSQLException(e);
             }
         });
     }
 
-    public void deleteAllStoryReactionPushMessages() {
+    public void deleteGroupedStoryPushes() {
         storageQueue.postRunnable(() -> {
             try {
-                database.executeFast("DELETE FROM unread_push_messages WHERE is_reaction = 2").stepThis().dispose();
+                database.executeFast("DELETE FROM story_pushes WHERE COALESCE(live, 0) = 0").stepThis().dispose();
+            } catch (Exception e) {
+                checkSQLException(e);
+            }
+        });
+    }
+
+    static void deleteStoryReactionPushes(SQLiteDatabase db, long dialogId) throws SQLiteException {
+        db.executeFast("DELETE FROM unread_push_messages WHERE is_reaction = 2" + (dialogId == 0 ? "" : " AND uid = " + dialogId)).stepThis().dispose();
+    }
+
+    public void deleteStoryReactionPushes(long dialogId) {
+        storageQueue.postRunnable(() -> {
+            try {
+                deleteStoryReactionPushes(database, dialogId);
+            } catch (Exception e) {
+                checkSQLException(e);
+            }
+        });
+    }
+
+    public void removePushPreview(long dialogId, long randomId) {
+        storageQueue.postRunnable(() -> {
+            try {
+                database.executeFast("DELETE FROM unread_push_messages WHERE uid = " + dialogId + " AND COALESCE(mid, 0) = 0 AND random = " + randomId).stepThis().dispose();
             } catch (Exception e) {
                 checkSQLException(e);
             }
@@ -1801,50 +1833,47 @@ public class MessagesStorage extends BaseController {
     public void putPushMessage(MessageObject message) {
         storageQueue.postRunnable(() -> {
             try {
-                NativeByteBuffer data = new NativeByteBuffer(message.messageOwner.getObjectSize());
-                message.messageOwner.serializeToStream(data);
-
-                int flags = 0;
-                if (message.localType == 2) {
-                    flags |= 1;
-                }
-                if (message.localChannel) {
-                    flags |= 2;
-                }
-
-                SQLitePreparedStatement state = database.executeFast("REPLACE INTO unread_push_messages VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-                state.requery();
-                state.bindLong(1, message.getDialogId());
-                state.bindInteger(2, message.getId());
-                state.bindLong(3, message.messageOwner.random_id);
-                state.bindInteger(4, message.messageOwner.date);
-                state.bindByteBuffer(5, data);
-                if (message.messageText == null) {
-                    state.bindNull(6);
-                } else {
-                    state.bindString(6, message.messageText.toString());
-                }
-                if (message.localName == null) {
-                    state.bindNull(7);
-                } else {
-                    state.bindString(7, message.localName);
-                }
-                if (message.localUserName == null) {
-                    state.bindNull(8);
-                } else {
-                    state.bindString(8, message.localUserName);
-                }
-                state.bindInteger(9, flags);
-                state.bindLong(10, MessageObject.getTopicId(currentAccount, message.messageOwner, false));
-                state.bindInteger(11, (message.isReactionPush ? 1 : 0) + (message.isStoryReactionPush ? 1 : 0));
-                state.step();
-
-                data.reuse();
-                state.dispose();
+                writePushMessage(database, message);
             } catch (Exception e) {
                 checkSQLException(e);
             }
         });
+    }
+
+    static void writePushMessage(SQLiteDatabase db, MessageObject message) throws Exception {
+        // NULL keeps distinct previews under PRIMARY KEY(uid, mid). Reuse only this random ID's row, including legacy mid=0.
+        SQLitePreparedStatement state = db.executeFast("REPLACE INTO unread_push_messages (rowid, uid, mid, random, date, data, fm, name, uname, flags, topicId, is_reaction) " +
+                "VALUES ((SELECT rowid FROM unread_push_messages WHERE uid = ?1 AND random = ?3 AND ?3 != 0 AND COALESCE(mid, 0) = 0), " +
+                "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)");
+        try {
+            state.bindLong(1, message.getDialogId());
+            if (message.getId() == 0 && message.messageOwner.random_id != 0) state.bindNull(2);
+            else state.bindInteger(2, message.getId());
+            state.bindLong(3, message.messageOwner.random_id);
+            state.bindInteger(4, message.messageOwner.date);
+            state.bindTlObject(5, message.messageOwner);
+            if (message.messageText == null) {
+                state.bindNull(6);
+            } else {
+                state.bindString(6, message.messageText.toString());
+            }
+            if (message.localName == null) {
+                state.bindNull(7);
+            } else {
+                state.bindString(7, message.localName);
+            }
+            if (message.localUserName == null) {
+                state.bindNull(8);
+            } else {
+                state.bindString(8, message.localUserName);
+            }
+            state.bindInteger(9, (message.localType == 2 ? 1 : 0) | (message.localChannel ? 2 : 0));
+            state.bindLong(10, MessageObject.getTopicId(message.currentAccount, message.messageOwner, false));
+            state.bindInteger(11, message.isStoryReactionPush ? 2 : message.isReactionPush ? 1 : 0);
+            state.step();
+        } finally {
+            state.dispose();
+        }
     }
 
     /**
@@ -2220,6 +2249,7 @@ public class MessagesStorage extends BaseController {
                 database.executeFast("DELETE FROM profile_stories_albums").stepThis().dispose();
                 database.executeFast("DELETE FROM profile_stories_albums_links").stepThis().dispose();
                 database.executeFast("DELETE FROM story_pushes").stepThis().dispose();
+                database.executeFast("DELETE FROM unread_push_messages").stepThis().dispose();
                 database.executeFast("DELETE FROM dialog_photos").stepThis().dispose();
                 database.executeFast("DELETE FROM dialog_photos_count").stepThis().dispose();
                 database.executeFast("DELETE FROM saved_reaction_tags").stepThis().dispose();
@@ -4567,10 +4597,115 @@ public class MessagesStorage extends BaseController {
         }
     }
 
+    static ArrayList<MessageObject> readPushMessages(SQLiteDatabase db, int account, HashMap<Long, NotificationsController.StoryNotification> stories) throws SQLiteException {
+        // A newer message in another dialog says nothing about whether this preview was delivered.
+        db.executeFast("DELETE FROM unread_push_messages WHERE COALESCE(is_reaction, 0) = 0 AND (" +
+                "(mid > 0 AND (EXISTS (SELECT 1 FROM messages_v2 m WHERE m.uid = unread_push_messages.uid AND m.mid = unread_push_messages.mid) " +
+                "OR EXISTS (SELECT 1 FROM dialogs d WHERE d.did = unread_push_messages.uid AND d.inbox_max >= unread_push_messages.mid))) " +
+                "OR (COALESCE(mid, 0) = 0 AND random != 0 AND EXISTS (SELECT 1 FROM randoms_v2 r WHERE r.random_id = unread_push_messages.random " +
+                "AND (r.uid = unread_push_messages.uid OR (unread_push_messages.uid = " + NotificationsController.globalSecretChatId +
+                " AND r.uid >= " + DialogObject.makeEncryptedDialogId(0) + ")))))").stepThis().dispose();
+        ArrayList<MessageObject> rows = new ArrayList<>();
+        SQLiteCursor cursor = db.queryFinalized("SELECT data, mid, date, uid, random, fm, name, uname, flags, topicId, is_reaction FROM unread_push_messages ORDER BY date DESC LIMIT 50");
+        try {
+            while (cursor.next()) {
+                TLRPC.Message message = cursor.tlObjectValue(0, TLRPC.Message::TLdeserialize, false);
+                if (message == null || message.peer_id == null) continue;
+                message.id = cursor.intValue(1);
+                message.date = cursor.intValue(2);
+                message.dialog_id = cursor.longValue(3);
+                message.random_id = cursor.longValue(4);
+                String messageText = cursor.isNull(5) ? null : cursor.stringValue(5);
+                String name = cursor.isNull(6) ? null : cursor.stringValue(6);
+                String userName = cursor.isNull(7) ? null : cursor.stringValue(7);
+                int flags = cursor.intValue(8);
+                int topicId = cursor.intValue(9);
+                if (MessageObject.getFromChatId(message) == 0 && DialogObject.isUserDialog(message.dialog_id)) {
+                    message.from_id = new TLRPC.TL_peerUser();
+                    message.from_id.user_id = message.dialog_id;
+                }
+                if (topicId != 0) {
+                    message.reply_to = new TLRPC.TL_messageReplyHeader();
+                    message.reply_to.forum_topic = true;
+                    message.reply_to.reply_to_top_id = topicId;
+                }
+
+                MessageObject messageObject = new MessageObject(account, message, messageText, name, userName, (flags & 1) != 0, (flags & 2) != 0, (message.flags & 0x80000000) != 0, false);
+                final int is_reaction = cursor.intValue(10);
+                messageObject.isReactionPush = is_reaction == 1;
+                messageObject.isStoryReactionPush = is_reaction == 2;
+                rows.add(messageObject);
+            }
+        } finally {
+            cursor.dispose();
+        }
+
+        db.executeFast("DELETE FROM story_pushes WHERE expire_date <= " + System.currentTimeMillis()).stepThis().dispose();
+        cursor = db.queryFinalized("SELECT uid, sid, date, expire_date, localName, flags, live FROM story_pushes");
+        try {
+            while (cursor.next()) {
+                long dialogId = cursor.longValue(0);
+                int id = cursor.intValue(1);
+                long date = cursor.longValue(2);
+                long expire = cursor.longValue(3);
+                String name = cursor.stringValue(4);
+                boolean hidden = (cursor.intValue(5) & 1) != 0;
+                if (cursor.intValue(6) != 0) {
+                    TLRPC.TL_message message = new TLRPC.TL_message();
+                    message.id = id;
+                    message.date = (int) (date / 1000L);
+                    message.dialog_id = dialogId;
+                    if (dialogId < 0) {
+                        message.peer_id = new TLRPC.TL_peerChannel();
+                        message.peer_id.channel_id = -dialogId;
+                    } else {
+                        message.peer_id = new TLRPC.TL_peerUser();
+                        message.peer_id.user_id = dialogId;
+                    }
+                    message.from_id = message.peer_id;
+                    message.message = LocaleController.getString(R.string.StoryLiveNotificationSingle);
+                    MessageObject live = new MessageObject(account, message, message.message, name, null, false, dialogId < 0, false, false);
+                    live.isLiveStoryPush = true;
+                    rows.add(live);
+                } else {
+                    NotificationsController.StoryNotification story = stories.get(dialogId);
+                    if (story == null) {
+                        story = new NotificationsController.StoryNotification(dialogId, name, id, date, expire);
+                        stories.put(dialogId, story);
+                    } else {
+                        story.dateByIds.put(id, new Pair<>(date, expire));
+                        story.date = Math.min(story.date, date);
+                        if (!TextUtils.isEmpty(name)) story.localName = name;
+                    }
+                    story.hidden |= hidden;
+                }
+            }
+        } finally {
+            cursor.dispose();
+        }
+        // appendMessage inserts at the front.
+        rows.sort((a, b) -> Integer.compare(a.messageOwner.date, b.messageOwner.date));
+        return rows;
+    }
+
+    static SQLiteCursor queryUnreadNotifications(SQLiteDatabase db, LongSparseArray<Integer> dialogs) throws SQLiteException {
+        StringBuilder ids = new StringBuilder();
+        for (int i = 0; i < dialogs.size(); i++) {
+            if (i > 0) ids.append(',');
+            ids.append(dialogs.keyAt(i));
+        }
+        return db.queryFinalized("SELECT read_state, data, send_state, mid, date, uid, replydata, " +
+                "(SELECT r.random_id FROM randoms_v2 r WHERE r.mid = m.mid AND r.uid = m.uid LIMIT 1) " +
+                "FROM messages_v2 m WHERE m.rowid IN (SELECT rowid FROM messages_v2 WHERE uid IN (" + ids +
+                ") AND out = 0 AND read_state IN(0,2) ORDER BY date DESC LIMIT 50) ORDER BY date DESC, mid DESC");
+    }
+
     public void loadUnreadMessages() {
+        final long userId = getUserConfig().getClientUserId();
+        final int loginTime = getUserConfig().loginTime;
         storageQueue.postRunnable(() -> {
+            if (getUserConfig().getClientUserId() != userId || getUserConfig().loginTime != loginTime) return;
             SQLiteCursor cursor = null;
-            int magic = 0;
             try {
                 ArrayList<Long> usersToLoad = new ArrayList<>();
                 ArrayList<Long> chatsToLoad = new ArrayList<>();
@@ -4578,7 +4713,6 @@ public class MessagesStorage extends BaseController {
 
                 LongSparseArray<Integer> pushDialogs = new LongSparseArray<>();
                 cursor = database.queryFinalized("SELECT d.did, d.unread_count, s.flags FROM dialogs as d LEFT JOIN dialog_settings as s ON d.did = s.did WHERE d.unread_count > 0");
-                StringBuilder ids = new StringBuilder();
                 int currentTime = getConnectionsManager().getCurrentTime();
                 while (cursor.next()) {
                     long flags = cursor.longValue(2);
@@ -4591,10 +4725,6 @@ public class MessagesStorage extends BaseController {
                         }
                         int count = cursor.intValue(1);
                         pushDialogs.put(did, count);
-                        if (ids.length() != 0) {
-                            ids.append(",");
-                        }
-                        ids.append(did);
                         if (DialogObject.isEncryptedDialog(did)) {
                             int encryptedChatId = DialogObject.getEncryptedChatId(did);
                             if (!encryptedChatIds.contains(encryptedChatId)) {
@@ -4617,35 +4747,33 @@ public class MessagesStorage extends BaseController {
                 LongSparseArray<SparseArray<ArrayList<TLRPC.Message>>> replyMessageOwners = new LongSparseArray<>();
                 LongSparseArray<ArrayList<Integer>> dialogReplyMessagesIds = new LongSparseArray<>();
                 ArrayList<TLRPC.Message> messages = new ArrayList<>();
-                ArrayList<MessageObject> pushMessages = new ArrayList<>();
                 ArrayList<TLRPC.User> users = new ArrayList<>();
                 ArrayList<TLRPC.Chat> chats = new ArrayList<>();
                 ArrayList<TLRPC.EncryptedChat> encryptedChats = new ArrayList<>();
-                int maxDate = 0;
-                if (ids.length() > 0) {
-                    cursor = database.queryFinalized("SELECT read_state, data, send_state, mid, date, uid, replydata FROM messages_v2 WHERE rowid IN (SELECT rowid FROM messages_v2 WHERE uid IN (" + ids.toString() + ") AND out = 0 AND read_state IN(0,2) ORDER BY date DESC LIMIT 50) ORDER BY date DESC, mid DESC");
+                if (pushDialogs.size() > 0) {
+                    cursor = queryUnreadNotifications(database, pushDialogs);
                     while (cursor.next()) {
                         NativeByteBuffer data = cursor.byteBufferValue(1);
                         if (data != null) {
-                            magic = data.readInt32(false);
-                            TLRPC.Message message = TLRPC.Message.TLdeserialize(data, magic, false);
-                            message.readAttachPath(data, getUserConfig().clientUserId);
-                            data.reuse();
+                            TLRPC.Message message;
+                            try {
+                                message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                                if (message == null || message.peer_id == null) continue;
+                                message.readAttachPath(data, userId);
+                            } finally {
+                                data.reuse();
+                            }
                             MessageObject.setUnreadFlags(message, cursor.intValue(0));
                             message.id = cursor.intValue(3);
                             message.date = cursor.intValue(4);
                             message.dialog_id = cursor.longValue(5);
                             messages.add(message);
-                            maxDate = Math.max(maxDate, message.date);
-
                             addUsersAndChatsFromMessage(message, usersToLoad, chatsToLoad, null);
                             message.send_state = cursor.intValue(2);
                             if (message.peer_id.channel_id == 0 && !MessageObject.isUnread(message) && !DialogObject.isEncryptedDialog(message.dialog_id) || message.id > 0) {
                                 message.send_state = 0;
                             }
-                            if (DialogObject.isEncryptedDialog(message.dialog_id) && !cursor.isNull(5)) {
-                                message.random_id = cursor.longValue(5);
-                            }
+                            if (!cursor.isNull(7)) message.random_id = cursor.longValue(7);
 
                             try {
                                 if (message.reply_to != null && message.reply_to.reply_to_msg_id != 0 && isMessageActionTypeWithReply(message.action)) {
@@ -4667,54 +4795,6 @@ public class MessagesStorage extends BaseController {
                             } catch (Exception e) {
                                 checkSQLException(e);
                             }
-                        }
-                    }
-                    cursor.dispose();
-                    cursor = null;
-
-                    database.executeFast("DELETE FROM unread_push_messages WHERE date <= " + maxDate).stepThis().dispose();
-                    cursor = database.queryFinalized("SELECT data, mid, date, uid, random, fm, name, uname, flags, topicId, is_reaction FROM unread_push_messages WHERE 1 ORDER BY date DESC LIMIT 50");
-                    while (cursor.next()) {
-                        NativeByteBuffer data = cursor.byteBufferValue(0);
-                        if (data != null) {
-                            TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
-                            data.reuse();
-                            message.id = cursor.intValue(1);
-                            message.date = cursor.intValue(2);
-                            message.dialog_id = cursor.longValue(3);
-                            message.random_id = cursor.longValue(4);
-                            String messageText = cursor.isNull(5) ? null : cursor.stringValue(5);
-                            String name = cursor.isNull(6) ? null : cursor.stringValue(6);
-                            String userName = cursor.isNull(7) ? null : cursor.stringValue(7);
-                            int flags = cursor.intValue(8);
-                            int topicId = cursor.intValue(9);
-                            if (MessageObject.getFromChatId(message) == 0) {
-                                if (DialogObject.isUserDialog(message.dialog_id)) {
-                                    message.from_id = new TLRPC.TL_peerUser();
-                                    message.from_id.user_id = message.dialog_id;
-                                }
-                            }
-                            if (DialogObject.isUserDialog(message.dialog_id)) {
-                                if (!usersToLoad.contains(message.dialog_id)) {
-                                    usersToLoad.add(message.dialog_id);
-                                }
-                            } else if (DialogObject.isChatDialog(message.dialog_id)) {
-                                if (!chatsToLoad.contains(-message.dialog_id)) {
-                                    chatsToLoad.add(-message.dialog_id);
-                                }
-                            }
-                            if (topicId != 0) {
-                                message.reply_to = new TLRPC.TL_messageReplyHeader();
-                                message.reply_to.forum_topic = true;
-                                message.reply_to.reply_to_top_id = topicId;
-                            }
-
-                            MessageObject messageObject = new MessageObject(currentAccount, message, messageText, name, userName, (flags & 1) != 0, (flags & 2) != 0, (message.flags & 0x80000000) != 0, false);
-                            final int is_reaction = cursor.intValue(10);
-                            messageObject.isReactionPush = is_reaction == 1;
-                            messageObject.isStoryReactionPush = is_reaction == 2;
-                            pushMessages.add(messageObject);
-                            addUsersAndChatsFromMessage(message, usersToLoad, chatsToLoad, null);
                         }
                     }
                     cursor.dispose();
@@ -4756,40 +4836,20 @@ public class MessagesStorage extends BaseController {
 
                 usersToLoad.clear();
                 chatsToLoad.clear();
-                cursor = database.queryFinalized("SELECT uid, sid, date, expire_date, localName, flags FROM story_pushes");
                 HashMap<Long, NotificationsController.StoryNotification> storyPushes = new HashMap<>();
-                while (cursor.next()) {
-                    long dialogId = cursor.longValue(0);
-                    if (dialogId >= 0) {
-                        if (!usersToLoad.contains(dialogId)) {
-                            usersToLoad.add(dialogId);
-                        }
-                    } else {
-                        if (!chatsToLoad.contains(dialogId)) {
-                            chatsToLoad.add(dialogId);
-                        }
-                    }
-                    int id = cursor.intValue(1);
-                    long date = cursor.longValue(2);
-                    long expire_date = cursor.longValue(3);
-                    String localName = cursor.stringValue(4);
-                    int flags = cursor.intValue(5);
-                    NotificationsController.StoryNotification notification = storyPushes.get(dialogId);
-                    if (notification != null) {
-                        notification.dateByIds.put(id, new Pair<>(date, expire_date));
-                        notification.date = notification.getLeastDate();
-                        notification.hidden |= (flags & 1) != 0;
-                        if (!TextUtils.isEmpty(localName)) {
-                            notification.localName = localName;
-                        }
-                    } else {
-                        notification = new NotificationsController.StoryNotification(dialogId, localName, id, date, expire_date);
-                        notification.hidden = (flags & 1) != 0;
-                        storyPushes.put(dialogId, notification);
+                // Pushes can be the only pending rows, before any dialog has a stored unread count.
+                ArrayList<MessageObject> pushMessages = readPushMessages(database, currentAccount, storyPushes);
+                for (MessageObject row : pushMessages) {
+                    addLoadPeerInfo(row.messageOwner.peer_id, usersToLoad, chatsToLoad);
+                    addUsersAndChatsFromMessage(row.messageOwner, usersToLoad, chatsToLoad, null);
+                }
+                for (long dialogId : storyPushes.keySet()) {
+                    if (dialogId > 0) {
+                        if (!usersToLoad.contains(dialogId)) usersToLoad.add(dialogId);
+                    } else if (!chatsToLoad.contains(-dialogId)) {
+                        chatsToLoad.add(-dialogId);
                     }
                 }
-                cursor.dispose();
-                cursor = null;
 
                 if (!usersToLoad.isEmpty()) {
                     getUsersInternal(usersToLoad, users);
@@ -4799,7 +4859,11 @@ public class MessagesStorage extends BaseController {
                     getChatsInternal(TextUtils.join(",", chatsToLoad), chats);
                 }
 
-                AndroidUtilities.runOnUIThread(() -> getNotificationsController().processLoadedUnreadMessages(pushDialogs, messages, pushMessages, users, chats, encryptedChats, storyPushes.values()));
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (getUserConfig().getClientUserId() == userId && getUserConfig().loginTime == loginTime) {
+                        getNotificationsController().processLoadedUnreadMessages(pushDialogs, messages, pushMessages, users, chats, encryptedChats, storyPushes.values());
+                    }
+                });
             } catch (Exception e) {
                 checkSQLException(e);
             } finally {
@@ -9048,9 +9112,30 @@ public class MessagesStorage extends BaseController {
     }
 
 
-    public void processPendingRead(long dialogId, int maxPositiveId, int maxNegativeId, int scheduledCount) {
-        int maxDate = lastSavedDate;
+    static void deleteReadPushes(SQLiteDatabase db, long dialogId, long topicId, int maxId) throws SQLiteException {
+        // A date or a missing message ID cannot establish that a preview is inside the read range.
+        db.executeFast("DELETE FROM unread_push_messages WHERE uid = " + dialogId + " AND mid > 0 AND mid <= " + maxId +
+                " AND COALESCE(is_reaction, 0) != 2" + (topicId == 0 ? "" : " AND topicId = " + topicId)).stepThis().dispose();
+    }
+
+    void deleteReadTopicPushes(long dialogId, long topicId, int maxId) {
+        final long userId = getUserConfig().getClientUserId();
+        final int loginTime = getUserConfig().loginTime;
         storageQueue.postRunnable(() -> {
+            if (getUserConfig().getClientUserId() != userId || getUserConfig().loginTime != loginTime) return;
+            try {
+                deleteReadPushes(database, dialogId, topicId, maxId);
+            } catch (Exception e) {
+                checkSQLException(e);
+            }
+        });
+    }
+
+    public void processPendingRead(long dialogId, int maxPositiveId, int maxNegativeId, int scheduledCount, Utilities.Callback<Integer> onRead) {
+        final long userId = getUserConfig().getClientUserId();
+        final int loginTime = getUserConfig().loginTime;
+        storageQueue.postRunnable(() -> {
+            if (getUserConfig().getClientUserId() != userId || getUserConfig().loginTime != loginTime) return;
             SQLiteCursor cursor = null;
             SQLitePreparedStatement state = null;
             try {
@@ -9092,20 +9177,8 @@ public class MessagesStorage extends BaseController {
                         unreadCount = Math.max(0, unreadCount - updatedCount);
                     }
 
-                    state = database.executeFast("DELETE FROM unread_push_messages WHERE uid = ? AND mid <= ?");
-                    state.requery();
-                    state.bindLong(1, dialogId);
-                    state.bindInteger(2, currentMaxId);
-                    state.step();
-                    state.dispose();
-
-                    state = database.executeFast("DELETE FROM unread_push_messages WHERE uid = ? AND date <= ?");
-                    state.requery();
-                    state.bindLong(1, dialogId);
-                    state.bindInteger(2, maxDate);
-                    state.step();
-                    state.dispose();
                     state = null;
+                    deleteReadPushes(database, dialogId, 0, currentMaxId);
                 } else {
                     currentMaxId = maxNegativeId;
 
@@ -9140,6 +9213,10 @@ public class MessagesStorage extends BaseController {
                 state = null;
 
                 database.commitTransaction();
+                int changed = prevUnreadCount - unreadCount;
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (getUserConfig().getClientUserId() == userId && getUserConfig().loginTime == loginTime) onRead.run(changed);
+                });
 
                 if (isForum(dialogId, FORUM_TYPE_DIRECT | FORUM_TYPE_CHAT_TABS | FORUM_TYPE_BOT)) {
                     updateTopicsWithReadFromAllInternal(dialogId, oldMaxId, currentMaxId);
@@ -9710,24 +9787,25 @@ public class MessagesStorage extends BaseController {
         });
     }
 
-    public boolean checkMessageByRandomId(long random_id) {
+    static boolean hasRandomMessage(SQLiteDatabase db, long dialogId, long randomId) throws SQLiteException {
+        if (dialogId == NotificationsController.globalSecretChatId) {
+            // Anonymous encrypted pushes don't identify the individual secret chat.
+            return db.executeInt("SELECT 1 FROM randoms_v2 WHERE random_id = ? AND uid >= ? LIMIT 1", randomId, DialogObject.makeEncryptedDialogId(0)) != null;
+        }
+        return db.executeInt("SELECT 1 FROM randoms_v2 WHERE random_id = ? AND uid = ? LIMIT 1", randomId, dialogId) != null;
+    }
+
+    public boolean checkMessageByRandomId(long dialogId, long randomId) {
         boolean[] result = new boolean[1];
         CountDownLatch countDownLatch = new CountDownLatch(1);
         storageQueue.postRunnable(() -> {
-            SQLiteCursor cursor = null;
             try {
-                cursor = database.queryFinalized(String.format(Locale.US, "SELECT random_id FROM randoms_v2 WHERE random_id = %d", random_id));
-                if (cursor.next()) {
-                    result[0] = true;
-                }
+                result[0] = hasRandomMessage(database, dialogId, randomId);
             } catch (Exception e) {
                 checkSQLException(e);
             } finally {
-                if (cursor != null) {
-                    cursor.dispose();
-                }
+                countDownLatch.countDown();
             }
-            countDownLatch.countDown();
         });
         try {
             countDownLatch.await();
@@ -15146,19 +15224,12 @@ public class MessagesStorage extends BaseController {
         SQLitePreparedStatement state = null;
         try {
             if (!isEmpty(inbox)) {
-                state = database.executeFast("DELETE FROM unread_push_messages WHERE uid = ? AND mid <= ?");
                 for (int b = 0; b < inbox.size(); b++) {
                     long key = inbox.keyAt(b);
                     int messageId = inbox.get(key);
                     database.executeFast(String.format(Locale.US, "UPDATE messages_v2" + unreadIndexedBy + " SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND read_state IN(0,2) AND out = 0", key, messageId)).stepThis().dispose();
-
-                    state.requery();
-                    state.bindLong(1, key);
-                    state.bindInteger(2, messageId);
-                    state.step();
+                    deleteReadPushes(database, key, 0, messageId);
                 }
-                state.dispose();
-                state = null;
             }
             if (!isEmpty(outbox)) {
                 for (int b = 0; b < outbox.size(); b++) {

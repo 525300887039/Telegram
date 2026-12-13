@@ -8,6 +8,8 @@ public class CopyCodeReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
+        ApplicationLoader.postInitApplication();
+        if (ExpressiveEntryIntent.unlockedNotificationAccount(intent) < 0) return;
         String text = intent.getStringExtra("text");
         AndroidUtilities.addToClipboard(text);
     }

@@ -86,7 +86,11 @@ internal fun ExpressiveExoVideo(
     forceSecure: Boolean = false
 ) {
     val context = LocalContext.current
-    val uri = remember(slot, row.id, row.media?.file) { resolveVideoPlaybackUri(slot, row, SharedConfig.streamMedia) }
+    val dialog = row.source?.dialog_id
+    val document = row.source?.media?.document?.id
+    val uri = remember(slot, dialog, row.id, document, row.media?.file, SharedConfig.streamMedia) {
+        resolveVideoPlaybackUri(slot, row, SharedConfig.streamMedia)
+    }
     if (uri == null) {
         Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -96,7 +100,7 @@ internal fun ExpressiveExoVideo(
         }
         return
     }
-    val player = remember(uri) {
+    val player = remember(slot, dialog, row.id, document, uri) {
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -211,11 +215,13 @@ internal fun ExpressiveExoVideo(
 
     @Composable
     fun VideoSurface(m: Modifier) {
-        AndroidView(
-            factory = { ctx -> TextureView(ctx).also { player.setVideoTextureView(it) } },
-            onRelease = { player.clearVideoTextureView(it) },
-            modifier = m
-        )
+        key(player) {
+            AndroidView(
+                factory = { ctx -> TextureView(ctx).also { player.setVideoTextureView(it) } },
+                onRelease = { player.clearVideoTextureView(it) },
+                modifier = m
+            )
+        }
     }
 
     fun exitFullscreen() {

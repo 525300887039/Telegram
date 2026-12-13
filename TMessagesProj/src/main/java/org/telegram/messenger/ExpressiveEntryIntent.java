@@ -3,6 +3,7 @@ package org.telegram.messenger;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.net.Uri;
 
 /**
  * Cross-module entry point resolver from :TMessagesProj to standalone Compose host
@@ -48,6 +49,29 @@ public final class ExpressiveEntryIntent {
         if (messageId > 0 && (intent.hasExtra("chatId") || intent.hasExtra("userId"))) {
             intent.putExtra("messageId", messageId);
         }
+    }
+
+    // PendingIntent ignores extras when matching actions. Keep a reply bound to the row that offered it.
+    static void bindNotificationAction(Intent intent, int slot, long userId, int loginTime, long dialogId, long topicId, int messageId) {
+        putNotificationTarget(intent, slot, userId, loginTime, 0, 0);
+        intent.setData(Uri.parse("tg-notification:" + slot + ":" + userId + ":" + loginTime + ":" + dialogId + ":" + topicId + ":" + messageId));
+    }
+
+    static boolean matchesNotificationOwner(Intent intent, int slot, long userId, int loginTime) {
+        return userId > 0 && intent.getIntExtra("currentAccount", -1) == slot &&
+                (slot + ":" + userId + ":" + loginTime).equals(intent.getStringExtra("expressiveAccountKey"));
+    }
+
+    static int notificationAccount(Intent intent) {
+        int slot = intent == null ? -1 : intent.getIntExtra("currentAccount", -1);
+        if (!UserConfig.isValidAccount(slot)) return -1;
+        UserConfig user = UserConfig.getInstance(slot);
+        return matchesNotificationOwner(intent, slot, user.getClientUserId(), user.loginTime) ? slot : -1;
+    }
+
+    static int unlockedNotificationAccount(Intent intent) {
+        if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter || AndroidUtilities.needShowPasscode(false)) return -1;
+        return notificationAccount(intent);
     }
 
     @SuppressWarnings("unchecked")

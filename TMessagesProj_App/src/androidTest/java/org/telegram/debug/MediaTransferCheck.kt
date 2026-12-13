@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
@@ -95,6 +97,57 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
                 check(runCatching { attachmentSendParams(fixtureContext, key, draft, null, null, "missing") }.isFailure)
                 params.photo?.sizes?.forEach { FileLoader.getInstance(key.account.slot).getPathToAttach(it, true).delete() }
             }
+            progress("real photo/video preparation tags each item and preserves the native draft")
+            val items = listOf(importAttachment(fixtureContext, key, uri(image), MediaKind.Photo),
+                importAttachment(fixtureContext, key, uri(video), MediaKind.Video))
+            val album = LocalChatDraft("相册说明").withAttachments(items)
+            val infos = prepareGroupedMediaInfo(fixtureContext, key, album, "test-album")
+            check(infos.map { it.params["expressive_album_index"] } == listOf("0", "1"))
+            check(infos.all { it.params["expressive_submission"] == "test-album" && it.params["expressive_keep_draft"] == "1" })
+            check(infos.first().caption == album.text && infos.last().caption.isNullOrEmpty() && infos.last().isVideo)
+            check(File(items.last().path).delete())
+            check(runCatching { prepareGroupedMediaInfo(fixtureContext, key, album, "missing-member") }.isFailure)
+        }
+        progress("isolated native retry: one failed album member must not wait for missing siblings")
+        val sender = object : SendMessagesHelper(key.account.slot) {
+            var captured: SendMessageParams? = null
+            override fun sendMessage(params: SendMessageParams) { captured = params }
+            fun uploading(row: MessageObject) = putToUploadingMessages(row)
+            fun stopUploading(id: Int) = removeFromUploadingMessages(id, false)
+        }
+        runBlocking(Dispatchers.Main) {
+            val source = TLRPC.TL_message().apply {
+                id = -74; dialog_id = key.dialogId; random_id = 938; out = true; grouped_id = 81
+                peer_id = TLRPC.TL_peerChannel().apply { channel_id = -key.dialogId }
+                flags = org.telegram.tgnet.TLObject.FLAG_17; message = "说明"; send_state = 2
+                params = hashMapOf("expressive_submission" to "retry", "groupId" to "81", "expressive_album_index" to "0")
+            }
+            val row = MessageObject(key.account.slot, source, false, false)
+            try {
+                sender.uploading(row)
+                val busy = sender.isSendingMessage(row.id)
+                sender.stopUploading(row.id)
+                check(!sender.isSendingMessage(row.id))
+                check(sender.retrySendMessage(row, false, 0))
+                val params = checkNotNull(sender.captured)
+                check(params.retryMessageObject === row && source.id == -74 && source.random_id == 938L)
+                check(params.params["expressive_submission"] == "retry" && params.params["expressive_album_index"] == "0")
+                val detached = !params.params.containsKey("groupId") && !params.params.containsKey("final") &&
+                    source.grouped_id == 0L && source.flags and org.telegram.tgnet.TLObject.FLAG_17 == 0
+                check(busy && detached) { "Native retry: upload busy=$busy, detached from missing siblings=$detached" }
+                source.grouped_id = 81
+                source.params["groupId"] = "81"
+                source.params["final"] = "1"
+                source.send_state = MessageObject.MESSAGE_SEND_STATE_SENDING
+                check(sender.retrySendMessage(row, true, 0))
+                check(source.grouped_id == 81L && source.params["final"] == "1" && source.params["groupId"] == "81")
+            } finally {
+                val center = NotificationCenter.getInstance(key.account.slot)
+                for (event in intArrayOf(NotificationCenter.fileUploaded, NotificationCenter.fileUploadProgressChanged,
+                    NotificationCenter.fileUploadFailed, NotificationCenter.filePreparingStarted, NotificationCenter.fileNewChunkAvailable,
+                    NotificationCenter.filePreparingFailed, NotificationCenter.httpFileDidFailedLoad, NotificationCenter.httpFileDidLoad,
+                    NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed)) center.removeObserver(sender, event)
+            }
         }
         progress("download selection excludes protected/ephemeral/unavailable sources, largest full photo selected")
         val photo = TLRPC.TL_photo().apply { id = 1; dc_id = 2 }
@@ -119,6 +172,32 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         }
         check(downloadAttachment(cachedMessage(expiredSecret, 11, 1, false, 0)) == null)
         check(downloadAttachment(row.copy(source = null)) == null)
+        progress("late picker result must not replace a draft in a different topic")
+        val result = CompletableDeferred<Uri?>()
+        var target by mutableStateOf(key)
+        var picked by mutableStateOf(LocalChatDraft("原话题"))
+        var writes = 0
+        val beforePicker = attachmentDirectory(fixtureContext, key).listFiles().orEmpty().toSet()
+        runOnMainSync {
+            checkNotNull(composeView(activity.window.decorView)).setContent {
+                CompositionLocalProvider(androidx.compose.ui.platform.LocalContext provides fixtureContext,
+                    LocalAttachmentPicker provides { result.await() }) {
+                    val picker = rememberAttachmentPickerController(target, picked) { writes++; picked = it }
+                    Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                        TextButton(onClick = { picker.pick(MediaKind.Document) }) { Text("选择测试附件") }
+                        Text(if (picker.selecting) "等待附件" else picked.text)
+                    }
+                }
+            }
+        }
+        await("picker initially ready") { has("选择测试附件") }
+        tap("选择测试附件"); await("picker pending") { has("等待附件") }
+        runOnMainSync { target = key.copy(topicId = 87); picked = LocalChatDraft("新话题") }
+        await("other topic") { has("新话题") }
+        result.complete(uri(file)); settle()
+        check(writes == 0 && !picked.hasAttachments && beforePicker == attachmentDirectory(fixtureContext, key).listFiles().orEmpty().toSet()) {
+            "Late picker result escaped its original topic: writes=$writes"
+        }
         prefs.edit().clear().commit(); sends = 0
         progress("same UI: choose image, preview, remove, picker cancellation, explicit confirmation, no duplicate handoff")
         var cancelPick = false
@@ -153,7 +232,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         check(store.read(key).attachment?.name == "sample.txt")
         runOnMainSync {
             rows = listOf(CachedMessage(-31, "失败附件", 1, true, true,
-                source = TLRPC.TL_message().apply { id = -31; random_id = 567; params = hashMapOf("expressive_submission" to "failed-media") },
+                source = TLRPC.TL_message().apply { id = -31; dialog_id = key.dialogId; random_id = 567; params = hashMapOf("expressive_submission" to "failed-media") },
                 media = CachedMedia(MediaKind.Document, "原附件", file = file), sendState = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR))
         }
         await("failed media retry action") { has("重试原消息") }

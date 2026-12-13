@@ -7,6 +7,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.telegram.messenger.FileLoader
+import org.telegram.messenger.MessageObject
 import org.telegram.tgnet.TLRPC
 
 class ExpressiveMessageParityTest {
@@ -53,6 +54,26 @@ class ExpressiveMessageParityTest {
     }
 
     @Test
+    fun albumDoesNotCountIdRemappingOrInvalidPositionsAsNewItems() {
+        val image = DraftAttachment("first", "1.jpg", "image/jpeg", MediaKind.Photo, 1)
+        val draft = LocalChatDraft(submission = "batch", attachments = listOf(image, image.copy(path = "second")))
+        fun item(id: Int, index: String?, random: Long) = CachedMessage(id, "", 1, true, true, sendState = 1,
+            source = TLRPC.TL_message().apply {
+                random_id = random
+                params = hashMapOf("expressive_submission" to "batch")
+                if (index != null) params["expressive_album_index"] = index
+            })
+        val first = item(-51, "0", 701)
+        val second = item(-52, "1", 702)
+        assertFalse(draft.hasCachedHandoff(listOf(first, item(61, "0", 0))))
+        assertFalse(draft.hasCachedHandoff(listOf(first, item(-52, "0", 703), item(-53, "9", 704), item(-54, "bad", 705))))
+        assertFalse(draft.hasCachedHandoff(listOf(first, second.copy(id = -51))))
+        assertFalse(draft.hasCachedHandoff(listOf(first, second.copy(sendState = 3))))
+        assertFalse(draft.hasCachedHandoff(listOf(item(-51, null, 701), item(61, null, 701))))
+        assertTrue(draft.hasCachedHandoff(listOf(first, second)))
+    }
+
+    @Test
     fun mediaHandoffConsumesOnlyItsOriginalSimpleCaption() {
         var native = NativeDraft("caption", token = "first")
         var clears = 0
@@ -72,11 +93,14 @@ class ExpressiveMessageParityTest {
         assertEquals(1, clears)
     }
 
+    private fun sameFailedSubmission(original: CachedMessage, fresh: CachedMessage) =
+        sameOutgoingSubmission(original, fresh, MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)
+
     @Test
     fun retryRequiresTheSameFailedOutgoingSubmissionAndRandomId() {
         fun row(random: Long, token: String) = CachedMessage(-7, "same", 12, true, true, sendState = 2,
             source = TLRPC.TL_message().apply {
-                message = "same"; random_id = random; params = hashMapOf("expressive_submission" to token)
+                id = -7; dialog_id = -77; message = "same"; random_id = random; params = hashMapOf("expressive_submission" to token)
             })
         val original = row(9, "a")
         assertTrue(sameFailedSubmission(original, row(9, "a")))
@@ -86,7 +110,33 @@ class ExpressiveMessageParityTest {
         assertFalse(sameFailedSubmission(original, original.copy(mine = false)))
         assertFalse(sameFailedSubmission(row(0, "a"), row(0, "a")))
     }
+    @Test
+    fun cancellingAnUploadRequiresTheOriginalInFlightItem() {
+        fun item(random: Long) = CachedMessage(-31, "", 1, true, true, sendState = 1,
+            source = TLRPC.TL_message().apply {
+                id = -31; dialog_id = -77; random_id = random; params = hashMapOf("expressive_submission" to "album")
+            })
+        val original = item(11)
+        assertTrue(sameOutgoingSubmission(original, item(11), MessageObject.MESSAGE_SEND_STATE_SENDING))
+        assertFalse(sameOutgoingSubmission(original, item(12), MessageObject.MESSAGE_SEND_STATE_SENDING))
+        assertFalse(sameOutgoingSubmission(original, item(11).copy(sendState = 2), MessageObject.MESSAGE_SEND_STATE_SENDING))
+        assertFalse(sameOutgoingSubmission(original, item(11).apply { source!!.params.clear() }, MessageObject.MESSAGE_SEND_STATE_SENDING))
+    }
 
+    @Test
+    fun retryRejectsAChangedAlbumMemberEvenWhenCaptionAndRandomIdMatch() {
+        fun item() = CachedMessage(-7, "caption", 12, true, true, sendState = 2,
+            source = TLRPC.TL_message().apply {
+                id = -7; dialog_id = -77; grouped_id = 45; random_id = 9; message = "caption"; attachPath = "a.jpg"
+                params = hashMapOf("expressive_submission" to "batch", "expressive_album_index" to "0")
+            })
+        val original = item()
+        assertTrue(sameFailedSubmission(original, item()))
+        for (change in listOf<TLRPC.Message.() -> Unit>(
+            { id = -8 }, { dialog_id = -88 }, { grouped_id = 46 }, { attachPath = "b.jpg" },
+            { params["expressive_album_index"] = "1" }, { message = "changed" }
+        )) assertFalse(sameFailedSubmission(original, item().also { it.source!!.change() }))
+    }
 
     @Test
     fun item1_distinguishesAutoDeleteFromSecretMediaAndExpiry() {

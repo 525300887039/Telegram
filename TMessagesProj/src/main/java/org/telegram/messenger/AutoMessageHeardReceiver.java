@@ -19,22 +19,27 @@ public class AutoMessageHeardReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         ApplicationLoader.postInitApplication();
+        int currentAccount = ExpressiveEntryIntent.unlockedNotificationAccount(intent);
+        if (currentAccount < 0) return;
         long dialogId = intent.getLongExtra("dialog_id", 0);
+        long topicId = intent.getLongExtra("topic_id", 0);
         int maxId = intent.getIntExtra("max_id", 0);
-        int currentAccount = intent.getIntExtra("currentAccount", 0);
-        if (dialogId == 0 || maxId == 0 || !UserConfig.isValidAccount(currentAccount)) {
-            return;
-        }
+        if (dialogId == 0 || maxId <= 0 || topicId < 0 || DialogObject.isEncryptedDialog(dialogId)) return;
         AccountInstance accountInstance = AccountInstance.getInstance(currentAccount);
+        MessagesController controller = accountInstance.getMessagesController();
+        Runnable markRead = () -> {
+            controller.markDialogAsRead(dialogId, maxId, maxId, 0, false, topicId, 0, true, 0);
+            controller.markReactionsAsRead(dialogId, topicId);
+        };
         if (DialogObject.isUserDialog(dialogId)) {
             TLRPC.User user = accountInstance.getMessagesController().getUser(dialogId);
             if (user == null) {
                 Utilities.globalQueue.postRunnable(() -> {
                     TLRPC.User user1 = accountInstance.getMessagesStorage().getUserSync(dialogId);
                     AndroidUtilities.runOnUIThread(() -> {
-                        accountInstance.getMessagesController().putUser(user1, true);
-                        MessagesController.getInstance(currentAccount).markDialogAsRead(dialogId, maxId, maxId, 0, false, 0, 0, true, 0);
-                        MessagesController.getInstance(currentAccount).markReactionsAsRead(dialogId, 0);
+                        if (user1 == null || ExpressiveEntryIntent.unlockedNotificationAccount(intent) != currentAccount) return;
+                        controller.putUser(user1, true);
+                        markRead.run();
                     });
                 });
                 return;
@@ -45,15 +50,14 @@ public class AutoMessageHeardReceiver extends BroadcastReceiver {
                 Utilities.globalQueue.postRunnable(() -> {
                     TLRPC.Chat chat1 = accountInstance.getMessagesStorage().getChatSync(-dialogId);
                     AndroidUtilities.runOnUIThread(() -> {
-                        accountInstance.getMessagesController().putChat(chat1, true);
-                        MessagesController.getInstance(currentAccount).markDialogAsRead(dialogId, maxId, maxId, 0, false, 0, 0, true, 0);
-                        MessagesController.getInstance(currentAccount).markReactionsAsRead(dialogId, 0);
+                        if (chat1 == null || ExpressiveEntryIntent.unlockedNotificationAccount(intent) != currentAccount) return;
+                        controller.putChat(chat1, true);
+                        markRead.run();
                     });
                 });
                 return;
             }
         }
-        MessagesController.getInstance(currentAccount).markDialogAsRead(dialogId, maxId, maxId, 0, false, 0, 0, true, 0);
-        MessagesController.getInstance(currentAccount).markReactionsAsRead(dialogId, 0);
+        markRead.run();
     }
 }

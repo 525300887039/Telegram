@@ -12332,13 +12332,22 @@ public class MessagesController extends BaseController implements NotificationCe
         getConnectionsManager().sendRequest(req, null);
     }
 
+    static int unreadAfterRead(int unread, int topId, int maxId, int changed) {
+        if (maxId >= topId) return 0;
+        int remaining = Math.max(0, unread - changed);
+        return maxId > 0 ? Math.min(remaining, topId - maxId) : remaining;
+    }
+
     public void markDialogAsRead(long dialogId, int maxPositiveId, int maxNegativeId, int maxDate, boolean popup, long threadId, int countDiff, boolean readNow, int scheduledCount) {
         boolean createReadTask;
 
         if (threadId != 0) {
             createReadTask = maxPositiveId != Integer.MAX_VALUE;
+            if (createReadTask && maxPositiveId > 0) {
+                getMessagesStorage().deleteReadTopicPushes(dialogId, threadId, maxPositiveId);
+                getNotificationsController().removeReadNotifications(dialogId, threadId, maxPositiveId, -1);
+            }
         } else {
-            boolean countMessages = getNotificationsController().showBadgeMessages;
             if (!DialogObject.isEncryptedDialog(dialogId)) {
                 if (maxPositiveId == 0) {
                     return;
@@ -12349,19 +12358,11 @@ public class MessagesController extends BaseController implements NotificationCe
                 }
                 dialogs_read_inbox_max.put(dialogId, Math.max(value, maxPositiveId));
 
-                getMessagesStorage().processPendingRead(dialogId, maxPositiveId, maxNegativeId, scheduledCount);
-                getMessagesStorage().getStorageQueue().postRunnable(() -> AndroidUtilities.runOnUIThread(() -> {
+                getMessagesStorage().processPendingRead(dialogId, maxPositiveId, maxNegativeId, scheduledCount, changed -> {
                     TLRPC.Dialog dialog = dialogs_dict.get(dialogId);
                     if (dialog != null) {
                         int prevCount = dialog.unread_count;
-                        if (countDiff == 0 || maxPositiveId >= dialog.top_message) {
-                            dialog.unread_count = 0;
-                        } else {
-                            dialog.unread_count = Math.max(dialog.unread_count - countDiff, 0);
-                            if (maxPositiveId != Integer.MIN_VALUE && dialog.unread_count > dialog.top_message - maxPositiveId) {
-                                dialog.unread_count = dialog.top_message - maxPositiveId;
-                            }
-                        }
+                        dialog.unread_count = unreadAfterRead(prevCount, dialog.top_message, maxPositiveId, countDiff != 0 ? countDiff : changed);
 
                         boolean wasUnread;
                         if (wasUnread = dialog.unread_mark) {
@@ -12380,17 +12381,14 @@ public class MessagesController extends BaseController implements NotificationCe
                         getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, UPDATE_MASK_READ_DIALOG_MESSAGE);
                     }
                     if (!popup) {
-                        getNotificationsController().processReadMessages(null, dialogId, 0, maxPositiveId, false);
-                        LongSparseIntArray dialogsToUpdate = new LongSparseIntArray(1);
-                        dialogsToUpdate.put(dialogId, 0);
-                        getNotificationsController().processDialogsUpdateRead(dialogsToUpdate);
+                        getNotificationsController().removeReadNotifications(dialogId, 0, maxPositiveId, dialog == null ? -1 : dialog.unread_count);
                     } else {
                         getNotificationsController().processReadMessages(null, dialogId, 0, maxPositiveId, true);
                         LongSparseIntArray dialogsToUpdate = new LongSparseIntArray(1);
                         dialogsToUpdate.put(dialogId, -1);
                         getNotificationsController().processDialogsUpdateRead(dialogsToUpdate);
                     }
-                }));
+                });
 
                 createReadTask = maxPositiveId != Integer.MAX_VALUE;
             } else {
@@ -12400,8 +12398,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 createReadTask = true;
 
                 TLRPC.EncryptedChat chat = getEncryptedChat(DialogObject.getEncryptedChatId(dialogId));
-                getMessagesStorage().processPendingRead(dialogId, maxPositiveId, maxNegativeId, scheduledCount);
-                getMessagesStorage().getStorageQueue().postRunnable(() -> AndroidUtilities.runOnUIThread(() -> {
+                getMessagesStorage().processPendingRead(dialogId, maxPositiveId, maxNegativeId, scheduledCount, changed -> {
                     getNotificationsController().processReadMessages(null, dialogId, maxDate, 0, popup);
                     TLRPC.Dialog dialog = dialogs_dict.get(dialogId);
                     if (dialog != null) {
@@ -12433,7 +12430,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     LongSparseIntArray dialogsToUpdate = new LongSparseIntArray(1);
                     dialogsToUpdate.put(dialogId, 0);
                     getNotificationsController().processDialogsUpdateRead(dialogsToUpdate);
-                }));
+                });
 
                 if (chat != null && chat.ttl > 0) {
                     int serverTime = Math.max(getConnectionsManager().getCurrentTime(), maxDate);
@@ -12450,7 +12447,10 @@ public class MessagesController extends BaseController implements NotificationCe
         }
 
         if (createReadTask) {
+            final long userId = getUserConfig().getClientUserId();
+            final int loginTime = getUserConfig().loginTime;
             Utilities.stageQueue.postRunnable(() -> {
+                if (getUserConfig().getClientUserId() != userId || getUserConfig().loginTime != loginTime) return;
                 ReadTask currentReadTask;
                 if (threadId != 0) {
                     currentReadTask = threadsReadTasksMap.get(dialogId + "_" + threadId);

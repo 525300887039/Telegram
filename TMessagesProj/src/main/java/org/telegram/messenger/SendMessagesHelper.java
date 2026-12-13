@@ -1718,6 +1718,15 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (unsent) {
             unsentMessages.put(messageObject.getId(), messageObject);
         }
+        // Manual retry selects one failed item; only unsent recovery can reconstruct the whole group.
+        TLRPC.Message original = messageObject.messageOwner;
+        if (!unsent && messageObject.isSendError() && original.params != null && original.params.containsKey("expressive_submission") &&
+                (original.grouped_id != 0 || original.params.containsKey("groupId"))) {
+            original.params.remove("groupId");
+            original.params.remove("final");
+            original.grouped_id = 0;
+            original.flags &= ~TLObject.FLAG_17;
+        }
         SendMessagesHelper.SendMessageParams params = SendMessagesHelper.SendMessageParams.of(messageObject);
         params.payStars = payStars;
         sendMessage(params);
@@ -7173,7 +7182,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public boolean isSendingMessage(int mid) {
-        return sendingMessages.indexOfKey(mid) >= 0 || editingMessages.indexOfKey(mid) >= 0;
+        return sendingMessages.indexOfKey(mid) >= 0 || uploadMessages.indexOfKey(mid) >= 0 || editingMessages.indexOfKey(mid) >= 0;
     }
 
 
@@ -10469,12 +10478,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             long groupId = 0;
             long lastGroupId = 0;
 
-            ArrayList<String> sendAsDocuments = null;
-            ArrayList<String> sendAsDocumentsOriginal = null;
-            ArrayList<Uri> sendAsDocumentsUri = null;
-            ArrayList<String> sendAsDocumentsCaptions = null;
-            ArrayList<ArrayList<TLRPC.MessageEntity>> sendAsDocumentsEntities = null;
-            ArrayList<HashMap<String, String>> sendAsDocumentsParams = null;
+            ArrayList<String> sendAsDocuments = new ArrayList<>();
+            ArrayList<String> sendAsDocumentsOriginal = new ArrayList<>();
+            ArrayList<SendingMediaInfo> documentInfos = new ArrayList<>();
 
             String extension = null;
             int mediaCount = 0;
@@ -10948,21 +10954,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 }
                             });
                         } else {
-                            if (sendAsDocuments == null) {
-                                sendAsDocuments = new ArrayList<>();
-                                sendAsDocumentsOriginal = new ArrayList<>();
-                                sendAsDocumentsCaptions = new ArrayList<>();
-                                sendAsDocumentsEntities = new ArrayList<>();
-                                sendAsDocumentsUri = new ArrayList<>();
-                                sendAsDocumentsParams = new ArrayList<>();
-                            }
                             sendAsDocuments.add(info.path);
                             sendAsDocumentsOriginal.add(info.path);
-                            sendAsDocumentsUri.add(info.uri);
-                            sendAsDocumentsCaptions.add(info.caption);
-                            sendAsDocumentsEntities.add(info.entities);
-                            sendAsDocumentsParams.add(expressiveDocParams(info));
-                            //prepareSendingDocumentInternal(accountInstance, info.path, info.path, null, null, dialogId, replyToMsg, replyToTopMsg, info.caption, info.entities, editingMessageObject, null, false, forceDocument, notify, scheduleDate, null);
+                            documentInfos.add(info);
                         }
                     } else {
                         String originalPath = info.path;
@@ -11038,20 +11032,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         }
 
                         if (isDocument) {
-                            if (sendAsDocuments == null) {
-                                sendAsDocuments = new ArrayList<>();
-                                sendAsDocumentsOriginal = new ArrayList<>();
-                                sendAsDocumentsCaptions = new ArrayList<>();
-                                sendAsDocumentsEntities = new ArrayList<>();
-                                sendAsDocumentsUri = new ArrayList<>();
-                                sendAsDocumentsParams = new ArrayList<>();
-                            }
                             sendAsDocuments.add(tempPath);
                             sendAsDocumentsOriginal.add(originalPath);
-                            sendAsDocumentsUri.add(info.uri);
-                            sendAsDocumentsCaptions.add(info.caption);
-                            sendAsDocumentsEntities.add(info.entities);
-                            sendAsDocumentsParams.add(expressiveDocParams(info));
+                            documentInfos.add(info);
                         } else {
                             if (tempPath != null) {
                                 File temp = new File(tempPath);
@@ -11163,18 +11146,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                     }
                                 });
                             } else {
-                                if (sendAsDocuments == null) {
-                                    sendAsDocuments = new ArrayList<>();
-                                    sendAsDocumentsOriginal = new ArrayList<>();
-                                    sendAsDocumentsCaptions = new ArrayList<>();
-                                    sendAsDocumentsEntities = new ArrayList<>();
-                                    sendAsDocumentsUri = new ArrayList<>();
-                                }
                                 sendAsDocuments.add(tempPath);
                                 sendAsDocumentsOriginal.add(originalPath);
-                                sendAsDocumentsUri.add(info.uri);
-                                sendAsDocumentsCaptions.add(info.caption);
-                                sendAsDocumentsEntities.add(info.entities);
+                                documentInfos.add(info);
                             }
                         }
                     }
@@ -11186,7 +11160,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             if (inputContent != null) {
                 inputContent.releasePermission();
             }
-            if (sendAsDocuments != null && !sendAsDocuments.isEmpty()) {
+            if (!sendAsDocuments.isEmpty()) {
                 long[] groupId2 = new long[1];
                 int documentsCount = sendAsDocuments.size();
                 for (int a = 0; a < documentsCount; a++) {
@@ -11195,7 +11169,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         mediaCount = 0;
                     }
                     mediaCount++;
-                    int error = prepareSendingDocumentInternal(accountInstance, sendAsDocuments.get(a), sendAsDocumentsOriginal.get(a), sendAsDocumentsUri.get(a), extension, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, sendAsDocumentsEntities.get(a), editingMessageObject, groupId2, mediaCount == 10 || a == documentsCount - 1, sendAsDocumentsCaptions.get(a), notify, scheduleDate, 0, null, forceDocument, sendMessageChatArguments, effectId, invertMedia, payStars, monoForumPeerId, suggestionParams, sendAsDocumentsParams != null ? sendAsDocumentsParams.get(a) : null);
+                    SendingMediaInfo info = documentInfos.get(a);
+                    int error = prepareSendingDocumentInternal(accountInstance, sendAsDocuments.get(a), sendAsDocumentsOriginal.get(a), info.uri, extension, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, info.entities, editingMessageObject, groupId2, mediaCount == 10 || a == documentsCount - 1, info.caption, notify, scheduleDate, 0, null, forceDocument, sendMessageChatArguments, effectId, invertMedia, payStars, monoForumPeerId, suggestionParams, expressiveDocParams(info));
                     handleError(error, accountInstance);
                 }
             }

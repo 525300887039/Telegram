@@ -20,8 +20,8 @@ public class NotificationCallbackReceiver extends BroadcastReceiver {
             return;
         }
         ApplicationLoader.postInitApplication();
-        int currentAccount = intent.getIntExtra("currentAccount", UserConfig.selectedAccount);
-        if (!UserConfig.isValidAccount(currentAccount)) {
+        int currentAccount = ExpressiveEntryIntent.unlockedNotificationAccount(intent);
+        if (currentAccount < 0) {
             return;
         }
         long did = intent.getLongExtra("did", 777000);

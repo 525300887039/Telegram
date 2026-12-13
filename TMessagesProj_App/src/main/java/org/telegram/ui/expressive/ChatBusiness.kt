@@ -369,8 +369,6 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                 val quoteObj = if (replyMessageObj != null && draftQuoteText(draft, reply?.message) != null) {
                     runCatching { org.telegram.messenger.ReplyQuote.from(replyMessageObj, draft.quoteStart, draft.quoteEnd) }.getOrNull()
                 } else null
-                // Album preparation is asynchronous; never clear a newer draft from a delayed item.
-                prepared.forEach { it.params["expressive_keep_draft"] = "1" }
                 PreparedAlbum(prepared, replyMessageObj, topMessageObj, quoteObj)
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
@@ -434,7 +432,7 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
             // Re-read immediately before retry. Reuse the original id/random_id via Telegram's retry path.
             val fresh = loadCachedMessage(key, message.id)
             checkCurrent(MediaKind.fromLabel(fresh?.source?.params?.get("expressive_media_kind")) ?: fresh?.media?.kind)
-            check(fresh != null && fresh.source != null && sameFailedSubmission(message, fresh)) { "原消息或发送标识已变化，请刷新后核对。" }
+            check(fresh != null && fresh.source != null && sameOutgoingSubmission(message, fresh, MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) { "原消息或发送标识已变化，请刷新后核对。" }
             check(!SendMessagesHelper.getInstance(key.account.slot).isSendingMessage(message.id)) { "原消息已在发送中。" }
             val source = fresh.source
             check(SendMessagesHelper.getInstance(key.account.slot).retrySendMessage(MessageObject(key.account.slot, source, false, false), false, 0)) { "原消息重试失败，请检查网络或重新发送。" }
@@ -556,24 +554,57 @@ internal fun textSendParams(
     }
 }
 
-internal fun LocalChatDraft.hasCachedHandoff(messages: List<CachedMessage>): Boolean {
-    if (submission.isEmpty()) return false
-    val ids = mutableSetOf<Int>()
-    for (row in messages) {
-        if (row.mine && row.id != 0 && row.source?.params?.get("expressive_submission") == submission &&
-            row.sendState != MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) ids.add(row.id)
+/** Telegram can assign a new id to the same album item. Never count that as another attachment. */
+internal class DraftHandoff(draft: LocalChatDraft) {
+    val token = draft.submission
+    private val required = draft.allAttachments.size.coerceAtLeast(1)
+    private data class Item(val index: Int?, val randomId: Long)
+    private val rows = mutableMapOf<Int, Item>()
+
+    fun record(id: Int, source: TLRPC.Message, state: Int) {
+        if (id == 0 || token.isBlank() || source.params?.get("expressive_submission") != token) return
+        if (state != MessageObject.MESSAGE_SEND_STATE_SENT && state != MessageObject.MESSAGE_SEND_STATE_SENDING) {
+            remove(id)
+            return
+        }
+        val raw = source.params?.get("expressive_album_index")
+        val index = raw?.toIntOrNull()
+        if (raw != null && (index == null || index !in 0 until required)) return
+        val randomId = source.random_id
+        rows.entries.removeAll { (_, item) ->
+            (index != null && item.index == index) || (randomId != 0L && item.randomId == randomId)
+        }
+        rows[id] = Item(index, randomId)
     }
-    return ids.size >= allAttachments.size.coerceAtLeast(1)
+
+    fun remove(id: Int) { rows.remove(id) }
+
+    // Older versions only stored the submission token. Do not mix those rows with indexed items.
+    val complete: Boolean get() = rows.size >= required &&
+        (rows.values.all { it.index == null } || rows.values.count { it.index != null } == required)
 }
 
-internal fun sameFailedSubmission(original: CachedMessage, fresh: CachedMessage): Boolean {
+internal fun LocalChatDraft.hasCachedHandoff(messages: List<CachedMessage>): Boolean {
+    val handoff = DraftHandoff(this)
+    for (row in messages) {
+        if (row.mine && row.source != null) handoff.record(row.id, row.source, row.sendState)
+    }
+    return handoff.complete
+}
+
+internal fun CachedMessage.isOutgoingSubmission(state: Int): Boolean = mine && id < 0 && sendState == state &&
+    source != null && source.id == id && source.random_id != 0L && !source.params?.get("expressive_submission").isNullOrBlank()
+
+internal fun sameOutgoingSubmission(original: CachedMessage, fresh: CachedMessage, requiredState: Int): Boolean {
     val source = original.source ?: return false
     val current = fresh.source ?: return false
-    val token = source.params?.get("expressive_submission") ?: return false
-    return token.isNotBlank() && token == current.params?.get("expressive_submission") &&
-        original.mine && fresh.mine && original.id < 0 && original.id == fresh.id &&
-        original.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR && fresh.sendState == original.sendState &&
-        source.random_id != 0L && source.random_id == current.random_id && source.message == current.message
+    return original.isOutgoingSubmission(requiredState) && fresh.isOutgoingSubmission(requiredState) &&
+        original.id == fresh.id && source.dialog_id == current.dialog_id && source.random_id == current.random_id &&
+        source.params?.get("expressive_submission") == current.params?.get("expressive_submission") && source.message == current.message &&
+        source.grouped_id == current.grouped_id && source.attachPath == current.attachPath &&
+        source.params?.get("expressive_album_index") == current.params?.get("expressive_album_index") &&
+        source.params?.get("expressive_media_kind") == current.params?.get("expressive_media_kind") &&
+        source.media?.document?.id == current.media?.document?.id && source.media?.photo?.id == current.media?.photo?.id
 }
 
 internal class NotSubmitted(message: String) : IllegalStateException(message)

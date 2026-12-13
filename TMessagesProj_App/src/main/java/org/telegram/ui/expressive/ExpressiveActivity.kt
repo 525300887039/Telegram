@@ -48,10 +48,10 @@ import java.io.File
 import java.util.UUID
 
 internal val LocalNotificationPermissionRequester = staticCompositionLocalOf<(suspend () -> Boolean)?> { null }
-internal val LocalCameraCapturer = staticCompositionLocalOf<(suspend (ChatKey, Boolean) -> Uri?)?> { null }
+internal val LocalCameraCapturer = staticCompositionLocalOf<(suspend (ChatKey, Boolean) -> Unit)?> { null }
 internal val ChatKey.cameraTarget: String get() = "$storageKey:$isCommentThread"
 internal class RecoveredCameraCapture(val uri: Uri, val isVideo: Boolean, val target: String, val onConsumed: () -> Unit)
-internal val LocalRecoveredCameraCapture = staticCompositionLocalOf<RecoveredCameraCapture?> { null }
+internal val LocalRecoveredCameraCaptures = staticCompositionLocalOf<List<RecoveredCameraCapture>> { emptyList() }
 internal val LocalImageUriPicker = staticCompositionLocalOf<(suspend () -> Uri?)?> { null }
 /** P0-9: requests several runtime permissions and resumes with true when all were granted. */
 internal val LocalPermissionsRequester = staticCompositionLocalOf<(suspend (Array<String>) -> Boolean)?> { null }
@@ -101,7 +101,7 @@ class ExpressiveActivity : FragmentActivity() {
     private var lockRunnable: Runnable? = null
 
     private var attachmentContinuation: CancellableContinuation<List<Uri>>? = null
-    private var cameraCaptureContinuation: CancellableContinuation<Boolean>? = null
+
     private var multiPermissionContinuation: CancellableContinuation<Boolean>? = null
     private var rootComposeView: ComposeView? = null
     private val hostScope = kotlinx.coroutines.MainScope()
@@ -140,31 +140,29 @@ class ExpressiveActivity : FragmentActivity() {
     private var pendingCameraPath: String? = null
     private var pendingCameraIsVideo = false
     private var pendingCameraTarget: String? = null
-    private var recoveredCameraCapture by mutableStateOf<RecoveredCameraCapture?>(null)
+    private val recoveredCameraCaptures = mutableStateListOf<RecoveredCameraCapture>()
 
     private fun onCameraResult(success: Boolean) {
-        val cont = cameraCaptureContinuation
-        cameraCaptureContinuation = null
-        if (cont?.isActive == true) {
-            cont.resumeWith(Result.success(success))
-        } else {
-            // The process was recreated while the camera app was open: hand the file to the originating chat only.
-            val path = pendingCameraPath
-            val file = path?.let(::File)
-            val target = pendingCameraTarget
-            if (success && file != null && file.isFile && file.length() > 0L && target != null) {
-                val uri = runCatching { FileProvider.getUriForFile(this, "${packageName}.provider", file) }.getOrNull()
-                if (uri == null) file.delete() else {
-                    recoveredCameraCapture = RecoveredCameraCapture(uri, pendingCameraIsVideo, target) {
-                        if (recoveredCameraCapture?.uri == uri) recoveredCameraCapture = null
-                    }
-                }
-            } else {
-                file?.let { runCatching { it.delete() } }
-            }
-        }
+        val file = pendingCameraPath?.let(::File) ?: return
+        val target = pendingCameraTarget
         pendingCameraPath = null
         pendingCameraTarget = null
+        if (success && target != null) retainCapture(file, pendingCameraIsVideo, target) else file.delete()
+    }
+
+    private fun retainCapture(file: File, isVideo: Boolean, target: String) {
+        if (file.parentFile != File(filesDir, "cache/expressive-camera") || !file.name.startsWith("camera_")) return
+        val uri = if (file.isFile && file.length() > 0) {
+            runCatching { FileProvider.getUriForFile(this, "${packageName}.provider", file) }.getOrNull()
+        } else null
+        if (uri == null) {
+            file.delete()
+            return
+        }
+        recoveredCameraCaptures += RecoveredCameraCapture(uri, isVideo, target) {
+            recoveredCameraCaptures.removeAll { it.uri == uri }
+            file.delete()
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -176,6 +174,11 @@ class ExpressiveActivity : FragmentActivity() {
             outState.putString(STATE_CAMERA_PATH, it)
             outState.putBoolean(STATE_CAMERA_VIDEO, pendingCameraIsVideo)
             outState.putString(STATE_CAMERA_TARGET, pendingCameraTarget)
+        }
+        if (recoveredCameraCaptures.isNotEmpty()) {
+            outState.putBundle(STATE_CAMERA_READY, Bundle().apply {
+                for (capture in recoveredCameraCaptures) putString(checkNotNull(capture.uri.lastPathSegment), capture.target)
+            })
         }
     }
 
@@ -191,6 +194,12 @@ class ExpressiveActivity : FragmentActivity() {
             pendingCameraPath = it
             pendingCameraIsVideo = savedInstanceState.getBoolean(STATE_CAMERA_VIDEO, false)
             pendingCameraTarget = savedInstanceState.getString(STATE_CAMERA_TARGET)
+        }
+        savedInstanceState?.getBundle(STATE_CAMERA_READY)?.let { ready ->
+            for (name in ready.keySet()) {
+                val target = ready.getString(name) ?: continue
+                retainCapture(File(filesDir, "cache/expressive-camera/$name"), name.endsWith(".mp4"), target)
+            }
         }
         if (hasActiveExpressiveCall()) setCallWindowFlags(true)
         NotificationCenter.getGlobalInstance().addObserver(activeAccountObserver, NotificationCenter.activeAccountChanged)
@@ -308,7 +317,7 @@ class ExpressiveActivity : FragmentActivity() {
                         }
                     }
                 }
-                val pendingCamera = recoveredCameraCapture?.takeIf { !locked && mediaActive }
+                val pendingCamera = if (!locked && mediaActive) recoveredCameraCaptures else emptyList()
                 CompositionLocalProvider(
                     LocalChatMediaActive provides mediaActive,
                     LocalAttachmentPicker provides ::pickAttachment,
@@ -316,7 +325,7 @@ class ExpressiveActivity : FragmentActivity() {
                     LocalAudioPermissionRequester provides ::requestAudioPermission,
                     LocalNotificationPermissionRequester provides ::requestNotificationPermission,
                     LocalCameraCapturer provides ::captureCameraMedia,
-                    LocalRecoveredCameraCapture provides pendingCamera,
+                    LocalRecoveredCameraCaptures provides pendingCamera,
                     LocalImageUriPicker provides ::pickStandaloneImage,
                     LocalPermissionsRequester provides ::requestPermissions
                 ) {
@@ -463,7 +472,6 @@ class ExpressiveActivity : FragmentActivity() {
         ExpressiveHostBridge.clearCurrentActivity(this)
         cancelLockTimer()
         attachmentContinuation?.cancel(); attachmentContinuation = null
-        cameraCaptureContinuation?.cancel(); cameraCaptureContinuation = null
         multiPermissionContinuation?.cancel(); multiPermissionContinuation = null
         hostScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
         chatBackHandler = null
@@ -624,11 +632,12 @@ class ExpressiveActivity : FragmentActivity() {
     private suspend fun pickAttachments(kind: MediaKind): List<Uri> {
         val selection = activeChatSelection ?: error("请先选择会话。")
         val identity = selection.account
-        check(identity.isCurrent() && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter)
+        fun current() = activeChatSelection == selection && UserConfig.selectedAccount == identity.slot &&
+            identity.isCurrent() && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter
+        check(current())
         val uris = suspendCancellableCoroutine<List<Uri>> { cont ->
             check(attachmentContinuation == null) { "文件选择器已打开。" }
             attachmentContinuation = cont
-            cont.invokeOnCancellation { if (attachmentContinuation === cont) attachmentContinuation = null }
             try {
                 attachmentLauncher.launch(attachmentIntent(kind))
             } catch (err: Exception) {
@@ -636,7 +645,7 @@ class ExpressiveActivity : FragmentActivity() {
                 cont.resumeWith(Result.failure(err))
             }
         }
-        check(activeChatSelection == selection && identity.isCurrent() && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
+        check(current()) {
             "账号已变化，请重新选择。"
         }
         return uris
@@ -649,6 +658,7 @@ class ExpressiveActivity : FragmentActivity() {
         check(UserConfig.isValidAccount(currentSlot) && UserConfig.getInstance(currentSlot).isClientActivated && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
             "当前账号状态不可用，请重试。"
         }
+        val account = UserConfig.getInstance(currentSlot).let { DialogAccount(currentSlot, it.clientUserId, it.loginTime) }
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "image/*"
@@ -658,7 +668,6 @@ class ExpressiveActivity : FragmentActivity() {
         val uris = suspendCancellableCoroutine<List<Uri>> { cont ->
             check(attachmentContinuation == null) { "文件选择器已打开。" }
             attachmentContinuation = cont
-            cont.invokeOnCancellation { if (attachmentContinuation === cont) attachmentContinuation = null }
             try {
                 attachmentLauncher.launch(intent)
             } catch (err: Exception) {
@@ -666,7 +675,7 @@ class ExpressiveActivity : FragmentActivity() {
                 cont.resumeWith(Result.failure(err))
             }
         }
-        check(UserConfig.selectedAccount == currentSlot && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
+        check(UserConfig.selectedAccount == currentSlot && account.isCurrent() && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
             "账号状态已变化，请重新选择。"
         }
         return uris.firstOrNull()
@@ -682,7 +691,7 @@ class ExpressiveActivity : FragmentActivity() {
 
     private suspend fun requestCameraPermission(): Boolean = requestPermissions(arrayOf(Manifest.permission.CAMERA))
 
-    private suspend fun captureCameraMedia(key: ChatKey, isVideo: Boolean): Uri? {
+    private suspend fun captureCameraMedia(key: ChatKey, isVideo: Boolean) {
         val selection = activeChatSelection ?: error("请先选择会话。")
         fun current() = activeChatSelection == selection && selection.account == key.account &&
             (if (key.isCommentThread) nav.current is ExpressiveDestination.ChannelComments else nav.visibleChat == key) &&
@@ -692,11 +701,12 @@ class ExpressiveActivity : FragmentActivity() {
             error("未获得相机权限，请在系统设置中开启后重试。")
         }
         check(current()) { "账号已变化，请重新拍摄。" }
-        check(pendingCameraPath == null && cameraCaptureContinuation == null) { "相机正在打开中。" }
+        check(pendingCameraPath == null) { "相机正在打开中。" }
         val camDir = File(filesDir, "cache/expressive-camera").apply {
             check(mkdirs() || isDirectory) { "无法创建相机临时目录。" }
             val cutoff = System.currentTimeMillis() - 30L * 60L * 1000L
-            listFiles()?.filter { it.lastModified() < cutoff }?.forEach { runCatching { it.delete() } }
+            listFiles()?.filter { file -> file.lastModified() < cutoff && recoveredCameraCaptures.none { it.uri.lastPathSegment == file.name } }
+                ?.forEach { runCatching { it.delete() } }
         }
         val tempFile = File(camDir, "camera_${UUID.randomUUID()}.${if (isVideo) "mp4" else "jpg"}")
         val authority = "${packageName}.provider"
@@ -704,28 +714,14 @@ class ExpressiveActivity : FragmentActivity() {
         pendingCameraPath = tempFile.absolutePath
         pendingCameraIsVideo = isVideo
         pendingCameraTarget = key.cameraTarget
-        val ok = suspendCancellableCoroutine<Boolean> { cont ->
-            cameraCaptureContinuation = cont
-            cont.invokeOnCancellation { if (cameraCaptureContinuation === cont) cameraCaptureContinuation = null }
-            try {
-                if (isVideo) captureVideoLauncher.launch(outputUri) else takePictureLauncher.launch(outputUri)
-            } catch (err: Exception) {
-                cameraCaptureContinuation = null
-                pendingCameraPath = null
-                pendingCameraTarget = null
-                runCatching { tempFile.delete() }
-                cont.resumeWith(Result.failure(err))
-            }
+        try {
+            if (isVideo) captureVideoLauncher.launch(outputUri) else takePictureLauncher.launch(outputUri)
+        } catch (err: Exception) {
+            pendingCameraPath = null
+            pendingCameraTarget = null
+            tempFile.delete()
+            throw err
         }
-        check(current()) {
-            runCatching { tempFile.delete() }
-            "账号已变化，请重新拍摄。"
-        }
-        if (!ok || !tempFile.isFile || tempFile.length() <= 0L) {
-            runCatching { tempFile.delete() }
-            return null
-        }
-        return outputUri
     }
 }
 
@@ -733,3 +729,4 @@ private const val STATE_PENDING_ROUTE = "expressive_pending_route"
 private const val STATE_CAMERA_PATH = "expressive_pending_camera_path"
 private const val STATE_CAMERA_VIDEO = "expressive_pending_camera_video"
 private const val STATE_CAMERA_TARGET = "expressive_pending_camera_target"
+private const val STATE_CAMERA_READY = "expressive_ready_camera_files"

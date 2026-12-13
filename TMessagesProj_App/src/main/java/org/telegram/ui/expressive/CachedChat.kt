@@ -495,8 +495,7 @@ internal fun shouldAutoMarkDialogRead(
     var handoff by remember(target) { mutableStateOf("") }
     val center = business?.notifications
     DisposableEffect(target, center) {
-        var observed = ""
-        val ids = mutableSetOf<Int>()
+        var observed = DraftHandoff(draft)
         val observer = NotificationCenter.NotificationCenterDelegate { event, slot, args ->
             if (slot != target.account.slot) return@NotificationCenterDelegate
             if (event == NotificationCenter.messageReceivedByServer) {
@@ -504,26 +503,34 @@ internal fun shouldAutoMarkDialogRead(
                 return@NotificationCenterDelegate
             }
             val token = draft.submission
-            if (token.isEmpty() || args.getOrNull(0) != target.dialogId) return@NotificationCenterDelegate
-            if (observed != token) { observed = token; ids.clear() }
-            for (row in args.getOrNull(1) as? List<*> ?: return@NotificationCenterDelegate) {
-                val item = row as? MessageObject ?: continue
-                if (item.currentAccount != slot || item.dialogId != target.dialogId) continue
-                val msg = item.messageOwner ?: continue
-                if (msg.out && msg.id != 0 && msg.params?.get("expressive_submission") == token &&
-                    msg.send_state != MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) ids.add(msg.id)
+            if (token.isEmpty()) return@NotificationCenterDelegate
+            if (observed.token != token) observed = DraftHandoff(draft)
+            when (event) {
+                NotificationCenter.messageSendError -> (args.firstOrNull() as? Int)?.let(observed::remove)
+                NotificationCenter.messagesDeleted -> {
+                    val channel = args.getOrNull(1) as? Long ?: 0L
+                    if (channel != 0L && channel != -target.dialogId) return@NotificationCenterDelegate
+                    for (id in args.firstOrNull() as? List<*> ?: return@NotificationCenterDelegate) {
+                        if (id is Int && (id < 0 || channel != 0L)) observed.remove(id)
+                    }
+                }
+                NotificationCenter.didReceiveNewMessages -> {
+                    if (args.firstOrNull() != target.dialogId) return@NotificationCenterDelegate
+                    for (row in args.getOrNull(1) as? List<*> ?: return@NotificationCenterDelegate) {
+                        val item = row as? MessageObject ?: continue
+                        if (item.currentAccount != slot || item.dialogId != target.dialogId) continue
+                        val msg = item.messageOwner ?: continue
+                        if (msg.out) observed.record(msg.id, msg, msg.send_state)
+                    }
+                    if (observed.complete && args.getOrNull(2) == true) scheduledRefreshNonce++
+                }
             }
-            if (ids.size >= draft.allAttachments.size.coerceAtLeast(1)) {
-                handoff = token
-                if (args.getOrNull(2) == true) scheduledRefreshNonce++
-            }
+            handoff = if (observed.complete) token else ""
         }
-        center?.addObserver(observer, NotificationCenter.didReceiveNewMessages)
-        center?.addObserver(observer, NotificationCenter.messageReceivedByServer)
-        onDispose {
-            center?.removeObserver(observer, NotificationCenter.didReceiveNewMessages)
-            center?.removeObserver(observer, NotificationCenter.messageReceivedByServer)
-        }
+        val events = intArrayOf(NotificationCenter.didReceiveNewMessages, NotificationCenter.messageReceivedByServer,
+            NotificationCenter.messageSendError, NotificationCenter.messagesDeleted)
+        events.forEach { center?.addObserver(observer, it) }
+        onDispose { events.forEach { center?.removeObserver(observer, it) } }
     }
     LaunchedEffect(messages, draft.submission, business, handoff) {
         val token = draft.submission
@@ -1519,8 +1526,7 @@ internal fun shouldAutoMarkDialogRead(
                                         )
                                     }
                                 }
-                                if (business != null && message.mine && message.id < 0 && message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR &&
-                                    message.source?.params?.containsKey("expressive_submission") == true) {
+                                if (business != null && message.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) {
                                     FilledTonalButton(
                                         enabled = retrying == null,
                                         onClick = {
@@ -1536,7 +1542,7 @@ internal fun shouldAutoMarkDialogRead(
                                             contentColor = MaterialTheme.colorScheme.onErrorContainer
                                         ),
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                                    ) { Text("重试原消息") }
+                                    ) { Text(if (message.source?.grouped_id != 0L) "仅重试此项" else "重试原消息") }
                                 }
                             }
                         }

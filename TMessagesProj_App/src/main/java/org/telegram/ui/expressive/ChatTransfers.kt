@@ -66,11 +66,11 @@ internal fun nativeMediaTransfer(key: ChatKey, message: CachedMessage, upload: B
     val attachment = downloadAttachment(message, key.account.slot)
     val source = message.source ?: return null
     if (!upload && attachment == null) return null
-    if (upload && (!message.mine || message.id >= 0 || message.media == null || source.params?.containsKey("expressive_submission") != true)) return null
+    if (upload && (message.media == null || !message.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SENDING))) return null
     val loader = FileLoader.getInstance(key.account.slot)
     val name = if (upload) uploadPath(source, key.account.slot) else FileLoader.getAttachFileName(attachment)
     fun checkIdentity() {
-        check(key.account.isCurrent() && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) { "请先解锁或重新打开账号。" }
+        check(UserConfig.selectedAccount == key.account.slot && permissionIdentityValid(key)) { "请先解锁或重新打开账号。" }
     }
     return MediaTransfer(
         state = { TransferState(if (upload) message.sendState == MessageObject.MESSAGE_SEND_STATE_SENDING else loader.isLoadingFile(name)) },
@@ -93,8 +93,7 @@ internal fun nativeMediaTransfer(key: ChatKey, message: CachedMessage, upload: B
             if (upload) {
                 val fresh = loadCachedMessage(key, message.id)
                 checkIdentity()
-                check(fresh != null && fresh.mine && fresh.id < 0 && fresh.sendState == MessageObject.MESSAGE_SEND_STATE_SENDING &&
-                    fresh.source?.params?.get("expressive_submission") == source.params?.get("expressive_submission")) { "发送状态已变化，请刷新核对。" }
+                check(fresh != null && sameOutgoingSubmission(message, fresh, MessageObject.MESSAGE_SEND_STATE_SENDING)) { "发送状态已变化，请刷新核对。" }
                 SendMessagesHelper.getInstance(key.account.slot).cancelSendingMessage(MessageObject(key.account.slot, fresh.source, false, false))
             } else when (attachment) {
                 is TLRPC.Document -> loader.cancelLoadFile(attachment)

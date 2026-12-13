@@ -19,8 +19,9 @@ public class NotificationDismissReceiver extends BroadcastReceiver {
         if (intent == null) {
             return;
         }
-        int currentAccount = intent.getIntExtra("currentAccount", UserConfig.selectedAccount);
-        if (!UserConfig.isValidAccount(currentAccount)) {
+        ApplicationLoader.postInitApplication();
+        int currentAccount = ExpressiveEntryIntent.notificationAccount(intent);
+        if (currentAccount < 0) {
             return;
         }
         long dialogId = intent.getLongExtra("dialogId", 0);
@@ -28,7 +29,7 @@ public class NotificationDismissReceiver extends BroadcastReceiver {
         if (intent.hasExtra("story") && intent.getBooleanExtra("story", false)) {
             NotificationsController.getInstance(currentAccount).processIgnoreStories();
         } else if (intent.hasExtra("storyReaction") && intent.getBooleanExtra("storyReaction", false)) {
-            NotificationsController.getInstance(currentAccount).processIgnoreStoryReactions();
+            NotificationsController.getInstance(currentAccount).processIgnoreStoryReactions(dialogId);
         } else if (dialogId == 0) {
             FileLog.d("set dismissDate of global to " + date);
             MessagesController.getNotificationsSettings(currentAccount).edit().putInt("dismissDate", date).commit();

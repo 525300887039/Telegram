@@ -164,7 +164,18 @@ internal fun maxAttachmentBytesForAccount(accountSlot: Int): Long {
 }
 
 /** Copy the granted content stream, never a provider-supplied filesystem path. Originals are untouched. */
-internal suspend fun importAttachment(context: Context, key: ChatKey, uri: Uri, kind: MediaKind): DraftAttachment = withContext(Dispatchers.IO) {
+internal suspend fun importAttachment(context: Context, key: ChatKey, uri: Uri, kind: MediaKind): DraftAttachment {
+    val file = File(attachmentDirectory(context, key), UUID.randomUUID().toString())
+    // Cancellation can discard a finished IO result on the way back to the caller.
+    return try {
+        withContext(Dispatchers.IO) { copyAttachment(context, key, uri, kind, file) }
+    } catch (error: Throwable) {
+        file.delete()
+        throw error
+    }
+}
+
+private suspend fun copyAttachment(context: Context, key: ChatKey, uri: Uri, kind: MediaKind, file: File): DraftAttachment {
     require(uri.scheme == "content") { "请选择系统文件提供器中的文件。" }
     require(kind in listOf(MediaKind.Photo, MediaKind.Video, MediaKind.Document))
     val resolver = context.contentResolver
@@ -174,27 +185,24 @@ internal suspend fun importAttachment(context: Context, key: ChatKey, uri: Uri, 
     val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
         if (it.moveToFirst()) it.getString(0) else null
     }.orEmpty().replace(Regex("[\\p{Cntrl}/\\\\]"), "_").take(200).ifBlank { "附件" }
-    val dir = attachmentDirectory(context, key).apply { check(mkdirs() || isDirectory) }
+    val dir = checkNotNull(file.parentFile)
+    check(dir.mkdirs() || dir.isDirectory)
     val maxBytes = maxAttachmentBytesForAccount(key.account.slot)
-    // ponytail: one local copy per selection, retained until logout; reference-aware pruning if storage use becomes material.
-    val file = File(dir, UUID.randomUUID().toString())
-    try {
-        resolver.openInputStream(uri)?.use { input -> file.outputStream().use { output ->
-            val buffer = ByteArray(65536)
-            var total = 0L
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val count = input.read(buffer)
-                if (count < 0) break
-                total += count
-                require(total < maxBytes) { "附件超过当前账号上限（${maxBytes / (1024L * 1024L)} MiB），请压缩后重试。" }
-                output.write(buffer, 0, count)
-            }
-            output.fd.sync()
-        } } ?: error("无法读取所选文件。")
-        require(file.length() > 0) { "不能发送空文件。" }
-        DraftAttachment(file.absolutePath, name, mime, kind, file.length())
-    } catch (error: Throwable) { file.delete(); throw error }
+    resolver.openInputStream(uri)?.use { input -> file.outputStream().use { output ->
+        val buffer = ByteArray(65536)
+        var total = 0L
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val count = input.read(buffer)
+            if (count < 0) break
+            total += count
+            require(total < maxBytes) { "附件超过当前账号上限（${maxBytes / (1024L * 1024L)} MiB），请压缩后重试。" }
+            output.write(buffer, 0, count)
+        }
+        output.fd.sync()
+    } } ?: error("无法读取所选文件。")
+    require(file.length() > 0) { "不能发送空文件。" }
+    return DraftAttachment(file.absolutePath, name, mime, kind, file.length())
 }
 
 internal fun validateAttachment(context: Context, key: ChatKey, attachment: DraftAttachment) {
@@ -229,7 +237,8 @@ internal suspend fun prepareGroupedMediaInfo(
                 caption = draft.text
                 if (builtEntities.isNotEmpty()) entities = builtEntities
             }
-            params = hashMapOf("expressive_submission" to token, "expressive_media_kind" to att.kind.label)
+            params = hashMapOf("expressive_submission" to token, "expressive_media_kind" to att.kind.label,
+                "expressive_album_index" to idx.toString(), "expressive_keep_draft" to "1")
         }
         result.add(info)
     }
@@ -372,47 +381,44 @@ internal fun rememberAttachmentPickerController(
     key: ChatKey,
     draft: LocalChatDraft,
     onDraft: (LocalChatDraft) -> Unit
-): AttachmentPickerController {
+): AttachmentPickerController = key(key) {
     val singlePicker = LocalAttachmentPicker.current
     val multiPicker = LocalMultiAttachmentPicker.current
     val cameraCapturer = LocalCameraCapturer.current
-    val recoveredCapture = LocalRecoveredCameraCapture.current
+    val recoveredCapture = LocalRecoveredCameraCaptures.current.firstOrNull { it.target == key.cameraTarget }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val current by rememberUpdatedState(draft)
-    var selecting by remember(key) { mutableStateOf(false) }
-    var error by remember(key) { mutableStateOf<String?>(null) }
+    var selecting by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
     fun captureAllowed() = current.canAddCapture() && UserConfig.selectedAccount == key.account.slot && permissionIdentityValid(key)
-    suspend fun addCapture(uri: Uri, isVideo: Boolean) {
-        val imported = importAttachment(context, key, uri, if (isVideo) MediaKind.Video else MediaKind.Photo)
-        if (!captureAllowed()) {
-            File(imported.path).delete()
-            error("账号或草稿已变化，拍摄内容未加入。")
-        }
-        onDraft(current.withAttachments(current.allAttachments + imported))
-    }
-    fun removeCapture(uri: Uri) {
-        uri.lastPathSegment?.takeIf { it.startsWith("camera_") }?.let { name ->
-            File(context.filesDir, "cache/expressive-camera/$name").delete()
-        }
-    }
+    var previewIndex by remember { mutableStateOf<Int?>(null) }
     // Consume only after import: clearing the CompositionLocal earlier cancels this effect during the copy.
-    LaunchedEffect(key, recoveredCapture, draft.canAddCapture()) {
+    LaunchedEffect(recoveredCapture, draft.canAddCapture()) {
         val capture = recoveredCapture ?: return@LaunchedEffect
-        if (capture.target != key.cameraTarget || !captureAllowed()) return@LaunchedEffect
+        if (!captureAllowed()) return@LaunchedEffect
+        selecting = true
         try {
-            addCapture(capture.uri, capture.isVideo)
+            val kind = if (capture.isVideo) MediaKind.Video else MediaKind.Photo
+            val imported = importAttachment(context, key, capture.uri, kind)
+            if (!captureAllowed()) {
+                File(imported.path).delete()
+                error("账号或草稿已变化，拍摄内容未加入。")
+            }
+            val items = current.allAttachments + imported
+            onDraft(current.withAttachments(items))
+            previewIndex = items.lastIndex
             capture.onConsumed()
-            removeCapture(capture.uri)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             error = failure.message ?: "恢复拍摄内容失败。"
+        } finally {
+            selecting = false
         }
     }
-    var previewIndex by remember(key) { mutableStateOf<Int?>(null) }
     val hasPicker = singlePicker != null || multiPicker != null
-    return AttachmentPickerController(
+    AttachmentPickerController(
         selecting = selecting,
         error = error,
         pick = { kind ->
@@ -421,9 +427,10 @@ internal fun rememberAttachmentPickerController(
                 error = null
                 scope.launch {
                     try {
+                        val original = current.allAttachments
                         val uris = if (multiPicker != null) multiPicker(kind) else listOfNotNull(singlePicker?.invoke(kind))
                         if (uris.isNotEmpty()) {
-                            val existing = if (kind == MediaKind.Photo && current.allAttachments.all { it.kind == MediaKind.Photo || it.kind == MediaKind.Video }) current.allAttachments else emptyList()
+                            val existing = if (kind == MediaKind.Photo && original.all { it.kind == MediaKind.Photo || it.kind == MediaKind.Video }) original else emptyList()
                             if (existing.size + uris.size > MAX_DRAFT_ATTACHMENTS) {
                                 error("单组相册最多支持 $MAX_DRAFT_ATTACHMENTS 个媒体附件，已拒绝超限选择。")
                             }
@@ -438,9 +445,9 @@ internal fun rememberAttachmentPickerController(
                                 imported.forEach { File(it.path).delete() }
                                 throw e
                             }
-                            if (current.submission.isNotEmpty()) {
+                            if (current.submission.isNotEmpty() || current.allAttachments != original) {
                                 imported.forEach { File(it.path).delete() }
-                                error("草稿已提交，所选附件未加入。")
+                                error("草稿已变化，所选附件未加入。")
                             }
                             val nextList = if (kind == MediaKind.Photo && existing.isNotEmpty()) existing + imported else imported
                             onDraft(current.withAttachments(nextList))
@@ -463,15 +470,7 @@ internal fun rememberAttachmentPickerController(
                 scope.launch {
                     try {
                         check(current.canAddCapture()) { "请先移除非照片/视频附件或为相册留出空位。" }
-                        val uri = cameraCapturer.invoke(key, isVideo)
-                        if (uri != null) {
-                            try {
-                                addCapture(uri, isVideo)
-                            } finally {
-                                removeCapture(uri)
-                            }
-                            previewIndex = current.allAttachments.size
-                        }
+                        cameraCapturer(key, isVideo)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {

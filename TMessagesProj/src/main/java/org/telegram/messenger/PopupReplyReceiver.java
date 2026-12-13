@@ -20,8 +20,8 @@ public class PopupReplyReceiver extends BroadcastReceiver {
             return;
         }
         ApplicationLoader.postInitApplication();
-        int currentAccount = intent.getIntExtra("currentAccount", UserConfig.selectedAccount);
-        if (!UserConfig.isValidAccount(currentAccount)) {
+        int currentAccount = ExpressiveEntryIntent.unlockedNotificationAccount(intent);
+        if (currentAccount < 0) {
             return;
         }
         NotificationsController.getInstance(currentAccount).forceShowPopupForReply();

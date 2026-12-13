@@ -2,7 +2,7 @@
 
 本文是在主力平板上做回归和真实账号验收的固定流程。核心原则：真实账号只读，所有可写的自动化只在未登录的 Debug 隔离包里跑。示例命令按 Windows PowerShell 写，在仓库根目录 `C:\D-backup\code\tg\Telegram` 执行。
 
-13.4.4 验收记录：[第三阶段：发送中断、媒体与通知恢复](evidence/telegram-tablet-tb321fu/13.4.4-cdf85ff96.md) · [第二阶段：消息与日常体验](evidence/telegram-tablet-tb321fu/13.4.4-46de590fc.md) · [第一阶段：正式包只读与性能](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)。
+13.4.4 验收记录：[复验：升级中断恢复与正式包性能](evidence/telegram-tablet-tb321fu/13.4.4-b1609d16b.md) · [第三阶段：发送中断、媒体与通知恢复](evidence/telegram-tablet-tb321fu/13.4.4-cdf85ff96.md) · [第二阶段：消息与日常体验](evidence/telegram-tablet-tb321fu/13.4.4-46de590fc.md) · [第一阶段：正式包只读与性能](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)。
 
 ## 1. 构建
 
@@ -120,7 +120,7 @@ foreach ($s in $suites) {
 }
 ```
 
-`navigation` 使用独立临时 SQLite 数据库和关闭系统展示的通知控制器。它只比较并取消未发送的通知动作，不点击真实通知。`screens` 通过私有测试文件和 Activity 重建检查相机结果，不打开外部相机。`transfers` 后应紧接 `transfer-restore`，验证新进程能恢复同一份未完成提交。
+`navigation` 在独立临时 SQLite 文件里验证[数据库升级](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/DatabaseMigrationCheck.kt)：v177 正常升级、v179 只建完第一张组件表或建完两张表后重启。通知回归关闭系统展示，只比较并取消未发送的通知动作，不点击真实通知。`screens` 通过私有测试文件和 Activity 重建检查相机结果，不打开外部相机。`transfers` 后应紧接 `transfer-restore`，验证新进程能恢复同一份未完成提交。
 
 Runner 是 `org.telegram.messenger.beta.test/org.telegram.debug.ReadOnlyDialogsCheck`，不带 `-e chat` 时跑的是 default。部分失败路径会把截图写到应用私有目录。取回前核对文件时间，避免误用上次的截图：
 
@@ -164,9 +164,10 @@ node docs/design/bench-expressive-perf.mjs adb $serial org.telegram.messenger $p
 ```
 
 - 运行前，应用要停在会话列表首页。
-- 结果必须写到临时目录。脚本默认写入的 `docs/design/evidence/telegram-adaptive-perf/` 是已入库目录，不要覆盖。
+- 每次采样用新的临时目录，避免误读上次的结果。脚本默认写入的 `docs/design/evidence/telegram-adaptive-perf/` 是已入库目录，不要覆盖。
 - 横屏平板是多栏布局，屏幕中间是空白的会话详情区，所以要用 `--x=0.25` 把滑动位置放到左侧会话列表上。脚本会按当前屏幕方向换算坐标；如果一帧都没渲染，脚本会直接报错，这时说明滑动位置不对。
-- 门槛：P90 ≤ 16.6ms，P95 ≤ 22ms，jank < 5%。脚本只对非 debuggable 包下结论。
+- 门槛：P90 ≤ 16.6 ms，P95 ≤ 22 ms，卡顿率 < 5%。用原始帧数计算比例后判定，不用四舍五入的展示值。只对非 debuggable 包下结论。
+- 检查脚本退出码，不能只看 `perf-summary.json`。进程级帧统计或内存字段缺失、卡顿帧多于总帧数、分位数倒置时停止验收。不要用单个窗口的统计补齐进程数据。
 
 ### 6.4 只读 UAT
 

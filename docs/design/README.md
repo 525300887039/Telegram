@@ -1,11 +1,11 @@
 # TG Expressive 项目现状与文档导航
 
-**13.4.4 第三阶段的离线和未登录回归已通过。** 验收提交 `cdf85ff96`。Lenovo TB321FU 只更新了 Beta 和测试包。真实账号只读浏览与列表性能数据来自第一阶段的 `c8f58e1e7`，不用于评价新正式包。
+**13.4.4 正式包只读复验通过，验收提交 `b1609d16b`。** Lenovo TB321FU 上保留登录状态，同版覆盖了 arm64 Release。未登录 Beta 在横竖屏各跑完 13 项回归。跨版本数据库升级只用合成数据验证。
 
 | 要做的事 | 从这里开始 |
 | --- | --- |
 | 搭建环境、构建 Debug 包 | [仓库说明](../../README.md)；Windows 命令见[真机测试流程](telegram-device-testing.md) |
-| 核对版本、哈希和测试范围 | [第三阶段：发送中断、媒体与通知恢复](evidence/telegram-tablet-tb321fu/13.4.4-cdf85ff96.md)；[第二阶段：消息与日常体验](evidence/telegram-tablet-tb321fu/13.4.4-46de590fc.md)；[第一阶段：正式包只读与性能](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md) |
+| 核对版本、哈希和测试范围 | [复验：升级中断恢复与正式包性能](evidence/telegram-tablet-tb321fu/13.4.4-b1609d16b.md)；[第三阶段：发送中断、媒体与通知恢复](evidence/telegram-tablet-tb321fu/13.4.4-cdf85ff96.md)；[第二阶段：消息与日常体验](evidence/telegram-tablet-tb321fu/13.4.4-46de590fc.md)；[第一阶段：正式包只读与性能](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md) |
 | 查找实现方案和对应提交 | [阶段 01–10 索引](implementation/README.md) |
 | 回看设计依据 | [重设计计划](expressive-redesign-plan.md)、[HTML 原型](../../designs/tg-expressive/v5/README.md)、[早期媒体里程碑](MILESTONE.md) |
 
@@ -19,9 +19,9 @@
 
 | 项目 | 已验证 | 未验证 |
 | --- | --- | --- |
-| 第三阶段构建 | arm64 和 afat 各 130/130，Release 验签和 R8 检查通过；本地逐个检查 42 个 JS / MJS 文件 | 远程 CI、其他 ABI 实机运行。当前签名使用仓库示例密钥，不能直接分发 |
-| 第三阶段未登录 Beta | 平板[13 项仪器化回归](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ReadOnlyDialogsCheck.kt)全部通过，含相册部分交接、上传重试、选择器取消、相机结果恢复、通知数据库与已读范围 | 真实收发、跨设备同步、外部相机进程死亡、系统推送和通话 |
-| 第一阶段 arm64 Release | 同版覆盖安装、3 次冷启动、只读浏览通过；横屏列表 730 帧，P95 6 ms，卡顿率 0.27% | 第二、三阶段正式包的真机表现、跨版本迁移和长时间后台运行 |
+| 构建 | arm64 和 afat 单测各 130/130，Release 验签和 R8 检查通过；两个包的 64 位原生库均为 16 KiB 对齐 | 远程 CI、16 KiB 页设备和其他 ABI 实机运行。当前签名使用仓库示例密钥，不能直接分发 |
+| 未登录 Beta | 平板横竖屏[仪器化回归](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ReadOnlyDialogsCheck.kt)均通过，含发送中断、媒体和通知恢复；[数据库回归](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/DatabaseMigrationCheck.kt)覆盖 v177 正常升级和 v179 两种中断恢复 | 真实旧版账号库迁移、跨设备同步、外部相机进程死亡、系统推送和通话 |
+| arm64 Release | 冷启动中位数 243 ms，3 次同进程前后台和横竖屏切换通过；横屏列表 3 组共 2,160 帧，P95 为 6–8 ms，总卡顿率 0.93% | 真实收发、长聊天及媒体密集页性能、进程死亡恢复和长期后台稳定性 |
 
 ## 下一轮建议
 

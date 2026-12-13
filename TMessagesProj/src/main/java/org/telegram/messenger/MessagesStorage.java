@@ -875,15 +875,58 @@ public class MessagesStorage extends BaseController {
                     continue;
                 }
                 final long start = SystemClock.elapsedRealtime();
-                for (int a = 1; a < DEFERRED_INDEXES[i].length; a++) {
-                    database.executeFast(DEFERRED_INDEXES[i][a]).stepThis().dispose();
-                }
+                buildDeferredIndex(database, i, null);
                 FileLog.d("deferred index " + name + " built during migration in " + (SystemClock.elapsedRealtime() - start) + "ms, db size " + size);
             }
         } catch (Throwable e) {
             // Must not reach the caller: there a failed migration step makes the app recreate the database. Whatever
             // is still missing is picked up by the background builder.
             FileLog.e(e);
+        }
+    }
+
+    private static void runIndexStatement(SQLiteDatabase db, String sql) throws SQLiteException {
+        SQLitePreparedStatement statement = db.executeFast(sql);
+        try {
+            // stepThis() would silently treat SQLITE_BUSY as success.
+            if (statement.step() < 0) {
+                throw new SQLiteException("database is locked");
+            }
+        } finally {
+            statement.dispose();
+        }
+    }
+
+    // Keep DROP and CREATE atomic on both the migration and background connections.
+    static void buildDeferredIndex(SQLiteDatabase builder, int index, SQLiteDatabase reader) throws SQLiteException {
+        runIndexStatement(builder, "BEGIN IMMEDIATE");
+        boolean committed = false;
+        try {
+            String[] entry = DEFERRED_INDEXES[index];
+            for (int a = 1; a < entry.length; a++) {
+                runIndexStatement(builder, entry[a]);
+            }
+            // Don't invalidate a snapshot opened on the app connection during a background build.
+            if (reader != null && reader.tryTransactionState() != 0) {
+                throw new SQLiteException("interrupted: the app's connection started a transaction");
+            }
+            runIndexStatement(builder, "COMMIT");
+            committed = true;
+        } finally {
+            if (!committed) {
+                // Release the writer before removing the busy handler. An interrupt may hit ROLLBACK too.
+                for (int a = 0; a < 20; a++) {
+                    try {
+                        runIndexStatement(builder, "ROLLBACK");
+                        break;
+                    } catch (SQLiteException e) {
+                        if (e.getMessage() != null && e.getMessage().contains("no transaction")) {
+                            break;
+                        }
+                        if (a == 19) FileLog.e(e);
+                    }
+                }
+            }
         }
     }
 
@@ -1061,7 +1104,6 @@ public class MessagesStorage extends BaseController {
             boolean built = false;
             boolean interrupted = false;
             SQLiteDatabase builder = null;
-            SQLitePreparedStatement state = null;
             Thread watchdog = null;
             try {
                 builder = new SQLiteDatabase(cacheFile.getPath());
@@ -1111,28 +1153,7 @@ public class MessagesStorage extends BaseController {
                 }, "deferredIndexWatchdog_" + currentAccount);
                 watchdog.setPriority(Thread.NORM_PRIORITY);
                 watchdog.start();
-                for (int a = 0; a <= DEFERRED_INDEXES[i].length; a++) {
-                    final String sql;
-                    if (a == 0) {
-                        sql = "BEGIN IMMEDIATE";
-                    } else if (a < DEFERRED_INDEXES[i].length) {
-                        sql = DEFERRED_INDEXES[i][a];
-                    } else if (database.tryTransactionState() == 0) {
-                        sql = "COMMIT";
-                    } else {
-                        // Same reason as before the build: something on the app's connection began reading while
-                        // the index was being built. Give the work up rather than commit under it.
-                        throw new SQLiteException("interrupted: the app's connection started a transaction");
-                    }
-                    state = builder.executeFast(sql);
-                    final int result = state.step();
-                    state.dispose();
-                    state = null;
-                    if (result < 0) {
-                        // step() reports a locked database this way instead of throwing.
-                        throw new SQLiteException("database is locked");
-                    }
-                }
+                buildDeferredIndex(builder, i, database);
                 // Trust the database, not the absence of an exception.
                 built = isDeferredIndexDone(name);
             } catch (Throwable e) {
@@ -1147,31 +1168,6 @@ public class MessagesStorage extends BaseController {
                 }
                 if (watchdog != null) {
                     watchdog.interrupt();
-                }
-                if (state != null) {
-                    state.dispose();
-                }
-                if (builder != null && !built) {
-                    // Give the write lock back first, while a statement of the app's connection that is waiting for
-                    // it can still see the builder: it then goes ahead at once. An interrupt that arrives now can
-                    // make ROLLBACK itself fail, so try until the transaction is gone ("no transaction is active").
-                    for (int a = 0; a < 20; a++) {
-                        SQLitePreparedStatement rollback = null;
-                        try {
-                            rollback = builder.executeFast("ROLLBACK");
-                            rollback.step();
-                            break;
-                        } catch (Throwable e) {
-                            final String message = e.getMessage();
-                            if (message != null && message.contains("no transaction")) {
-                                break;
-                            }
-                        } finally {
-                            if (rollback != null) {
-                                rollback.dispose();
-                            }
-                        }
-                    }
                 }
                 try {
                     // Before the builder is closed, so that nothing can touch a closed connection; after its lock is

@@ -122,6 +122,7 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
     checkPushIdentity(targetContext)
     report("notification target, 64-bit push accounts, distinct unsent reply actions, grouped tap and route recreation")
     checkDatabaseMigration(targetContext.cacheDir)
+    report("temporary SQLite: failed index replacement and busy reader rolled back; four indexes rebuilt and reopened")
     report("temporary SQLite: v177 upgrade and both interrupted v179 widget migrations preserved pending messages")
     report("restore: skip the visible topic, deduplicate pushes by channel/message or random id")
     fun push(channel: Long, id: Int, topic: Int, random: Long = 0): MessageObject {

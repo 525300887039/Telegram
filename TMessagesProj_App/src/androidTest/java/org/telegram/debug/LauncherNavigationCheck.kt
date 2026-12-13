@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.collection.LongSparseArray
 import org.telegram.messenger.ExpressiveEntryIntent
+import org.telegram.messenger.checkDatabaseMigration
 import org.telegram.messenger.checkPushIdentity
 import org.telegram.messenger.checkPushStorage
 import org.telegram.messenger.readFixtureThrough
@@ -120,6 +121,8 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
         .let { it is ExpressiveIncomingAction.OpenChatById && it.dialogId == -92L && it.topicId == 31L })
     checkPushIdentity(targetContext)
     report("notification target, 64-bit push accounts, distinct unsent reply actions, grouped tap and route recreation")
+    checkDatabaseMigration(targetContext.cacheDir)
+    report("temporary SQLite: v177 upgrade and both interrupted v179 widget migrations preserved pending messages")
     report("restore: skip the visible topic, deduplicate pushes by channel/message or random id")
     fun push(channel: Long, id: Int, topic: Int, random: Long = 0): MessageObject {
         val row = TLRPC.TL_message().apply {

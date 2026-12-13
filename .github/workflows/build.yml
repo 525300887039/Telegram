@@ -41,13 +41,9 @@ jobs:
 
       - name: Check automation script syntax
         run: |
-          node --check \
-            docs/design/check-cached-chat.mjs \
-            docs/design/check-expressive-layout.mjs \
-            docs/design/check-readonly-dialogs.mjs \
-            docs/design/bench-expressive-perf.mjs \
-            docs/design/check-r8-cross-module-symbols.mjs \
-            docs/design/check-telegram-expressive.mjs
+          for script in docs/design/*.mjs docs/design/android-feasibility/*.mjs; do
+            node --check "$script"
+          done
 
       - name: Assert legacy org.telegram.ui sources stay removed
         run: |
@@ -56,8 +52,8 @@ jobs:
             exit 1
           fi
 
-      - name: Run unit tests and build arm64 debug + androidTest APKs
-        run: ./gradlew :TMessagesProj_App:testArm64DebugUnitTest :TMessagesProj_App:assembleArm64Debug :TMessagesProj_App:assembleArm64DebugAndroidTest --stacktrace
+      - name: Run arm64 and afat unit tests and build arm64 debug + androidTest APKs
+        run: ./gradlew :TMessagesProj_App:testArm64DebugUnitTest :TMessagesProj_App:testAfatDebugUnitTest :TMessagesProj_App:assembleArm64Debug :TMessagesProj_App:assembleArm64DebugAndroidTest --stacktrace
 
       - name: Upload arm64 debug APK
         uses: actions/upload-artifact@v4

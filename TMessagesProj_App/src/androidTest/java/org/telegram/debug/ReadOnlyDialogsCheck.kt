@@ -112,6 +112,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
                 "route-a" -> checkRouteA(activity)
                 "daily" -> checkDailyExperience(activity)
                 "screens" -> checkScreenCoverage(activity)
+                "stability" -> checkStability(activity)
                 "adaptive" -> checkAdaptivePerf(activity)
                 else -> error("Unknown chat check")
             }

@@ -2,7 +2,7 @@
 
 本文是在主力平板上做回归和真实账号验收的固定流程。核心原则：真实账号只读，所有可写的自动化只在未登录的 Debug 隔离包里跑。示例命令按 Windows PowerShell 写，在仓库根目录 `C:\D-backup\code\tg\Telegram` 执行。
 
-13.4.4 验收记录：[复验：升级中断恢复与正式包性能](evidence/telegram-tablet-tb321fu/13.4.4-b1609d16b.md) · [第三阶段：发送中断、媒体与通知恢复](evidence/telegram-tablet-tb321fu/13.4.4-cdf85ff96.md) · [第二阶段：消息与日常体验](evidence/telegram-tablet-tb321fu/13.4.4-46de590fc.md) · [第一阶段：正式包只读与性能](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)。
+13.4.4 验收记录：[稳定性：索引、播放器与群组邀请](evidence/telegram-tablet-tb321fu/13.4.4-d4185c7dd.md) · [复验：升级中断恢复与正式包性能](evidence/telegram-tablet-tb321fu/13.4.4-b1609d16b.md) · [第三阶段：发送中断、媒体与通知恢复](evidence/telegram-tablet-tb321fu/13.4.4-cdf85ff96.md) · [第二阶段：消息与日常体验](evidence/telegram-tablet-tb321fu/13.4.4-46de590fc.md) · [第一阶段：正式包只读与性能](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)。
 
 ## 1. 构建
 
@@ -120,7 +120,9 @@ foreach ($s in $suites) {
 }
 ```
 
-`navigation` 在独立临时 SQLite 文件里验证[数据库升级](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/DatabaseMigrationCheck.kt)：v177 正常升级、v179 只建完第一张组件表或建完两张表后重启。通知回归关闭系统展示，只比较并取消未发送的通知动作，不点击真实通知。`screens` 通过私有测试文件和 Activity 重建检查相机结果，不打开外部相机。`transfers` 后应紧接 `transfer-restore`，验证新进程能恢复同一份未完成提交。
+- `navigation` 在独立临时 SQLite 文件中验证[数据库升级和索引恢复](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/DatabaseMigrationCheck.kt)：v177 正常升级、v179 在建完一张或两张组件表后重启，以及替换索引失败、写锁冲突、读游标占用时的回滚与重试。通知回归关闭系统展示，只比较并取消未发送的通知动作。
+- `screens` 用私有文件和 Activity 重建检查相机结果，不打开外部相机。群组邀请用合成对象，只构造、解析接听和入会命令，不启动通话服务或请求权限。`transfers` 后应紧接 `transfer-restore`，验证新进程能恢复同一份未完成提交。
+- 可选的 [`stability`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/StabilityCheck.kt) 不计入上面的 13 项。确认没有通话、设备仍满足第 4 节条件后，在 `foreach` 前加一行 `$suites += 'stability'`。同一进程播放本地视频 180 轮，期间重建 Activity 36 次。保留该项的 `$out` 核对 `Soak:` 输出：基线、每 15 轮及请求 GC 后共 14 个样本，都应有 `players=0 videoFds=0`。总 FD 和内存另看趋势。
 
 Runner 是 `org.telegram.messenger.beta.test/org.telegram.debug.ReadOnlyDialogsCheck`，不带 `-e chat` 时跑的是 default。部分失败路径会把截图写到应用私有目录。取回前核对文件时间，避免误用上次的截图：
 

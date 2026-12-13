@@ -2,7 +2,7 @@
 
 本文是在主力平板上做回归和真实账号验收的固定流程。核心原则：真实账号只读，所有可写的自动化只在未登录的 Debug 隔离包里跑。示例命令按 Windows PowerShell 写，在仓库根目录 `C:\D-backup\code\tg\Telegram` 执行。
 
-13.4.4 验收记录：[第二阶段：消息与日常体验](evidence/telegram-tablet-tb321fu/13.4.4-46de590fc.md) · [第一阶段：正式包只读与性能](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)。
+13.4.4 验收记录：[第三阶段：发送中断、媒体与通知恢复](evidence/telegram-tablet-tb321fu/13.4.4-cdf85ff96.md) · [第二阶段：消息与日常体验](evidence/telegram-tablet-tb321fu/13.4.4-46de590fc.md) · [第一阶段：正式包只读与性能](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)。
 
 ## 1. 构建
 
@@ -36,7 +36,7 @@ adb devices -l
 $serial = (adb devices | Select-String '^192\.168\.8\.215:\d+\s+device' | Select-Object -First 1).Line.Split()[0]
 ```
 
-无线 ADB 真机上不要运行 `docs/design/check-cached-chat.mjs` 或 `docs/design/check-expressive-layout.mjs`。它们会执行 `svc wifi disable`，无线 ADB 会立即断开。
+无线 ADB 真机上不要运行 `docs/design/check-cached-chat.mjs` 或 `docs/design/check-expressive-layout.mjs`。它们会执行 `svc wifi disable`，无线 ADB 会立即断开。`node --check <文件>` 只检查语法，不会执行脚本。每个文件须单独调用，命令行上第二个文件不会被检查。
 
 ## 3. 双包隔离
 
@@ -71,7 +71,7 @@ Release 正式包有以下禁止事项：
 
    脚本只读取 `TMessagesProj_App/build/intermediates/built_in_kotlinc/` 下对应变体的 class。若目录缺失，按报错提示重新构建，不要使用旧工具链残留的 `build/tmp/kotlin-classes/`。
 
-   完整验收时，分别核对 `TMessagesProj_App/build/outputs/apk/{arm64,afat}/release/` 下的 `output-metadata.json` 和 `app.apk`。两个 APK 的 `versionName` 必须与 `gradle.properties` 中的 `APP_VERSION_NAME` 一致，`versionCode` 按[构建插件](../../buildSrc/src/main/kotlin/org/telegram/plugin/TelegramBuildAppPlugin.kt)计算，当前两者均为 `APP_VERSION_CODE × 10 + 9`。用 `apksigner verify --verbose --print-certs` 逐包验签，核对签名者和体积（arm64 ≤ 38 MiB，afat ≤ 65 MiB）。版本不符时停止验收，重新构建对应变体。
+   完整验收时，分别核对 `TMessagesProj_App/build/outputs/apk/{arm64,afat}/release/` 下的 `output-metadata.json` 和 `app.apk`。两个 APK 的 `versionName` 必须与 `gradle.properties` 中的 `APP_VERSION_NAME` 一致，`versionCode` 按[构建插件](../../buildSrc/src/main/kotlin/org/telegram/plugin/TelegramBuildAppPlugin.kt)计算，当前两者均为 `APP_VERSION_CODE × 10 + 9`。用 `apksigner verify --verbose --print-certs` 逐包验签，核对签名者和体积（arm64 ≤ 38 MiB，afat ≤ 65 MiB）。再对照 `git rev-parse HEAD` 检查两个 APK 内 `META-INF/version-control-info.textproto` 的 `revision`，版本或提交不符时停止验收。验签通过不代表可以分发，发布密钥不得使用仓库里的示例密钥。
 
 3. 跑任何真机 UI 自动化之前，先确认平板前台没有被其他应用占用，并且屏幕亮着、已经解锁：
 
@@ -84,7 +84,7 @@ Release 正式包有以下禁止事项：
 
 ## 5. Debug 隔离包全量回归
 
-先确认目标为已解锁的 TB321FU，且 Beta 的所有账号槽位均未登录。检查本地两个 `output-metadata.json` 的 `applicationId` 与下方包名一致，再覆盖安装。安装失败、设备端哈希不符或用例没有对应的 `PASS` 行时停止。仪器化即使打印 `FAIL`，ADB 也可能返回 0。
+先确认目标为已解锁的 TB321FU，且 Beta 的所有账号槽位均未登录。用 `adb -s $serial shell wm user-rotation` 记录原方向；如需固定横屏，结束后恢复原值，失败退出时也要恢复。检查本地两个 `output-metadata.json` 的 `applicationId` 与下方包名一致，再覆盖安装。安装失败、设备端哈希不符或用例没有对应的 `PASS` 行时停止。仪器化即使打印 `FAIL`，ADB 也可能返回 0。
 
 ```powershell
 $apks = 'TMessagesProj_App/build/outputs/apk'
@@ -119,6 +119,8 @@ foreach ($s in $suites) {
     $pass[0]
 }
 ```
+
+`navigation` 使用独立临时 SQLite 数据库和关闭系统展示的通知控制器。它只比较并取消未发送的通知动作，不点击真实通知。`screens` 通过私有测试文件和 Activity 重建检查相机结果，不打开外部相机。`transfers` 后应紧接 `transfer-restore`，验证新进程能恢复同一份未完成提交。
 
 Runner 是 `org.telegram.messenger.beta.test/org.telegram.debug.ReadOnlyDialogsCheck`，不带 `-e chat` 时跑的是 default。部分失败路径会把截图写到应用私有目录。取回前核对文件时间，避免误用上次的截图：
 
@@ -195,7 +197,8 @@ foreach ($tag in 'data_app_crash','data_app_anr','data_app_native_crash') {
 
 - 含真实聊天内容的截图、`uiautomator dump` 产生的 XML 和 logcat，只能放在临时目录（如 `$env:TEMP`），不入仓。
 - 在平板上生成的文件（例如 `/sdcard/*.xml`、`/sdcard/*.png`），取回后立即删除。
-- 仓库里只记录不含真实内容的结论数字。
+- 用设备时间单独记录最终回归的起止点。对 Beta 同样分别查三个 DropBox 标签，并核对 logcat 和 `dumpsys activity exit-info org.telegram.messenger.beta` 的时间与原因。不要把修复前的断言失败或仪器化结束时的 `FORCE STOP` 当成本轮应用崩溃。
+- 仓库只保存脱敏结论、验收提交和 APK 哈希，不提交原始设备日志。
 
 ## 8. 通过 ssh 远程执行时
 

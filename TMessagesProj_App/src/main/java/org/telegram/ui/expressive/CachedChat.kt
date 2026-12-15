@@ -21,6 +21,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -178,12 +180,7 @@ internal fun shouldAutoMarkDialogRead(
             }
         }
         // Automatically pull one read-only cloud page when a real chat has sparse local cache.
-        LaunchedEffect(target, mediaActive, history.initialized, history.loading, history.messages.size, history.hasOlder) {
-            if (mediaActive && history.initialized && !history.loading && !cloudHistory.autoLoaded && !cloudHistory.loading &&
-                history.messages.size < 15 && !history.hasOlder && permissionIdentityValid(target)) {
-                if (cloudHistory.load(0, 30, markAuto = true)) history.refresh()
-            }
-        }
+        LaunchedEffect(target, mediaActive) { if (mediaActive) cloudHistory.autoLoad(history, enough = 15) }
         val (unreadCount, unreadMark) = remember(target, generation) { nativeDialogUnreadState(target) }
         // P1-1: pinned banner follows local pin storage (own pin/unpin and remote updates) with ChatFull fallback.
         val pinnedMessageId by produceState(readNativePinnedMessageId(target, metadata), target, generation, permissions.ready) {
@@ -341,7 +338,8 @@ internal fun shouldAutoMarkDialogRead(
     var searchOpen by rememberSaveable(target) { mutableStateOf(autoOpenSearch) }
     LaunchedEffect(autoOpenSearch) { if (autoOpenSearch) searchOpen = true }
     var searchQuery by rememberSaveable(target) { mutableStateOf("") }
-    var matchCursor by remember(target, searchQuery) { mutableIntStateOf(0) }
+    // Where a step through the matches starts. Kept by message, because loading more of them moves the rows.
+    var searchedMessageId by remember(target, searchQuery) { mutableIntStateOf(0) }
     var selectedIds by remember(target) { mutableStateOf<Set<Int>>(emptySet()) }
     var batchForwardOpen by remember(target) { mutableStateOf(false) }
     // P2-B5: cloud search, pinned list and sticker-set preview.
@@ -601,12 +599,17 @@ internal fun shouldAutoMarkDialogRead(
             feedback = "目标消息已被删除或无法访问。"
         }
     }
-    // Complete pending jump after history.open(msgId) reloads messages
-    LaunchedEffect(displayItems, pendingJumpId) {
+    // Every jump ends here, if need be after history.open(msgId) loaded the target. Rows that load on the way move the
+    // target, so they start the scroll again.
+    LaunchedEffect(displayItems, hasNewer, pendingJumpId) {
         val jumpId = pendingJumpId ?: return@LaunchedEffect
         val idx = displayItems.indexOfFirst { jumpId in it.allIds }
         if (idx >= 0) {
-            position.animateScrollToItem(idx + if (hasNewer) 1 else 0)
+            try {
+                position.animateScrollToItem(idx + if (hasNewer) 1 else 0)
+            } catch (stopped: kotlinx.coroutines.CancellationException) {
+                if (!isActive) throw stopped // Still active: a finger took the list over, and the jump is done.
+            }
             highlightMessageId = jumpId
             pendingJumpId = null
         }
@@ -614,11 +617,10 @@ internal fun shouldAutoMarkDialogRead(
 
     fun jumpToMessage(msgId: Int) {
         if (msgId == 0) return
+        searchedMessageId = msgId
         pendingJumpId = null
-        val idx = displayItems.indexOfFirst { msgId in it.allIds }
-        if (idx >= 0) {
-            highlightMessageId = msgId
-            scope.launch { position.animateScrollToItem(idx + if (hasNewer) 1 else 0) }
+        if (displayItems.any { msgId in it.allIds }) {
+            pendingJumpId = msgId
         } else if (onJumpToMessage != null) {
             pendingJumpId = msgId
             if (onEnsureJumpTarget != null && msgId > 0) {
@@ -645,7 +647,6 @@ internal fun shouldAutoMarkDialogRead(
             is MessageEntityClick.Hashtag -> {
                 searchOpen = true
                 searchQuery = click.tag
-                matchCursor = 0
             }
             is MessageEntityClick.BotCommand -> {
                 if (draft.submission.isEmpty()) {
@@ -707,13 +708,15 @@ internal fun shouldAutoMarkDialogRead(
             if (hit) idx else null
         }
     }
-    val focusedMatchIndex = searchMatches.getOrNull(matchCursor.coerceIn(0, (searchMatches.size - 1).coerceAtLeast(0)))
-    val focusedMatchId = focusedMatchIndex?.let { displayItems.getOrNull(it)?.lead?.id }
-    LaunchedEffect(searchOpen, searchQuery, focusedMatchIndex) {
-        if (searchOpen && focusedMatchIndex != null) {
-            position.animateScrollToItem(focusedMatchIndex + if (hasNewer) 1 else 0)
-        }
+    val searchedRow = remember(displayItems, searchedMessageId) { displayItems.indexOfFirst { searchedMessageId in it.allIds } }
+    val focusedMatch = searchMatches.indexOf(searchedRow) // -1 while that message is not loaded, or when it is no match itself.
+    val focusedMatchId = searchedMessageId.takeIf { focusedMatch >= 0 }
+    fun stepMatch(older: Boolean) {
+        val from = displayItems.indexOfFirst { searchedMessageId in it.allIds } // Not searchedRow: a quick second tap comes before the next composition.
+        jumpToMessage(displayItems[nextSearchMatch(searchMatches, from, older)].lead.id)
     }
+    // Only typing and stepping move the list. A reload, such as the one for a cloud result, must not pull it back to a match.
+    LaunchedEffect(searchOpen, searchQuery) { searchMatches.firstOrNull()?.let { jumpToMessage(displayItems[it].lead.id) } }
     fun returnToLatest() {
         if (loading || onLatest == null) return
         pendingJumpId = null
@@ -915,6 +918,7 @@ internal fun shouldAutoMarkDialogRead(
     if (messageActions != null) {
         val mediaCaptionLimit = serverCaptionLimit(target.account.slot)
         MessageActionDialogs(
+            account = target.account,
             selectedMessage = actionTarget,
             actions = messageActions,
             canReply = draft.submission.isEmpty(),
@@ -1072,12 +1076,14 @@ internal fun shouldAutoMarkDialogRead(
         }
     }
     if (searchOpen) {
+        val searchFocus = remember { FocusRequester() }
+        LaunchedEffect(Unit) { if (searchQuery.isEmpty()) searchFocus.requestFocus() } // A tapped hashtag is complete.
         Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedTextField(
                     value = searchQuery,
-                    onValueChange = { searchQuery = it; matchCursor = 0 },
-                    modifier = Modifier.fillMaxWidth(),
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth().focusRequester(searchFocus),
                     singleLine = true,
                     shape = RoundedCornerShape(24.dp),
                     leadingIcon = { Icon(ExpressiveIcons.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
@@ -1091,20 +1097,24 @@ internal fun shouldAutoMarkDialogRead(
                 if (searchQuery.isNotBlank()) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(
-                            if (searchMatches.isEmpty()) "无匹配消息"
-                            else "命中 ${matchCursor.coerceIn(0, searchMatches.lastIndex) + 1} / ${searchMatches.size}",
+                            when {
+                                searchMatches.isEmpty() -> "无匹配消息"
+                                focusedMatch < 0 -> "命中 ${searchMatches.size} 条"
+                                else -> "命中 ${focusedMatch + 1} / ${searchMatches.size}"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val canStep = searchMatches.size > if (focusedMatch < 0) 0 else 1
                             TextButton(
-                                enabled = searchMatches.size > 1,
-                                onClick = { matchCursor = (matchCursor + 1) % searchMatches.size },
+                                enabled = canStep,
+                                onClick = { stepMatch(older = true) },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
                             ) { Text("更早一条") }
                             TextButton(
-                                enabled = searchMatches.size > 1,
-                                onClick = { matchCursor = (matchCursor - 1 + searchMatches.size) % searchMatches.size },
+                                enabled = canStep,
+                                onClick = { stepMatch(older = false) },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
                             ) { Text("较新一条") }
                         }
@@ -1425,7 +1435,9 @@ internal fun shouldAutoMarkDialogRead(
                                     if (message.forwarded.isNotBlank()) {
                                         Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                                     }
-                                    CachedAlbumGrid(items = item.items, onOpenItem = { openedId -> viewer = openedId })
+                                    CachedAlbumGrid(items = item.items, onOpenItem = { openedId ->
+                                        if (multiSelectMode && selectable) toggleSelection() else viewer = openedId
+                                    })
                                     val caption = message.source?.message
                                     if (!caption.isNullOrBlank()) {
                                         SpoilerAwareRichText(
@@ -1441,8 +1453,13 @@ internal fun shouldAutoMarkDialogRead(
                                         message,
                                         onOpenMedia = {
                                             val set = message.takeIf { it.media?.isSticker == true }?.let { stickerSetOfMessage(it.source) }
-                                            if (set != null) stickerSetInput = set else viewer = message.id
+                                            when {
+                                                multiSelectMode && selectable -> toggleSelection()
+                                                set != null -> stickerSetInput = set
+                                                else -> viewer = message.id
+                                            }
                                         },
+                                        onLongPressMedia = if (selectable) ({ toggleSelection() }) else null,
                                         audioEnabled = viewer == null,
                                         onClickReply = ::jumpToMessage,
                                         onEntityClick = entityClickHandler,
@@ -1483,10 +1500,10 @@ internal fun shouldAutoMarkDialogRead(
                                                 modifier = if (!canReact) Modifier else Modifier.clickable {
                                                     scope.launch {
                                                         runCatching {
-                                                            if (chip.isCustom && chip.customDocumentId != 0L && messageActions.setReactions != null) {
+                                                            if (chip.reaction.isCustom && messageActions.setReactions != null) {
                                                                 val nextList = toggleReactionSelection(
                                                                     nativeChosenReactions(message),
-                                                                    ReactionOption(documentId = chip.customDocumentId),
+                                                                    chip.reaction,
                                                                     nativeMaxReactions(target.account.slot)
                                                                 )
                                                                 messageActions.setReactions.invoke(message, nextList)
@@ -1495,7 +1512,7 @@ internal fun shouldAutoMarkDialogRead(
                                                             }
                                                         }
                                                             .onSuccess {
-                                                                feedback = if (chip.chosen) "已取消 ${chip.emoji} 反应" else "已添加 ${chip.emoji} 反应"
+                                                                feedback = if (chip.chosen) "已取消 ${chip.reaction.label} 反应" else "已添加 ${chip.reaction.label} 反应"
                                                                 actionError = null
                                                                 onRefresh()
                                                             }
@@ -1503,8 +1520,9 @@ internal fun shouldAutoMarkDialogRead(
                                                     }
                                                 }
                                             ) {
-                                                Text(
-                                                    "${chip.emoji} ${chip.count}",
+                                                ReactionText(
+                                                    target.account,
+                                                    listOf(chip.reaction to chip.count.toString()),
                                                     Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontWeight = FontWeight.Medium
@@ -1664,7 +1682,7 @@ internal fun shouldAutoMarkDialogRead(
                                                     message.senderId > 0L -> message.senderId
                                                     else -> target.dialogId
                                                 }
-                                                if (idToLookup > 0L) ctrl.getUser(idToLookup)?.username else null
+                                                if (idToLookup > 0L) UserObject.getPublicUsername(ctrl.getUser(idToLookup)) else null
                                             }.getOrNull()
                                             val queryText = buildSwitchInlineQuery(botUser, action.query).take(4096)
                                             if (!action.samePeer && onOpenDialogWithDraft != null) {

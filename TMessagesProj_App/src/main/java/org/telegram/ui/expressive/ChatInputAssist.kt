@@ -323,9 +323,9 @@ internal suspend fun loadMentionCandidates(key: ChatKey, query: String): List<Me
     val collected = LinkedHashMap<Long, MentionCandidate>()
     fun addUser(u: TLRPC.User?) {
         if (u == null || UserObject.isDeleted(u) || u is TLRPC.TL_userEmpty || u.self) return
-        val name = ContactsController.formatName(u.first_name, u.last_name).trim()
-            .ifBlank { u.username?.takeIf { it.isNotBlank() }?.let { "@$it" } ?: return }
-        collected.putIfAbsent(u.id, MentionCandidate(u.id, name, u.username.orEmpty()))
+        val username = UserObject.getPublicUsername(u)
+        val name = ContactsController.formatName(u.first_name, u.last_name).trim().ifBlank { username?.let { "@$it" } ?: return }
+        collected.putIfAbsent(u.id, MentionCandidate(u.id, name, username.orEmpty()))
     }
 
     controller.getChatFull(chatId)?.participants?.participants.orEmpty().forEach { part ->
@@ -525,7 +525,7 @@ internal fun ChatInputAssistStrip(
                     if (!key.account.isCurrent()) return@LaunchedEffect
                     MessagesController.getInstance(key.account.slot).putUsers(resolved.users, false)
                     MessagesController.getInstance(key.account.slot).putChats(resolved.chats, false)
-                    if (resolved.users.orEmpty().none { it.bot && it.username.equals(trigger.botUsername, ignoreCase = true) }) return@LaunchedEffect
+                    if (resolved.users.orEmpty().none { it.bot && UserObject.hasPublicUsername(it, trigger.botUsername) }) return@LaunchedEffect
                 }
                 inlineBusy = true
                 try {

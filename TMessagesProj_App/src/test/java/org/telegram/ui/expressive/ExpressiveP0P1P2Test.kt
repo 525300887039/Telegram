@@ -1,5 +1,6 @@
 package org.telegram.ui.expressive
 
+import android.app.ApplicationExitInfo
 import android.content.SharedPreferences
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -265,6 +266,51 @@ class ExpressiveP0P1P2Test {
         prefs.edit().putBoolean(EXPRESSIVE_PREF_CONFIRM_BEFORE_SEND, false).apply()
         syncExpressivePreferencesFrom(prefs)
         assertFalse(currentExpressivePreferencesSnapshot().confirmBeforeSend)
+    }
+
+    @Test
+    fun crashGuard_countsCrashesButNotLaunchesThatWereCutShort() {
+        var now = 1_000_000L
+        var lastCrash = 0L
+        var resets = 0
+        val guard = ExpressiveCrashGuard(
+            InMemorySharedPreferences(),
+            nowMillis = { now },
+            crashedSince = { since -> lastCrash >= since },
+            onTripCircuitBreaker = { resets++ }
+        )
+        fun launch(): Boolean { now += 10_000; return guard.beginLaunch() }
+        fun crash() { lastCrash = now + 1_000 }
+
+        // Swiped away or force-stopped within seconds, over and over.
+        repeat(5) { assertTrue(launch()) }
+        assertEquals(0, guard.crashCount())
+
+        // A launch that lasts starts the count again.
+        crash()
+        assertTrue(launch())
+        assertEquals(1, guard.crashCount())
+        guard.markHealthy()
+        assertTrue(launch())
+        assertEquals(0, guard.crashCount())
+
+        crash()
+        assertTrue(launch())
+        assertEquals(0, resets)
+        crash()
+        assertFalse(launch())
+        assertEquals(1, resets)
+        assertEquals(0, guard.crashCount())
+    }
+
+    @Test
+    fun crashGuard_tellsCrashesFromOtherExits() {
+        assertTrue(isCrashExit(ApplicationExitInfo.REASON_CRASH))
+        assertTrue(isCrashExit(ApplicationExitInfo.REASON_CRASH_NATIVE))
+        assertTrue(isCrashExit(ApplicationExitInfo.REASON_ANR))
+        assertFalse(isCrashExit(ApplicationExitInfo.REASON_USER_REQUESTED))
+        assertFalse(isCrashExit(ApplicationExitInfo.REASON_LOW_MEMORY))
+        assertFalse(isCrashExit(ApplicationExitInfo.REASON_OTHER))
     }
 
     @Test

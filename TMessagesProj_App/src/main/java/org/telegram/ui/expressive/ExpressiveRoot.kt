@@ -106,7 +106,7 @@ internal fun ExpressiveRootScreen(
     var dialogMultiSelect by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
-    val dialogsListState = rememberLazyListState()
+    val dialogListPositions = rememberDialogListPositions()
     val chatState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val destination = nav.current
@@ -715,10 +715,10 @@ internal fun ExpressiveRootScreen(
                             val showRealList = (isExpanded || !inSubScreen) && nav.homeTab == HomeTab.Chats && realDialogs
                             ReadOnlyDialogs(
                                 visible = showRealList,
+                                listPositions = dialogListPositions,
                                 drafts = chatDrafts,
                                 activeDialogId = (destination as? ExpressiveDestination.Chat)?.selection?.dialogId
                                     ?: (destination as? ExpressiveDestination.ChannelComments)?.selection?.dialogId,
-                                listPosition = dialogsListState,
                                 onMultiSelectChanged = { dialogMultiSelect = it },
                                 onOpenWithAnchor = { account, row, anchorId ->
                                     hideKeyboardNow()

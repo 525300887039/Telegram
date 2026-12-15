@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.pullToRefresh
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
@@ -89,12 +90,21 @@ internal fun dialogFailureText(failed: List<Pair<String, String>>): String? {
 internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, pin: Boolean): List<Long> =
     if (pin) listOf(dialogId) + currentOrdered.filter { it != dialogId } else currentOrdered.filter { it != dialogId }
 
+internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListState>, Any>(
+    save = { positions -> positions.flatMap { (list, state) -> listOf(list, state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset) } },
+    restore = { saved -> saved.chunked(3).associateTo(HashMap()) { (list, index, offset) -> list as String to LazyListState(index as Int, offset as Int) } }
+)
+
+/** Scroll positions by account and folder, so that no list opens where another one was left. */
+@Composable internal fun rememberDialogListPositions(): MutableMap<String, LazyListState> =
+    rememberSaveable(saver = dialogListPositionsSaver) { HashMap() }
+
 /** Reads and bootstraps the account dialogs snapshot; optional navigation opens our cache reader. */
 @Composable internal fun ReadOnlyDialogs(
     visible: Boolean,
+    listPositions: MutableMap<String, LazyListState>,
     drafts: ChatDraftStore? = null,
     activeDialogId: Long? = null,
-    listPosition: LazyListState? = null,
     onMultiSelectChanged: ((Boolean) -> Unit)? = null,
     onOpenWithAnchor: ((DialogAccount, DialogRow, Int) -> Unit)? = null,
     activeAccountSlot: Int = UserConfig.selectedAccount,
@@ -345,7 +355,7 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
                 generation++
             },
             rows = rows,
-            position = listPosition ?: rememberLazyListState(),
+            position = listPositions.getOrPut("${selected.key}/$activeFolderId") { LazyListState() },
             folders = folders,
             selectedFolderId = activeFolderId,
             onSelectFolder = { selectedFolderId = it },
@@ -826,7 +836,7 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
             shape = RoundedCornerShape(16.dp)
         )
         Spacer(Modifier.weight(1f))
-        val unreadTotal = remember(rows) { rows.count { it.count > 0 || it.marked } }
+        val unreadTotal = remember(rows) { rows.count { it.hasUnread } }
         Text(
             if (unread) "未读 · $unreadTotal" else "会话 · ${rows.size}",
             style = MaterialTheme.typography.labelMedium,
@@ -837,7 +847,7 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
     }
     val filtered = remember(rows, unread, trimmedQuery) {
         rows.filter {
-            (!unread || it.count > 0 || it.marked) &&
+            (!unread || it.hasUnread) &&
                 (trimmedQuery.isEmpty() || it.name.contains(trimmedQuery, ignoreCase = true) || it.preview.contains(trimmedQuery, ignoreCase = true))
         }
     }
@@ -877,6 +887,13 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
             }
         }
     )
+    // A chat with a new message moves up. LazyColumn keeps the first row in place then, which would leave that chat out of
+    // view above a list that is at its top.
+    DisposableEffect(position, filtered) {
+        val atTop = position.firstVisibleItemIndex == 0 && position.firstVisibleItemScrollOffset == 0
+        if (atTop && !position.isScrollInProgress) position.requestScrollToItem(0)
+        onDispose { }
+    }
     LazyColumn(
         state = position,
         modifier = Modifier.fillMaxWidth().then(pullModifier),

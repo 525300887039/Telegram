@@ -185,12 +185,7 @@ internal fun ColumnScope.ChannelCommentsScreen(
     LaunchedEffect(mediaRevision) {
         if (mediaRevision > 0 && history.initialized) history.remapMedia(target.account.slot)
     }
-    LaunchedEffect(target, mediaActive, history.initialized, history.loading, history.messages.size) {
-        if (mediaActive && history.initialized && !history.loading && !cloudHistory.autoLoaded && !cloudHistory.loading &&
-            history.messages.size < 10 && permissionIdentityValid(target)) {
-            if (cloudHistory.load(0, 30, markAuto = true)) history.refresh()
-        }
-    }
+    LaunchedEffect(target, mediaActive) { if (mediaActive) cloudHistory.autoLoad(history, enough = 10) }
     PermissionStatus(permissions)
     CloudHistoryStatus(cloudHistory) {
         scope.launch { if (cloudHistory.retry()) history.refresh() }

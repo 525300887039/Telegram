@@ -596,6 +596,7 @@ private sealed interface MessageActionModal {
 
 @Composable
 internal fun MessageActionDialogs(
+    account: DialogAccount,
     selectedMessage: CachedMessage?,
     actions: ChatMessageActions,
     canReply: Boolean,
@@ -1001,6 +1002,7 @@ internal fun MessageActionDialogs(
                 LaunchedEffect(msg) { modal = MessageActionModal.Menu(msg) }
             } else {
                 FullReactionPickerDialog(
+                    account = account,
                     options = options,
                     initial = initial,
                     maxReactions = limit,

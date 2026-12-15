@@ -463,7 +463,7 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 
 ## 八、2026-12-15 第二批修复：日常使用中最容易碰到的六个问题
 
-对应单元测试为 `ExpressiveEverydayFixesTest.kt`，覆盖其中的判断逻辑。点链接、播放、通话和多设备同步的实际效果尚未在真机上验证。
+对应单元测试为 `ExpressiveEverydayFixesTest.kt`，覆盖其中的判断逻辑。点链接、边下边播和屏幕常亮已在 MuMu 的正式版上用官方频道验证；通话和多设备同步尚未在设备上验证。
 
 | 现象 | 原因 | 现在的做法 | 主要文件 |
 | --- | --- | --- | --- |
@@ -481,3 +481,42 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 - 角标先按本机数量减少，再以服务器返回的数量为准。论坛话题和其他设备上的已读不一定计入本机数量。
 - 手动「标为已读」会同时清掉这两种角标；在话题里操作时只清该话题的部分。
 - 防撤回保留的消息不上报，服务器上已经没有这条消息。
+
+---
+
+## 九、2026-12-15 MuMu 验证中发现的三个问题
+
+第二批修复已在未登录的 MuMu（Android 12，x86_64）上用 [AuditFixesCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/AuditFixesCheck.kt) 逐项验证，过程中又发现并修复了下面三个问题。
+
+| 现象 | 原因 | 现在的做法 | 主要文件 |
+| --- | --- | --- | --- |
+| 连续两次打开几秒就划掉，第三次打开时主题恢复默认，并提示「检测到界面状态异常」 | 崩溃保护把所有没撑过 5 秒的启动都算成崩溃 | Android 11 起查系统记录的退出原因，只有崩溃和无响应才计数；更早的系统没有这份记录，仍按原规则 | [ExpressiveLauncher.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveLauncher.kt) |
+| 「仅未读」筛选看不到只有 `@` 或回应角标的会话 | 筛选只看未读条数和手动标记 | 与「标为已读」使用同一个判断 | [ReadOnlyDialogs.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ReadOnlyDialogs.kt) |
+| 登录页停留十几秒后二维码不再更新，扫码也没有反应 | 网络层把没有登录的账号当作在后台，约 10 秒后断开连接；上游登录页的唤醒步骤随旧界面一起被删 | 登录页显示期间保持连接，离开或切到后台后照常休眠 | [ExpressiveAuth.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveAuth.kt) |
+
+---
+
+## 十、2026-12-15 在正式版里阅读频道时发现的问题
+
+正式版装到 MuMu 后，用真实账号只读浏览 Telegram 官方频道，发现并修复了下面这些问题。设备检查在 [ReadingFixesCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ReadingFixesCheck.kt)，随 `fixes` 套件运行；判断逻辑的单元测试是 `ExpressiveReadingFixesTest.kt`。
+
+| 现象 | 原因 | 现在的做法 | 主要文件 |
+| --- | --- | --- | --- |
+| 聊天内搜索点云端结果后，列表又跳到别的消息 | 载入那段历史后，本机命中的行号变了，列表被滚回本机命中 | 只有输入和逐条跳转会移动列表。当前位置按消息记录，载入更多消息后计数随之更新。跳转途中又载入消息时，按新的位置继续滚动 | [CachedChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt) |
+| 第一次打开的频道有时一直空白 | 自动拉取第一页时，列表一刷新就把它取消，而且不再重试 | 刷新不打断拉取；中途离开的，回来后重新拉取。评论区相同 | [ChatCloudHistory.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatCloudHistory.kt) |
+| 点聊天里的图片和视频没有反应 | 只有「打开本机媒体」按钮能点 | 点画面打开，长按选中消息；多选时点画面切换选中 | [CachedMessageContent.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedMessageContent.kt) |
+| 每条频道评论都多一行「原消息不在本机缓存」 | 评论和话题消息用回复信息标明自己属于哪个帖子或话题，被当成了引用 | 只标明所属位置的回复信息不再显示成引用 | [CachedHistory.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedHistory.kt) |
+| 重启后，缓存消息的发送者显示成「用户 123456」 | 名字只在内存里找，重启后大多数人还没有载入 | 读取消息时，从本机数据库一并载入相关的人和频道 | [CachedHistory.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedHistory.kt) |
+| 没订阅的频道资料页也有「取消订阅频道」；有多个用户名的频道不显示用户名 | 没有判断是否已加入；只读旧的单个用户名字段 | 没有加入、会话列表里也没有的频道和群组不显示退出按钮；各处都取公开用户名 | [ExpressiveProfile.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveProfile.kt) |
+| 自定义表情回应显示成 `✨#2528` | 没有取得表情的图片 | 从本机或服务器取得后画成图片；之前显示它代表的普通表情，未知时显示 `✨` | [ChatCustomEmoji.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatCustomEmoji.kt) |
+| 打开聊天内搜索后还要再点一下才能输入 | 搜索框没有请求焦点 | 打开后直接输入 | [CachedChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt) |
+| 会话列表停在顶部时，来了新消息的会话排到最前面，却被挡在屏幕上方 | 列表按原来的第一行保持位置 | 停在顶部时始终显示最前面的会话；往下滚动后位置不变 | [ReadOnlyDialogs.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ReadOnlyDialogs.kt) |
+| 主列表往下滚后切到「归档」，归档停在中间 | 所有列表共用一个滚动位置 | 每个账号的每个文件夹各记各的位置 | [ReadOnlyDialogs.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ReadOnlyDialogs.kt) |
+| 系统是中文，「正在输入」、在线状态、系统提示和日期却是英文 | 见下方说明 | 见下方说明 | [LocaleController.java](../../../TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java)、[strings.xml](../../../TMessagesProj/src/main/res/values-zh-rCN/strings.xml) |
+
+中文系统上的语言按以下规则选择：
+
+- Telegram 官方有「简体中文」语言包（`zh_hans`），但代码与系统语言对不上，不会自动选中。上游靠启动时的提示让用户选择，这个提示已随旧界面删除，所以新安装会停在英文。
+- 用户在设置里选择语言之前，优先使用应用自带的中文，缺的才用当前语言。自带的中文只覆盖界面会显示的核心文字，通知栏等其余文字仍是英文。
+- 在「设置 → 语言」选择「简体中文」后，全部改用官方语言包，自带的中文不再参与。
+- 界面文字、核心文字和日期共用 `LocaleController.usesBundledChinese()` 这一个判断。`LocaleController.java` 是上游文件，合并上游时保留这个方法、`getBundledChinese()`，以及 `getStringV2` 和 `createFormatter` 开头的调用。

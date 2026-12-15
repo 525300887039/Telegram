@@ -163,7 +163,7 @@ private val dialogTimeFormats = ThreadLocal<HashMap<String, SimpleDateFormat>>()
 
 internal fun cachedDateFormat(pattern: String): SimpleDateFormat {
     val map = dialogTimeFormats.get() ?: HashMap<String, SimpleDateFormat>().also { dialogTimeFormats.set(it) }
-    val locale = Locale.getDefault()
+    val locale = dateLocale()
     val key = "$pattern|$locale"
     return map.getOrPut(key) { SimpleDateFormat(pattern, locale) }
 }
@@ -171,7 +171,7 @@ internal fun cachedDateFormat(pattern: String): SimpleDateFormat {
 private val bubbleDateTimeFormat = ThreadLocal<Pair<Locale, java.text.DateFormat>>()
 
 internal fun formatBubbleDateTime(epochSeconds: Int): String {
-    val locale = Locale.getDefault()
+    val locale = dateLocale()
     val cached = bubbleDateTimeFormat.get()?.takeIf { it.first == locale }?.second
         ?: java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT, locale)
             .also { bubbleDateTimeFormat.set(locale to it) }

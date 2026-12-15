@@ -123,6 +123,8 @@ foreach ($s in $suites) {
 - `navigation` 在独立临时 SQLite 文件中验证[数据库升级和索引恢复](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/DatabaseMigrationCheck.kt)：v177 正常升级、v179 在建完一张或两张组件表后重启，以及替换索引失败、写锁冲突、读游标占用时的回滚与重试。通知回归关闭系统展示，只比较并取消未发送的通知动作。
 - `screens` 用私有文件和 Activity 重建检查相机结果，不打开外部相机。群组邀请用合成对象，只构造、解析接听和入会命令，不启动通话服务或请求权限。`transfers` 后应紧接 `transfer-restore`，验证新进程能恢复同一份未完成提交。
 - 可选的 [`stability`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/StabilityCheck.kt) 不计入上面的 13 项。确认没有通话、设备仍满足第 4 节条件后，在 `foreach` 前加一行 `$suites += 'stability'`。同一进程播放本地视频 180 轮，期间重建 Activity 36 次。保留该项的 `$out` 核对 `Soak:` 输出：基线、每 15 轮及请求 GC 后共 14 个样本，都应有 `players=0 videoFds=0`。总 FD 和内存另看趋势。
+- 可选的 [`fixes`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/AuditFixesCheck.kt) 也不计入 13 项，逐项检查 2026-12-15 审计修复的实际效果：外部链接、机器人键盘、视频续播与屏幕常亮、提及和回应的已读、黑名单、登录页连接、新登录提醒，以及阅读频道时发现的问题（点图片、聊天内搜索、评论引用、发送者名字、频道资料页、自定义表情、核心文字的语言）。目前只在 MuMu 上跑过。
+- 在 MuMu 上改用 `afatDebug` 的两个 APK，并给每一项加 `-e ime known-mumu-no-keyboard-window`。它的输入法没有系统键盘窗口，`fixture` 和 `business` 会跳过键盘位置检查，输出中出现 `SKIPPED` 属于正常。
 
 Runner 是 `org.telegram.messenger.beta.test/org.telegram.debug.ReadOnlyDialogsCheck`，不带 `-e chat` 时跑的是 default。部分失败路径会把截图写到应用私有目录。取回前核对文件时间，避免误用上次的截图：
 
@@ -144,6 +146,8 @@ Get-Content TMessagesProj_App/build/outputs/apk/arm64/release/output-metadata.js
 - 新包的 versionCode 必须大于或等于已安装版本，否则 `install -r` 会以 `INSTALL_FAILED_VERSION_DOWNGRADE` 失败。失败后不要降级，也不要卸载。
 - 跨版本升级（比如 12.10.1 → 13.4.4）会迁移真实账号的本地数据库。升级后不卸载就退不回旧版，所以先征得账号主人同意。
 - 签名不一致时会以 `INSTALL_FAILED_UPDATE_INCOMPATIBLE` 失败，此时同样停止，不要卸载。
+- MuMu 上的正式版也登录了真实账号，同样只能覆盖安装和只读浏览，改用 `afatRelease` 的 APK 和 `--variant afatRelease` 的符号检查。
+- 验收时只打开 Telegram 官方公开频道（`adb shell am start -a android.intent.action.VIEW -d 'tg://resolve?domain=telegram' -p org.telegram.messenger`），不订阅；不打开原有会话，也不播放其中的媒体。
 
 ### 6.2 冷启动 3 次
 

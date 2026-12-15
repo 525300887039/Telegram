@@ -185,16 +185,21 @@ internal fun ReadOnlyDialogsCheck.checkCachedChat(activity: Activity, restore: B
         flags = flags or android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
     }
     check(nodes().first { it.className == "android.widget.EditText" }.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
-    await("cached composer keyboard") { uiAutomation.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
-    settle()
-    val keyboard = Rect().also { rect -> uiAutomation.windows.first { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }.getBoundsInScreen(rect) }
-    val editor = Rect().also { rect -> nodes().first { it.className == "android.widget.EditText" }.getBoundsInScreen(rect) }
-    check(editor.bottom <= keyboard.top && editor.height() > 0) { "Cached draft hidden by IME: $editor / $keyboard" }
-    val keyboardShot = checkNotNull(uiAutomation.takeScreenshot())
-    File(targetContext.filesDir, "cached-chat-keyboard.png").outputStream().use { keyboardShot.compress(Bitmap.CompressFormat.PNG, 100, it) }
-    keyboardShot.recycle()
-    sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
-    await("cached IME hidden") { uiAutomation.windows.none { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
+    if (skipImeForEmulator) {
+        progress("keyboard geometry SKIPPED (ime=known-mumu-no-keyboard-window)")
+        settle()
+    } else {
+        await("cached composer keyboard") { uiAutomation.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
+        settle()
+        val keyboard = Rect().also { rect -> uiAutomation.windows.first { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }.getBoundsInScreen(rect) }
+        val editor = Rect().also { rect -> nodes().first { it.className == "android.widget.EditText" }.getBoundsInScreen(rect) }
+        check(editor.bottom <= keyboard.top && editor.height() > 0) { "Cached draft hidden by IME: $editor / $keyboard" }
+        val keyboardShot = checkNotNull(uiAutomation.takeScreenshot())
+        File(targetContext.filesDir, "cached-chat-keyboard.png").outputStream().use { keyboardShot.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        keyboardShot.recycle()
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        await("cached IME hidden") { uiAutomation.windows.none { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
+    }
     check(searchText() == "main draft")
     runOnMainSync { failed = true }
     await("cache error keeps draft") { has("缓存读取失败，请重试；草稿仍保留。") && searchText() == "main draft" }

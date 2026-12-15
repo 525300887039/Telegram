@@ -44,6 +44,8 @@ internal data class ProfileSnapshot(
     val canCall: Boolean = false,
     val canVideoCall: Boolean = false,
     val canManageGroup: Boolean = false,
+    /** False for a public chat that was only opened: there is nothing to leave or to remove from the list. */
+    val canLeave: Boolean = true,
     val isBroadcastChannel: Boolean = false,
     val highResAvatarFile: File? = null
 )
@@ -197,7 +199,7 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
             selection = selection,
             statusText = status,
             badge = badge,
-            username = user?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty(),
+            username = UserObject.getPublicUsername(user)?.let { "@$it" }.orEmpty(),
             about = full?.about.orEmpty(),
             phone = user?.phone?.takeIf { it.isNotBlank() }?.let { "+$it" }.orEmpty(),
             commonChatsCount = full?.common_chats_count ?: 0,
@@ -231,8 +233,8 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
         val linkedTitle = if (linkedId != 0L) {
             DialogObject.getDialogTitle(controller.getChat(-linkedId)).ifBlank { "关联讨论群" }
         } else ""
-        val invite = full?.exported_invite?.link?.takeIf { it.isNotBlank() }
-            ?: chat?.username?.takeIf { it.isNotBlank() }?.let { "https://t.me/$it" }.orEmpty()
+        val username = ChatObject.getPublicUsername(chat)
+        val invite = full?.exported_invite?.link?.takeIf { it.isNotBlank() } ?: username?.let { "https://t.me/$it" }.orEmpty()
         val canManage = chat != null && (
             chat.creator ||
                 chat.admin_rights != null ||
@@ -247,7 +249,7 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
             selection = selection,
             statusText = status,
             badge = badge,
-            username = chat?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty(),
+            username = username?.let { "@$it" }.orEmpty(),
             about = full?.about.orEmpty(),
             inviteLink = invite,
             linkedChatId = linkedId,
@@ -256,6 +258,7 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
             blocked = blocked,
             canCall = false,
             canManageGroup = canManage,
+            canLeave = !ChatObject.isNotInChat(chat) || controller.dialogs_dict.get(selection.dialogId) != null,
             isBroadcastChannel = isBroadcast,
             highResAvatarFile = avatarBig
         )
@@ -777,7 +780,7 @@ internal fun ExpressiveProfileScreen(
             }
         }
 
-        if (snapshot.selection.kind != PeerKind.Self) {
+        if (snapshot.selection.kind != PeerKind.Self && snapshot.canLeave) {
             item("danger-card") {
                 Surface(
                     shape = RoundedCornerShape(22.dp),

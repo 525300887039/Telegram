@@ -14,6 +14,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.telegram.messenger.*
@@ -200,6 +201,12 @@ internal fun ExpressiveAuthScreen(
             }
         }
         return
+    }
+    // Nothing else tells the network layer that this account is in use. After ten seconds it would put the
+    // connection to sleep, and then the QR code is no longer renewed and a scan goes unnoticed.
+    LifecycleResumeEffect(accountSlot) {
+        ConnectionsManager.getInstance(accountSlot).setAppPaused(false, false)
+        onPauseOrDispose { ConnectionsManager.getInstance(accountSlot).setAppPaused(true, false) }
     }
     val scope = rememberCoroutineScope()
     var step by remember(accountSlot) { mutableStateOf<ExpressiveAuthStep>(ExpressiveAuthStep.Phone) }

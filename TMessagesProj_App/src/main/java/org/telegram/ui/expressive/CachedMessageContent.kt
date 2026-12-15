@@ -4,6 +4,7 @@ import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -154,12 +155,13 @@ internal fun validatePollVote(poll: CachedPoll, selected: List<ByteArray>): Stri
 
 @Immutable
 internal data class MessageReactionChip(
+    /** Empty for a custom emoji. */
     val emoji: String,
     val count: Int,
     val chosen: Boolean = false,
     val customDocumentId: Long = 0L
 ) {
-    val isCustom: Boolean get() = customDocumentId != 0L
+    val reaction: ReactionOption get() = ReactionOption(emoji, customDocumentId)
 }
 @Immutable
 internal data class CachedMessage(val id: Int, val text: String, val date: Int, val mine: Boolean, val replyable: Boolean,
@@ -211,9 +213,6 @@ internal data class CachedMedia(val kind: MediaKind, val title: String, val deta
     val isRound: Boolean = false,
     val durationSeconds: Int = 0)
 
-internal fun formatCustomReactionTag(documentId: Long): String =
-    "✨#${(documentId and 0xFFFFL).toString(16).uppercase()}"
-
 internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip> =
     message.reactions?.results.orEmpty().mapNotNull { rc ->
         if (rc.count <= 0) return@mapNotNull null
@@ -222,14 +221,7 @@ internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip>
                 val emoji = reaction.emoticon?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 MessageReactionChip(emoji, rc.count, rc.chosen)
             }
-            is TLRPC.TL_reactionCustomEmoji -> {
-                MessageReactionChip(
-                    emoji = formatCustomReactionTag(reaction.document_id),
-                    count = rc.count,
-                    chosen = rc.chosen,
-                    customDocumentId = reaction.document_id
-                )
-            }
+            is TLRPC.TL_reactionCustomEmoji -> MessageReactionChip("", rc.count, rc.chosen, customDocumentId = reaction.document_id)
             else -> null
         }
     }
@@ -869,7 +861,8 @@ internal fun cachedRichText(
     onClickReply: ((Int) -> Unit)? = null,
     onEntityClick: ((MessageEntityClick) -> Unit)? = null,
     onVotePoll: ((List<ByteArray>) -> Unit)? = null,
-    accountSlot: Int = 0
+    accountSlot: Int = 0,
+    onLongPressMedia: (() -> Unit)? = null
 ) {
     if (message.forwarded.isNotBlank()) {
         Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
@@ -899,7 +892,7 @@ internal fun cachedRichText(
                 CachedMediaContent(media, null, audioEnabled, onVotePoll, accountSlot)
             }
         } else {
-            CachedMediaContent(media, onOpenMedia, audioEnabled, onVotePoll, accountSlot, sourceForPlayback = message.source)
+            CachedMediaContent(media, onOpenMedia, audioEnabled, onVotePoll, accountSlot, sourceForPlayback = message.source, onLongPress = onLongPressMedia)
         }
     }
     if (message.media == null || !message.source?.message.isNullOrBlank()) {
@@ -981,7 +974,8 @@ internal fun shouldUseNativeAudioPlayer(
     audioEnabled: Boolean = true,
     onVotePoll: ((List<ByteArray>) -> Unit)? = null,
     accountSlot: Int = 0,
-    sourceForPlayback: TLRPC.Message? = null
+    sourceForPlayback: TLRPC.Message? = null,
+    onLongPress: (() -> Unit)? = null
 ) {
     if (media.isSticker && media.secretTtlSeconds == 0 && !media.spoiler) {
         StickerBubbleView(media, accountSlot, onOpen)
@@ -1008,6 +1002,7 @@ internal fun shouldUseNativeAudioPlayer(
         }
         return
     }
+    val openViewer = onOpen?.takeIf { media.kind in listOf(MediaKind.Photo, MediaKind.Document, MediaKind.Video, MediaKind.Voice, MediaKind.Audio) }
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
@@ -1177,7 +1172,11 @@ internal fun shouldUseNativeAudioPlayer(
                         Image(
                             bitmap,
                             contentDescription = media.title,
-                            modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp).clip(RoundedCornerShape(12.dp)),
+                            // The picture covers most of the bubble, so it also passes the bubble's long press on.
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp).clip(RoundedCornerShape(12.dp)).then(
+                                if (openViewer == null) Modifier
+                                else Modifier.combinedClickable(onClickLabel = "打开本机媒体", onLongClick = onLongPress, onClick = openViewer)
+                            ),
                             contentScale = ContentScale.Fit
                         )
                     } else if (result == null) {
@@ -1195,8 +1194,8 @@ internal fun shouldUseNativeAudioPlayer(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (onOpen != null && media.kind in listOf(MediaKind.Photo, MediaKind.Document, MediaKind.Video, MediaKind.Voice, MediaKind.Audio)) {
-                    TextButton(onClick = onOpen, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                if (openViewer != null) {
+                    TextButton(onClick = openViewer, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
                         Text(if (media.secretTtlSeconds > 0) "查看限时媒体" else "打开本机媒体")
                     }
                 }

@@ -156,7 +156,7 @@ private fun loadLocalSelectableContacts(account: DialogAccount): List<ContactRow
         ContactRow(
             userId = user.id,
             name = name,
-            username = user.username.orEmpty(),
+            username = UserObject.getPublicUsername(user).orEmpty(),
             phone = user.phone.orEmpty(),
             statusText = status,
             lastSeenOrder = user.status?.expires ?: 0,

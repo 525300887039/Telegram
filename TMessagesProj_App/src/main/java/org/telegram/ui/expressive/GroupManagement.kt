@@ -216,7 +216,7 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
                         userId = uid,
                         name = DialogObject.getDialogTitle(user).ifBlank { "用户 $uid" },
                         subtitle = admin?.rank?.takeIf { it.isNotBlank() }
-                            ?: user?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                            ?: UserObject.getPublicUsername(user)?.let { "@$it" }
                             ?: when { kicked -> "已封禁"; restricted -> "受限成员"; else -> role.label },
                         role = role,
                         restricted = restricted,

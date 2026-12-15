@@ -18,6 +18,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
+import android.content.res.Resources;
 import android.icu.text.RelativeDateTimeFormatter;
 import android.os.Build;
 import android.os.SystemClock;
@@ -2593,6 +2594,9 @@ public class LocaleController {
     }
 
     private FastDateFormat createFormatter(Locale locale, String format, String defaultFormat) {
+        if (usesBundledChinese()) {
+            locale = Locale.SIMPLIFIED_CHINESE;
+        }
         if (format == null || format.length() == 0) {
             format = defaultFormat;
         }
@@ -4698,6 +4702,17 @@ public class LocaleController {
         final Context context = ApplicationLoader.applicationContext;
         String value;
 
+        if (usesBundledChinese()) {
+            final Localization chinese = getBundledChinese();
+            value = chinese.getByResNameOrResId(context, key, stringRes);
+            if (value == null) {
+                value = chinese.getByResName(fallback);
+            }
+            if (value != null) {
+                return value;
+            }
+        }
+
         if (BuildVars.USE_CLOUD_STRINGS) {
             value = localizationExternal.getByResNameOrResId(context, key, stringRes);
             if (value != null) {
@@ -4721,6 +4736,44 @@ public class LocaleController {
 
 
     /* */
+
+    /**
+     * On a Chinese system the language of Telegram starts as English: its Chinese packs, zh_hans and zh_hant, go by
+     * other names than the language of the system, and nothing in this app suggests them. The app brings Chinese texts
+     * of its own (values-zh-rCN). On such a system they come first, and only what they lack is taken from the current
+     * language, until the user picks a language in the settings.
+     */
+    public static boolean usesBundledChinese() {
+        final Resources system = Resources.getSystem();
+        if (system == null || !"zh".equals(system.getConfiguration().locale.getLanguage())) {
+            return false;
+        }
+        final LocaleInfo info = getInstance().currentLocaleInfo;
+        if (info == null) {
+            return true;
+        }
+        final String code = TextUtils.isEmpty(info.pluralLangCode) ? info.shortName : info.pluralLangCode;
+        if (code != null && code.startsWith("zh")) {
+            return false; // one of the Chinese packs
+        }
+        final String picked = MessagesController.getGlobalMainSettings().getString("expressive_explicit_language", null);
+        return TextUtils.isEmpty(picked) || !picked.equals(info.shortName);
+    }
+
+    private volatile Localization bundledChinese;
+
+    private Localization getBundledChinese() {
+        if (bundledChinese == null) {
+            synchronized (this) {
+                if (bundledChinese == null) {
+                    bundledChinese = new Localization.Builder()
+                        .addResLocalization(ApplicationLoader.applicationContext, LocalizationUtils.getLocalizationAsset(Locale.SIMPLIFIED_CHINESE))
+                        .build();
+                }
+            }
+        }
+        return bundledChinese;
+    }
 
     private Localization localizationInternalDefault;
     private volatile Locale localizationInternalLastLocale;

@@ -26,6 +26,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
+import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 import java.io.File
 
@@ -147,7 +148,32 @@ private val EMOJI_CATEGORIES: List<Pair<String, List<String>>> = listOf(
     "符号" to listOf("❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍", "💔", "❗", "❓", "⭐", "🔥", "💥", "💬", "📌", "📎", "🔔", "🎵", "🚀", "☕", "🍀")
 )
 
-private fun resolveStickerThumbFile(slot: Int, doc: TLRPC.Document): File? {
+/** What a preview of [doc] is loaded from: its best thumbnail, else a small document itself. */
+internal fun panelThumbSource(doc: TLRPC.Document): TLObject? {
+    val thumb = FileLoader.getClosestPhotoSizeWithSize(doc.thumbs, 180, false, null, true)
+    return when {
+        thumb != null && thumb !is TLRPC.TL_photoStrippedSize && thumb !is TLRPC.TL_photoPathSize -> thumb
+        doc.size in 1..(512L * 1024L) -> doc
+        else -> null
+    }
+}
+
+internal fun loadPanelThumb(slot: Int, doc: TLRPC.Document) {
+    if (doc.id == 0L || !UserConfig.isValidAccount(slot) || !UserConfig.getInstance(slot).isClientActivated) return
+    val source = panelThumbSource(doc) ?: return
+    val loader = FileLoader.getInstance(slot)
+    val fileName = FileLoader.getAttachFileName(source)
+    if (fileName.isNullOrBlank() || loader.isLoadingFile(fileName)) return
+    if (source is TLRPC.PhotoSize) {
+        if (localAttachment(slot, source, FileLoader.MEDIA_DIR_CACHE) != null) return
+        val location = ImageLocation.getForDocument(source, doc) ?: return
+        loader.loadFile(location, fileRefParentForPanelDocument(slot, doc), null, FileLoader.PRIORITY_NORMAL, 1)
+    } else if (localAttachment(slot, doc, FileLoader.MEDIA_DIR_DOCUMENT) == null) {
+        loader.loadFile(doc, fileRefParentForPanelDocument(slot, doc), FileLoader.PRIORITY_NORMAL, 1)
+    }
+}
+
+internal fun resolveStickerThumbFile(slot: Int, doc: TLRPC.Document): File? {
     val bestThumb = FileLoader.getClosestPhotoSizeWithSize(doc.thumbs, 180, false, null, true)
     if (bestThumb != null && bestThumb !is TLRPC.TL_photoStrippedSize && bestThumb !is TLRPC.TL_photoPathSize) {
         localAttachment(slot, bestThumb, FileLoader.MEDIA_DIR_CACHE)?.let { return it }
@@ -200,7 +226,7 @@ private fun docToGifChoice(slot: Int, doc: TLRPC.Document, titleOverride: String
  * from [document] on IO and re-checked after downloads ([mediaRevision]). Asks [prefetch] once if missing.
  */
 @Composable
-private fun rememberPanelThumb(
+internal fun rememberPanelThumb(
     known: File?,
     document: TLRPC.Document?,
     mediaRevision: Int,
@@ -221,12 +247,12 @@ private fun rememberPanelThumb(
 }
 
 /**
- * P0-2: picks a FileRefController-compatible parent for a sticker / GIF panel document so an expired
+ * P0-2: picks a FileRefController-compatible parent for a sticker / custom emoji / GIF document so an expired
  * file_reference can be refreshed (sticker set, InputStickerSet, "gif" or "recent").
  */
 internal fun fileRefParentForPanelDocument(slot: Int, doc: TLRPC.Document): Any {
-    val inputSet = doc.attributes.orEmpty().firstNotNullOfOrNull { (it as? TLRPC.TL_documentAttributeSticker)?.stickerset }
-    if (inputSet != null && inputSet !is TLRPC.TL_inputStickerSetEmpty) {
+    val inputSet = MessageObject.getInputStickerSet(doc)
+    if (inputSet != null) {
         val loaded = runCatching {
             MediaDataController.getInstance(slot).let { md -> md.getStickerSetById(inputSet.id) ?: md.getStickerSet(inputSet, true) }
         }.getOrNull()
@@ -438,27 +464,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                 }
             }
         },
-        prefetchThumb = { doc ->
-            if (doc != null && doc.id != 0L && UserConfig.isValidAccount(key.account.slot) && UserConfig.getInstance(key.account.slot).isClientActivated) {
-                val loader = FileLoader.getInstance(key.account.slot)
-                val thumb = FileLoader.getClosestPhotoSizeWithSize(doc.thumbs, 180, false, null, true)
-                if (thumb != null && thumb !is TLRPC.TL_photoStrippedSize && thumb !is TLRPC.TL_photoPathSize) {
-                    val already = localAttachment(key.account.slot, thumb, FileLoader.MEDIA_DIR_CACHE)
-                    val fileName = FileLoader.getAttachFileName(thumb)
-                    if (already == null && !fileName.isNullOrBlank() && !loader.isLoadingFile(fileName)) {
-                        ImageLocation.getForDocument(thumb, doc)?.let { loc ->
-                            loader.loadFile(loc, fileRefParentForPanelDocument(key.account.slot, doc), null, FileLoader.PRIORITY_NORMAL, 1)
-                        }
-                    }
-                } else if (doc.size in 1..(512L * 1024L)) {
-                    val already = localAttachment(key.account.slot, doc, FileLoader.MEDIA_DIR_DOCUMENT)
-                    val fileName = FileLoader.getAttachFileName(doc)
-                    if (already == null && !fileName.isNullOrBlank() && !loader.isLoadingFile(fileName)) {
-                        loader.loadFile(doc, fileRefParentForPanelDocument(key.account.slot, doc), FileLoader.PRIORITY_NORMAL, 1)
-                    }
-                }
-            }
-        }
+        prefetchThumb = { doc -> doc?.let { loadPanelThumb(key.account.slot, it) } }
     )
 }
 

@@ -1,24 +1,28 @@
 package org.telegram.ui.expressive
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.content.SharedPreferences
-import android.os.SystemClock
+import android.os.Build
 import android.widget.Toast
 import org.telegram.messenger.AndroidUtilities
 
 /**
- * Crash-loop circuit breaker: if Expressive home fails to survive 5 seconds twice in a row,
- * resets standalone Expressive UI preferences so startup stays recoverable.
+ * Crash-loop circuit breaker: if Expressive home crashes in its first 5 seconds twice in a row,
+ * resets standalone Expressive UI preferences so startup stays recoverable. A launch that the user
+ * or the system cut short is not a crash.
  */
 internal class ExpressiveCrashGuard(
     private val prefs: SharedPreferences,
-    private val nowMillis: () -> Long = { SystemClock.elapsedRealtime() },
+    private val nowMillis: () -> Long = { System.currentTimeMillis() },
+    private val crashedSince: (Long) -> Boolean = { true },
     private val onTripCircuitBreaker: () -> Unit = {}
 ) {
     fun beginLaunch(): Boolean {
         val pending = prefs.getLong(KEY_PENDING_TS, 0L)
         var crashes = prefs.getInt(KEY_CRASH_COUNT, 0)
-        if (pending > 0L) {
+        if (pending > 0L && crashedSince(pending)) {
             crashes += 1
             if (crashes >= MAX_CONSECUTIVE_CRASHES) {
                 prefs.edit().putLong(KEY_PENDING_TS, 0L).putInt(KEY_CRASH_COUNT, 0).commit()
@@ -54,6 +58,7 @@ object ExpressiveLauncher {
 
     internal fun guardFor(context: Context): ExpressiveCrashGuard = ExpressiveCrashGuard(
         prefs = context.getSharedPreferences(ExpressiveCrashGuard.PREFS_NAME, Context.MODE_PRIVATE),
+        crashedSince = { crashedSince(context, it) },
         onTripCircuitBreaker = {
             context.getSharedPreferences(EXPRESSIVE_UI_PREFS_NAME, Context.MODE_PRIVATE).edit().clear().apply()
             AndroidUtilities.runOnUIThread {
@@ -65,4 +70,23 @@ object ExpressiveLauncher {
             }
         }
     )
+
+    /** Whether the app crashed or froze after [since], going by the system's record of how it ended. */
+    private fun crashedSince(context: Context, since: Long): Boolean {
+        // There is no such record before Android 11, so any launch that was cut short counts there.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return true
+        return context.getSystemService(ActivityManager::class.java)
+            .getHistoricalProcessExitReasons(context.packageName, 0, 0)
+            .any { it.timestamp >= since && isCrashExit(it.reason) }
+    }
+}
+
+/** Tells a crash or a freeze from being swiped away, force-stopped, updated or reclaimed. */
+internal fun isCrashExit(reason: Int): Boolean = when (reason) {
+    ApplicationExitInfo.REASON_CRASH,
+    ApplicationExitInfo.REASON_CRASH_NATIVE,
+    ApplicationExitInfo.REASON_ANR,
+    // Debug builds end a crash with System.exit, see FileLog.fatal.
+    ApplicationExitInfo.REASON_EXIT_SELF -> true
+    else -> false
 }

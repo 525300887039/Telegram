@@ -82,14 +82,15 @@ internal fun readNativeSettingsAccounts(): List<SettingsAccountInfo> {
         val user = config.currentUser ?: return@mapNotNull null
         val controller = MessagesController.getInstance(slot)
         val full = controller.getUserFull(user.id)
+        val username = UserObject.getPublicUsername(user)?.let { "@$it" }.orEmpty()
         val displayName = ContactsController.formatName(user.first_name, user.last_name).trim()
-            .ifBlank { user.username?.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "账号 ${slot + 1}" }
+            .ifBlank { username.ifEmpty { "账号 ${slot + 1}" } }
         SettingsAccountInfo(
             slot = slot,
             userId = user.id,
             name = displayName,
             phone = user.phone?.takeIf { it.isNotBlank() }?.let { "+$it" }.orEmpty(),
-            username = user.username?.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty(),
+            username = username,
             about = full?.about.orEmpty(),
             avatarFile = localAvatarFile(slot, user),
             active = slot == activeSlot

@@ -30,6 +30,10 @@ import java.util.TimeZone
 /** One cloud search / pinned-list hit. */
 internal data class CloudSearchHit(val id: Int, val date: Int, val preview: String, val sender: String = "")
 
+/** The match that a step from row [from] leads to, around the end if need be. [matches] are rows, newest first. */
+internal fun nextSearchMatch(matches: List<Int>, from: Int, older: Boolean): Int =
+    if (older) matches.firstOrNull { it > from } ?: matches.first() else matches.lastOrNull { it < from } ?: matches.last()
+
 /** Steps a search cursor; results are newest-first, so "older" moves forward. Clamps instead of wrapping. */
 internal fun stepCloudCursor(cursor: Int, size: Int, older: Boolean): Int {
     if (size <= 0) return 0
@@ -64,7 +68,8 @@ internal fun scheduleEpochFromLocal(year: Int, month0: Int, day: Int, hour: Int,
 /** A selectable reaction: plain emoji or a custom-emoji document. */
 internal data class ReactionOption(val emoji: String = "", val documentId: Long = 0L) {
     val isCustom: Boolean get() = documentId != 0L
-    val label: String get() = if (isCustom) formatCustomReactionTag(documentId) else emoji
+    /** For plain text; where there is room for a picture, [ReactionText] draws it. */
+    val label: String get() = if (isCustom) CUSTOM_EMOJI_FALLBACK else emoji
     fun toTl(): TLRPC.Reaction =
         if (isCustom) TLRPC.TL_reactionCustomEmoji().apply { document_id = documentId }
         else TLRPC.TL_reactionEmoji().apply { emoticon = emoji }
@@ -375,6 +380,7 @@ internal fun PinnedMessagesDialog(key: ChatKey, onJump: (Int) -> Unit, onDismiss
 /** P2-B5: full reaction picker with multi-select (premium users may pick several). */
 @Composable
 internal fun FullReactionPickerDialog(
+    account: DialogAccount,
     options: List<ReactionOption>,
     initial: List<ReactionOption>,
     maxReactions: Int,
@@ -401,11 +407,10 @@ internal fun FullReactionPickerDialog(
                             color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
                             modifier = Modifier.clickable(enabled = !busy) { picked = toggleReactionSelection(picked, opt, maxReactions) }
                         ) {
-                            Text(opt.label, Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = MaterialTheme.typography.titleMedium)
+                            ReactionText(account, listOf(opt to ""), Modifier.padding(horizontal = 10.dp, vertical = 6.dp), MaterialTheme.typography.titleMedium)
                         }
                     }
                 }
-                if (options.any { it.isCustom }) Text("✨ 为会员自定义表情回应。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
         },

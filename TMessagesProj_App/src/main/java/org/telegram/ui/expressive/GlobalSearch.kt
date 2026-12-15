@@ -129,8 +129,7 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
                     else -> PeerKind.User
                 }
                 val title = if (kind == PeerKind.Self) "收藏消息" else DialogObject.getDialogTitle(obj).ifBlank { "会话 $did" }
-                val username = user?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }
-                    ?: chat?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                val username = (UserObject.getPublicUsername(user) ?: ChatObject.getPublicUsername(chat))?.let { "@$it" }
                     ?: when (kind) {
                         PeerKind.Channel -> "公开频道"
                         PeerKind.Group -> "群组"

@@ -1,0 +1,278 @@
+package org.telegram.debug
+
+import org.telegram.ui.expressive.*
+
+import android.app.Activity
+import android.content.res.Resources
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Rect
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.*
+import kotlinx.coroutines.runBlocking
+import org.telegram.SQLite.SQLiteDatabase
+import org.telegram.messenger.FileLoader
+import org.telegram.messenger.LocaleController
+import org.telegram.messenger.MessagesController
+import org.telegram.messenger.MessagesStorage
+import org.telegram.messenger.R
+import org.telegram.messenger.UserConfig
+import org.telegram.tgnet.TLRPC
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/** Repairs found while reading real channels on 2026-12-15, as parts of the "fixes" suite. Fixtures only. */
+
+private fun message(id: Int, text: String = "消息 $id", media: CachedMedia? = null) = CachedMessage(
+    id, text, 1_700_000_000 + id * 60, false, true, source = TLRPC.TL_message().apply { this.id = id; message = text }, media = media
+)
+
+internal fun ReadOnlyDialogsCheck.checkPicturesOpen(activity: Activity, folder: File, store: ChatDraftStore) {
+    val image = File(folder, "picture.png")
+    Bitmap.createBitmap(640, 48, Bitmap.Config.ARGB_8888).let { page -> page.eraseColor(Color.MAGENTA); image.outputStream().use { page.compress(Bitmap.CompressFormat.PNG, 100, it) }; page.recycle() }
+    val rows = (2 downTo 1).map { message(it, "", CachedMedia(MediaKind.Photo, "图 $it", file = image, image = image)) } // Two fit the height in landscape.
+    show(activity) {
+        CachedChatBody(ChatKey(DialogAccount(0, 101, 80), -9220), Result.success(rows), store, messageActions = ChatMessageActions(), onRefresh = {})
+    }
+    await("pictures") { hasDescription("图 1") && hasDescription("图 2") }
+    tapDescription("图 1")
+    await("a tap opens the picture") { has("关闭查看器") && has("图 1") }
+    tap("关闭查看器")
+    await("viewer closed") { !has("关闭查看器") }
+    check(nodes().first { it.contentDescription?.toString() == "图 2" }.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) { "The picture swallows a long press" }
+    await("a long press selects the message") { has("已选 1 条消息") }
+    tapDescription("图 1")
+    await("while selecting, a tap selects") { has("已选 2 条消息") }
+    tapDescription("图 1")
+    await("and deselects") { has("已选 1 条消息") && !has("关闭查看器") }
+    tap("退出多选")
+    await("selection closed") { !has("退出多选") }
+}
+
+internal fun ReadOnlyDialogsCheck.checkSearchStaysPut(activity: Activity, store: ChatDraftStore) {
+    fun rows(ids: IntRange) = ids.reversed().map { id ->
+        when (id) {
+            99, 38, 5 -> message(id, "关键 $id")
+            98 -> message(id).copy(replyPreview = "更早的内容", replyToMsgId = 20)
+            else -> message(id)
+        }
+    }
+    var loaded by mutableStateOf(rows(61..100))
+    var newer by mutableStateOf(false)
+    show(activity) {
+        CachedChatBody(
+            ChatKey(DialogAccount(0, 101, 81), -9221), Result.success(loaded), store, hasNewer = newer, autoOpenSearch = true,
+            onJumpToMessage = { loaded = rows(1..40); newer = true }, onRefresh = {} // What opening the history around a far message does.
+        )
+    }
+    await("search box has the focus") { nodes().firstOrNull { it.className == "android.widget.EditText" }?.isFocused == true }
+    search("关键")
+    await("the loaded messages are searched") { has("命中 1 / 1") && has("关键 99") }
+    tap("回复：更早的内容") // A hit of the cloud search moves the list the same way.
+    await("jump") { has("消息 20") && has("命中 2 条") }
+    SystemClock.sleep(1500)
+    check(has("消息 20") && !has("关键 38")) { "The list went back to the local match" }
+    tap("更早一条")
+    await("a step starts from where the list is") { has("关键 5") && has("命中 2 / 2") }
+    tap("较新一条")
+    await("and back") { has("关键 38") && has("命中 1 / 2") }
+    tap("更早一条")
+    await("older again") { has("关键 5") && has("命中 2 / 2") }
+    tap("较新一条")
+    runOnMainSync { loaded = rows(1..100); newer = false } // Newer messages arrive while the list is still on its way.
+    await("the count follows the message when newer ones are loaded") { has("关键 38") && has("命中 2 / 3") }
+    SystemClock.sleep(1000)
+    check(has("关键 38")) { "The list went past the match" }
+    tap("较新一条")
+    await("the newest match") { has("关键 99") && has("命中 1 / 3") }
+    val older = generateSequence(nodes().first { it.text?.toString() == "更早一条" }) { it.parent }.first { it.isClickable }
+    repeat(2) { older.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+    await("two quick taps are two steps") { has("关键 5") && has("命中 3 / 3") }
+}
+
+/** Stores a message the way the app does. */
+private fun SQLiteDatabase.put(dialogId: Long, row: TLRPC.Message, thread: Long = 0) {
+    val statement = executeFast("INSERT INTO messages_v2(mid, uid, read_state, date, out, ttl, thread_reply_id, data) VALUES(?, ?, 0, ?, 0, 0, ?, ?)")
+    try {
+        statement.bindInteger(1, row.id); statement.bindLong(2, dialogId); statement.bindInteger(3, row.date); statement.bindLong(4, thread); statement.bindTlObject(5, row)
+        statement.step()
+    } finally { statement.dispose() }
+}
+
+/** After a restart the people who wrote the cached messages are known to the database only. */
+internal fun checkSenderNames() {
+    val key = ChatKey(DialogAccount(0, 0, UserConfig.getInstance(0).loginTime), -9225)
+    val storage = MessagesStorage.getInstance(0)
+    val member = TLRPC.TL_user().apply { id = 9_225_001; flags = 2; first_name = "示例成员" }
+    val source = TLRPC.TL_channel().apply { id = 9226; title = "示例来源"; photo = TLRPC.TL_chatPhotoEmpty() }
+    fun onStorage(work: SQLiteDatabase.() -> Unit) {
+        var result = Result.success(Unit)
+        val done = CountDownLatch(1)
+        storage.storageQueue.postRunnable { result = runCatching { storage.database.work() }; done.countDown() }
+        check(done.await(10, TimeUnit.SECONDS)) { "The database is busy" }
+        result.getOrThrow()
+    }
+    fun clear() = onStorage {
+        listOf("messages_v2 WHERE uid = ${key.dialogId}", "users WHERE uid = ${member.id}", "chats WHERE uid = ${source.id}")
+            .forEach { executeFast("DELETE FROM $it").stepThis().dispose() }
+    }
+    clear()
+    try {
+        onStorage {
+            storage.putUsersAndChats(listOf(member), listOf(source), false, false)
+            put(key.dialogId, TLRPC.TL_message().apply {
+                id = 5; date = 5; message = "你好"; flags = 256 or 4
+                peer_id = TLRPC.TL_peerChat().apply { chat_id = 9225 }
+                from_id = TLRPC.TL_peerUser().apply { user_id = member.id }
+                fwd_from = TLRPC.TL_messageFwdHeader().apply { flags = 1; date = 4; from_id = TLRPC.TL_peerChannel().apply { channel_id = source.id } }
+            })
+        }
+        check(MessagesController.getInstance(0).getUser(member.id) == null) { "The member is known already" }
+        val row = runBlocking { loadCachedMessages(key) }.single()
+        check(row.sender == "示例成员" && row.forwarded == "示例来源") { "Names: ${row.sender} / ${row.forwarded}" }
+    } finally { clear() }
+}
+
+/** Comments and topic messages name the thread they are in the same way as a message they reply to. */
+internal fun checkThreadHeaders(folder: File) {
+    val db = SQLiteDatabase(File(folder, "threads.db").absolutePath)
+    try {
+        MessagesStorage.createTables(db)
+        val comments = ChatKey(DialogAccount(0, 101), -9222, 70, isCommentThread = true)
+        fun comment(id: Int, replyTo: Int, top: Int = 0) {
+            db.put(comments.dialogId, TLRPC.TL_message().apply {
+                this.id = id; date = id; message = "评论 $id"; flags = flags or 256 or 8
+                peer_id = TLRPC.TL_peerChat().apply { chat_id = 9222 }
+                from_id = TLRPC.TL_peerUser().apply { user_id = 7 }
+                reply_to = TLRPC.TL_messageReplyHeader().apply {
+                    flags = 16 or if (top != 0) 2 else 0
+                    reply_to_msg_id = replyTo
+                    reply_to_top_id = top
+                }
+            }, thread = 70)
+        }
+        comment(71, replyTo = 70)
+        comment(72, replyTo = 71, top = 70)
+        val quotes = readCachedMessages(db, comments).associate { it.id to it.replyPreview }
+        check(quotes == mapOf(71 to "", 72 to "评论 71")) { "Quotes in the comments: $quotes" }
+    } finally { db.close() }
+}
+
+/** A chat with a new message moves up, in view for somebody who is at the top of the list and nowhere else. */
+internal fun ReadOnlyDialogsCheck.checkChatListTop(activity: Activity) {
+    var order by mutableStateOf((101L..160L).toList())
+    var shown by mutableStateOf(true)
+    val position = LazyListState()
+    show(activity) { if (shown) ReadOnlyDialogRows(order.map { DialogRow(it, "会话 $it", 0, false) }, position) }
+    fun moveUp(id: Long) { runOnMainSync { order = listOf(id) + (order - id) }; settle() }
+    await("list") { has("会话 101") }
+    moveUp(140)
+    await("the chat that moved up") { has("会话 140") && has("会话 101") }
+    runOnMainSync { shown = false }
+    settle()
+    moveUp(150)
+    runOnMainSync { shown = true }
+    await("also after another list was open") { has("会话 150") && has("会话 140") }
+    runOnMainSync { position.requestScrollToItem(20) }
+    await("further down") { has("会话 119") && !has("会话 150") }
+    moveUp(155)
+    check(has("会话 119") && !has("会话 155") && position.firstVisibleItemIndex == 21) { "The list moved under the reader: ${position.firstVisibleItemIndex}" }
+}
+
+internal fun ReadOnlyDialogsCheck.checkChannelProfile(activity: Activity) {
+    val channel = TLRPC.TL_channel().apply {
+        id = 9223; title = "示例频道"; broadcast = true; left = true; photo = TLRPC.TL_chatPhotoEmpty()
+        usernames.add(TLRPC.TL_username().apply { username = "retired_name" })
+        usernames.add(TLRPC.TL_username().apply { username = "sample_channel"; active = true })
+    }
+    fun profile(): ProfileSnapshot {
+        var snapshot: ProfileSnapshot? = null
+        runOnMainSync {
+            MessagesController.getInstance(0).putChat(channel, false)
+            snapshot = readNativeProfileSnapshot(ChatSelection(DialogAccount(0, 0, UserConfig.getInstance(0).loginTime), -9223, "示例频道", PeerKind.Channel))
+        }
+        return checkNotNull(snapshot)
+    }
+    val visitor = profile()
+    check(visitor.username == "@sample_channel" && visitor.inviteLink == "https://t.me/sample_channel") { "Public name: ${visitor.username} / ${visitor.inviteLink}" }
+    var snapshot by mutableStateOf(visitor)
+    show(activity) { ExpressiveProfileScreen(snapshot, ProfileActions(), SharedMediaRepository()) }
+    fun scrollTo(text: String) = repeat(10) {
+        if (has(text)) return@repeat
+        nodes().last { it.isScrollable }.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+        settle()
+    }
+    await("profile") { has("@sample_channel") }
+    scrollTo("共享媒体")
+    check(has("共享媒体") && !has("取消订阅频道")) { "A visitor is offered to leave" }
+    channel.left = false
+    val member = profile()
+    runOnMainSync { snapshot = member }
+    await("a subscriber can leave") { has("取消订阅频道") }
+}
+
+internal fun ReadOnlyDialogsCheck.checkCustomEmoji(activity: Activity) {
+    val known = 9_224_001L
+    val document = TLRPC.TL_document().apply {
+        id = known; dc_id = 2; mime_type = "image/webp"; size = 900; file_reference = ByteArray(0); flags = 1
+        thumbs.add(TLRPC.TL_photoSize().apply { type = "m"; w = 100; h = 100; size = 900 })
+        attributes.add(TLRPC.TL_documentAttributeCustomEmoji().apply { alt = "🎉"; stickerset = TLRPC.TL_inputStickerSetEmpty() })
+    }
+    // Where the thumbnail of a document read from the database is expected.
+    val picture = File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE), "-${known}_${1000 + 'm'.code}.jpg")
+    check(!picture.exists()) { "Refuse to overwrite a cached media file" }
+    val paint = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.MAGENTA) }
+    try {
+        picture.outputStream().use { paint.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        CustomEmojiDocuments.store(0, listOf(document))
+        val account = DialogAccount(0, 101, 82)
+        show(activity) {
+            ReactionText(account, listOf(ReactionOption(documentId = known) to "3", ReactionOption("👍") to "2"))
+            ReactionText(account, listOf(ReactionOption(documentId = known + 1) to "5"))
+        }
+        await("the plain emoji it stands for is in the text, an unknown one has no number") { has("🎉 3  👍 2") && has("$CUSTOM_EMOJI_FALLBACK 5") }
+        await("picture") {
+            val bounds = Rect().also { nodes().first { node -> node.text?.toString() == "🎉 3  👍 2" }.getBoundsInScreen(it) }
+            val shot = uiAutomation.takeScreenshot()?.let { it.copy(Bitmap.Config.ARGB_8888, false) } ?: return@await false
+            (bounds.left until bounds.right).any { shot.getPixel(it, bounds.centerY()) == Color.MAGENTA }
+        }
+    } finally {
+        paint.recycle()
+        picture.delete()
+        MessagesStorage.getInstance(0).storageQueue.postRunnable {
+            MessagesStorage.getInstance(0).database.executeFast("DELETE FROM animated_emoji WHERE document_id = $known").stepThis().dispose()
+        }
+    }
+}
+
+/** The texts of the core library follow a Chinese system until a language is chosen in the settings. */
+internal fun ReadOnlyDialogsCheck.checkCoreTextLanguage() {
+    if (Resources.getSystem().configuration.locales[0].language != "zh") return
+    val latin = Regex("[A-Za-z]")
+    val settings = MessagesController.getGlobalMainSettings()
+    val chosen = settings.getString("expressive_explicit_language", null)
+    val controller = LocaleController.getInstance()
+    val before = controller.currentLocaleInfo
+    fun texts() = buildList {
+        runOnMainSync {
+            controller.recreateFormatters()
+            add(LocaleController.getString(R.string.Typing))
+            add(LocaleController.formatPluralString("Minutes", 1)) // English has a form of its own for one, Chinese has not.
+            add(LocaleController.formatDateTime(1_700_000_000, true))
+            add(formatBubbleDateTime(1_700_000_000))
+        }
+    }
+    try {
+        runOnMainSync { controller.applyLanguage(controller.getLanguageFromDict("en"), false, false, 0) } // What a new install starts with.
+        settings.edit().remove("expressive_explicit_language").commit()
+        texts().let { check(it[0] == "正在输入…" && it.none(latin::containsMatchIn)) { "Not Chinese: $it" } }
+        settings.edit().putString("expressive_explicit_language", "en").commit()
+        texts().let { check(it.take(3).all(latin::containsMatchIn)) { "English was chosen: $it" } }
+    } finally {
+        settings.edit().putString("expressive_explicit_language", chosen).commit()
+        runOnMainSync { controller.applyLanguage(before, false, false, 0) }
+    }
+}

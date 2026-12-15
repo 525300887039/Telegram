@@ -104,7 +104,7 @@ internal fun ExpressiveContactsTab(
                 ContactRow(
                     userId = user.id,
                     name = name,
-                    username = user.username.orEmpty(),
+                    username = UserObject.getPublicUsername(user).orEmpty(),
                     phone = user.phone.orEmpty(),
                     statusText = statusText,
                     lastSeenOrder = order,

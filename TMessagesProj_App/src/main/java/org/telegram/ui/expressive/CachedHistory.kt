@@ -36,6 +36,16 @@ internal fun formatSpecialReplyPreview(
     return if (header?.reply_to_ephemeral == true) "限时消息 #$replyId" else "原消息不在本机缓存 #$replyId"
 }
 
+/**
+ * Whether the header only places the message in its thread. It then points at the channel post or the forum topic that
+ * the screen is already showing; a reply to a message inside the thread names the root in reply_to_top_id as well.
+ */
+internal fun isThreadRootOnly(header: TLRPC.MessageReplyHeader, key: ChatKey): Boolean {
+    val peer = DialogObject.getPeerDialogId(header.reply_to_peer_id)
+    return (peer == 0L || peer == key.dialogId) && header.reply_to_top_id == 0 && header.quote_text.isNullOrBlank() &&
+        (header.forum_topic || key.isCommentThread && header.reply_to_msg_id.toLong() == key.topicId)
+}
+
 internal data class CachedMessagesSqlSpec(
     val table: String,
     val scope: String,
@@ -197,11 +207,11 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
         val row = original.copy(olderGap = original.id in gaps)
         val header = row.source?.reply_to
         val replyId = header?.reply_to_msg_id ?: 0
-        if (replyId == 0) row else {
-            val peer = DialogObject.getPeerDialogId(header?.reply_to_peer_id)
+        if (header == null || replyId == 0 || isThreadRootOnly(header, key)) row else {
+            val peer = DialogObject.getPeerDialogId(header.reply_to_peer_id)
             val preview = if (peer != 0L && peer != key.dialogId) {
                 "跨会话引用 #$replyId"
-            } else if (header?.reply_to_scheduled == true || !header?.quote_text.isNullOrBlank()) {
+            } else if (header.reply_to_scheduled || !header.quote_text.isNullOrBlank()) {
                 formatSpecialReplyPreview(header, replyId, null)
             } else {
                 val cachedText = replies.getOrPut(replyId) {
@@ -253,6 +263,7 @@ internal suspend fun loadCachedMessages(key: ChatKey, query: CacheQuery = CacheQ
                 }.getOrDefault(rows)
             } else rows
             // P2-A1: enrich (sender names, service texts) on the storage thread, not the main thread.
+            runCatching { loadCachedPeers(key.account.slot, merged) }.onFailure { FileLog.e(it) }
             merged.map { row -> enrichCachedMessage(row, key.account.slot) }
         }
         AndroidUtilities.runOnUIThread {
@@ -260,6 +271,18 @@ internal suspend fun loadCachedMessages(key: ChatKey, query: CacheQuery = CacheQ
             else Result.failure(IllegalStateException("Account changed")))
         }
     }
+}
+
+/** After a restart only the database knows most of the people and chats that [rows] name. Storage queue only. */
+private fun loadCachedPeers(slot: Int, rows: List<CachedMessage>) {
+    val controller = MessagesController.getInstance(slot)
+    val storage = MessagesStorage.getInstance(slot)
+    val users = ArrayList<Long>()
+    val chats = ArrayList<Long>()
+    rows.forEach { row -> row.source?.let { MessagesStorage.addUsersAndChatsFromMessage(it, users, chats, null) } }
+    controller.putUsers(storage.getUsers(users.filterTo(ArrayList()) { controller.getUser(it) == null }), true)
+    val missing = storage.getChats(chats.filterTo(ArrayList()) { controller.getChat(it) == null })
+    controller.putChats(missing.filterTo(ArrayList()) { it !is TLRPC.TL_community }, true)
 }
 
 /** Sorts newest first (date, then id — decreasing negative ids are newer in secret chats). */

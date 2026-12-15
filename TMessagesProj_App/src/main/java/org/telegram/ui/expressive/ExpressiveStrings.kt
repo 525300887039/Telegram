@@ -1,58 +1,43 @@
 package org.telegram.ui.expressive
 
+import android.content.res.Configuration
+import android.content.res.Resources
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import org.telegram.messenger.ApplicationLoader
 import org.telegram.messenger.LocaleController
 import org.telegram.messenger.NotificationCenter
+import java.util.Locale
 
 /**
  * P2-B8: resolves a UI string. Normally Telegram's language via LocaleController (remote pack first, then
- * the bundled en / zh-rCN resource). Exception: Telegram ships no Chinese, so on a Chinese system it falls
- * back to English (and even persists that once the remote "en" pack downloads); following it there would
- * mix English buttons into the Chinese-first Expressive UI, so a Chinese system wins over a non-Chinese
- * Telegram language. The Chinese literal is the last resort (JVM tests / early startup).
+ * the bundled en / zh-rCN resource). Exception: on a Chinese system Telegram does not find its Chinese pack by
+ * itself and falls back to English (and even persists that once the remote "en" pack downloads); following it
+ * there would mix English buttons into the Chinese-first Expressive UI, so a Chinese system wins over a non-Chinese
+ * Telegram language (LocaleController.usesBundledChinese, which holds for the texts of the core as well).
+ * The Chinese literal is the last resort (JVM tests / early startup).
  */
 internal fun exs(res: Int, fallback: String): String {
     // Observe language revision in Compose so strings update in place without wiping navigation state.
     ExpressiveLocaleState.revision
     val value = try {
-        if (systemChineseOverridesTelegram()) systemLocaleResources().getString(res) else LocaleController.getString(res)
+        if (LocaleController.usesBundledChinese()) chineseResources.getString(res) else LocaleController.getString(res)
     } catch (_: Throwable) {
         null
     }
     return if (value.isNullOrBlank() || value.startsWith("LOC_ERR")) fallback else value
 }
 
-private fun systemLocale(): java.util.Locale {
-    val sys = android.content.res.Resources.getSystem().configuration
-    @Suppress("DEPRECATION")
-    return if (android.os.Build.VERSION.SDK_INT >= 24) sys.locales[0] else sys.locale
+/** App resources resolved in Chinese (LocaleController rewrites the app's own configuration). */
+private val chineseResources: Resources by lazy {
+    val app = ApplicationLoader.applicationContext
+    val config = Configuration(app.resources.configuration).apply { setLocale(Locale.SIMPLIFIED_CHINESE) }
+    app.createConfigurationContext(config).resources
 }
 
-private fun systemChineseOverridesTelegram(): Boolean {
-    if (systemLocale().language != "zh") return false
-    val controller = LocaleController.getInstance()
-    if (controller.currentLocale?.language == "zh") return false
-    val explicit = runCatching {
-        org.telegram.messenger.MessagesController.getGlobalMainSettings()
-            .getString("expressive_explicit_language", "").orEmpty()
-    }.getOrDefault("")
-    val current = controller.currentLocaleInfo?.shortName.orEmpty()
-    if (explicit.isNotEmpty() && explicit == current) return false
-    return true
-}
-
-private var cachedSystemResources: Pair<java.util.Locale, android.content.res.Resources>? = null
-
-/** App resources resolved against the system locale (LocaleController rewrites the app's own configuration). */
-private fun systemLocaleResources(): android.content.res.Resources {
-    val locale = systemLocale()
-    cachedSystemResources?.let { (l, r) -> if (l == locale) return r }
-    val app = org.telegram.messenger.ApplicationLoader.applicationContext
-    val config = android.content.res.Configuration(app.resources.configuration).apply { setLocale(locale) }
-    return app.createConfigurationContext(config).resources.also { cachedSystemResources = locale to it }
-}
+/** The language dates are written in, that of the texts around them. */
+internal fun dateLocale(): Locale = if (LocaleController.usesBundledChinese()) Locale.SIMPLIFIED_CHINESE else Locale.getDefault()
 
 /** Formats a resource string with arguments, falling back to the Chinese template. */
 internal fun exf(res: Int, fallback: String, vararg args: Any?): String =

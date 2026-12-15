@@ -30,14 +30,11 @@ private enum class RankRangeOption(val label: String) {
     Custom("自定义天数…")
 }
 
-private fun reactionKeyLabel(key: ChannelReactionRankController.ReactionKey): String =
-    formatReactionKeyLabel(key.type, key.emoji, key.documentId)
-
-/** P1-12: custom emoji reactions keep a distinct visible label instead of all collapsing into "✨". */
-internal fun formatReactionKeyLabel(type: Int, emoji: String?, documentId: Long): String = when (type) {
-    ChannelReactionRankController.ReactionKey.TYPE_EMOJI -> emoji.orEmpty().ifBlank { "👍" }
-    ChannelReactionRankController.ReactionKey.TYPE_PAID -> "⭐"
-    else -> if (documentId != 0L) "✨#${(documentId and 0x7fffffffffffffffL) % 10000}" else "✨"
+/** What a counted reaction looks like; a paid one is a star. */
+internal fun rankedReaction(key: ChannelReactionRankController.ReactionKey): ReactionOption = when (key.type) {
+    ChannelReactionRankController.ReactionKey.TYPE_CUSTOM_EMOJI -> ReactionOption(documentId = key.documentId)
+    ChannelReactionRankController.ReactionKey.TYPE_PAID -> ReactionOption("⭐")
+    else -> ReactionOption(key.emoji.orEmpty().ifBlank { "👍" })
 }
 
 /** P1-12: opened from the profile (no loaded messages) → start with a real 7-day cloud scan. */
@@ -227,7 +224,7 @@ internal fun ExpressiveReactionRankScreen(
                         onClick = {
                             if (active) selectedReactionKeys.remove(opt.key) else selectedReactionKeys.add(opt.key)
                         },
-                        label = { Text("${reactionKeyLabel(opt.key)} ${opt.count}") },
+                        label = { ReactionText(selection.account, listOf(rankedReaction(opt.key) to opt.count.toString())) },
                         shape = RoundedCornerShape(14.dp)
                     )
                 }
@@ -294,7 +291,7 @@ internal fun ExpressiveReactionRankScreen(
                     msg.reactionCounts.entries
                         .sortedByDescending { it.value }
                         .take(5)
-                        .joinToString("  ") { "${reactionKeyLabel(it.key)} ${it.value}" }
+                        .map { rankedReaction(it.key) to it.value.toString() }
                 }
                 Surface(
                     shape = RoundedCornerShape(20.dp),
@@ -325,8 +322,8 @@ internal fun ExpressiveReactionRankScreen(
                                 maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            if (topReactions.isNotBlank()) {
-                                Text(topReactions, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                            if (topReactions.isNotEmpty()) {
+                                ReactionText(selection.account, topReactions, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                             }
                             val meta = listOfNotNull(
                                 dateText.takeIf { it.isNotBlank() },

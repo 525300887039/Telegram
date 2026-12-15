@@ -261,11 +261,11 @@ class ExpressiveAuditP1Test {
     }
 
     @Test
-    fun reactionRank_customEmojiLabelsStayDistinct() {
-        val a = formatReactionKeyLabel(ChannelReactionRankController.ReactionKey.TYPE_CUSTOM_EMOJI, null, 5_000_123L)
-        val b = formatReactionKeyLabel(ChannelReactionRankController.ReactionKey.TYPE_CUSTOM_EMOJI, null, 5_000_456L)
-        assertTrue(a != b)
-        assertEquals("⭐", formatReactionKeyLabel(ChannelReactionRankController.ReactionKey.TYPE_PAID, null, 0))
+    fun reactionRank_showsEachKindOfReaction() {
+        fun ranked(reaction: TLRPC.Reaction) = rankedReaction(ChannelReactionRankController.ReactionKey.fromReaction(reaction))
+        assertEquals(ReactionOption(documentId = 5_000_123L), ranked(TLRPC.TL_reactionCustomEmoji().apply { document_id = 5_000_123L }))
+        assertEquals(ReactionOption("🔥"), ranked(TLRPC.TL_reactionEmoji().apply { emoticon = "🔥" }))
+        assertEquals(ReactionOption("⭐"), ranked(TLRPC.TL_reactionPaid()))
         assertTrue(initialReactionRankUsesCloudScan(0))
         assertFalse(initialReactionRankUsesCloudScan(3))
     }

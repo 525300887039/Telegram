@@ -8,6 +8,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLObject
@@ -30,13 +31,12 @@ internal class CloudHistoryLoader(
     var error by mutableStateOf<String?>(null); private set
     var exhausted by mutableStateOf(false); private set
     var lastLoadedCount by mutableStateOf(0); private set
-    var autoLoaded by mutableStateOf(false); private set
+    private var autoLoaded = false
     private var closed = false
     private var lastRequest: Pair<Int, Int>? = null
 
-    suspend fun load(offsetId: Int = 0, limit: Int = 30, timeoutMillis: Long = 20_000, markAuto: Boolean = false): Boolean {
+    suspend fun load(offsetId: Int = 0, limit: Int = 30, timeoutMillis: Long = 20_000): Boolean {
         if (closed || loading || !current()) return false
-        if (markAuto) autoLoaded = true
         loading = true
         error = null
         lastRequest = offsetId to limit
@@ -61,6 +61,20 @@ internal class CloudHistoryLoader(
         } finally {
             loading = false
         }
+    }
+
+    /**
+     * Pulls the newest page once when hardly anything of the chat is cached. Reloads of [history] do not interrupt it,
+     * and only a try that ran to its end counts: one that was cancelled with the screen starts over on the way back.
+     */
+    suspend fun autoLoad(history: CachedHistory, enough: Int) {
+        if (autoLoaded) return
+        snapshotFlow {
+            history.initialized && !history.loading && !loading && !history.hasOlder && history.messages.size < enough
+        }.first { it }
+        if (closed || !current()) return
+        if (load()) history.refresh()
+        autoLoaded = true
     }
 
     suspend fun retry(timeoutMillis: Long = 20_000): Boolean {

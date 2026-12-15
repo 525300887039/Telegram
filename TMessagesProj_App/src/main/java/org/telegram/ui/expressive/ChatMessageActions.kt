@@ -49,6 +49,8 @@ internal class ChatMessageActions(
     val canEdit: (CachedMessage) -> Boolean = { false },
     val canDelete: (CachedMessage) -> Boolean = { false },
     val canDeleteForAll: (CachedMessage) -> Boolean = { false },
+    /** Secret chats: deleting here always deletes the other side's copy too, so the dialogs only say so. */
+    val alwaysDeletesForPeer: () -> Boolean = { false },
     val canForward: (CachedMessage) -> Boolean = { false },
     /** P1-3: protected chat + "send copy" enabled → forward as a copy without the forward header. */
     val forwardAsCopy: (CachedMessage) -> Boolean = { false },
@@ -252,6 +254,11 @@ private fun resolveForwardTopMessage(
     return MessageObject(slot, msg, false, false).apply { isTopicMainMessage = true }
 }
 
+/** Random ids the other device needs to delete its copy of [sources]. Service rows exist on this device only. */
+internal fun secretDeleteRandomIds(sources: List<TLRPC.Message>): ArrayList<Long> =
+    sources.filter { it.random_id != 0L && (it.action == null || it.action is TLRPC.TL_messageActionEmpty) }
+        .mapTo(ArrayList()) { it.random_id }
+
 internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessageActions {
     val controller = MessagesController.getInstance(key.account.slot)
     fun currentChat(): TLRPC.Chat? = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
@@ -259,6 +266,14 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         check(Looper.myLooper() == Looper.getMainLooper())
         check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
         check(UserConfig.selectedAccount == key.account.slot) { "请先在 Telegram 主界面切换到此账号，再操作消息。" }
+    }
+    fun deleteSources(sources: List<TLRPC.Message>, forAll: Boolean) {
+        val chat = currentChat()
+        // The server keeps no copy of a secret chat. The other device deletes only what it is told to over the encrypted chat.
+        val secretChat = secretChatOf(key.account.slot, key.dialogId)
+        val randomIds = if (secretChat != null) secretDeleteRandomIds(sources) else null
+        val revoke = if (chat != null && ChatObject.isChannel(chat)) true else forAll
+        controller.deleteMessages(sources.mapTo(ArrayList()) { it.id }, randomIds, secretChat, key.dialogId, key.topicId.toInt(), revoke, CHAT_MODE_DEFAULT)
     }
     return ChatMessageActions(
         canEdit = { message ->
@@ -285,6 +300,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 else -> false
             }
         },
+        alwaysDeletesForPeer = { secretChatState(secretChatOf(key.account.slot, key.dialogId)) == SecretChatState.Ready },
         canForward = { message ->
             val source = message.source
             val chat = currentChat()
@@ -376,8 +392,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             val source = fresh?.source ?: error("原消息已不在缓存中，请刷新。")
             val chat = currentChat()
             check(MessageObject(key.account.slot, source, false, false).canDeleteMessage(false, chat)) { "当前没有删除该消息的权限。" }
-            val revoke = if (chat != null && ChatObject.isChannel(chat)) true else forAll
-            controller.deleteMessages(arrayListOf(source.id), null, null, key.dialogId, key.topicId.toInt(), revoke, CHAT_MODE_DEFAULT)
+            deleteSources(listOf(source), forAll)
         },
         forwardTargets = {
             if (!key.account.isCurrent()) emptyList() else {
@@ -519,17 +534,16 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         deleteBatch = { messages, forAll ->
             checkActiveAccount()
             val chat = currentChat()
-            val ids = ArrayList<Int>(messages.size)
+            val sources = ArrayList<TLRPC.Message>(messages.size)
             for (msg in messages) {
                 val fresh = loadCachedMessage(key, msg.id)
                 checkActiveAccount()
                 val source = fresh?.source ?: error("部分消息已不在缓存中，请刷新。")
                 check(MessageObject(key.account.slot, source, false, false).canDeleteMessage(false, chat)) { "部分消息没有删除权限。" }
-                ids.add(source.id)
+                sources.add(source)
             }
-            check(ids.isNotEmpty()) { "没有可删除的消息。" }
-            val revoke = if (chat != null && ChatObject.isChannel(chat)) true else forAll
-            controller.deleteMessages(ids, null, null, key.dialogId, key.topicId.toInt(), revoke, CHAT_MODE_DEFAULT)
+            check(sources.isNotEmpty()) { "没有可删除的消息。" }
+            deleteSources(sources, forAll)
         },
         votePoll = { message, optionBytes ->
             checkActiveAccount()
@@ -890,6 +904,8 @@ internal fun MessageActionDialogs(
                                 Checkbox(checked = forAll, onCheckedChange = { if (!busy) forAll = it })
                                 Text("同时为对方删除", style = MaterialTheme.typography.bodyMedium)
                             }
+                        } else if (actions.alwaysDeletesForPeer()) {
+                            Text("这是私密聊天，对方设备上的这条消息也会一并删除。", style = MaterialTheme.typography.bodyMedium)
                         }
                         dialogError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                     }
@@ -1049,6 +1065,8 @@ internal fun BatchDeleteDialog(
                         Checkbox(checked = forAll, onCheckedChange = { if (!busy) forAll = it })
                         Text("同时为对方删除", style = MaterialTheme.typography.bodyMedium)
                     }
+                } else if (actions.alwaysDeletesForPeer()) {
+                    Text("这是私密聊天，对方设备上的这些消息也会一并删除。", style = MaterialTheme.typography.bodyMedium)
                 }
                 dialogError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }

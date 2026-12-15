@@ -419,6 +419,7 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
     var confirmTerminateAll by remember { mutableStateOf(false) }
     var scannerOpen by remember { mutableStateOf(false) }
     var scannedToken by remember { mutableStateOf<ByteArray?>(null) }
+    val pendingLogins = MessagesController.getInstance(accountSlot).unconfirmedAuthController
 
     fun loadSessions() {
         loading = true
@@ -433,6 +434,21 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
                 error = formatExpressiveRpcError(err, "加载设备会话失败")
             }
             loading = false
+        }
+    }
+
+    fun confirmMine(auth: TLRPC.TL_authorization) {
+        busyHash = auth.hash
+        error = null
+        scope.launch {
+            runCatching {
+                confirmLogin(accountSlot, auth.hash)
+            }.onSuccess {
+                loadSessions()
+            }.onFailure { err ->
+                error = formatExpressiveRpcError(err, "确认登录失败")
+            }
+            busyHash = null
         }
     }
 
@@ -535,6 +551,7 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
                             auth = auth,
                             isCurrent = false,
                             busy = busyHash == auth.hash,
+                            onConfirm = { confirmMine(auth) },
                             onTerminate = { confirmSingle = auth }
                         )
                     }
@@ -571,6 +588,7 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
                             sendExpressiveRpc(accountSlot, req)
                         }.onSuccess {
                             sessions = sessions.filter { it.hash != victim.hash }
+                            pendingLogins.forget(victim.hash)
                         }.onFailure { err ->
                             error = formatExpressiveRpcError(err, "终止会话失败")
                         }
@@ -599,6 +617,7 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
                         runCatching {
                             sendExpressiveRpc(accountSlot, TLRPC.TL_auth_resetAuthorizations())
                         }.onSuccess {
+                            pendingLogins.auths.filter { !it.bot }.forEach { pendingLogins.forget(it.hash) }
                             loadSessions()
                         }.onFailure { err ->
                             error = formatExpressiveRpcError(err, "批量终止会话失败")
@@ -632,6 +651,7 @@ private fun SessionRow(
     auth: TLRPC.TL_authorization,
     isCurrent: Boolean,
     busy: Boolean,
+    onConfirm: (() -> Unit)? = null,
     onTerminate: () -> Unit
 ) {
     val activeStr = remember(auth.date_active) {
@@ -672,6 +692,14 @@ private fun SessionRow(
                     style = MaterialTheme.typography.labelSmall,
                     color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+            if (auth.unconfirmed && onConfirm != null) {
+                Text(
+                    "新登录，等待你确认。如果不是你本人操作，请立即终止。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+                TextButton(enabled = !busy, onClick = onConfirm, contentPadding = PaddingValues(0.dp)) { Text("是我本人") }
             }
         }
         if (!isCurrent) {

@@ -86,7 +86,7 @@ internal enum class ManageSection { Members, Requests, Topics }
 1. **成员列表与禁言管理（`ManageSection.Members`）**：
    - 分页拉取 `TLRPC.TL_channels_getParticipants`（支持关键词搜索 `TL_channelParticipantsSearch` 与角色筛选：全部/管理员/受限成员）；基础普通群直接读 `ChatFull.participants`。
    - 具备 `canBlockUsers` 权限时，点击普通成员弹出 Expressive 操作面板：
-     - **禁言 1 小时 / 24 小时 / 永久** 或 **解除限制**：构造 `TLRPC.TL_channels_editBanned`（设置 `TLRPC.TL_chatBannedRights.send_messages` 与 `until_date`），二次确认后提交并通过 `MessagesController.processUpdates` 同步。
+     - **禁言 1 小时 / 24 小时 / 永久** 或 **解除限制**：构造 `TLRPC.TL_channels_editBanned`（设置 `TLRPC.TL_chatBannedRights` 的全部 `send_*` 子项与 `until_date`；只设 `send_messages` 会在序列化时被重算成空限制），二次确认后提交并通过 `MessagesController.processUpdates` 同步。
      - **移出群组**：红色确认弹窗后提交 `view_messages = true`。
    - 失败/离线保护：请求失败时保留当前列表与搜索词，给出明确错误原因与重试按钮，不篡改本地状态。
 2. **加入申请审批（`ManageSection.Requests`）**：

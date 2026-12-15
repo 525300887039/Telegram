@@ -2999,6 +2999,7 @@ public class TL_account {
 
         @Override
         public void serializeToStream(OutputSerializedData stream) {
+            stream.writeInt32(constructor);
             bot_id.serializeToStream(stream);
         }
     }

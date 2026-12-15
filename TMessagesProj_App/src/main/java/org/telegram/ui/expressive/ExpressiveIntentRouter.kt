@@ -63,9 +63,11 @@ internal sealed interface ExpressiveIncomingAction {
         override val token: Long = System.nanoTime()
     ) : ExpressiveIncomingAction
 
-    /** tg://login?token=<base64url>: authorize a desktop / web session. */
-    class AcceptLoginToken(
-        val loginToken: ByteArray,
+    /**
+     * tg://login?token=…: logs another device into this account. Anybody can send such a link, so opening it only
+     * explains that a login has to be confirmed by scanning its QR code.
+     */
+    data class LoginLink(
         override val token: Long = System.nanoTime()
     ) : ExpressiveIncomingAction
 
@@ -340,8 +342,7 @@ internal fun parseTelegramPathSegments(seg: List<String>, query: Map<String, Str
 private fun parseTgSchemeExtras(host: String, query: Map<String, String>): ExpressiveIncomingAction? = when (host) {
     "addstickers", "addemoji" -> query["set"]?.trim()?.takeIf { it.isNotEmpty() }
         ?.let { ExpressiveIncomingAction.OpenStickerSet(it, emoji = host == "addemoji") }
-    "login" -> query["token"]?.let(::decodeBase64Url)?.takeIf { it.isNotEmpty() }
-        ?.let { ExpressiveIncomingAction.AcceptLoginToken(it) }
+    "login" -> if (query["token"].isNullOrBlank()) null else ExpressiveIncomingAction.LoginLink()
     "resolve" -> {
         val phone = query["phone"]?.trim()?.removePrefix("+").orEmpty()
         if (phone.isNotEmpty() && query["domain"].isNullOrBlank() && phone.all(Char::isDigit)) ExpressiveIncomingAction.ResolvePhone(phone) else null

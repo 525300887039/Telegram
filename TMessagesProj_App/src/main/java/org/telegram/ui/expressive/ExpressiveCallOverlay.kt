@@ -29,6 +29,8 @@ import kotlinx.coroutines.launch
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.withResumed
 import kotlinx.coroutines.delay
 import org.telegram.messenger.AndroidUtilities
@@ -367,7 +369,7 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, passcodeLocked
     var expanded by remember(owner) { mutableStateOf(true) }
     var revision by remember { mutableIntStateOf(0) }
     var routeDialogOpen by remember(owner) { mutableStateOf(false) }
-    var pausedByMinimize by remember(owner) { mutableStateOf(false) }
+    var cameraPausedHere by remember(owner) { mutableStateOf(false) }
     val callPresent = visible != null && visible.phase != ExpressiveCallPhase.Ended
     LaunchedEffect(callPresent, expanded) { onCallPresenceChanged(callPresent && expanded) }
     DisposableEffect(Unit) { onDispose { onCallPresenceChanged(false) } }
@@ -424,16 +426,33 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, passcodeLocked
         backOwner?.onBackPressedDispatcher?.addCallback(callback)
         onDispose { callback.remove() }
     }
+    // There is no picture-in-picture call window, so leaving the app or locking the phone must stop the camera. Handle
+    // ON_STOP directly: recomposition halts with the activity and would only notice on return. A permission prompt or
+    // split screen merely pauses the activity and keeps the camera running.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, liveService) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && backOwner?.isChangingConfigurations != true &&
+                liveService != null && liveService === VoIPService.getSharedInstance() &&
+                liveService.getVideoState(false) == Instance.VIDEO_STATE_ACTIVE
+            ) {
+                liveService.setVideoState(false, Instance.VIDEO_STATE_PAUSED)
+                cameraPausedHere = true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     // Only resume a camera this overlay paused on the same live service.
     val foreground = LocalChatMediaActive.current
-    LaunchedEffect(liveService, expanded, state.localVideoActive, state.phase, foreground) {
+    LaunchedEffect(liveService, expanded, state.localVideoActive, state.phase, foreground, cameraPausedHere) {
         val svc = liveService ?: return@LaunchedEffect
         if (svc !== VoIPService.getSharedInstance() || !callPresent) return@LaunchedEffect
         if (!expanded && svc.getVideoState(false) == Instance.VIDEO_STATE_ACTIVE) {
             svc.setVideoState(false, Instance.VIDEO_STATE_PAUSED)
-            pausedByMinimize = true
-        } else if (expanded && foreground && pausedByMinimize) {
-            pausedByMinimize = false
+            cameraPausedHere = true
+        } else if (expanded && foreground && cameraPausedHere) {
+            cameraPausedHere = false
             if (svc.getVideoState(false) == Instance.VIDEO_STATE_PAUSED && context.isPermissionGranted(Manifest.permission.CAMERA)) {
                 svc.setVideoState(false, Instance.VIDEO_STATE_ACTIVE)
             }
@@ -454,7 +473,7 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, passcodeLocked
                     }.forEach { route ->
                         Row(
                             Modifier.fillMaxWidth().clickable {
-                                if (svc === VoIPService.getSharedInstance()) svc.setAudioOutput(route)
+                                if (svc === VoIPService.getSharedInstance()) svc.setAudioRoute(route)
                                 routeDialogOpen = false
                                 revision++
                             }.padding(vertical = 10.dp),
@@ -760,7 +779,8 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, passcodeLocked
                                         if (service.isBluetoothHeadsetConnected()) {
                                             routeDialogOpen = true
                                         } else {
-                                            service.setAudioOutput(
+                                            // Not setAudioOutput: its numbers mean speaker / earpiece / bluetooth, not AUDIO_ROUTE_*.
+                                            service.setAudioRoute(
                                                 if (service.getCurrentAudioRoute() == VoIPService.AUDIO_ROUTE_SPEAKER) VoIPService.AUDIO_ROUTE_EARPIECE
                                                 else VoIPService.AUDIO_ROUTE_SPEAKER
                                             )

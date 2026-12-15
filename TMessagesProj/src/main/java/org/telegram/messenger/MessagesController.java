@@ -148,6 +148,7 @@ public class MessagesController extends BaseController implements NotificationCe
     private SparseArray<ChatlistUpdatesStat> chatlistFoldersUpdates = new SparseArray<>();
     private boolean hasArchivedChats;
     private boolean hasStories;
+    private UnconfirmedAuthController unconfirmedAuthController;
 
     public static TLRPC.Peer getPeerFromInputPeer(TLRPC.InputPeer peer) {
         if (peer.chat_id != 0) {
@@ -4051,6 +4052,9 @@ public class MessagesController extends BaseController implements NotificationCe
         getLocationController().cleanup();
         getMediaDataController().cleanup();
         getTranslateController().cleanup();
+        if (unconfirmedAuthController != null) {
+            unconfirmedAuthController.cleanup();
+        }
 
         showFiltersTooltip = false;
 
@@ -17860,6 +17864,10 @@ public class MessagesController extends BaseController implements NotificationCe
                             }
                             getMessagesStorage().updateMutedDialogsFiltersCounters();
                         }
+                    } else if (baseUpdate instanceof TL_update.TL_updateNewAuthorization) {
+                        getUnconfirmedAuthController().processUpdate((TL_update.TL_updateNewAuthorization) baseUpdate);
+                    } else if (baseUpdate instanceof TL_update.TL_updateNewBotConnection) {
+                        getUnconfirmedAuthController().processUpdate((TL_update.TL_updateNewBotConnection) baseUpdate);
                     } else if (baseUpdate instanceof TL_update.TL_updateChannel) {
                         TL_update.TL_updateChannel update = (TL_update.TL_updateChannel) baseUpdate;
                         TLRPC.Dialog dialog = dialogs_dict.get(-update.channel_id);
@@ -21036,6 +21044,14 @@ public class MessagesController extends BaseController implements NotificationCe
             uploadingWallpaperInfo = null;
             uploadingWallpaper = null;
         }
+    }
+
+    /** Logins and bots waiting for the owner's confirmation. Main thread only. */
+    public UnconfirmedAuthController getUnconfirmedAuthController() {
+        if (unconfirmedAuthController == null) {
+            unconfirmedAuthController = new UnconfirmedAuthController(currentAccount);
+        }
+        return unconfirmedAuthController;
     }
 
     public boolean storiesEnabled() {

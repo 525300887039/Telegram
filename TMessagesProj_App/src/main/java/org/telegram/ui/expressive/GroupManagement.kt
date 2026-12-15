@@ -97,7 +97,8 @@ internal data class ManagedTopic(
 internal class GroupManagementProvider(
     val permissions: () -> ManagePermissions = { ManagePermissions() },
     val loadMembers: suspend (MemberFilter, String, Int) -> List<ManagedMember> = { _, _, _ -> emptyList() },
-    val editMemberRestriction: suspend (Long, Int, Boolean) -> Unit = { _, _, _ -> error("不支持管理成员") }, // untilDate (0 = unban/forever per remove), remove = view_messages
+    /** (userId, untilDate, remove): remove bans the member; otherwise untilDate mutes (0 = forever) and -1 lifts every limit. */
+    val editMemberRestriction: suspend (Long, Int, Boolean) -> Unit = { _, _, _ -> error("不支持管理成员") },
     /** P2-B4: pass the last loaded row to fetch the next page (offset_date + offset_user). */
     val loadJoinRequests: suspend (JoinRequestRow?) -> List<JoinRequestRow> = { emptyList() },
     val handleJoinRequest: suspend (Long, Boolean) -> Unit = { _, _ -> error("不支持审批申请") },
@@ -107,6 +108,32 @@ internal class GroupManagementProvider(
     val toggleTopicPinned: suspend (Long, Boolean) -> Unit = { _, _ -> error("不支持置顶话题") }
 )
 
+/**
+ * Switches off everything a muted member could post and keeps the other limits already set in [base]. The API has no
+ * single "cannot send" right: TLRPC derives send_messages and send_media from the fields below, so setting only those
+ * two reaches the server as an empty restriction, which lifts limits instead of adding one.
+ */
+internal fun muteRights(base: TLRPC.TL_chatBannedRights, untilDate: Int): TLRPC.TL_chatBannedRights = base.apply {
+    view_messages = false
+    send_messages = true
+    send_media = true
+    send_plain = true
+    send_photos = true
+    send_videos = true
+    send_roundvideos = true
+    send_audios = true
+    send_voices = true
+    send_docs = true
+    send_stickers = true
+    send_gifs = true
+    send_games = true
+    send_inline = true
+    embed_links = true
+    send_polls = true
+    send_reactions = true
+    until_date = untilDate
+}
+
 private suspend fun sendManageRequest(key: ChatKey, request: TLObject, timeoutMillis: Long = 20_000): TLObject =
     sendGuardedRpc(key.account.slot, request, "管理请求失败", "账号或锁定状态已变化，请重新打开管理页。", { permissionIdentityValid(key) }, timeoutMillis)
 
@@ -114,6 +141,8 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
     val slot = selection.account.slot
     val controller = MessagesController.getInstance(slot)
     val key = ChatKey(selection.account, selection.dialogId)
+    // Limits seen in the member lists, e.g. "cannot invite" set from another client. Muting adds to them.
+    val knownLimits = HashMap<Long, TLRPC.TL_chatBannedRights?>()
     fun currentChat(): TLRPC.Chat? = if (selection.dialogId < 0) controller.getChat(-selection.dialogId) else null
     fun checkActiveWrite() {
         check(Looper.myLooper() == Looper.getMainLooper())
@@ -177,7 +206,9 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
                     }
                     val admin = p as? TLRPC.TL_channelParticipantAdmin
                     val restricted = p is TLRPC.TL_channelParticipantBanned
-                    val kicked = restricted && (p as TLRPC.TL_channelParticipantBanned).banned_rights?.view_messages == true
+                    val limits = (p as? TLRPC.TL_channelParticipantBanned)?.banned_rights
+                    val kicked = limits?.view_messages == true
+                    knownLimits[uid] = limits
                     if (filter == MemberFilter.Admins && role == ManageRole.Member) return@mapNotNull null
                     if (filter == MemberFilter.Restricted && (!restricted || kicked)) return@mapNotNull null
                     if (filter == MemberFilter.Kicked && !kicked) return@mapNotNull null
@@ -239,20 +270,22 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
                 controller.processUpdates(kickUpdates, false)
                 return@GroupManagementProvider
             }
-            val rights = TLRPC.TL_chatBannedRights().apply {
-                if (remove) {
-                    view_messages = true
-                } else if (untilDate >= 0) {
-                    send_messages = true
-                    until_date = untilDate
-                }
+            val rights = when {
+                remove -> TLRPC.TL_chatBannedRights().apply { view_messages = true }
+                untilDate >= 0 -> muteRights(TLRPC.TL_chatBannedRights.clone(knownLimits[userId]) ?: TLRPC.TL_chatBannedRights(), untilDate)
+                else -> TLRPC.TL_chatBannedRights()
             }
             val req = TLRPC.TL_channels_editBanned().apply {
                 channel = controller.getInputChannel(chat.id)
                 participant = controller.getInputPeer(userId)
                 banned_rights = rights
             }
-            val updates = sendManageRequest(key, req) as? TLRPC.Updates ?: error("权限更新结果异常。")
+            val updates = try {
+                sendManageRequest(key, req) as? TLRPC.Updates ?: error("权限更新结果异常。")
+            } catch (_: TimeoutCancellationException) {
+                error("网络超时，暂未确认是否生效，请刷新成员列表后再试。")
+            }
+            knownLimits[userId] = rights
             currentCoroutineContext().ensureActive()
             checkActiveWrite()
             controller.processUpdates(updates, false)
@@ -475,7 +508,8 @@ internal fun GroupManagementScreen(
                         ) { Text(if (member.role == ManageRole.Admin) "编辑或撤销管理员" else "设为管理员") }
                     }
                     if (perms.canBlockUsers && !member.kicked && member.role == ManageRole.Member) {
-                        val nowSec = (System.currentTimeMillis() / 1000L).toInt()
+                        // Server time: with a wrong phone clock a short mute would end at once or never.
+                        val nowSec = ConnectionsManager.getInstance(selection.account.slot).currentTime
                         FilledTonalButton(
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             onClick = {

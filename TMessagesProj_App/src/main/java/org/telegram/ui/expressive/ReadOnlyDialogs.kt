@@ -78,6 +78,13 @@ internal fun orderFolderDialogIds(dates: List<Pair<Long, Int>>, pinnedRank: Map<
             .thenByDescending { it.second }
     ).map { it.first }
 
+/** Names each chat that could not be removed and why; a long list is cut so the banner stays readable. */
+internal fun dialogFailureText(failed: List<Pair<String, String>>): String? {
+    if (failed.isEmpty()) return null
+    val lines = failed.take(3).map { (name, reason) -> "「$name」：$reason" }
+    return (if (failed.size > 3) lines + "另有 ${failed.size - 3} 个会话未处理。" else lines).joinToString("\n")
+}
+
 /** P1-11: pinned list of a custom folder after pinning / unpinning one dialog. */
 internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, pin: Boolean): List<Long> =
     if (pin) listOf(dialogId) + currentOrdered.filter { it != dialogId } else currentOrdered.filter { it != dialogId }
@@ -324,6 +331,7 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
                 }
             }
         }
+        UnconfirmedLoginCard(selected)
         ReadOnlyDialogRows(
             onPullRefresh = {
                 val folder = if (activeFolderId == ARCHIVE_FOLDER_ID) 1 else 0
@@ -704,17 +712,27 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
                         busy = true; actionError = null
                         scope.launch {
                             try {
-                                targets.forEach { actions?.delete?.invoke(it.id, onlyHistory, deleteRevoke && it.kind == PeerKind.User) }
-                                actionFeedback = if (onlyHistory) "已清空所选聊天记录" else "已删除所选会话"
-                                selectedIds = emptySet()
+                                // One chat that cannot be removed must not stop the rest.
+                                val failed = ArrayList<Pair<DialogRow, String>>()
+                                targets.forEach { row ->
+                                    try {
+                                        actions?.delete?.invoke(row.id, onlyHistory, deleteRevoke && row.kind == PeerKind.User)
+                                    } catch (c: CancellationException) { throw c }
+                                    catch (e: Exception) { failed += row to (e.message ?: "操作失败，请重试。") }
+                                }
+                                if (failed.isEmpty()) {
+                                    actionFeedback = if (onlyHistory) "已清空所选聊天记录" else "已删除所选会话"
+                                } else if (failed.size < targets.size) {
+                                    actionFeedback = "已处理 ${targets.size - failed.size} 个会话"
+                                }
+                                actionError = dialogFailureText(failed.map { (row, reason) -> row.name to reason })
+                                selectedIds = selectedIds.intersect(failed.map { (row, _) -> row.id }.toSet())
                                 deleteConfirm = null
                                 onRefresh()
-                            } catch (c: CancellationException) { throw c }
-                            catch (e: Exception) { actionError = e.message; deleteConfirm = null }
-                            finally { busy = false }
+                            } finally { busy = false }
                         }
                     }
-                ) { Text(if (onlyHistory) "确认清空" else "确认删除") }
+                ) { Text(if (busy) "处理中…" else if (onlyHistory) "确认清空" else "确认删除") }
             },
             dismissButton = {
                 TextButton(enabled = !busy, onClick = { deleteConfirm = null }) { Text(Ex.cancel) }

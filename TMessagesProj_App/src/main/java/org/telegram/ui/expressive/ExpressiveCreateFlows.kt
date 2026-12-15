@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLObject
@@ -48,6 +49,17 @@ internal suspend fun sendExpressiveRpc(
     }, flags)
     cont.invokeOnCancellation { manager.cancelRequest(reqId, true) }
 }
+
+/**
+ * [sendExpressiveRpc] with a time limit that surfaces as an ordinary error. The exception of withTimeout is a
+ * CancellationException, which every caller rethrows, so the user would see nothing.
+ */
+internal suspend fun sendTimedExpressiveRpc(
+    accountSlot: Int,
+    request: TLObject,
+    timeoutMessage: String,
+    timeoutMillis: Long = 20_000
+): TLObject = withTimeoutOrNull(timeoutMillis) { sendExpressiveRpc(accountSlot, request) } ?: error(timeoutMessage)
 
 /**
  * RPC bridge for screens bound to one account identity: fails fast with [staleMessage] when [isValid] is false,
@@ -96,6 +108,7 @@ internal fun formatExpressiveRpcError(error: Throwable, fallback: String): Strin
         raw.contains("CHAT_TITLE_EMPTY") -> "名称不能为空。"
         raw.contains("USERS_TOO_FEW") -> "请至少选择一位联系人，或开启超级群组模式创建。"
         raw.contains("USER_PRIVACY_RESTRICTED") -> "对方隐私设置限制，暂无法邀请或添加。"
+        raw.contains("FRESH_RESET_AUTHORISATION_FORBIDDEN") -> "本设备登录不足 24 小时，暂时不能终止其他会话，请用登录更久的设备操作。"
         raw.startsWith("FLOOD_WAIT_") -> {
             val sec = raw.removePrefix("FLOOD_WAIT_").toIntOrNull() ?: 60
             "操作过于频繁，请在 ${sec} 秒后重试。"

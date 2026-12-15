@@ -129,7 +129,7 @@ internal fun ExpressiveRootScreen(
     var joiningInvite by remember { mutableStateOf(false) }
     var pendingProxyPreview by remember { mutableStateOf<SharedConfig.ProxyInfo?>(null) }
     var pendingStickerSet by remember { mutableStateOf<ExpressiveIncomingAction.OpenStickerSet?>(null) }
-    var pendingLoginToken by remember { mutableStateOf<ByteArray?>(null) }
+    var loginLinkNotice by remember { mutableStateOf(false) }
     var lastHandledActionToken by remember { mutableLongStateOf(0L) }
 
     val foreground = LocalChatMediaActive.current
@@ -306,7 +306,7 @@ internal fun ExpressiveRootScreen(
                     .onFailure { err -> Toast.makeText(context, formatExpressiveRpcError(err, "无法解析该手机号链接"), Toast.LENGTH_SHORT).show() }
             }
             is ExpressiveIncomingAction.OpenStickerSet -> pendingStickerSet = action
-            is ExpressiveIncomingAction.AcceptLoginToken -> pendingLoginToken = action.loginToken
+            is ExpressiveIncomingAction.LoginLink -> loginLinkNotice = true
             is ExpressiveIncomingAction.VoipCall -> Unit
             is ExpressiveIncomingAction.UnsupportedNotice -> Unit
         }
@@ -455,8 +455,19 @@ internal fun ExpressiveRootScreen(
         pendingStickerSet?.let { req ->
             activeAccount?.let { acc -> StickerSetLinkDialog(acc.slot, req.shortName, req.emoji, onDismiss = { pendingStickerSet = null }) }
         }
-        pendingLoginToken?.let { tokenBytes ->
-            activeAccount?.let { acc -> LoginTokenConfirmDialog(acc.slot, tokenBytes) { pendingLoginToken = null } }
+        if (loginLinkNotice) {
+            AlertDialog(
+                onDismissRequest = { loginLinkNotice = false },
+                shape = RoundedCornerShape(24.dp),
+                title = { Text("登录需要扫码确认") },
+                text = {
+                    Text(
+                        "这个链接会让另一台设备登录你的 Telegram 账号，不能点开就确认。\n\n" +
+                            "如果是你本人在电脑或网页上登录，请到「设置 › 设备与登录会话」扫描二维码。别人发来的这类链接请忽略。"
+                    )
+                },
+                confirmButton = { TextButton(onClick = { loginLinkNotice = false }) { Text(Ex.gotIt) } }
+            )
         }
         val currentAuthSlot = addAccountSlot ?: if (activeAccount == null && !debugDemoAllowed) findAvailableAuthSlot() else null
         if (currentAuthSlot != null) {

@@ -253,7 +253,7 @@ flowchart LR
   2. `ExpressiveIntentRouter`：
      - 将 `t.me/+<纯数字>` 识别为手机号解析（`TLRPC.TL_contacts_resolvePhone`）打开对话，不再误判成群邀请哈希；
      - 正确解析 Forum 帖子链接 `t.me/group/<topicId>/<msgId>` 与 `t.me/c/<cid>/<topicId>/<msgId>`，提取真实的 `topicId` 与 `anchorMessageId`，支持 `?comment=` 与 `?thread=` 参数；
-     - 识别 `t.me/addstickers/...`、`t.me/addemoji/...`、`tg://addstickers?...` 与 `tg://login?token=...` 路由（或衔接 P2 实现，P1 至少给明晰提示而非无限回弹）。
+     - 识别 `t.me/addstickers/...`、`t.me/addemoji/...`、`tg://addstickers?...` 与 `tg://login?token=...` 路由（或衔接 P2 实现，P1 至少给明晰提示而非无限回弹）。`tg://login` 链接只提示改用扫码，不授权登录，原因见第七节。
   3. `Browser.java`：`openInExternalApp` 跳过 `mailto:`/`tel:` 重写避免损坏；当 `Browser.openAsInternalIntent` 检测到外发目标仍为 `ExpressiveActivity` 但已被标记或确定不受内建路由器支持（防止自发自收死循环）时，给出明确 Toast 或交由系统外部浏览器打开。
   4. `TMessagesProj_App/src/main/AndroidManifest.xml` 补充 `www.t.me`、`www.telegram.me`、`www.telegram.dog` 及 `android:autoVerify="true"`（若无签名指纹需谨慎测试避免阻断常规浏览）。
 
@@ -340,7 +340,7 @@ flowchart LR
    - **实现细节**：
      - 在「设置 -> 活跃设备」页顶部增加 **「关联桌面端 / 网页端（扫描二维码）」**；
      - 基于 Android `Camera2` / `ImageReader` + 仓库已内置 `com.google.zxing:core:3.5.4`（`QRCodeReader` + `HybridBinarizer` + `PlanarYUVLuminanceSource`）实现轻量纯 Compose 扫码弹窗，并支持从系统相册选图离线解码二维码；
-     - `ExpressiveIntentRouter` 与扫码结果解析 `tg://login?token=...`（URL-Safe Base64 解码为 `ByteArray`），弹二次确认后发送 `TLRPC.TL_auth_acceptLoginToken`，成功后立即刷新「活跃设备」列表并展示授权设备名与位置。
+     - 只有扫码结果会解析 `tg://login?token=...`（URL-Safe Base64 解码为 `ByteArray`），弹二次确认后发送 `TLRPC.TL_auth_acceptLoginToken`，成功后立即刷新「活跃设备」列表并展示授权设备名与位置。从链接打开时不授权，见第七节。
 
 2. **`P2-B2` 全局 / 后台语音与音频播放器 + 按住说话手势**
    - **涉及文件**：新增 `ExpressiveAudioPlayerBar.kt`、修改 [ExpressiveRoot.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveRoot.kt)、[CachedMessageContent.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedMessageContent.kt)、[ChatVoiceRecorder.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatVoiceRecorder.kt)。
@@ -441,3 +441,20 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 2. **输入法与聊天核心**：中文全键盘拼音连续输入、旧媒体过期重新下载、已读 ✓✓ 同步、编辑含格式及网页预览消息、普通讨论群发评论、跳转未缓存历史引用；
 3. **安全与特色开关**：密码锁自动定时锁定 & 重启防溢出、`FLAG_SECURE` 开关即时生效、防撤回删除恢复展示、受保护群转发副本、数据与存储分网络开关生效；
 4. **音视频与跨端联动**：Opus 取消立即重录零崩溃且波形播放正常、锁屏来电亮屏接听与蓝牙路由、从相册/第三方 App 分享带完整扩展名文档、手机扫码授权桌面端登录成功。
+
+---
+
+## 七、2026-12-15 复查修复：界面显示成功、实际没有生效的操作
+
+这 8 项的共同点是本机显示已完成，但服务器或对方没有收到，或者效果与界面文字不符。对应单元测试为 `ExpressiveTrustFixesTest.kt`；通话、私密聊天双端同步和登录确认尚未在真机上验证。
+
+| 操作 | 原来的实际效果 | 现在的做法 | 主要文件 |
+| --- | --- | --- | --- |
+| 删除群组 / 频道会话、退出群组、取消订阅 | 超级群和频道只清掉本地会话，账号仍是成员 | 先请求 `messages.deleteChatUser` / `channels.leaveChannel`，成功后再删本地；超级群和频道的所有者不能这样退出，因为服务器会把所有权转给别人 | [DialogListActions.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/DialogListActions.kt) |
+| 禁言成员 | 只设 `send_messages`，序列化时被重算成空限制，等于解除限制 | 设置全部 `send_*` 子项，并保留已有的其他限制；时间按服务器时间计算 | [GroupManagement.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/GroupManagement.kt) |
+| 删除私密聊天里的消息 | 没有传 `random_id`，对方设备上仍然保留 | 通过加密通道通知对方删除，弹窗写明对方也会删除 | [ChatMessageActions.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageActions.kt) |
+| 打开 `tg://login` 链接 | 确认一次就让另一台设备登录账号 | 只提示去「设备与登录会话」扫码；只有扫码结果能授权 | [ExpressiveIntentRouter.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveIntentRouter.kt) |
+| 切换扬声器 / 听筒 / 蓝牙 | 把 `AUDIO_ROUTE_*` 传给编号不同的 `setAudioOutput` | 改用 `setAudioRoute` | [ExpressiveCallOverlay.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveCallOverlay.kt) |
+| 视频通话中离开应用或锁屏 | 摄像头继续拍摄并发送 | 在 `ON_STOP` 暂停画面，回到通话界面后恢复 | [ExpressiveCallOverlay.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveCallOverlay.kt) |
+| 新设备登录提醒 | 收到更新后直接丢弃 | 恢复 `UnconfirmedAuthController`，会话列表顶部和「设备与登录会话」都可确认或终止 | [ExpressiveUnconfirmedLogins.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveUnconfirmedLogins.kt) |
+| 编辑管理员 | 没列出的权限（匿名、快拍、头衔等）被一并收回 | 在原有权限上只改列出的项；频道的「编辑消息」单独列出 | [GroupAdminTools.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/GroupAdminTools.kt) |

@@ -48,7 +48,7 @@
     4. **标为已读 / 标为未读**：
        - 已读：沿用 `nativeMarkDialogAsRead(...)` 逻辑；
        - 未读：`MessagesController.markDialogAsUnread(dialogId, inputPeer, 0)`。
-    5. **清空记录 / 删除会话**：必须弹出二次红色警示确认弹窗（私聊提供“同时为对方删除”选项，群/频道提示“退出群组/频道”），确认后调用 `MessagesController.deleteDialog(dialogId, onlyHistory, revoke)`。
+    5. **清空记录 / 删除会话**：必须弹出二次红色警示确认弹窗（私聊提供“同时为对方删除”选项，群/频道提示“退出群组/频道”），确认后群组 / 频道先向服务器退出（`leaveAndDeleteDialog`），再调用 `MessagesController.deleteDialog(dialogId, onlyHistory, revoke)`；`deleteDialog` 本身不会退出超级群和频道。
 - **状态接口定义**（`DialogListActions.kt`）：
   ```kotlin
   internal class DialogListActions(

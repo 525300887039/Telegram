@@ -299,7 +299,7 @@ internal fun nativeProfileActions(
         },
         leaveOrDelete = {
             checkActive()
-            controller.deleteDialog(selection.dialogId, 0, isSecretDialog(selection.dialogId))
+            leaveAndDeleteDialog(selection.account, selection.dialogId, revoke = isSecretDialog(selection.dialogId))
         },
         copyText = { text -> copyTextToClipboard(context, text) },
         startCall = { video ->

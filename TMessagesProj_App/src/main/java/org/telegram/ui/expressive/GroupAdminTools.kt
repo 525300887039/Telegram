@@ -629,6 +629,30 @@ internal fun InviteLinksPanel(selection: ChatSelection, modifier: Modifier = Mod
 // Promote admin / add members / create topic
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * Applies the rights the dialog below lists on top of [base]. Anything it does not list (anonymous, stories, ranks,
+ * direct messages…) stays, so editing an admin here never takes away what another client granted.
+ */
+internal fun applyListedAdminRights(
+    base: TLRPC.TL_chatAdminRights,
+    broadcast: Boolean,
+    granted: (String) -> Boolean
+): TLRPC.TL_chatAdminRights = base.apply {
+    change_info = granted("修改群信息")
+    delete_messages = granted("删除消息")
+    ban_users = granted("封禁用户")
+    invite_users = granted("邀请成员")
+    pin_messages = granted("置顶消息")
+    manage_call = granted("管理语音聊天")
+    add_admins = granted("添加管理员")
+    manage_topics = granted("管理话题")
+    if (broadcast) {
+        post_messages = granted("发布消息（频道）")
+        edit_messages = granted("编辑消息（频道）")
+    }
+    other = true
+}
+
 @Composable
 internal fun PromoteAdminDialog(selection: ChatSelection, member: ManagedMember, onDone: (String) -> Unit, onDismiss: () -> Unit) {
     val slot = selection.account.slot
@@ -649,9 +673,11 @@ internal fun PromoteAdminDialog(selection: ChatSelection, member: ManagedMember,
             "管理语音聊天" to (initialRights?.manage_call ?: true),
             "添加管理员" to (initialRights?.add_admins ?: false),
             "管理话题" to (initialRights?.manage_topics ?: false),
-            "发布消息（频道）" to (initialRights?.post_messages ?: true)
+            "发布消息（频道）" to (initialRights?.post_messages ?: true),
+            "编辑消息（频道）" to (initialRights?.edit_messages ?: true)
         )
     }
+    val broadcast = chat != null && ChatObject.isChannelAndNotMegaGroup(chat)
     val isEditingAdmin = member.role == ManageRole.Admin
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
@@ -659,7 +685,7 @@ internal fun PromoteAdminDialog(selection: ChatSelection, member: ManagedMember,
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 OutlinedTextField(rank, { rank = it.take(16) }, label = { Text("头衔（可选）") }, singleLine = true)
-                rights.keys.toList().forEach { key ->
+                rights.keys.filter { broadcast || !it.endsWith("（频道）") }.forEach { key ->
                     Row(Modifier.fillMaxWidth().clickable { rights[key] = !(rights[key] ?: false) }, verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(rights[key] == true, { rights[key] = it })
                         Text(key)
@@ -709,19 +735,10 @@ internal fun PromoteAdminDialog(selection: ChatSelection, member: ManagedMember,
                     try {
                         val c = chat ?: error("群组未加载。")
                         val user = controller.getUser(member.userId) ?: error("用户资料未就绪。")
-                        val adminRights = TLRPC.TL_chatAdminRights().apply {
-                            change_info = rights["修改群信息"] == true
-                            delete_messages = rights["删除消息"] == true
-                            ban_users = rights["封禁用户"] == true
-                            invite_users = rights["邀请成员"] == true
-                            pin_messages = rights["置顶消息"] == true
-                            manage_call = rights["管理语音聊天"] == true
-                            add_admins = rights["添加管理员"] == true
-                            manage_topics = rights["管理话题"] == true
-                            post_messages = rights["发布消息（频道）"] == true && ChatObject.isChannelAndNotMegaGroup(c)
-                            edit_messages = post_messages
-                            other = true
-                        }
+                        val adminRights = applyListedAdminRights(
+                            TLRPC.TL_chatAdminRights.clone(initialRights) ?: TLRPC.TL_chatAdminRights(),
+                            broadcast
+                        ) { rights[it] == true }
                         if (ChatObject.isChannel(c)) {
                             adminRpc(slot, TLRPC.TL_channels_editAdmin().apply {
                                 channel = controller.getInputChannel(c.id)

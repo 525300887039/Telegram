@@ -101,7 +101,8 @@ internal fun StickerSetLinkDialog(
 }
 
 /**
- * P2-B1: confirm and accept a tg://login?token=… desktop / web login (auth.acceptLoginToken).
+ * P2-B1: confirm and accept a desktop / web login whose QR code was just scanned (auth.acceptLoginToken).
+ * Only the scanner may open this; a tapped link must not (see ExpressiveIncomingAction.LoginLink).
  */
 @Composable
 internal fun LoginTokenConfirmDialog(accountSlot: Int, token: ByteArray, onDismiss: () -> Unit) {

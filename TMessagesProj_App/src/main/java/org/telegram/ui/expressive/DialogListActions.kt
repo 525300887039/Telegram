@@ -2,6 +2,7 @@ package org.telegram.ui.expressive
 
 import android.os.Looper
 import org.telegram.messenger.*
+import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 
 /** Callbacks isolate dialog-level mutations for both live accounts and offline tests. */
@@ -84,9 +85,56 @@ internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0):
         },
         delete = { dialogId, onlyHistory, revoke ->
             checkActiveAccount()
-            controller.deleteDialog(dialogId, if (onlyHistory) 1 else 0, revoke)
+            if (onlyHistory) controller.deleteDialog(dialogId, 1, revoke)
+            else leaveAndDeleteDialog(account, dialogId, revoke)
         }
     )
+}
+
+/** What has to happen on the server before a chat may disappear from the list. */
+internal enum class DialogExit { DeleteOnly, LeaveGroup, LeaveChannel, OwnerMustDecide }
+
+internal fun dialogExitFor(chat: TLRPC.Chat?): DialogExit = when {
+    ChatObject.isNotInChat(chat) || ChatObject.isMonoForum(chat) -> DialogExit.DeleteOnly
+    !ChatObject.isChannel(chat) -> DialogExit.LeaveGroup
+    // The server hands a channel to somebody else when its owner leaves. Never do that as a side effect.
+    chat?.creator == true -> DialogExit.OwnerMustDecide
+    else -> DialogExit.LeaveChannel
+}
+
+/** The server no longer counts us as a member, so only the local dialog is left to remove. */
+internal fun isAlreadyOutOfChat(error: ExpressiveRpcException): Boolean =
+    error.rpcText == "USER_NOT_PARTICIPANT" || error.rpcText == "CHANNEL_PRIVATE"
+
+/**
+ * Leaves a group or channel, then removes its dialog. MessagesController.deleteDialog alone only clears the local copy
+ * of a channel: the account stays a member and the chat comes back with the next message.
+ */
+internal suspend fun leaveAndDeleteDialog(account: DialogAccount, dialogId: Long, revoke: Boolean) {
+    val controller = MessagesController.getInstance(account.slot)
+    val chat = if (DialogObject.isChatDialog(dialogId)) controller.getChat(-dialogId) else null
+    val request: TLObject? = when (dialogExitFor(chat)) {
+        DialogExit.DeleteOnly -> null
+        DialogExit.LeaveGroup -> TLRPC.TL_messages_deleteChatUser().apply {
+            chat_id = -dialogId
+            user_id = TLRPC.TL_inputUserSelf()
+            revoke_history = true
+        }
+        DialogExit.LeaveChannel -> TLRPC.TL_channels_leaveChannel().apply { channel = MessagesController.getInputChannel(chat) }
+        DialogExit.OwnerMustDecide ->
+            error("你是所有者，直接退出会把所有权转给其他成员。可在资料页的「群管理」里解散，或先用官方客户端转让所有权。")
+    }
+    if (request != null) {
+        val updates = try {
+            sendTimedExpressiveRpc(account.slot, request, "网络超时，暂未确认是否已退出，请稍后重试。")
+        } catch (e: ExpressiveRpcException) {
+            if (!isAlreadyOutOfChat(e)) error(formatExpressiveRpcError(e, "退出失败"))
+            null
+        }
+        check(account.isCurrent()) { "账号状态已变化，请重新打开列表。" }
+        (updates as? TLRPC.Updates)?.let { controller.processUpdates(it, false) }
+    }
+    controller.deleteDialog(dialogId, 0, revoke)
 }
 
 /** P1-11: pin / unpin a dialog inside a custom folder (messages.updateDialogFilter with new pinned_peers). */

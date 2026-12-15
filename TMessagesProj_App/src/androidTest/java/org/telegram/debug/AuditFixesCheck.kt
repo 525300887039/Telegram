@@ -81,6 +81,7 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("channel profile: shows its public name, and leaving only to subscribers") { checkChannelProfile(activity) }
         part("custom emoji: drawn as a picture") { checkCustomEmoji(activity) }
         part("core texts: follow a Chinese system") { checkCoreTextLanguage() }
+        part("language card: offers the Chinese pack until it is here or declined") { checkLanguageCard(activity) }
     } finally {
         prefs.edit().clear().commit()
         folder.deleteRecursively()

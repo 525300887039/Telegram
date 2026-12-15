@@ -342,6 +342,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             }
         }
         UnconfirmedLoginCard(selected)
+        LanguageCard(selected.slot)
         ReadOnlyDialogRows(
             onPullRefresh = {
                 val folder = if (activeFolderId == ARCHIVE_FOLDER_ID) 1 else 0

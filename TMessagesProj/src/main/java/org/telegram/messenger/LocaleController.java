@@ -4739,9 +4739,9 @@ public class LocaleController {
 
     /**
      * On a Chinese system the language of Telegram starts as English: its Chinese packs, zh_hans and zh_hant, go by
-     * other names than the language of the system, and nothing in this app suggests them. The app brings Chinese texts
-     * of its own (values-zh-rCN). On such a system they come first, and only what they lack is taken from the current
-     * language, until the user picks a language in the settings.
+     * other names than the language of the system. Until the user picks a language, Chinese texts that the app brings
+     * itself (values-zh-rCN) come first there, and only what they lack is taken from the current language. The chat
+     * list offers the Chinese pack (LanguageCard). Once picked, it takes over when it is downloaded.
      */
     public static boolean usesBundledChinese() {
         final Resources system = Resources.getSystem();
@@ -4754,7 +4754,7 @@ public class LocaleController {
         }
         final String code = TextUtils.isEmpty(info.pluralLangCode) ? info.shortName : info.pluralLangCode;
         if (code != null && code.startsWith("zh")) {
-            return false; // one of the Chinese packs
+            return info.isRemote() && info.version == 0; // one of the Chinese packs, possibly not downloaded yet
         }
         final String picked = MessagesController.getGlobalMainSettings().getString("expressive_explicit_language", null);
         return TextUtils.isEmpty(picked) || !picked.equals(info.shortName);

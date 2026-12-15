@@ -516,7 +516,7 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 
 中文系统上的语言按以下规则选择：
 
-- Telegram 官方有「简体中文」语言包（`zh_hans`），但代码与系统语言对不上，不会自动选中。上游靠启动时的提示让用户选择，这个提示已随旧界面删除，所以新安装会停在英文。
+- Telegram 官方有「简体中文」语言包（`zh_hans`），但代码与系统语言对不上，不会自动选中。上游靠启动时的提示让用户选择，这个提示已随旧界面删除，现在由会话列表顶部的提示卡代替（[ExpressiveLanguageCard.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveLanguageCard.kt)）：提示服务器按系统语言建议的中文包，点「切换」后下载并启用，点「不用了」后不再出现。
 - 用户在设置里选择语言之前，优先使用应用自带的中文，缺的才用当前语言。自带的中文只覆盖界面会显示的核心文字，通知栏等其余文字仍是英文。
-- 在「设置 → 语言」选择「简体中文」后，全部改用官方语言包，自带的中文不再参与。
+- 在提示卡或「设置 → 语言」选择「简体中文」后，下载完成前仍用自带的中文，完成后全部改用官方语言包。
 - 界面文字、核心文字和日期共用 `LocaleController.usesBundledChinese()` 这一个判断。`LocaleController.java` 是上游文件，合并上游时保留这个方法、`getBundledChinese()`，以及 `getStringV2` 和 `createFormatter` 开头的调用。

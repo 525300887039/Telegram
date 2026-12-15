@@ -248,6 +248,67 @@ internal fun ReadOnlyDialogsCheck.checkCustomEmoji(activity: Activity) {
     }
 }
 
+/** A Chinese system is offered the pack that the server suggests, until the pack is here or the user declines. */
+internal fun ReadOnlyDialogsCheck.checkLanguageCard(activity: Activity) {
+    if (Resources.getSystem().configuration.locales[0].language != "zh") return
+    val settings = MessagesController.getGlobalMainSettings()
+    val messages = MessagesController.getInstance(0)
+    val controller = LocaleController.getInstance()
+    val before = controller.currentLocaleInfo
+    val chosen = settings.getString("expressive_explicit_language", null)
+    val closed = settings.getBoolean(LANGUAGE_CARD_CLOSED, false)
+    val suggested = messages.suggestedLangCode
+    val pack = LocaleController.LocaleInfo().apply { name = "示例语言包"; nameEnglish = "Example"; shortName = "zh_example"; pathToFile = "remote"; pluralLangCode = "zh" }
+    val file = pack.getPathToFile()
+    var answer = {}
+    fun open() = show(activity) { LanguageCard(0) { language, onDone -> check(language === pack); answer = onDone } }
+    fun typing() = LocaleController.getString(R.string.Typing)
+    try {
+        runOnMainSync {
+            controller.applyLanguage(controller.getLanguageFromDict("en"), false, false, 0)
+            controller.languagesDict[pack.shortName] = pack
+            messages.suggestedLangCode = "zh-example"
+        }
+        settings.edit().remove("expressive_explicit_language").remove(LANGUAGE_CARD_CLOSED).commit()
+        open()
+        await("the pack is offered") { has("切换") && has("不用了") && nodes().any { it.text?.contains("「示例语言包」") == true } }
+
+        tap("切换")
+        await("it loads") { has("正在下载…") && has("关闭") }
+        runOnMainSync { answer() }
+        await("a failure can be repeated") { has("重试") }
+        tap("重试")
+        await("it loads again") { has("正在下载…") }
+        file.writeText("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n<string name=\"Typing\">示例文字</string>\n</resources>\n")
+        runOnMainSync {
+            controller.applyLanguage(pack, false, false, 0)
+            check(LocaleController.usesBundledChinese() && typing() == "正在输入…") { "English until the pack is here: ${typing()}" }
+            pack.version = 1
+            answer()
+            check(!LocaleController.usesBundledChinese() && typing() == "示例文字") { "The pack is not used: ${typing()}" }
+        }
+        await("the card goes when the pack is here") { !has("正在下载…") && !has("关闭") }
+
+        runOnMainSync { controller.applyLanguage(controller.getLanguageFromDict("en"), false, false, 0); pack.version = 0 }
+        open()
+        await("offered again") { has("不用了") }
+        tap("不用了")
+        await("declined") { !has("切换") }
+        show(activity) {}
+        open()
+        settle()
+        check(!has("切换")) { "Offered again after it was declined" }
+    } finally {
+        runOnMainSync {
+            messages.suggestedLangCode = suggested
+            controller.applyLanguage(before, false, false, 0)
+            controller.languagesDict.remove(pack.shortName)
+        }
+        file.delete()
+        settings.edit().putString("expressive_explicit_language", chosen).putBoolean(LANGUAGE_CARD_CLOSED, closed).commit()
+    }
+}
+
 /** The texts of the core library follow a Chinese system until a language is chosen in the settings. */
 internal fun ReadOnlyDialogsCheck.checkCoreTextLanguage() {
     if (Resources.getSystem().configuration.locales[0].language != "zh") return

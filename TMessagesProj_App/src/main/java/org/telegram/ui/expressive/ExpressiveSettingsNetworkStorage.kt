@@ -920,23 +920,10 @@ internal fun ExpressiveLanguageSettingsScreen(
                     color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceContainerLow,
                     modifier = Modifier.fillMaxWidth().clickable(enabled = applyingKey == null) {
                         applyingKey = itemKey
-                        MessagesController.getGlobalMainSettings().edit()
-                            .putString("expressive_explicit_language", info.shortName.orEmpty())
-                            .apply()
-                        val reqId = LocaleController.getInstance().applyLanguage(
-                            info,
-                            true,
-                            false,
-                            false,
-                            true,
-                            accountSlot
-                        ) {
-                            AndroidUtilities.runOnUIThread {
-                                applyingKey = null
-                                ExpressiveLocaleState.bump()
-                                revision++
-                                onLanguageApplied()
-                            }
+                        val reqId = chooseLanguage(accountSlot, info) {
+                            applyingKey = null
+                            revision++
+                            onLanguageApplied()
                         }
                         if (reqId == 0) {
                             applyingKey = null

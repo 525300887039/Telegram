@@ -8,6 +8,7 @@ import android.provider.Settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
@@ -863,6 +864,18 @@ private sealed interface PasscodeModal {
     data object VerifyDisable : PasscodeModal
 }
 
+/** What follows the rows of the block list. The server hands it out in pages. */
+internal enum class BlockedListFooter { None, Empty, Loading, Retry, LoadMore }
+
+/** [total] is negative until the server has answered once. */
+internal fun blockedListFooter(shown: Int, total: Int, endReached: Boolean, loading: Boolean): BlockedListFooter = when {
+    shown > 0 && total >= 0 && (endReached || shown >= total) -> BlockedListFooter.None
+    loading -> BlockedListFooter.Loading
+    total < 0 -> BlockedListFooter.Retry
+    shown == 0 && (endReached || total == 0) -> BlockedListFooter.Empty
+    else -> BlockedListFooter.LoadMore
+}
+
 @Composable
 internal fun ExpressivePrivacySettingsScreen(
     accountSlot: Int,
@@ -878,6 +891,7 @@ internal fun ExpressivePrivacySettingsScreen(
     DisposableEffect(accountSlot) {
         ContactsController.getInstance(accountSlot).loadPrivacySettings(false)
         MessagesController.getInstance(accountSlot).getBlockedPeers(true)
+        revision++
         val accCenter = NotificationCenter.getInstance(accountSlot)
         val global = NotificationCenter.getGlobalInstance()
         val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> revision++ }
@@ -905,6 +919,13 @@ internal fun ExpressivePrivacySettingsScreen(
             out.add(arr.keyAt(i))
         }
         out
+    }
+    val blockedTotal = messagesController.totalBlockedCount
+    val blockedFooter = blockedListFooter(blockedIds.size, blockedTotal, messagesController.blockedEndReached, messagesController.loadingBlockedPeers)
+    var blockedAskedAt by remember(accountSlot) { mutableIntStateOf(-1) }
+    fun loadBlocked() {
+        messagesController.getBlockedPeers(messagesController.totalBlockedCount < 0)
+        revision++
     }
 
     LazyColumn(
@@ -1065,49 +1086,72 @@ internal fun ExpressivePrivacySettingsScreen(
         }
 
         item("privacy-blocked") {
-            SettingsCard("黑名单管理（${blockedIds.size}）") {
-                if (blockedIds.isEmpty()) {
-                    Text(
-                        "黑名单为空。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    blockedIds.forEachIndexed { idx, peerId ->
-                        if (idx > 0) HorizontalDivider()
-                        val user = if (peerId > 0) messagesController.getUser(peerId) else null
-                        val chat = if (peerId < 0) messagesController.getChat(-peerId) else null
-                        val peerObj = user ?: chat
-                        val name = DialogObject.getDialogTitle(peerObj).ifBlank { "用户 $peerId" }
-                        val kind = when {
-                            peerId > 0 -> PeerKind.User
-                            chat != null && ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
-                            else -> PeerKind.Group
-                        }
-                        Row(
-                            Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            ExpressiveAvatar(name, peerId, kind, localAvatarFile(accountSlot, peerObj), size = 38.dp)
-                            Text(name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            TextButton(
-                                enabled = unblockingId == null,
-                                onClick = {
-                                    unblockingId = peerId
-                                    messagesController.unblockPeer(peerId) {
-                                        AndroidUtilities.runOnUIThread {
-                                            unblockingId = null
-                                            revision++
-                                        }
-                                    }
+            SettingsCard(if (blockedTotal < 0 && blockedIds.isEmpty()) "黑名单管理" else "黑名单管理（${maxOf(blockedTotal, blockedIds.size)}）") {
+                Text(
+                    if (blockedFooter == BlockedListFooter.Empty) "黑名单为空。" else "被屏蔽的用户无法联系你，也看不到你的上线时间。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        items(blockedIds, key = { "blocked-$it" }) { peerId ->
+            val user = if (peerId > 0) messagesController.getUser(peerId) else null
+            val chat = if (peerId < 0) messagesController.getChat(-peerId) else null
+            val peerObj = user ?: chat
+            val name = DialogObject.getDialogTitle(peerObj).ifBlank { "用户 $peerId" }
+            val kind = when {
+                peerId > 0 -> PeerKind.User
+                chat != null && ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
+                else -> PeerKind.Group
+            }
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    ExpressiveAvatar(name, peerId, kind, localAvatarFile(accountSlot, peerObj), size = 38.dp)
+                    Text(name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TextButton(
+                        enabled = unblockingId == null,
+                        onClick = {
+                            unblockingId = peerId
+                            messagesController.unblockPeer(peerId) {
+                                AndroidUtilities.runOnUIThread {
+                                    unblockingId = null
+                                    revision++
                                 }
-                            ) {
-                                Text(if (unblockingId == peerId) "处理中…" else "解除屏蔽")
                             }
                         }
+                    ) {
+                        Text(if (unblockingId == peerId) "处理中…" else "解除屏蔽")
                     }
                 }
+            }
+        }
+        if (blockedFooter != BlockedListFooter.None && blockedFooter != BlockedListFooter.Empty) item("privacy-blocked-footer") {
+            if (blockedFooter == BlockedListFooter.LoadMore) LaunchedEffect(blockedIds.size) {
+                // Scrolling here loads the next page, once per list size: after a failure the button is the way on.
+                if (blockedAskedAt != blockedIds.size) {
+                    blockedAskedAt = blockedIds.size
+                    loadBlocked()
+                }
+            }
+            FilledTonalButton(
+                onClick = { loadBlocked() },
+                enabled = blockedFooter != BlockedListFooter.Loading,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
+            ) {
+                Text(when (blockedFooter) {
+                    BlockedListFooter.Loading -> "正在读取…"
+                    BlockedListFooter.Retry -> "读取失败，点按重试"
+                    else -> "加载更多"
+                })
             }
         }
     }

@@ -199,6 +199,7 @@ internal fun shouldAutoMarkDialogRead(
                 chat != null && ChatObject.isChannelAndNotMegaGroup(chat)
             }
         }
+        val seenContent = remember(target) { SeenContentReporter(target) }
         fun markRead(automatic: Boolean) {
             val newest = history.messages.newestReadable(isSecretDialog(target.dialogId))
             nativeMarkDialogAsRead(target, newest?.id ?: 0, newest?.date ?: 0, automatic)
@@ -251,6 +252,7 @@ internal fun shouldAutoMarkDialogRead(
             confirmBeforeSend = livePrefs.confirmBeforeSend,
             autoMarkReadEnabled = livePrefs.autoMarkRead,
             onAutoMarkAsRead = { markRead(automatic = true) },
+            onContentSeen = seenContent::report,
             onTypingActivity = { typing -> sendNativeTypingAction(target, cancel = !typing) },
             bottomBarMode = bottomBarMode,
             onJoinChannel = {
@@ -312,6 +314,8 @@ internal fun shouldAutoMarkDialogRead(
     confirmBeforeSend: Boolean = false,
     autoMarkReadEnabled: Boolean = false,
     onAutoMarkAsRead: (() -> Unit)? = null,
+    /** Messages whose mention or reactions came into view, or that were opened in the viewer. */
+    onContentSeen: ((messages: List<CachedMessage>, opened: Boolean) -> Unit)? = null,
     onTypingActivity: ((Boolean) -> Unit)? = null,
     bottomBarMode: ChatBottomBarMode = ChatBottomBarMode.Normal,
     onJoinChannel: (suspend () -> String)? = null,
@@ -366,12 +370,39 @@ internal fun shouldAutoMarkDialogRead(
     var specialBarNotice by remember(target) { mutableStateOf<String?>(null) }
     var externalSendNonce by remember(target) { mutableIntStateOf(0) }
     var externalDraftToSend by remember(target) { mutableStateOf<LocalChatDraft?>(null) }
+    var keyboardSending by remember(target) { mutableStateOf(false) }
+    var keyboardConfirm by remember(target) { mutableStateOf<Pair<ActiveReplyKeyboard, String>?>(null) }
     val composeContext = LocalContext.current
     var textEditRevision by remember(target) { mutableIntStateOf(0) }
     fun save(next: LocalChatDraft) {
         business?.draftChanged(draft, next)
         store.write(target, next)
         draft = next
+    }
+    /** A bot keyboard button sends its own text; whatever is typed or attached in the composer stays there. */
+    fun sendKeyboardButton(keyboard: ActiveReplyKeyboard, text: String) {
+        val sender = business ?: return
+        if (keyboardSending || draft.submission.isNotEmpty()) return
+        keyboardSending = true
+        val replyId = draft.replyId
+        scope.launch {
+            try {
+                submitReplyKeyboardText(sender, text, replyId)
+                actionError = null
+                if (keyboard.singleUse) {
+                    dismissedReplyKeyboardMsgId = keyboard.messageId
+                    replyKeyboardOpen = false
+                }
+                if (replyId != 0 && draft.replyId == replyId && draft.submission.isEmpty()) save(draft.withReply(0))
+                onRefresh()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                actionError = failure.message.orEmpty().ifBlank { "发送失败，请重试。" }
+            } finally {
+                keyboardSending = false
+            }
+        }
     }
     val composerCursor = remember(target) { ComposerCursorState() }
     LaunchedEffect(draftReloadNonce) {
@@ -466,8 +497,10 @@ internal fun shouldAutoMarkDialogRead(
 
     var positionRestored by remember(target, initialAnchorId) { mutableStateOf(false) }
     var returningToLatest by remember(target, initialAnchorId) { mutableStateOf(false) }
-    val positionReady = positionRestored && !returningToLatest && pendingJumpId == null && !loading && result?.isSuccess == true
-    val mediaActiveForRead = hostActive && viewer == null && positionReady
+    val positionSettled = positionRestored && !returningToLatest && pendingJumpId == null && result?.isSuccess == true
+    val positionReady = positionSettled && !loading
+    val chatInView = hostActive && LocalChatInView.current && viewer == null
+    val mediaActiveForRead = chatInView && positionReady
     LaunchedEffect(target, scheduledProvider, hostActive, scheduledRefreshNonce) {
         if (scheduledProvider != null && hostActive) {
             runCatching { scheduledProvider.load() }.onSuccess { scheduledItems = it }
@@ -489,6 +522,10 @@ internal fun shouldAutoMarkDialogRead(
                 runCatching { trigger() }.onSuccess { lastAutoMarkedKey = "$latestVisibleId:$unreadCount:$unreadMark" }
             }
         }
+    }
+    if (onContentSeen != null && autoMarkReadEnabled) {
+        // Not positionReady: reloading does not move the list, and a busy account reloads too often to wait it out.
+        SeenContentEffect(displayItems, position, chatInView && positionSettled) { onContentSeen(it, false) }
     }
 
     // Scheduled messages and fast sends can leave the local history window before its next query.
@@ -753,7 +790,8 @@ internal fun shouldAutoMarkDialogRead(
             accountSlot = target.account.slot,
             canExport = { msg -> messageActions?.canExportMedia?.invoke(msg) ?: true },
             onOpenExternal = messageActions?.openExternal,
-            onSaveToLocal = messageActions?.saveMedia
+            onSaveToLocal = messageActions?.saveMedia,
+            onShown = { if (autoMarkReadEnabled) onContentSeen?.invoke(listOf(it), true) }
         ) { viewer = null }
     }
     urlAuthPrompt?.let { (authMsgId, ask) ->
@@ -825,6 +863,21 @@ internal fun shouldAutoMarkDialogRead(
                 }
             },
             confirmButton = { TextButton(onClick = { switchInlinePick = null }) { Text(Ex.cancel) } }
+        )
+    }
+    keyboardConfirm?.let { (keyboard, text) ->
+        AlertDialog(
+            onDismissRequest = { keyboardConfirm = null },
+            title = { Text("发送到当前会话") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    business?.let { Text(it.destination(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    Text(text, maxLines = 6, overflow = TextOverflow.Ellipsis)
+                    if (draft.replyId != 0) Text("回复消息 #${draft.replyId}", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = { keyboardConfirm = null; sendKeyboardButton(keyboard, text) }) { Text("确认发送") } },
+            dismissButton = { TextButton(onClick = { keyboardConfirm = null }) { Text(Ex.cancel) } }
         )
     }
     botCallbackAlert?.let { alertMsg ->
@@ -1971,25 +2024,13 @@ internal fun shouldAutoMarkDialogRead(
             } else if (replyKeyboardOpen && activeReplyKeyboard != null) {
                 ReplyKeyboardPanel(
                     keyboard = activeReplyKeyboard,
-                    enabled = draft.submission.isEmpty(),
+                    enabled = draft.submission.isEmpty() && !keyboardSending,
                     onButtonTap = { btn ->
-                        if (!btn.isSupported) {
-                            feedback = btn.unsupportedHint ?: "暂不支持该快捷键盘按钮"
-                        } else {
-                            if (activeReplyKeyboard.singleUse) {
-                                dismissedReplyKeyboardMsgId = activeReplyKeyboard.messageId
-                                replyKeyboardOpen = false
-                            }
-                            // P1-6: reply-keyboard taps send exactly the button text; never attach the
-                            // pending media / formatting of the composer.
-                            if (business != null && draft.submission.isEmpty()) {
-                                val nextDraft = LocalChatDraft(text = btn.text.take(4096), replyId = draft.replyId)
-                                save(nextDraft)
-                                externalDraftToSend = nextDraft
-                                externalSendNonce++
-                            } else if (draft.submission.isEmpty()) {
-                                save(draft.copy(text = btn.text.take(4096), entitySpans = emptyList()))
-                            }
+                        when {
+                            !btn.isSupported -> feedback = btn.unsupportedHint ?: "暂不支持该快捷键盘按钮"
+                            business == null -> save(draft.copy(text = btn.text.take(4096), entitySpans = emptyList()))
+                            confirmBeforeSend -> keyboardConfirm = activeReplyKeyboard to btn.text
+                            else -> sendKeyboardButton(activeReplyKeyboard, btn.text)
                         }
                     },
                     onDismiss = {

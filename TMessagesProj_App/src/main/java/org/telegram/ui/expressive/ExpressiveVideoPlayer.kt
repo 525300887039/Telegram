@@ -77,6 +77,13 @@ internal fun formatVideoTime(ms: Long): String {
 internal fun canPauseVideo(playWhenReady: Boolean, state: Int): Boolean =
     playWhenReady && (state == Player.STATE_BUFFERING || state == Player.STATE_READY)
 
+/**
+ * A video keeps the source it opened with for as long as that can be read. Moving from the stream to the finished
+ * download would build a new player, which starts over at 0:00; the stream reads the finished file by itself.
+ */
+internal fun <T : Any> keepPlaybackSource(opened: T?, stillReadable: (T) -> Boolean, resolve: () -> T?): T? =
+    opened?.takeIf(stillReadable) ?: resolve()
+
 @Composable
 internal fun ExpressiveExoVideo(
     slot: Int,
@@ -88,8 +95,11 @@ internal fun ExpressiveExoVideo(
     val context = LocalContext.current
     val dialog = row.source?.dialog_id
     val document = row.source?.media?.document?.id
+    val opened = remember(slot, dialog, row.id, document) { arrayOfNulls<Uri>(1) }
     val uri = remember(slot, dialog, row.id, document, row.media?.file, SharedConfig.streamMedia) {
-        resolveVideoPlaybackUri(slot, row, SharedConfig.streamMedia)
+        keepPlaybackSource(opened[0], { it.scheme != "file" || java.io.File(it.path.orEmpty()).isFile }) {
+            resolveVideoPlaybackUri(slot, row, SharedConfig.streamMedia)
+        }.also { opened[0] = it }
     }
     if (uri == null) {
         Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = modifier.fillMaxWidth()) {
@@ -218,6 +228,8 @@ internal fun ExpressiveExoVideo(
         key(player) {
             AndroidView(
                 factory = { ctx -> TextureView(ctx).also { player.setVideoTextureView(it) } },
+                // The screen stays on while the video plays or buffers, and may time out again once it stops.
+                update = { it.keepScreenOn = canPause },
                 onRelease = { player.clearVideoTextureView(it) },
                 modifier = m
             )

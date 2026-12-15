@@ -165,6 +165,8 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
             } finally { buffer.reuse() }
             message.id = cursor.intValue(0); message.date = cursor.intValue(2); message.out = cursor.intValue(3) != 0
             message.dialog_id = key.dialogId; message.send_state = cursor.intValue(5)
+            // The stored payload keeps the flag the message arrived with; what was read since is only in read_state.
+            if ((cursor.intValue(6) and 2) != 0) message.media_unread = false
             if (message.id < 0) {
                 val random = database.queryFinalized("SELECT random_id FROM randoms_v2 WHERE mid = ? AND uid = ?", message.id, key.dialogId)
                 try { if (random.next()) message.random_id = random.longValue(0) } finally { random.dispose() }

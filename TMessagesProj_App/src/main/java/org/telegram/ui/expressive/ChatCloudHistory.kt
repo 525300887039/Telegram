@@ -197,6 +197,7 @@ internal fun nativeMarkDialogAsRead(key: ChatKey, newestMessageId: Int, newestDa
     }
     check(topId > 0) { "尚无可标记已读的消息。" }
     controller.markDialogAsRead(key.dialogId, topId, topId, maxDate, false, key.topicId, 0, true, 0)
+    if (!automatic) clearMentionAndReactionBadges(key.account.slot, key.dialogId, key.topicId)
 }
 
 @Composable

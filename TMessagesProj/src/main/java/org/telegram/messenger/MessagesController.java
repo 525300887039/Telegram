@@ -6675,9 +6675,10 @@ public class MessagesController extends BaseController implements NotificationCe
                     TLRPC.TL_peerBlocked blocked = res.blocked.get(a);
                     blockePeers.put(MessageObject.getPeerId(blocked.peer_id), 1);
                 }
-                loadingBlockedPeers = false;
-                getNotificationCenter().postNotificationName(NotificationCenter.blockedUsersDidLoad);
             }
+            // After a failure too, or no later call could ask for the list again.
+            loadingBlockedPeers = false;
+            getNotificationCenter().postNotificationName(NotificationCenter.blockedUsersDidLoad);
         }));
     }
 

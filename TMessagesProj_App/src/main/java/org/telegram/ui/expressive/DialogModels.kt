@@ -61,7 +61,10 @@ internal data class DialogRow(
     val senderPrefix: String = "",
     val outState: DialogOutState = DialogOutState.None,
     val online: Boolean = false
-)
+) {
+    /** True while the row carries any badge that marking the chat as read takes away. */
+    val hasUnread: Boolean get() = count > 0 || marked || mentions > 0 || unreadReactions > 0
+}
 
 internal enum class DialogOutState { None, Sending, Sent, Read, Failed }
 

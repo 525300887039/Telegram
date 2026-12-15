@@ -195,6 +195,8 @@ internal fun ColumnScope.ChannelCommentsScreen(
     CloudHistoryStatus(cloudHistory) {
         scope.launch { if (cloudHistory.retry()) history.refresh() }
     }
+    val livePrefs = rememberExpressivePreferences()
+    val seenContent = remember(target) { SeenContentReporter(target) }
     CachedChatBody(
         target = target,
         result = if (!history.initialized && history.failure == null) null else history.failure?.let { Result.failure(it) } ?: Result.success(history.messages),
@@ -217,6 +219,8 @@ internal fun ColumnScope.ChannelCommentsScreen(
         onOpenDialogWithDraft = null,
         initialAnchorId = commentAnchorId,
         onRegisterBackHandler = onRegisterBackHandler,
+        autoMarkReadEnabled = livePrefs.autoMarkRead,
+        onContentSeen = seenContent::report,
         onRefresh = { generation++ }
     )
 }

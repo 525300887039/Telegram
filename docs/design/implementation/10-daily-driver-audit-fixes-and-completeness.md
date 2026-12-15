@@ -458,3 +458,26 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 | 视频通话中离开应用或锁屏 | 摄像头继续拍摄并发送 | 在 `ON_STOP` 暂停画面，回到通话界面后恢复 | [ExpressiveCallOverlay.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveCallOverlay.kt) |
 | 新设备登录提醒 | 收到更新后直接丢弃 | 恢复 `UnconfirmedAuthController`，会话列表顶部和「设备与登录会话」都可确认或终止 | [ExpressiveUnconfirmedLogins.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveUnconfirmedLogins.kt) |
 | 编辑管理员 | 没列出的权限（匿名、快拍、头衔等）被一并收回 | 在原有权限上只改列出的项；频道的「编辑消息」单独列出 | [GroupAdminTools.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/GroupAdminTools.kt) |
+
+---
+
+## 八、2026-12-15 第二批修复：日常使用中最容易碰到的六个问题
+
+对应单元测试为 `ExpressiveEverydayFixesTest.kt`，覆盖其中的判断逻辑。点链接、播放、通话和多设备同步的实际效果尚未在真机上验证。
+
+| 现象 | 原因 | 现在的做法 | 主要文件 |
+| --- | --- | --- | --- |
+| 点 `telegra.ph`、`telegram.org/blog` 链接没有反应 | 独立版没有 Instant View 阅读器，`openArticle` 通知没有接收方；博客链接又被当成应用内链接退回 | 没有阅读器时直接交给浏览器打开 | [Browser.java](../../../TMessagesProj/src/main/java/org/telegram/messenger/browser/Browser.java) |
+| 点机器人键盘按钮后，输入框里没发出的草稿被清掉 | 按钮文字先写进输入框，再按普通消息发送 | 按钮文字单独发送，本机和云端草稿都保留；正在引用的消息随按钮文字发出 | [ChatBusiness.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt)、[CachedChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt) |
+| 边下边播的视频在下载完成时跳回开头 | 播放来源从 `tg://` 换成本地文件，播放器随之重建 | 一直沿用打开时的来源，只有本地文件被删除时才换 | [ExpressiveVideoPlayer.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveVideoPlayer.kt) |
+| 看视频或视频通话时屏幕自动熄灭 | 播放画面没有设置 `keepScreenOn` | 播放、缓冲和通话有画面时保持常亮，停止后恢复系统设置 | [ExpressiveVideoPlayer.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveVideoPlayer.kt)、[LocalMediaViewer.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/LocalMediaViewer.kt)、[ExpressiveCallOverlay.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveCallOverlay.kt) |
+| 会话列表的 `@` 和回应角标一直清不掉 | 只上报已读位置，没有上报看过的提及和回应 | 见下方说明 | [ChatSeenContent.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatSeenContent.kt) |
+| 黑名单只显示前 20 人 | 只请求第一页；请求失败后还会一直停在读取状态 | 滚到底自动读取下一页，失败时可点按重试 | [ExpressiveSettingsAccountPrivacy.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveSettingsAccountPrivacy.kt)、[MessagesController.java](../../../TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java) |
+
+`@` 和回应按以下规则上报：
+
+- 消息在屏幕上停留 0.6 秒算看过。语音和圆形视频要播放或点开，限时媒体在关闭时上报。
+- 与「滚到底部自动标为已读」共用一个开关。应用在后台、上锁，或聊天被全屏通话、媒体查看器盖住时不上报。
+- 角标先按本机数量减少，再以服务器返回的数量为准。论坛话题和其他设备上的已读不一定计入本机数量。
+- 手动「标为已读」会同时清掉这两种角标；在话题里操作时只清该话题的部分。
+- 防撤回保留的消息不上报，服务器上已经没有这条消息。

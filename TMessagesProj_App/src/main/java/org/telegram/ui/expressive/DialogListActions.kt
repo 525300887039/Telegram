@@ -77,6 +77,7 @@ internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0):
                     } else if (dialog?.unread_mark == true) {
                         controller.markDialogAsUnread(dialogId, controller.getInputPeer(dialogId), 0)
                     }
+                    clearMentionAndReactionBadges(account.slot, dialogId)
                 } else {
                     val peer = controller.getInputPeer(dialogId)
                     controller.markDialogAsUnread(dialogId, peer, 0)

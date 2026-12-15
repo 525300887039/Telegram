@@ -64,6 +64,11 @@ internal fun classifyChatEvent(id: Int, args: Array<out Any?>, dialogId: Long): 
         NotificationCenter.pinnedInfoDidLoad,
         NotificationCenter.didLoadPinnedMessages -> reloadIf((args.getOrNull(0) as? Long) == dialogId)
         NotificationCenter.threadMessagesRead -> reloadIf((args.getOrNull(0) as? Long) == dialogId)
+        NotificationCenter.messagesReadContent -> {
+            // 0 stands for any private chat or basic group: the server names only the messages.
+            val did = args.getOrNull(0) as? Long ?: 0L
+            reloadIf(did == 0L || did == dialogId)
+        }
         NotificationCenter.messagesDeleted -> {
             val channelId = args.getOrNull(1) as? Long ?: 0L
             reloadIf(channelId == 0L || channelId == -dialogId)
@@ -116,7 +121,8 @@ internal val CHAT_OBSERVED_EVENTS: IntArray get() = intArrayOf(
     NotificationCenter.contentSettingsLoaded,
     NotificationCenter.encryptedChatUpdated,
     // P1-1: read receipts, reactions, polls and pins.
-    NotificationCenter.messagesRead, NotificationCenter.threadMessagesRead, NotificationCenter.didUpdateReactions,
+    NotificationCenter.messagesRead, NotificationCenter.threadMessagesRead, NotificationCenter.messagesReadContent,
+    NotificationCenter.didUpdateReactions,
     NotificationCenter.didUpdatePollResults, NotificationCenter.didLoadPinnedMessages, NotificationCenter.pinnedInfoDidLoad
 )
 

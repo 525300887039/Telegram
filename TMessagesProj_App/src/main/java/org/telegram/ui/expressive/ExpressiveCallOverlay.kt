@@ -591,6 +591,8 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, passcodeLocked
                             remoteRenderer = this
                         }
                     },
+                    // A call with a picture is watched, not touched: do not let the screen time out.
+                    update = { view -> view.keepScreenOn = state.localVideoActive || state.remoteVideoActive },
                     onRelease = { view ->
                         if (remoteRenderer === view) {
                             if (liveService?.isConference == false) liveService.setRemoteSink(null, false)

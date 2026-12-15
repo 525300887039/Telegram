@@ -550,7 +550,7 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
     if (multiSelectMode) {
         val allPinned = selectedRows.isNotEmpty() && selectedRows.all { it.pinned }
         val allMuted = selectedRows.isNotEmpty() && selectedRows.all { it.muted }
-        val anyUnread = selectedRows.any { it.count > 0 || it.marked }
+        val anyUnread = selectedRows.any { it.hasUnread }
         val archivable = selectedRows.filter { it.kind != PeerKind.Self }
         val allArchived = archivable.isNotEmpty() && archivable.all { it.archived || selectedFolderId == ARCHIVE_FOLDER_ID }
         Surface(
@@ -950,8 +950,8 @@ internal fun updateFolderPinnedIds(currentOrdered: List<Long>, dialogId: Long, p
                         scope.launch { runCatching { actions.pin(row.id, !row.pinned) }.onSuccess { onRefresh() } }
                         true
                     },
-                    CustomAccessibilityAction(if (row.count > 0 || row.marked) "标为已读" else "标为未读") {
-                        scope.launch { runCatching { actions.markRead(listOf(row.id), row.count > 0 || row.marked) }.onSuccess { onRefresh() } }
+                    CustomAccessibilityAction(if (row.hasUnread) "标为已读" else "标为未读") {
+                        scope.launch { runCatching { actions.markRead(listOf(row.id), row.hasUnread) }.onSuccess { onRefresh() } }
                         true
                     }
                 )

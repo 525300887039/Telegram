@@ -117,7 +117,8 @@ internal fun rememberGlobalAudioState(): State<GlobalAudioState> {
 @Composable
 internal fun NativeMessageAudioPlayer(accountSlot: Int, source: TLRPC.Message, isVoice: Boolean) {
     val globalState = rememberGlobalAudioState()
-    val messageObject = remember(accountSlot, source.id) { MessageObject(accountSlot, source, false, false) }
+    // A reload brings a new source that knows the message was played; the old one would report it once more.
+    val messageObject = remember(accountSlot, source) { MessageObject(accountSlot, source, false, false) }
     // Bubbles that are not playing see a constant idle state and skip the per-tick progress updates.
     val global by remember(globalState, messageObject) {
         derivedStateOf {

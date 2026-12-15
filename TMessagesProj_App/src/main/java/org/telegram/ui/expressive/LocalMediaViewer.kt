@@ -62,6 +62,9 @@ import kotlin.math.roundToInt
 
 internal val LocalChatMediaActive = staticCompositionLocalOf { true }
 
+/** False while a full-screen call covers the chat, which goes on underneath but cannot be read there. */
+internal val LocalChatInView = compositionLocalOf { true }
+
 private val VIEWER_KINDS = setOf(MediaKind.Photo, MediaKind.Video, MediaKind.Voice, MediaKind.Audio, MediaKind.Document, MediaKind.Gif, MediaKind.Sticker)
 private val GALLERY_KINDS = setOf(MediaKind.Photo, MediaKind.Video, MediaKind.Gif)
 
@@ -91,6 +94,7 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
     canExport: (CachedMessage) -> Boolean = { true },
     onOpenExternal: (suspend (CachedMessage) -> Unit)? = null,
     onSaveToLocal: (suspend (CachedMessage) -> Result<String>)? = null,
+    onShown: (CachedMessage) -> Unit = {},
     onClose: () -> Unit
 ) {
     val items = remember(messages, selected) { viewerItems(messages, selected) }
@@ -108,6 +112,8 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
     var saving by remember(current) { mutableStateOf(false) }
     val index = items.indexOfFirst { it.id == current }
     val row = items.getOrNull(index)
+    val latestOnShown by rememberUpdatedState(onShown)
+    LaunchedEffect(row?.id) { row?.let { latestOnShown(it) } }
     val forceSecure = !SharedConfig.disableFlagSecureEnabled &&
         (protectedChat || items.any { it.source?.noforwards == true || it.secretMediaTtlSeconds > 0 })
     var fileLoadGen by remember(accountSlot) { mutableIntStateOf(0) }
@@ -594,7 +600,7 @@ internal fun LocalPlayback(
             override fun surfaceChanged(surface: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
             override fun surfaceDestroyed(surface: SurfaceHolder) { pause(); player?.setDisplay(null); holder = null; audio.abandonAudioFocus(focus) }
         })
-    } }, modifier = Modifier.viewerMediaBounds(ratio).semantics { contentDescription = "本机视频画面" })
+    } }, update = { it.keepScreenOn = playing }, modifier = Modifier.viewerMediaBounds(ratio).semantics { contentDescription = "本机视频画面" })
     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     if (!video) {
         val fraction = if (duration > 0) (progress.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f

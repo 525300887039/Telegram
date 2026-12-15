@@ -380,7 +380,9 @@ public class Browser {
             _allowCustom = false;
         }
         final boolean allowCustom = _allowCustom;
-        if (tryTelegraph) {
+        // openArticle belongs to an Instant View reader. While nothing listens for it, asking the server for the
+        // page's preview would only swallow the tap, so the page goes to the browser like any other link.
+        if (tryTelegraph && NotificationCenter.getInstance(currentAccount).hasObservers(NotificationCenter.openArticle)) {
             try {
                 String host = AndroidUtilities.getHostAuthority(uri);
                 if (UserConfig.getInstance(UserConfig.selectedAccount).getCurrentUser() != null && (isTelegraphUrl(host, true) || "telegram.org".equalsIgnoreCase(host) && (uri.toString().toLowerCase().contains("telegram.org/faq") || uri.toString().toLowerCase().contains("telegram.org/privacy") || uri.toString().toLowerCase().contains("telegram.org/blog")))) {
@@ -833,8 +835,12 @@ public class Browser {
                 }
                 return true;
             }
-        } else if ("telegram.org".equals(host) && uri != null && uri.getPath() != null && uri.getPath().startsWith("/blog/")) {
-            return true;
+        } else if (!all && "telegram.org".equals(host) && uri != null && uri.getPath() != null && uri.getPath().startsWith("/blog/")) {
+            // No screen here shows the blog: as an internal link it would only come back to this app.
+            if (forceBrowser != null) {
+                forceBrowser[0] = true;
+            }
+            return false;
         } else if (all) {
             if (host.endsWith("telegram.org") || host.endsWith("telegra.ph") || host.endsWith("telesco.pe")) {
                 return true;

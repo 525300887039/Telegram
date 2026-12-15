@@ -105,7 +105,8 @@ class ExpressiveActivity : FragmentActivity() {
     private var multiPermissionContinuation: CancellableContinuation<Boolean>? = null
     private var rootComposeView: ComposeView? = null
     private val hostScope = kotlinx.coroutines.MainScope()
-    private var callWindowFlagsActive = false
+    /** True while the call fills the screen. */
+    private var callWindowFlagsActive by mutableStateOf(false)
 
     private val multiPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         val cont = multiPermissionContinuation
@@ -320,6 +321,7 @@ class ExpressiveActivity : FragmentActivity() {
                 val pendingCamera = if (!locked && mediaActive) recoveredCameraCaptures else emptyList()
                 CompositionLocalProvider(
                     LocalChatMediaActive provides mediaActive,
+                    LocalChatInView provides !callWindowFlagsActive,
                     LocalAttachmentPicker provides ::pickAttachment,
                     LocalMultiAttachmentPicker provides ::pickAttachments,
                     LocalAudioPermissionRequester provides ::requestAudioPermission,

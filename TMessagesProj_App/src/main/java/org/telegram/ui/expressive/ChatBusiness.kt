@@ -121,8 +121,14 @@ internal data class SendOptions(
     val notify: Boolean = true,
     val scheduleDate: Int = 0,
     /** P1-2: outgoing link previews are on unless the user disables them for this send. */
-    val linkPreview: Boolean = true
-)
+    val linkPreview: Boolean = true,
+    /** For text that did not come from the composer: the cloud draft is neither compared nor consumed. */
+    val keepDraft: Boolean = false
+) {
+    /** Whether the cloud draft outlives this message. Only plain text typed over that very draft uses it up. */
+    fun leavesDraft(cloud: NativeDraft, hasAttachments: Boolean): Boolean =
+        keepDraft || hasAttachments || !cloud.simple || cloud.empty
+}
 
 internal enum class SchedulePreset(val label: String) {
     In10Min("10 分钟后"),
@@ -406,13 +412,13 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                 check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
                 val top = resolveThreadTopMessage(key)
                 if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
-                check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
+                check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
                 val prepared = if (attachments.isEmpty()) textSendParams(key, draft, reply, top, token, options)
                 else attachmentSendParams(ApplicationLoader.applicationContext, key, draft, reply, top, token, options)
                 checkCurrent(firstKind)
                 check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
-                check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-                if (attachments.isNotEmpty() || !expected.simple || expected.empty) prepared.params["expressive_keep_draft"] = "1"
+                check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
+                if (options.leavesDraft(expected, attachments.isNotEmpty())) prepared.params["expressive_keep_draft"] = "1"
                 prepared
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
@@ -655,6 +661,17 @@ internal suspend fun submitChatDraft(
         throw error
     }
     return pending
+}
+
+/** Sends the text of a bot keyboard button on its own. The composer's draft, here and in the cloud, is left as it is. */
+internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: String, replyId: Int) {
+    check(text.isNotBlank()) { "这个按钮没有可发送的文字。" }
+    business.permission()?.let { throw NotSubmitted(it) }
+    // The token belongs to this message alone: no draft waits for it, but a failed message needs one to be retried.
+    val message = LocalChatDraft(text = text.take(4096), replyId = replyId, submission = UUID.randomUUID().toString())
+    val dispatch = business.sendWithOptions
+    if (dispatch != null) dispatch(message, message.submission, business.readDraft(), SendOptions(keepDraft = true))
+    else business.send(message, message.submission, business.readDraft())
 }
 
 @OptIn(ExperimentalFoundationApi::class)

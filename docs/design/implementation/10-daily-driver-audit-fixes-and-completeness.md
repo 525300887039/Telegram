@@ -520,3 +520,26 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 - 用户在设置里选择语言之前，优先使用应用自带的中文，缺的才用当前语言。自带的中文只覆盖界面会显示的核心文字，通知栏等其余文字仍是英文。
 - 在提示卡或「设置 → 语言」选择「简体中文」后，下载完成前仍用自带的中文，完成后全部改用官方语言包。
 - 界面文字、核心文字和日期共用 `LocaleController.usesBundledChinese()` 这一个判断。`LocaleController.java` 是上游文件，合并上游时保留这个方法、`getBundledChinese()`，以及 `getStringV2` 和 `createFormatter` 开头的调用。
+
+---
+
+## 十一、2026-12-16 日常使用检查后的第一批修复
+
+对照日常用法逐项检查后，先修阅读、发送、表情回应和媒体显示。设备检查随 `fixes` 套件运行，在 [ReadPositionCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ReadPositionCheck.kt)、[ComposerCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ComposerCheck.kt)、[ReactionCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ReactionCheck.kt) 和 [PictureCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/PictureCheck.kt)。
+
+| 现象 | 原因 | 现在的做法 | 主要文件 |
+| --- | --- | --- | --- |
+| 打开有新消息的会话，停在上次离开的位置；新消息还没看到就标为已读 | 打开时总是恢复旧位置；离底部不到一行就算看过 | 从第一条新消息开始显示，上方有分隔线；只有在屏幕上停留过的消息才标为已读，话题也一样 | [ChatReadPosition.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatReadPosition.kt)、[CachedChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt) |
+| 频道历史中间缺几个月，没有任何提示 | 没有加入的频道和评论区不记录本机缺哪一段 | 记录缺口，翻到附近时自动向服务器补齐；前后各提前加载一页 | [CachedHistory.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedHistory.kt)、[ChatCloudHistory.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatCloudHistory.kt) |
+| 点发送后输入框失去焦点，键盘收起 | 发送期间停用了输入框 | 输入框一直可用，期间输入的内容成为下一条草稿 | [ChatBusiness.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt)、[ChatComposerParts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatComposerParts.kt) |
+| 其他设备上的旧草稿让消息发不出去 | 云端草稿与本机不同时禁止发送 | 本机没有改动时接着用云端草稿，有改动时以本机为准，都不影响发送 | [ChatDraftStore.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatDraftStore.kt) |
+| GIF 只有约三分之一速度 | 每帧解码后还要再等一个固定时间 | 按文件里写明的时间播放 | [ChatAnimationClock.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatAnimationClock.kt)、[ChatAnimatedMedia.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatAnimatedMedia.kt) |
+| 别人的回应不更新；菜单列出频道不允许的表情；星星回应不显示；旧系统上部分表情是方块 | 服务器只主动通知自己消息上的回应；没有读取频道的设置；只识别普通和自定义表情；系统字体太旧 | 聊天在前台时每 15 秒查询屏幕上的消息；只提供频道和消息允许的表情；显示星星回应；字体缺少的表情用应用自带的图片 | [ChatReactions.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatReactions.kt)、[ChatCustomEmoji.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatCustomEmoji.kt) |
+| 查看器里图片最多占半屏；「加载原图」没有反应 | 图片放在固定高度的框里；原图存在照片目录，却只到缓存目录找 | 图片占满整页，单击隐藏工具栏，双击放大；原图下载后立即换上 | [ViewerPicture.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ViewerPicture.kt)、[LocalMediaViewer.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/LocalMediaViewer.kt) |
+| 链接预览没有图片；资料页的媒体只有灰色图标 | 没有读取网页图片；未下载的媒体没有预览 | 显示网页图片；先显示消息自带的小预览，再下载缩略图 | [ChatLinkPreview.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatLinkPreview.kt)、[ExpressiveProfile.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveProfile.kt) |
+
+聊天页的 `CachedChatBody` 是寄存器用得最多的方法，修改时注意：
+
+- 方法超过 255 个寄存器时，D8 和 R8 会生成系统拒绝加载的类，打开聊天就会崩溃。编译和单元测试都不会报错，Debug 正常也不代表 Release 正常。
+- 每次构建正式版后运行 [check-dex-registers.mjs](../check-dex-registers.mjs)，`0b2652b9c` 的结果是 239。
+- 新的状态放进 [ChatScreenState.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatScreenState.kt)，新的界面放进 [ChatMessageParts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageParts.kt) 等单独的函数。每个参数约占三个寄存器，最费。

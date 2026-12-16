@@ -33,9 +33,10 @@ private const val FORUM_PINS = 100
 
 /**
  * The newest pinned message that the database has for the chat, or for the topic. The data of the chat names one as well, which is
- * newer where no news of the pins came in; [answered] tells that the server has listed them since. Storage queue only.
+ * newer where no news of the pins came in: that is [named], or else the copy in the database from an earlier session. It does not
+ * count any more once the pins are [settled]. Storage queue only.
  */
-internal fun readPinnedMessage(database: SQLiteDatabase, key: ChatKey, answered: Boolean): StoredPin {
+internal fun readPinnedMessage(database: SQLiteDatabase, key: ChatKey, named: Int?, settled: Boolean): StoredPin {
     val spec = cachedMessagesSqlSpec(key)
     val ignored = ignoredRestrictionReasonsForAccount(key.account.slot)
     var newest: PinnedMessage? = null
@@ -51,58 +52,77 @@ internal fun readPinnedMessage(database: SQLiteDatabase, key: ChatKey, answered:
         }
     } finally { pins.dispose() }
     if (key.topicId != 0L) return StoredPin(newest, current = newest != null)
-    if (answered) return StoredPin(newest, current = true)
+    if (settled) return StoredPin(newest, current = true)
+    val known = newest?.id ?: 0
+    val name = named ?: storedName(database, key)
+    val shown = if (name != null && name > known) PinnedMessage(name, cachedPreview(database, spec, name, ignored)) else newest
+    return StoredPin(shown, current = (shown == null || shown.text != null) && (name == null || name == known))
+}
+
+private fun storedName(database: SQLiteDatabase, key: ChatKey): Int? {
     val details = if (key.dialogId > 0) "user_settings" else "chat_settings_v2"
     val cursor = database.queryFinalized("SELECT pinned FROM $details WHERE uid = ?", abs(key.dialogId))
-    val named = try { if (cursor.next()) cursor.intValue(0) else 0 } finally { cursor.dispose() }
-    val shown = if (named > (newest?.id ?: 0)) PinnedMessage(named, cachedPreview(database, spec, named, ignored)) else newest
-    return StoredPin(shown, current = (shown == null || shown.text != null) && named == (newest?.id ?: 0))
+    return try { if (cursor.next()) cursor.intValue(0) else null } finally { cursor.dispose() }
 }
 
-/** What the data of the chat in memory says, until the database has been read. */
-private fun namedPin(key: ChatKey): PinnedMessage? {
+/** The pin that the data of the chat names, 0 for none, or null while that is not loaded. It mostly stays in memory: see [loadPermissionMetadata]. */
+private fun namedPin(key: ChatKey): Int? {
     if (!key.account.isCurrent() || key.topicId != 0L || isSecretDialog(key.dialogId)) return null
     val controller = MessagesController.getInstance(key.account.slot)
-    val id = if (key.dialogId > 0) controller.getUserFull(key.dialogId)?.pinned_msg_id else controller.getChatFull(-key.dialogId)?.pinned_msg_id
-    return id?.takeIf { it > 0 }?.let { PinnedMessage(it) }
+    return if (key.dialogId > 0) controller.getUserFull(key.dialogId)?.pinned_msg_id else controller.getChatFull(-key.dialogId)?.pinned_msg_id
 }
 
-/**
- * Asks the server what is pinned in the chat, or in the topic, and keeps the answer in the database. The chat hears from there that
- * something has changed.
- */
-private suspend fun fetchPinnedMessages(key: ChatKey) {
+/** The data of a chat is loaded once, and does not hear of later pins by itself. */
+private fun namePin(key: ChatKey, id: Int) {
+    if (key.topicId != 0L) return
+    val controller = MessagesController.getInstance(key.account.slot)
+    if (key.dialogId > 0) controller.getUserFull(key.dialogId)?.pinned_msg_id = id else controller.getChatFull(-key.dialogId)?.pinned_msg_id = id
+}
+
+/** Asks the server what is pinned in the chat, or in the topic. Returns the newest of them, or 0. */
+private suspend fun fetchPinnedMessages(key: ChatKey): Int = keepPinnedMessages(key, nativeSearchMessages(key, "", pinnedOnly = true, limit = PINS))
+
+/** Writes the [answer] of the server to the database. The chat hears from there that something has changed. */
+internal fun keepPinnedMessages(key: ChatKey, answer: TLRPC.messages_Messages): Int {
     val slot = key.account.slot
-    val answer = nativeSearchMessages(key, "", pinnedOnly = true, limit = PINS)
     val messages = answer.messages.filter { it.id > 0 && it !is TLRPC.TL_messageEmpty && it !is TLRPC.TL_messageService }
         .associateTo(HashMap()) { it.id to MessageObject(slot, it, false, false) }
     val wholeChat = key.topicId == 0L
-    if (messages.isEmpty() && !wholeChat) return // Says nothing about the pins of the other topics.
+    if (messages.isEmpty() && !wholeChat) return 0 // Says nothing about the pins of the other topics.
     MessagesStorage.getInstance(slot).updatePinnedMessages(
         key.dialogId, ArrayList(messages.keys.sortedDescending()), true, maxOf(answer.count, messages.size),
         if (wholeChat) 0 else 1, // 0 replaces all the pins of the chat.
         wholeChat && answer.messages.size < PINS, messages
     )
+    return messages.keys.maxOrNull() ?: 0
 }
 
 /**
  * What is pinned in the chat, or in the topic. The message is mostly far above those that are loaded, and may not be on this device at
- * all. The server is asked about it once for as long as the chat is open. It is looked up again whenever one of [changes] is another.
+ * all. While the chat is open, the server is asked once about whatever the data of the chat names. It is looked up again whenever one of
+ * [changes] is another.
  */
 @Composable
-internal fun rememberPinnedMessage(key: ChatKey, vararg changes: Any?): PinnedMessage? {
+internal fun rememberPinnedMessage(key: ChatKey, vararg changes: Any?, fetch: suspend (ChatKey) -> Int = ::fetchPinnedMessages): PinnedMessage? {
     val scope = rememberCoroutineScope()
-    var pinned by remember(key) { mutableStateOf(namedPin(key)) }
-    var asked by remember(key) { mutableStateOf(false) }
-    var answered by remember(key) { mutableStateOf(false) }
+    var pinned by remember(key) { mutableStateOf(namedPin(key)?.takeIf { it > 0 }?.let { PinnedMessage(it) }) }
+    var asked by remember(key) { mutableStateOf<Int?>(null) }
+    // What the data of the chat names since it agrees with the database, or since the server has answered. Until it names something else, because it
+    // was loaded again, the database is right: that is where updates go.
+    var agreed by remember(key) { mutableStateOf<Int?>(null) }
+    fun agree(id: Int) { namePin(key, id); agreed = id }
     LaunchedEffect(key, *changes) {
         if (isSecretDialog(key.dialogId)) return@LaunchedEffect
-        val stored = readStorage(key, StoredPin(pinned, current = true)) { readPinnedMessage(it, key, answered) }
+        val named = namedPin(key)
+        val settled = agreed != null && (named == null || named == agreed)
+        val stored = readStorage(key, StoredPin(pinned, current = true)) { readPinnedMessage(it, key, named, settled) }
         pinned = stored.message
-        if (stored.current || asked || !permissionIdentityValid(key)) return@LaunchedEffect
-        asked = true
+        if (stored.current && named != null && named == namedPin(key)) agree(stored.message?.id ?: 0)
+        val question = named ?: -1
+        if (stored.current || asked == question || !permissionIdentityValid(key)) return@LaunchedEffect
+        asked = question
         scope.launch {
-            try { fetchPinnedMessages(key); answered = true } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) { FileLog.e(failure) }
+            try { agree(fetch(key)) } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) { FileLog.e(failure) }
         }
     }
     return pinned

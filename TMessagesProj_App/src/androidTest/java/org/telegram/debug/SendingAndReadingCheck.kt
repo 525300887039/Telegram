@@ -233,26 +233,28 @@ internal fun checkStoredPins(folder: File) {
             statement.step()
         } finally { statement.dispose() }
     }
-    fun expect(label: String, key: ChatKey, wanted: StoredPin, answered: Boolean = false) {
-        val found = readPinnedMessage(db, key, answered)
+    fun expect(label: String, key: ChatKey, wanted: StoredPin, named: Int? = null, settled: Boolean = false) {
+        val found = readPinnedMessage(db, key, named, settled)
         check(found == wanted) { "$label: $found" }
     }
     try {
         MessagesStorage.createTables(db)
         expect("nothing is pinned", chat, StoredPin(null, current = true))
+        expect("only the data in memory names it", chat, StoredPin(PinnedMessage(40), current = false), named = 40)
         run("REPLACE INTO chat_settings_v2(uid, pinned) VALUES(9242, 50)")
         expect("only its number is known", chat, StoredPin(PinnedMessage(50), current = false))
+        expect("taken down since that was written", chat, StoredPin(null, current = true), named = 0)
         db.put(chat.dialogId, message(50, "活动公告"))
         expect("read before, but the list of pins is old", chat, StoredPin(PinnedMessage(50, "活动公告"), current = false))
         pin(chat, 50)
         expect("everything fits", chat, StoredPin(PinnedMessage(50, "活动公告"), current = true))
         pin(chat, 60, message(60, "新的公告"))
         expect("a newer one came in", chat, StoredPin(PinnedMessage(60, "新的公告"), current = false))
-        expect("the server has listed them", chat, StoredPin(PinnedMessage(60, "新的公告"), current = true), answered = true)
+        expect("the server has listed them", chat, StoredPin(PinnedMessage(60, "新的公告"), current = true), settled = true)
         db.put(chat.dialogId, message(60, "改过的公告"))
-        expect("edited since", chat, StoredPin(PinnedMessage(60, "改过的公告"), current = true), answered = true)
+        expect("edited since", chat, StoredPin(PinnedMessage(60, "改过的公告"), current = true), settled = true)
         run("DELETE FROM chat_pinned_v2")
-        expect("taken down", chat, StoredPin(null, current = true), answered = true)
+        expect("taken down", chat, StoredPin(null, current = true), named = 60, settled = true)
 
         val friend = ChatKey(chat.account, 9243)
         run("REPLACE INTO user_settings(uid, pinned) VALUES(9243, 4)")
@@ -265,6 +267,61 @@ internal fun checkStoredPins(folder: File) {
         expect("another topic", chat.copy(topicId = 4), StoredPin(PinnedMessage(72, "第四个话题"), current = true))
         expect("a topic without one", chat.copy(topicId = 5), StoredPin(null, current = false))
     } finally { db.close() }
+}
+
+/** The data of most chats stays in memory, and says no more than the number of the pin. */
+internal fun ReadOnlyDialogsCheck.checkNamedPin(activity: Activity) {
+    val storage = MessagesStorage.getInstance(0)
+    val key = UserConfig.getInstance(0).let { ChatKey(DialogAccount(0, it.clientUserId, it.loginTime), -9_400_020) }
+    val full = TLRPC.TL_channelFull().apply { id = -key.dialogId }
+    fun message(id: Int, text: String) = TLRPC.TL_message().apply {
+        this.id = id; date = id; message = text; flags = 256
+        peer_id = TLRPC.TL_peerChannel().apply { channel_id = -key.dialogId }
+        from_id = peer_id
+    }
+    val asked = AtomicInteger()
+    var pinned = emptyList<TLRPC.Message>()
+    var news by mutableIntStateOf(0)
+    fun open() {
+        show(activity) { Text("会话") }
+        await("closed") { has("会话") }
+        show(activity) {
+            val pin = rememberPinnedMessage(key, news, fetch = { chat ->
+                asked.incrementAndGet()
+                keepPinnedMessages(chat, TLRPC.TL_messages_channelMessages().apply { messages.addAll(pinned); count = pinned.size })
+            })
+            Text(if (pin == null) "没有置顶" else "置顶 ${pin.id}：${pin.text}")
+        }
+    }
+    fun expect(label: String, line: String, requests: Int) {
+        val found = runCatching { await(label) { runOnMainSync { news++ }; SystemClock.sleep(100); has(line) } }.isSuccess
+        check(found && asked.get() == requests) { "$label: ${nodes().mapNotNull { it.text }}, ${asked.get()} requests, named ${full.pinned_msg_id}" }
+    }
+    try {
+        open()
+        expect("the data of the chat is not here yet", "没有置顶", requests = 0)
+        pinned = listOf(message(233, "频道介绍"), message(100, "旧公告"))
+        runOnMainSync { full.pinned_msg_id = 233; MessagesController.getInstance(0).putChatFull(full) }
+        expect("it names one, and the server says what is in it", "置顶 233：频道介绍", requests = 1)
+        storage.updatePinnedMessages(key.dialogId, arrayListOf(233), false, -1, 0, false, null)
+        expect("taken down, the one before it is known", "置顶 100：旧公告", requests = 1)
+        open()
+        expect("opened again, there is nothing to ask", "置顶 100：旧公告", requests = 1)
+        pinned = listOf(message(300, "新公告"), message(100, "旧公告"))
+        runOnMainSync { full.pinned_msg_id = 300 }
+        open()
+        expect("another one since the last look", "置顶 300：新公告", requests = 2)
+        pinned = listOf(message(400, "活动公告")) + pinned
+        runOnMainSync { full.pinned_msg_id = 400 }
+        expect("the data was loaded again while the chat is open", "置顶 400：活动公告", requests = 3)
+        pinned = emptyList()
+        runOnMainSync { full.pinned_msg_id = 0 }
+        expect("none are left", "没有置顶", requests = 4)
+    } finally {
+        storage.storageQueue.postRunnable {
+            for (table in listOf("chat_pinned_v2", "chat_pinned_count")) storage.database.executeFast("DELETE FROM $table WHERE uid = ${key.dialogId}").stepThis().dispose()
+        }
+    }
 }
 
 internal fun ReadOnlyDialogsCheck.checkPinnedBar(activity: Activity, store: ChatDraftStore) {

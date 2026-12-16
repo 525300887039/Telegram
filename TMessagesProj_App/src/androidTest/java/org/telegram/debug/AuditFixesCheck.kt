@@ -109,7 +109,7 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("reply to a notification of a locked app: kept as a draft") { checkReplyKept { label, condition -> await(label, condition) } }
         part("sending: an album, a GIF and long screenshots, each the way it is meant") { checkPicturesGoOut() }
         part("forwarding: the list goes on, and a search has every chat") { checkForwardList(activity); checkStoredChatNames(folder) }
-        part("pinned message: what it says, also when it was never loaded") { checkStoredPins(folder); checkPinnedBar(activity, ChatDraftStore(prefs)) }
+        part("pinned message: what it says, also when it was never loaded") { checkStoredPins(folder); checkNamedPin(activity); checkPinnedBar(activity, ChatDraftStore(prefs)) }
         part("names over a message: lead to whoever it is") { checkNamesLead(activity, ChatDraftStore(prefs)) }
         part("views and votes: of what is in view, and from the database") { checkStoredCounts(folder); checkLiveMessages(activity, ChatDraftStore(prefs)) }
         part("headphones: without them it stops") { checkHeadphonesOff(activity, clip(folder, "noisy.mp4")) }

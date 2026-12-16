@@ -33,7 +33,10 @@ internal fun ReadOnlyDialogsCheck.checkReactions(activity: Activity, folder: Fil
             answer.await()
             rows = rows.map { if (it.id == message.id) it.copy(reactions = withOwnReactions(it.reactions, reactions)) else it }
         },
-        pollReactions = { asked.addAll(it.map(CachedMessage::id)) }
+        pollReactions = { asked.addAll(it.map(CachedMessage::id)) },
+        reactionUsers = { _, offset ->
+            ReactionUsers(listOf(ReactionUser(if (offset == null) 1 else 2, if (offset == null) "甲" else "乙", ReactionOption("👍"))), 2, next = "more")
+        }
     )
     fun next(messages: List<CachedMessage>) {
         sent.clear()
@@ -70,6 +73,17 @@ internal fun ReadOnlyDialogsCheck.checkReactions(activity: Activity, folder: Fil
     tap("🎉")
     await("picked for the album") { has("🎉 1") && !has("消息操作") && sent.toList() == listOf(21 to listOf("🎉")) }
     answer.complete(Unit)
+
+    next(listOf(row(40, "看看是谁", likes = 2).apply { source!!.reactions = TLRPC.TL_messageReactions().apply { can_see_list = true } }))
+    await("a message that tells who reacted") { has("👍 2") && has("操作") }
+    tap("操作")
+    await("the way to them") { has("查看回应的人") }
+    tap("查看回应的人")
+    await("the first page") { has("回应的人（2）") && has("甲") && has("加载更多") }
+    tap("加载更多")
+    await("everybody, and nothing left to load") { has("甲") && has("乙") && !has("加载更多") }
+    tap("关闭")
+    await("the list is closed") { !has("乙") && !has("消息操作") }
 
     asked.clear()
     next(listOf(row(32, "自己的", mine = true), row(31, "别人的")))

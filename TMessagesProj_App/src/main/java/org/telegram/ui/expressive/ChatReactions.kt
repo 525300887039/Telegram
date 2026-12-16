@@ -335,7 +335,9 @@ internal fun ReactionUsersDialog(account: DialogAccount, load: suspend (offset: 
                 }
                 if (loading) item { Box(Modifier.fillMaxWidth().padding(12.dp), Alignment.Center) { CircularProgressIndicator(Modifier.size(24.dp)) } }
                 error?.let { text -> item { Text(text, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) } }
-                if (!loading && (error != null || pages.lastOrNull()?.next != null)) {
+                // Telegram names a next page even after the last one.
+                val more = pages.lastOrNull()?.let { page -> page.next != null && pages.sumOf { it.users.size } < page.total } == true
+                if (!loading && (error != null || more)) {
                     item { TextButton(onClick = { request++ }) { Text(if (error != null) "重试" else "加载更多") } }
                 }
             }

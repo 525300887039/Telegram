@@ -65,18 +65,20 @@ internal fun scheduleEpochFromLocal(year: Int, month0: Int, day: Int, hour: Int,
     return (cal.timeInMillis / 1000L).toInt()
 }
 
-/** A selectable reaction: plain emoji or a custom-emoji document. */
+private val VARIATION_SELECTOR = Char(0xFE0F).toString()
+
+/** A selectable reaction: plain emoji, named as Telegram names it, or a custom-emoji document. */
 internal data class ReactionOption(val emoji: String = "", val documentId: Long = 0L) {
     val isCustom: Boolean get() = documentId != 0L
-    /** For plain text; where there is room for a picture, [ReactionText] draws it. */
-    val label: String get() = if (isCustom) CUSTOM_EMOJI_FALLBACK else emoji
+    /** For plain text; where there is room for a picture, [ReactionText] draws it. A single symbol needs the selector to get its colors. */
+    val label: String get() = if (isCustom) CUSTOM_EMOJI_FALLBACK else if (emoji.length == 1) emoji + VARIATION_SELECTOR else emoji
     fun toTl(): TLRPC.Reaction =
         if (isCustom) TLRPC.TL_reactionCustomEmoji().apply { document_id = documentId }
         else TLRPC.TL_reactionEmoji().apply { emoticon = emoji }
 
     companion object {
         fun fromTl(r: TLRPC.Reaction?): ReactionOption? = when (r) {
-            is TLRPC.TL_reactionEmoji -> r.emoticon?.takeIf { it.isNotBlank() }?.let { ReactionOption(emoji = it) }
+            is TLRPC.TL_reactionEmoji -> r.emoticon?.replace(VARIATION_SELECTOR, "")?.takeIf { it.isNotBlank() }?.let { ReactionOption(emoji = it) }
             is TLRPC.TL_reactionCustomEmoji -> ReactionOption(documentId = r.document_id)
             else -> null
         }
@@ -172,21 +174,20 @@ internal fun nativePinScope(key: ChatKey): PinScope {
     return if (chat != null && ChatObject.isChannelAndNotMegaGroup(chat)) PinScope.Channel else PinScope.Group
 }
 
-/** All reactions the chat allows for the current user (emoji + premium custom emoji when allowed). */
+/** The reactions that this account can use in the chat: emoji, and custom emoji where those are allowed. */
 internal fun nativeAvailableReactions(key: ChatKey): List<ReactionOption> {
     val slot = key.account.slot
     val controller = MessagesController.getInstance(slot)
     val media = MediaDataController.getInstance(slot)
     val premium = UserConfig.getInstance(slot).isPremium
-    val all = media.reactionsList.orEmpty()
-        .filter { !it.inactive && (premium || !it.premium) }
-        .mapNotNull { it.reaction?.takeIf { e -> e.isNotBlank() }?.let { e -> ReactionOption(emoji = e) } }
+    val (usable, refused) = media.reactionsList.orEmpty().filter { !it.reaction.isNullOrBlank() }.partition { !it.inactive && (premium || !it.premium) }
+    val all = usable.map { ReactionOption(emoji = it.reaction) }.ifEmpty { DEFAULT_QUICK_REACTIONS } // Until the list is here.
     val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
     val available = chat?.let { controller.getChatFull(it.id)?.available_reactions }
     val customAllowed = premium && (chat == null || (available as? TLRPC.TL_chatReactionsAll)?.allow_custom == true)
     val base = when (available) {
         is TLRPC.TL_chatReactionsNone -> emptyList()
-        is TLRPC.TL_chatReactionsSome -> available.reactions.mapNotNull { ReactionOption.fromTl(it) }
+        is TLRPC.TL_chatReactionsSome -> available.reactions.mapNotNull { ReactionOption.fromTl(it) } - refused.map { ReactionOption(emoji = it.reaction) }.toSet()
         else -> all
     }
     val custom = if (!customAllowed) emptyList() else
@@ -198,30 +199,6 @@ internal fun nativeAvailableReactions(key: ChatKey): List<ReactionOption> {
 
 internal fun nativeMaxReactions(slot: Int): Int =
     runCatching { MessagesController.getInstance(slot).maxUserReactionsCount }.getOrDefault(1).coerceAtLeast(1)
-
-internal fun nativeChosenReactions(message: CachedMessage): List<ReactionOption> =
-    message.source?.reactions?.results.orEmpty()
-        .filter { it.chosen }
-        .sortedBy { it.chosen_order }
-        .mapNotNull { ReactionOption.fromTl(it.reaction) }
-
-/** Sends the complete reaction set for a message (empty = remove all). */
-internal suspend fun nativeSetReactions(key: ChatKey, messageId: Int, reactions: List<ReactionOption>) {
-    val slot = key.account.slot
-    val controller = MessagesController.getInstance(slot)
-    val peer = controller.getInputPeer(key.dialogId)
-    check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
-    val res = sendExpressiveRpc(slot, TLRPC.TL_messages_sendReaction().apply {
-        this.peer = peer
-        msg_id = messageId
-        flags = flags or 1
-        if (reactions.isNotEmpty()) {
-            add_to_recent = true
-            reactions.forEach { reaction.add(it.toTl()) }
-        }
-    })
-    if (res is TLRPC.Updates) controller.processUpdates(res, false)
-}
 
 /** Extra forward targets: archived chats and contacts without an open dialog. */
 internal fun nativeExtraForwardTargets(key: ChatKey, existing: Set<Long>): List<ForwardTarget> {
@@ -377,57 +354,45 @@ internal fun PinnedMessagesDialog(key: ChatKey, onJump: (Int) -> Unit, onDismiss
     )
 }
 
-/** P2-B5: full reaction picker with multi-select (premium users may pick several). */
+/** All reactions of the chat. An account that may leave several on a message picks them together; otherwise one tap is enough. */
 @Composable
 internal fun FullReactionPickerDialog(
     account: DialogAccount,
     options: List<ReactionOption>,
     initial: List<ReactionOption>,
     maxReactions: Int,
-    onApply: suspend (List<ReactionOption>) -> Unit,
-    onDone: (String) -> Unit,
+    onPick: (List<ReactionOption>) -> Unit,
     onDismiss: () -> Unit
 ) {
     var picked by remember(initial) { mutableStateOf(initial) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
+    val several = maxReactions > 1
     AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
+        onDismissRequest = onDismiss,
         shape = RoundedCornerShape(24.dp),
-        title = { Text(if (maxReactions > 1) "选择回应（最多 $maxReactions 个）" else "选择回应") },
+        title = { Text(if (several) "选择回应（最多 $maxReactions 个）" else "选择回应") },
         text = {
-            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                 if (options.isEmpty()) Text("此会话未开放回应。")
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     options.forEach { opt ->
-                        val selected = opt in picked
                         Surface(
                             shape = RoundedCornerShape(14.dp),
-                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.clickable(enabled = !busy) { picked = toggleReactionSelection(picked, opt, maxReactions) }
+                            color = if (opt in picked) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.clickable {
+                                val next = toggleReactionSelection(picked, opt, maxReactions)
+                                if (several) picked = next else onPick(next)
+                            }
                         ) {
                             ReactionText(account, listOf(opt to ""), Modifier.padding(horizontal = 10.dp, vertical = 6.dp), MaterialTheme.typography.titleMedium)
                         }
                     }
                 }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
         },
         confirmButton = {
-            TextButton(enabled = !busy && picked != initial, onClick = {
-                busy = true
-                scope.launch {
-                    try {
-                        onApply(picked)
-                        onDone(if (picked.isEmpty()) "已移除回应" else "已更新回应：${picked.joinToString(" ") { it.label }}")
-                    } catch (c: CancellationException) { throw c }
-                    catch (e: Exception) { error = formatExpressiveRpcError(e, "回应失败") }
-                    finally { busy = false }
-                }
-            }) { Text(Ex.apply) }
+            if (several) TextButton(enabled = picked != initial, onClick = { onPick(picked) }) { Text(Ex.apply) }
         },
-        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(Ex.cancel) } }
+        dismissButton = { TextButton(onClick = onDismiss) { Text(Ex.cancel) } }
     )
 }
 

@@ -42,8 +42,6 @@ internal data class ForwardTarget(
     val topicTitle: String = ""
 )
 
-internal val DEFAULT_QUICK_REACTIONS = listOf("👍", "❤️", "🔥", "😂", "🎉", "👏")
-
 /** Callbacks isolate clipboard, reactions, edit, delete, pin, batch and forward actions for both live accounts and offline tests. */
 internal class ChatMessageActions(
     val canEdit: (CachedMessage) -> Boolean = { false },
@@ -55,8 +53,8 @@ internal class ChatMessageActions(
     /** P1-3: protected chat + "send copy" enabled → forward as a copy without the forward header. */
     val forwardAsCopy: (CachedMessage) -> Boolean = { false },
     val canReact: (CachedMessage) -> Boolean = { false },
-    val quickReactions: () -> List<String> = { DEFAULT_QUICK_REACTIONS },
-    val toggleReaction: suspend (CachedMessage, String) -> Unit = { _, _ -> error("不支持表情反应") },
+    /** The few that the menu offers first. */
+    val quickReactions: (CachedMessage) -> List<ReactionOption> = { DEFAULT_QUICK_REACTIONS },
     val copyText: (CachedMessage) -> Unit = {},
     val editMessage: suspend (CachedMessage, String) -> Unit = { _, _ -> error("不支持编辑") },
     val deleteMessage: suspend (CachedMessage, Boolean) -> Unit = { _, _ -> error("不支持删除") },
@@ -80,10 +78,15 @@ internal class ChatMessageActions(
     val forwardWithOptions: suspend (List<CachedMessage>, ForwardTarget, ForwardOptions) -> Unit = { list, target, _ ->
         forwardBatch(list, target)
     },
-    /** P2-B5: full reaction list, per-user limit and "set the complete reaction set". */
     val availableReactions: (CachedMessage) -> List<ReactionOption> = { emptyList() },
+    /** How many reactions this account may leave on one message. */
     val maxReactions: () -> Int = { 1 },
+    /** Replaces the own reactions on a message. */
     val setReactions: (suspend (CachedMessage, List<ReactionOption>) -> Unit)? = null,
+    /** Asks how the reactions on these messages stand now. */
+    val pollReactions: (suspend (List<CachedMessage>) -> Unit)? = null,
+    /** Who reacted, page by page: the second value is the offset of the page. */
+    val reactionUsers: (suspend (CachedMessage, String?) -> ReactionUsers)? = null,
     val deleteBatch: suspend (List<CachedMessage>, Boolean) -> Unit = { list, forAll ->
         list.forEach { deleteMessage(it, forAll) }
     },
@@ -267,6 +270,8 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
         check(UserConfig.selectedAccount == key.account.slot) { "请先在 Telegram 主界面切换到此账号，再操作消息。" }
     }
+    fun reactionsFor(message: CachedMessage): List<ReactionOption> =
+        reactionChoices(nativeAvailableReactions(key), message, controller.getChatMaxUniqReactions(key.dialogId))
     fun deleteSources(sources: List<TLRPC.Message>, forAll: Boolean) {
         val chat = currentChat()
         // The server keeps no copy of a secret chat. The other device deletes only what it is told to over the encrypted chat.
@@ -317,37 +322,14 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         },
         canReact = { message ->
             val chat = currentChat()
-            val full = chat?.let { controller.getChatFull(it.id) }
             !isSecretDialog(key.dialogId) && message.id > 0 && !message.service && message.source != null && message.sendState == 0 &&
-                full?.available_reactions !is TLRPC.TL_chatReactionsNone
+                // Reactions on the own saved messages are tags, which only Premium has.
+                (key.dialogId != key.account.userId || UserConfig.getInstance(key.account.slot).isPremium) &&
+                chat?.let { controller.getChatFull(it.id)?.available_reactions } !is TLRPC.TL_chatReactionsNone &&
+                (chat == null || ChatObject.isChannelAndNotMegaGroup(chat) || ChatObject.canUserDoAction(chat, ChatObject.ACTION_SEND_REACTIONS))
         },
-        quickReactions = {
-            val chat = currentChat()
-            val available = chat?.let { controller.getChatFull(it.id)?.available_reactions }
-            val allowed = (available as? TLRPC.TL_chatReactionsSome)?.reactions
-                ?.mapNotNull { (it as? TLRPC.TL_reactionEmoji)?.emoticon?.takeIf { e -> e.isNotBlank() } }
-                ?.take(6)
-            if (!allowed.isNullOrEmpty()) allowed else DEFAULT_QUICK_REACTIONS
-        },
-        toggleReaction = { message, emoji ->
-            checkActiveAccount()
-            val fresh = loadCachedMessage(key, message.id)
-            checkActiveAccount()
-            val source = fresh?.source ?: error("原消息已不可用，请刷新。")
-            val peer = controller.getInputPeer(key.dialogId)
-            check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
-            val currentChosen = nativeChosenReactions(fresh)
-            val targetOption = ReactionOption(emoji = emoji)
-            val nextChosen = toggleReactionSelection(currentChosen, targetOption, nativeMaxReactions(key.account.slot))
-            val adding = targetOption in nextChosen
-            val req = TLRPC.TL_messages_sendReaction().apply {
-                this.peer = peer
-                this.msg_id = source.id
-                this.flags = this.flags or TLObject.FLAG_0
-                if (adding) this.add_to_recent = true
-                nextChosen.forEach { opt -> this.reaction.add(opt.toTl()) }
-            }
-            sendMessageUpdateRequest(key, req, "表情反应发送失败", ::checkActiveAccount)
+        quickReactions = { message ->
+            quickReactions(reactionsFor(message), MediaDataController.getInstance(key.account.slot).topReactions.orEmpty().mapNotNull { ReactionOption.fromTl(it) })
         },
         copyText = { message ->
             val content = message.source?.message?.takeIf { it.isNotBlank() } ?: message.text
@@ -505,11 +487,16 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 helper.sendMessage(objs, target.dialogId, options.hideSender || options.hideCaptions, options.hideCaptions, !options.silent, 0, replyTop, -1, 0L)
             }
         },
-        availableReactions = { nativeAvailableReactions(key) },
+        availableReactions = ::reactionsFor,
         maxReactions = { nativeMaxReactions(key.account.slot) },
         setReactions = { message, reactions ->
             checkActiveAccount()
-            nativeSetReactions(key, message.id, reactions)
+            nativeSetReactions(key, message, reactions)
+        },
+        pollReactions = { messages -> nativePollReactions(key, messages) },
+        reactionUsers = { message, offset ->
+            checkActiveAccount()
+            nativeReactionUsers(key, message, offset)
         },
         copyBatch = { messages ->
             val chat = currentChat()
@@ -592,6 +579,7 @@ private sealed interface MessageActionModal {
     data class Quote(val message: CachedMessage) : MessageActionModal
     data class PinOptions(val message: CachedMessage) : MessageActionModal
     data class Reactions(val message: CachedMessage) : MessageActionModal
+    data class ReactionUsers(val message: CachedMessage) : MessageActionModal
 }
 
 @Composable
@@ -608,7 +596,10 @@ internal fun MessageActionDialogs(
     onEnterMultiSelect: ((CachedMessage) -> Unit)? = null,
     /** P2-B5: quote-reply with (start, end) offsets into the message text. */
     onQuoteReply: ((CachedMessage, Int, Int) -> Unit)? = null,
-    mediaCaptionLimit: Int = 1024
+    mediaCaptionLimit: Int = 1024,
+    /** All messages of the selected row: reactions, forwarding and deleting are for an album as a whole. */
+    row: List<CachedMessage> = listOfNotNull(selectedMessage),
+    ownReactions: OwnReactions? = null
 ) {
     var modal by remember(selectedMessage) {
         mutableStateOf<MessageActionModal?>(selectedMessage?.let { MessageActionModal.Menu(it) })
@@ -632,8 +623,11 @@ internal fun MessageActionDialogs(
             val msg = current.message
             val hasCopyableText = (msg.source?.message?.takeIf { it.isNotBlank() } ?: msg.text).isNotBlank()
             val editable = actions.canEdit(msg)
-            val forwardable = actions.canForward(msg)
-            val deletable = actions.canDelete(msg)
+            val forwardable = row.all(actions.canForward)
+            val deletable = row.all(actions.canDelete)
+            // What the chat allows can arrive while the menu is open.
+            val rules = rememberNotificationRevision(account.slot, NotificationCenter.chatInfoDidLoad)
+            val host = row.reactionHost()
             AlertDialog(
                 onDismissRequest = ::closeAll,
                 shape = RoundedCornerShape(28.dp),
@@ -654,57 +648,19 @@ internal fun MessageActionDialogs(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        if (actions.canReact(msg)) {
-                            val quick = remember(msg) { actions.quickReactions() }
-                            val chosenSet = remember(msg.reactions) { msg.reactions.filter { it.chosen }.map { it.emoji }.toSet() }
-                            Row(
-                                Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
-                            ) {
-                                quick.forEach { emoji ->
-                                    val chosen = emoji in chosenSet
-                                    Surface(
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = if (chosen) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                                        modifier = Modifier.clickable(enabled = !busy) {
-                                            busy = true; dialogError = null
-                                            scope.launch {
-                                                try {
-                                                    actions.toggleReaction(msg, emoji)
-                                                    onFeedback(if (chosen) "已取消 $emoji 反应" else "已添加 $emoji 反应")
-                                                    busy = false
-                                                    modal = null
-                                                    onDismiss()
-                                                    onRefresh()
-                                                } catch (cancelled: CancellationException) {
-                                                    busy = false
-                                                    throw cancelled
-                                                } catch (failure: Exception) {
-                                                    busy = false
-                                                    dialogError = failure.message ?: "反应操作失败，请重试。"
-                                                }
-                                            }
-                                        }
-                                    ) {
-                                        Text(
-                                            emoji,
-                                            Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                            style = MaterialTheme.typography.titleMedium
-                                        )
-                                    }
-                                }
-                                if (actions.setReactions != null) {
-                                    Surface(
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                        modifier = Modifier.clickable(enabled = !busy, onClickLabel = "更多回应") {
-                                            dialogError = null
-                                            modal = MessageActionModal.Reactions(msg)
-                                        }
-                                    ) {
-                                        Text("＋", Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = MaterialTheme.typography.titleMedium)
-                                    }
-                                }
+                        if (ownReactions != null && actions.canReact(host)) {
+                            QuickReactionBar(
+                                account = account,
+                                options = remember(host, rules) { actions.quickReactions(host) },
+                                chosen = ownReactions.of(host),
+                                onPick = { ownReactions.toggle(host, it, actions.maxReactions()); closeAll() },
+                                onMore = { dialogError = null; modal = MessageActionModal.Reactions(host) }
+                            )
+                        }
+                        if (actions.reactionUsers != null && host.reactions.isNotEmpty() && host.source?.reactions?.can_see_list == true) {
+                            ActionSheetItem(ExpressiveIcons.Emoji, "查看回应的人") {
+                                dialogError = null
+                                modal = MessageActionModal.ReactionUsers(host)
                             }
                         }
                         if (hasCopyableText && actions.canCopy(msg)) {
@@ -881,7 +837,15 @@ internal fun MessageActionDialogs(
                 dismissButton = { TextButton(enabled = !busy, onClick = ::closeAll) { Text(Ex.cancel) } }
             )
         }
-        is MessageActionModal.Delete -> {
+        is MessageActionModal.Delete -> if (row.size > 1) {
+            BatchDeleteDialog(
+                messages = row,
+                actions = actions,
+                onFeedback = onFeedback,
+                onDone = { modal = null; onDismiss(); onRefresh() },
+                onDismiss = ::closeAll
+            )
+        } else {
             val msg = current.message
             val allowForAll = remember(msg) { actions.canDeleteForAll(msg) }
             var forAll by remember(msg) { mutableStateOf(allowForAll) }
@@ -945,7 +909,7 @@ internal fun MessageActionDialogs(
         }
         is MessageActionModal.Forward -> {
             AdvancedForwardDialog(
-                messages = listOf(current.message),
+                messages = row,
                 actions = actions,
                 onFeedback = onFeedback,
                 onDone = { modal = null; onDismiss(); onRefresh() },
@@ -994,23 +958,20 @@ internal fun MessageActionDialogs(
         }
         is MessageActionModal.Reactions -> {
             val msg = current.message
-            val setter = actions.setReactions
-            val options = remember(msg) { actions.availableReactions(msg) }
-            val initial = remember(msg) { nativeChosenReactions(msg) }
-            val limit = remember(msg) { actions.maxReactions() }
-            if (setter == null) {
-                LaunchedEffect(msg) { modal = MessageActionModal.Menu(msg) }
-            } else {
-                FullReactionPickerDialog(
-                    account = account,
-                    options = options,
-                    initial = initial,
-                    maxReactions = limit,
-                    onApply = { picked -> setter(msg, picked) },
-                    onDone = { note -> onFeedback(note); modal = null; onDismiss(); onRefresh() },
-                    onDismiss = ::closeAll
-                )
-            }
+            if (ownReactions == null) LaunchedEffect(msg) { modal = MessageActionModal.Menu(msg) }
+            else FullReactionPickerDialog(
+                account = account,
+                options = remember(msg) { actions.availableReactions(msg) },
+                initial = remember(msg) { ownReactions.of(msg) },
+                maxReactions = remember(msg) { actions.maxReactions() },
+                onPick = { ownReactions.pick(msg, it); closeAll() },
+                onDismiss = ::closeAll
+            )
+        }
+        is MessageActionModal.ReactionUsers -> {
+            val load = actions.reactionUsers
+            if (load == null) LaunchedEffect(current) { modal = null }
+            else ReactionUsersDialog(account, load = { offset -> load(current.message, offset) }, onDismiss = ::closeAll)
         }
     }
 }

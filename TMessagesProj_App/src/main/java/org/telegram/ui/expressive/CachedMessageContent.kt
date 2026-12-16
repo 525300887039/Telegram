@@ -153,13 +153,18 @@ internal fun validatePollVote(poll: CachedPoll, selected: List<ByteArray>): Stri
     return null
 }
 
+/** How a reaction looks that was paid for with Stars. */
+internal const val PAID_REACTION = "⭐"
+
 @Immutable
 internal data class MessageReactionChip(
     /** Empty for a custom emoji. */
     val emoji: String,
     val count: Int,
     val chosen: Boolean = false,
-    val customDocumentId: Long = 0L
+    val customDocumentId: Long = 0L,
+    /** With Stars: counted on its own, and not one of the own reactions that can be changed. */
+    val paid: Boolean = false
 ) {
     val reaction: ReactionOption get() = ReactionOption(emoji, customDocumentId)
 }
@@ -216,14 +221,8 @@ internal data class CachedMedia(val kind: MediaKind, val title: String, val deta
 internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip> =
     message.reactions?.results.orEmpty().mapNotNull { rc ->
         if (rc.count <= 0) return@mapNotNull null
-        when (val reaction = rc.reaction) {
-            is TLRPC.TL_reactionEmoji -> {
-                val emoji = reaction.emoticon?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                MessageReactionChip(emoji, rc.count, rc.chosen)
-            }
-            is TLRPC.TL_reactionCustomEmoji -> MessageReactionChip("", rc.count, rc.chosen, customDocumentId = reaction.document_id)
-            else -> null
-        }
+        if (rc.reaction is TLRPC.TL_reactionPaid) return@mapNotNull MessageReactionChip(PAID_REACTION, rc.count, rc.chosen, paid = true)
+        ReactionOption.fromTl(rc.reaction)?.let { MessageReactionChip(it.emoji, rc.count, rc.chosen, customDocumentId = it.documentId) }
     }
 
 internal fun ignoredRestrictionReasonsForAccount(account: Int): Set<String> {

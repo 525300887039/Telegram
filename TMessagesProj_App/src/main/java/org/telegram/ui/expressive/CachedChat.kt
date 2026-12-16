@@ -138,6 +138,7 @@ private class FollowState {
             onDispose { nc?.setOpenedDialogId(0, 0) }
         }
         LaunchedEffect(target, mediaActive) { if (mediaActive && !permissions.ready) permissions.load() }
+        LaunchedEffect(target, mediaActive, permissions.ready) { if (mediaActive && permissions.ready) loadMissingChatFull(target) }
         DisposableEffect(permissions) { onDispose { permissions.close() } }
         DisposableEffect(cloudHistory) { onDispose { cloudHistory.close() } }
         var botStartConsumed by rememberSaveable(target) { mutableStateOf(false) }
@@ -519,6 +520,10 @@ private class FollowState {
     var lastMessages by remember(target) { mutableStateOf(emptyList<CachedMessage>()) }
     val messages = result?.getOrNull() ?: lastMessages
     SideEffect { if (result?.isSuccess == true) lastMessages = messages }
+    val ownReactions = remember(target, messageActions) {
+        OwnReactions(send = { message, reactions -> messageActions?.setReactions?.invoke(message, reactions) }, onRefused = { feedback = it })
+    }
+    SideEffect { ownReactions.update(messages) }
     val displayItems = remember(messages) { buildChatDisplayItems(messages) }
     val activeReplyKeyboard = remember(messages) { resolveActiveReplyKeyboard(messages) }
     LaunchedEffect(activeReplyKeyboard?.messageId) {
@@ -545,6 +550,7 @@ private class FollowState {
     NewestSeenEffect(displayItems, position, chatInView && positionSettled, secretDialog) { message ->
         if (seen.let { it == null || isNewerMessage(message.id, it.id, secretDialog) }) seen = message
     }
+    ReactionPollEffect(displayItems, position, chatInView, messageActions?.pollReactions)
     val newestId = messages.newestReadable(secretDialog)?.id
     val seenLatest = !hasNewer && newestId != null && seen?.id == newestId
     val autoMarkCallback by rememberUpdatedState(onAutoMarkAsRead)
@@ -1021,6 +1027,7 @@ private class FollowState {
     }
     if (messageActions != null) {
         val mediaCaptionLimit = serverCaptionLimit(target.account.slot)
+        val actionRow = actionTarget?.let { chosen -> displayItems.firstOrNull { chosen.id in it.allIds }?.messages ?: listOf(chosen) }.orEmpty()
         MessageActionDialogs(
             account = target.account,
             selectedMessage = actionTarget,
@@ -1031,11 +1038,13 @@ private class FollowState {
             onRefresh = onRefresh,
             onDismiss = { actionTarget = null },
             pinnedMessageId = pinnedMessageId,
-            onEnterMultiSelect = { msg -> selectedIds = setOf(msg.id) },
+            onEnterMultiSelect = { selectedIds = actionRow.map { it.id }.toSet() },
             onQuoteReply = { msg, start, end ->
                 save(draft.copy(replyId = msg.id, quoteReplyId = msg.id, quoteStart = start, quoteEnd = end))
             },
-            mediaCaptionLimit = mediaCaptionLimit
+            mediaCaptionLimit = mediaCaptionLimit,
+            row = actionRow,
+            ownReactions = ownReactions
         )
         if (batchForwardOpen && selectedMessages.isNotEmpty()) {
             AdvancedForwardDialog(
@@ -1273,18 +1282,20 @@ private class FollowState {
             }
         }
     }
-    feedback?.let { note ->
-        Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-        ) {
-            Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(note, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { feedback = null }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text(Ex.gotIt) }
-            }
+    val isReadOnlyChannel = remember(target.account.slot, target.dialogId, business) {
+        if (business == null || target.dialogId >= 0) false
+        else {
+            val chat = org.telegram.messenger.MessagesController.getInstance(target.account.slot).getChat(-target.dialogId)
+            chat != null && org.telegram.messenger.ChatObject.isChannelAndNotMegaGroup(chat) && !org.telegram.messenger.ChatObject.canPost(chat)
         }
+    }
+    val collapseReadOnlyComposer = isReadOnlyChannel &&
+        draft.text.isEmpty() && draft.replyId == 0 && !draft.hasAttachments && draft.submission.isEmpty()
+    // Where there is no composer, its place for errors is missing too.
+    val composerShown = selectedIds.isEmpty() && bottomBarMode == ChatBottomBarMode.Normal && !collapseReadOnlyComposer
+    val failure = actionError.takeIf { !composerShown }
+    (failure ?: feedback)?.let { note ->
+        ChatNote(note, failed = failure != null, onClose = { if (failure != null) actionError = null else feedback = null })
     }
     if (result?.isFailure == true) {
         Surface(
@@ -1466,6 +1477,35 @@ private class FollowState {
                         !message.media.spoiler &&
                         message.media.secretTtlSeconds == 0
                     val timeLabel = remember(message.date) { formatBubbleDateTime(message.date) }
+                    val reactionHost = item.messages.reactionHost()
+                    val footer: @Composable (bare: Boolean) -> Unit = { bare ->
+                        MessageFooter(
+                            message = message,
+                            account = target.account,
+                            reactions = ownReactions.chips(reactionHost),
+                            time = timeLabel,
+                            ink = if (bare) MaterialTheme.colorScheme.onSurfaceVariant else bubbleInk,
+                            bare = bare,
+                            secret = secretDialog,
+                            replyEnabled = draft.submission.isEmpty(),
+                            retryEnabled = retrying == null,
+                            onReact = when {
+                                messageActions?.setReactions == null || !messageActions.canReact(reactionHost) -> null
+                                multiSelectMode && selectable -> { _ -> toggleSelection() }
+                                else -> { reaction -> ownReactions.toggle(reactionHost, reaction, messageActions.maxReactions()) }
+                            },
+                            onReply = { save(draft.withReply(message.id)) },
+                            onActions = if (messageActions != null && !message.service) ({ actionTarget = message }) else null,
+                            onComments = if (message.hasComments && onOpenComments != null && !message.service) ({ onOpenComments(message) }) else null,
+                            onRetry = if (business != null && message.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) ({
+                                retrying = message.id
+                                scope.launch {
+                                    runCatching { business.retry(message) }.onFailure { actionError = it.message }
+                                    retrying = null; onRefresh()
+                                }
+                            }) else null
+                        )
+                    }
                     Column(
                         modifier = Modifier.widthIn(max = bubbleMaxWidth),
                         horizontalAlignment = if (message.mine) Alignment.End else Alignment.Start
@@ -1504,6 +1544,7 @@ private class FollowState {
                                 if (business != null) {
                                     NativeMessageTransfer(target, message, onRefresh)
                                 }
+                                footer(true)
                             }
                         } else {
                         Surface(
@@ -1585,136 +1626,7 @@ private class FollowState {
                                     } else message
                                     NativeMessageTransfer(target, transferMsg, onRefresh)
                                 }
-                                if (message.reactions.isNotEmpty()) {
-                                    FlowRow(
-                                        Modifier.fillMaxWidth().padding(top = 2.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        val canReact = messageActions?.canReact?.invoke(message) == true
-                                        message.reactions.forEach { chip ->
-                                            Surface(
-                                                shape = RoundedCornerShape(14.dp),
-                                                color = if (chip.chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-                                                contentColor = if (chip.chosen) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                                                modifier = if (!canReact) Modifier else Modifier.clickable {
-                                                    scope.launch {
-                                                        runCatching {
-                                                            if (chip.reaction.isCustom && messageActions.setReactions != null) {
-                                                                val nextList = toggleReactionSelection(
-                                                                    nativeChosenReactions(message),
-                                                                    chip.reaction,
-                                                                    nativeMaxReactions(target.account.slot)
-                                                                )
-                                                                messageActions.setReactions.invoke(message, nextList)
-                                                            } else {
-                                                                messageActions.toggleReaction(message, chip.emoji)
-                                                            }
-                                                        }
-                                                            .onSuccess {
-                                                                feedback = if (chip.chosen) "已取消 ${chip.reaction.label} 反应" else "已添加 ${chip.reaction.label} 反应"
-                                                                actionError = null
-                                                                onRefresh()
-                                                            }
-                                                            .onFailure { actionError = it.message }
-                                                    }
-                                                }
-                                            ) {
-                                                ReactionText(
-                                                    target.account,
-                                                    listOf(chip.reaction to chip.count.toString()),
-                                                    Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Medium
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                                FlowRow(
-                                    Modifier.fillMaxWidth().padding(top = 2.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalArrangement = Arrangement.Center
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(
-                                            timeLabel +
-                                                (if (message.edited) " · 已编辑" else "") +
-                                                (if (message.antiDeleted) " · 已防撤回" else "") +
-                                                (if (message.autoDeleteSeconds > 0) " · 自动删除 ${formatTtlDuration(message.autoDeleteSeconds)}" else "") +
-                                                (if (message.secretMediaTtlSeconds > 0) " · 限时媒体" else ""),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = bubbleInk.copy(alpha = 0.68f),
-                                            maxLines = 1
-                                        )
-                                        if (message.mine) {
-                                            Text(
-                                                formatOutgoingStatus(message.sendState, message.id, message.unread, encrypted = secretDialog),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) MaterialTheme.colorScheme.error else bubbleInk.copy(alpha = 0.72f),
-                                                fontWeight = if (message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) FontWeight.SemiBold else FontWeight.Medium,
-                                                maxLines = 1
-                                            )
-                                        }
-                                    }
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        if (message.replyable) {
-                                            TextButton(
-                                                enabled = draft.submission.isEmpty(),
-                                                onClick = { save(draft.withReply(message.id)) },
-                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                                modifier = Modifier.minimumInteractiveComponentSize().heightIn(min = 36.dp)
-                                            ) {
-                                                Icon(ExpressiveIcons.Reply, contentDescription = null, modifier = Modifier.size(14.dp))
-                                                Spacer(Modifier.width(3.dp))
-                                                Text("回复到草稿", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
-                                            }
-                                        }
-                                        if (messageActions != null && !message.service) {
-                                            TextButton(
-                                                onClick = { actionTarget = message },
-                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                                modifier = Modifier.minimumInteractiveComponentSize().heightIn(min = 36.dp)
-                                            ) {
-                                                Icon(ExpressiveIcons.MoreVert, contentDescription = null, modifier = Modifier.size(14.dp))
-                                                Text("操作", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
-                                            }
-                                        }
-                                    }
-                                }
-                                if (message.hasComments && onOpenComments != null && !message.service) {
-                                    FilledTonalButton(
-                                        onClick = { onOpenComments(message) },
-                                        shape = RoundedCornerShape(14.dp),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                        modifier = Modifier.padding(top = 2.dp)
-                                    ) {
-                                        Icon(ExpressiveIcons.Comment, contentDescription = null, modifier = Modifier.size(14.dp))
-                                        Spacer(Modifier.width(5.dp))
-                                        Text(
-                                            if (message.commentsCount > 0) "评论 · ${message.commentsCount}" else "查看评论",
-                                            style = MaterialTheme.typography.labelSmall
-                                        )
-                                    }
-                                }
-                                if (business != null && message.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) {
-                                    FilledTonalButton(
-                                        enabled = retrying == null,
-                                        onClick = {
-                                            retrying = message.id
-                                            scope.launch {
-                                                runCatching { business.retry(message) }.onFailure { actionError = it.message }
-                                                retrying = null; onRefresh()
-                                            }
-                                        },
-                                        shape = RoundedCornerShape(14.dp),
-                                        colors = ButtonDefaults.filledTonalButtonColors(
-                                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                                            contentColor = MaterialTheme.colorScheme.onErrorContainer
-                                        ),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                                    ) { Text(if (message.source?.grouped_id != 0L) "仅重试此项" else "重试原消息") }
-                                }
+                                footer(false)
                             }
                         }
                         }
@@ -1948,7 +1860,7 @@ private class FollowState {
                     scope.launch {
                         runCatching { joinFn() }
                             .onSuccess { msg -> specialBarNotice = msg; feedback = msg; actionError = null }
-                            .onFailure { err -> specialBarNotice = err.message ?: "加入失败"; actionError = err.message }
+                            .onFailure { specialBarNotice = it.message ?: "加入失败" }
                         specialBarBusy = false
                     }
                 }
@@ -1961,22 +1873,13 @@ private class FollowState {
                     scope.launch {
                         runCatching { startFn() }
                             .onSuccess { specialBarNotice = null; actionError = null }
-                            .onFailure { err -> specialBarNotice = err.message ?: "启动失败"; actionError = err.message }
+                            .onFailure { specialBarNotice = it.message ?: "启动失败" }
                         specialBarBusy = false
                     }
                 }
             }
         )
     } else {
-    val isReadOnlyChannel = remember(target.account.slot, target.dialogId, business) {
-        if (business == null || target.dialogId >= 0) false
-        else {
-            val chat = org.telegram.messenger.MessagesController.getInstance(target.account.slot).getChat(-target.dialogId)
-            chat != null && org.telegram.messenger.ChatObject.isChannelAndNotMegaGroup(chat) && !org.telegram.messenger.ChatObject.canPost(chat)
-        }
-    }
-    val collapseReadOnlyComposer = isReadOnlyChannel &&
-        draft.text.isEmpty() && draft.replyId == 0 && !draft.hasAttachments && draft.submission.isEmpty()
     if (collapseReadOnlyComposer) {
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerLow,

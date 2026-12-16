@@ -1,5 +1,8 @@
 package org.telegram.ui.expressive
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.text.InlineTextContent
@@ -12,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.TextStyle
@@ -130,6 +134,38 @@ private fun rememberCustomEmojiLook(account: DialogAccount, id: Long): CustomEmo
     )
 }
 
+/** Pictures that the app brings along, for emoji that the fonts of an older device lack. Main thread only. */
+private object EmojiPictures {
+    private val paint = Paint()
+    private val inFonts = HashMap<String, Boolean>()
+    private val drawn = HashMap<String, ImageBitmap>()
+
+    fun needed(emoji: String): Boolean = !inFonts.getOrPut(emoji) { paint.hasGlyph(emoji) }
+
+    /** Null until its picture is unpacked, after which emojiLoaded is posted. */
+    fun get(emoji: String): ImageBitmap? = drawn[emoji] ?: (Emoji.getEmojiBigDrawable(emoji) as? Emoji.EmojiDrawable)?.let { source ->
+        if (!source.isLoaded) { source.preload(); return null }
+        val bitmap = Bitmap.createBitmap(PICTURE_PX, PICTURE_PX, Bitmap.Config.ARGB_8888)
+        source.fullSize = false
+        source.setBounds(0, 0, PICTURE_PX, PICTURE_PX)
+        source.draw(Canvas(bitmap))
+        bitmap.asImageBitmap().also { drawn[emoji] = it }
+    }
+}
+
+@Composable
+private fun rememberEmojiPicture(emoji: String): ImageBitmap? {
+    if (!remember(emoji) { EmojiPictures.needed(emoji) }) return null
+    var picture by remember(emoji) { mutableStateOf(EmojiPictures.get(emoji)) }
+    if (picture == null) DisposableEffect(emoji) {
+        val center = NotificationCenter.getGlobalInstance()
+        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> picture = EmojiPictures.get(emoji) }
+        center.addObserver(observer, NotificationCenter.emojiLoaded)
+        onDispose { center.removeObserver(observer, NotificationCenter.emojiLoaded) }
+    }
+    return picture
+}
+
 /** Reactions on one line, each with its label, such as "👍 12  ❤ 3"; custom emoji are drawn in place. */
 @Composable
 internal fun ReactionText(
@@ -141,20 +177,23 @@ internal fun ReactionText(
     fontWeight: FontWeight? = null
 ) {
     val looks = reactions.map { (reaction, _) ->
-        if (reaction.isCustom) key(reaction.documentId) { rememberCustomEmojiLook(account, reaction.documentId) } else null
+        key(reaction) {
+            if (reaction.isCustom) rememberCustomEmojiLook(account, reaction.documentId)
+            else CustomEmojiLook(reaction.label, rememberEmojiPicture(reaction.label))
+        }
     }
     val pictures = HashMap<String, InlineTextContent>()
     val text = buildAnnotatedString {
         reactions.forEachIndexed { index, (reaction, label) ->
             if (index > 0) append("  ")
             val look = looks[index]
-            if (look?.picture != null) {
-                val inlineId = reaction.documentId.toString()
+            if (look.picture != null) {
+                val inlineId = reaction.toString()
                 appendInlineContent(inlineId, look.alt)
                 pictures[inlineId] = InlineTextContent(Placeholder(1.25.em, 1.25.em, PlaceholderVerticalAlign.TextCenter)) {
                     Image(look.picture, null, Modifier.fillMaxSize(), colorFilter = if (look.takesTextColor) ColorFilter.tint(color) else null)
                 }
-            } else append(look?.alt ?: reaction.emoji)
+            } else append(look.alt)
             if (label.isNotEmpty()) append(" $label")
         }
     }

@@ -81,6 +81,18 @@ internal fun isPermissionMetadataCached(key: ChatKey, metadata: PermissionMetada
     return true
 }
 
+/** A chat that was not joined opens without its ChatFull. What it allows, such as which reactions, is only in there. */
+internal suspend fun loadMissingChatFull(key: ChatKey) {
+    if (key.dialogId >= 0 || !permissionIdentityValid(key)) return
+    val controller = MessagesController.getInstance(key.account.slot)
+    val chat = controller.getChat(-key.dialogId) ?: return
+    if (chat is TLRPC.TL_community || controller.getChatFull(chat.id) != null) return
+    try { withTimeout(20_000) { loadPermissionMetadata(key, PermissionMetadata()) } }
+    catch (_: TimeoutCancellationException) {}
+    catch (cancelled: CancellationException) { throw cancelled }
+    catch (failure: Exception) { FileLog.e(failure) }
+}
+
 internal suspend fun permissionRequest(key: ChatKey, request: TLObject): TLObject = suspendCancellableCoroutine { continuation ->
     if (!permissionIdentityValid(key)) { continuation.cancel(); return@suspendCancellableCoroutine }
     val manager = ConnectionsManager.getInstance(key.account.slot)

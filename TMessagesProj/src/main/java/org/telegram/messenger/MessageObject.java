@@ -3935,22 +3935,20 @@ public class MessageObject {
         if (message == null || reactions == null) {
             return;
         }
-        boolean chosenReactionfound = false;
         if (message.reactions != null) {
             for (int a = 0, N = message.reactions.results.size(); a < N; a++) {
                 TLRPC.ReactionCount reaction = message.reactions.results.get(a);
                 for (int b = 0, N2 = reactions.results.size(); b < N2; b++) {
                     TLRPC.ReactionCount newReaction = reactions.results.get(b);
                     if (VisibleReaction.equalsTLReaction(reaction.reaction, newReaction.reaction)) {
-                        if (!chosenReactionfound && reactions.min && reaction.chosen) {
+                        if (reactions.min && reaction.chosen && !newReaction.chosen) {
+                            // A min update says nothing about the own reactions. The flag keeps them in the database too.
                             newReaction.chosen = true;
-                            chosenReactionfound = true;
+                            newReaction.chosen_order = reaction.chosen_order;
+                            newReaction.flags |= 1;
                         }
                         newReaction.lastDrawnPosition = reaction.lastDrawnPosition;
                     }
-                }
-                if (reaction.chosen) {
-                    chosenReactionfound = true;
                 }
             }
         }

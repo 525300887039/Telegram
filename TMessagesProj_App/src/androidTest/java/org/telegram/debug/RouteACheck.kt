@@ -143,7 +143,7 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
     var editedTo: Pair<Int, String>? = null
     var deletedSpec: Pair<Int, Boolean>? = null
     var forwardedTo: Pair<Int, Long>? = null
-    val reactedOps = mutableListOf<Pair<Int, String>>()
+    val reactedOps = mutableListOf<Pair<Int, List<String>>>()
     val cloudLoader = CloudHistoryLoader({ true }) { offset, _, _ ->
         cloudOffsets.add(offset)
         if (failCloud) { failCloud = false; error("模拟云端网络异常") }
@@ -170,20 +170,9 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         canDeleteForAll = { true },
         canForward = { it.id > 0 && !it.service },
         canReact = { it.id > 0 && !it.service },
-        toggleReaction = { msg, emoji ->
-            reactedOps.add(msg.id to emoji)
-            messages = messages.map { row ->
-                if (row.id != msg.id) row else {
-                    val existing = row.reactions.firstOrNull { it.emoji == emoji }
-                    val updated = when {
-                        existing == null -> row.reactions + MessageReactionChip(emoji, 1, chosen = true)
-                        existing.chosen && existing.count <= 1 -> row.reactions.filterNot { it.emoji == emoji }
-                        existing.chosen -> row.reactions.map { if (it.emoji == emoji) it.copy(count = it.count - 1, chosen = false) else it }
-                        else -> row.reactions.map { if (it.emoji == emoji) it.copy(count = it.count + 1, chosen = true) else it }
-                    }
-                    row.copy(reactions = updated)
-                }
-            }
+        setReactions = { msg, reactions ->
+            reactedOps.add(msg.id to reactions.map { it.emoji })
+            messages = messages.map { if (it.id == msg.id) it.copy(reactions = withOwnReactions(it.reactions, reactions)) else it }
         },
         copyText = { copyTextToClipboard(targetContext, it.text) },
         editMessage = { msg, text ->
@@ -366,12 +355,10 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         openMenuFor("路线 A 已编辑内容")
         await("quick reaction bar visible") { has("👍") && has("❤️") }
         tap("🔥")
-        await("reaction chip added") { reactedOps.lastOrNull() == (20 to "🔥") && has("🔥 1") && has("已添加 🔥 反应") }
+        await("reaction chip added") { reactedOps.lastOrNull() == (20 to listOf("🔥")) && has("🔥 1") && !has("消息操作") }
         capture("reactions")
-        tap("知道了")
         tap("🔥 1")
-        await("reaction chip toggled off") { reactedOps.size == 2 && !has("🔥 1") && has("已取消 🔥 反应") }
-        tap("知道了")
+        await("reaction chip toggled off") { reactedOps.size == 2 && reactedOps.last().second.isEmpty() && !has("🔥 1") }
 
         // In-chat search: open search bar, match multiple messages, navigate older match, then close
         tap("搜索")

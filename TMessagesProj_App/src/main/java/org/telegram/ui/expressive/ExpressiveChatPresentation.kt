@@ -27,6 +27,7 @@ internal sealed interface ChatDisplayItem {
     val key: Any
     val lead: CachedMessage
     val allIds: List<Int>
+    val messages: List<CachedMessage>
     val oldestGap: Boolean
 
     @Immutable
@@ -34,6 +35,7 @@ internal sealed interface ChatDisplayItem {
         override val key: Any get() = message.id
         override val lead: CachedMessage get() = message
         override val allIds: List<Int> get() = listOf(message.id)
+        override val messages: List<CachedMessage> get() = listOf(message)
         override val oldestGap: Boolean get() = message.olderGap
     }
 
@@ -45,9 +47,13 @@ internal sealed interface ChatDisplayItem {
     ) : ChatDisplayItem {
         override val key: Any get() = lead.id
         override val allIds: List<Int> get() = items.map { it.id }
+        override val messages: List<CachedMessage> get() = items
         override val oldestGap: Boolean get() = items.any { it.olderGap }
     }
 }
+
+/** The message that carries the reactions of a row. For an album that is its first one, as in the official apps. */
+internal fun List<CachedMessage>.reactionHost(): CachedMessage = firstOrNull { it.reactions.isNotEmpty() } ?: first()
 
 /**
  * Merges consecutive photo/video messages sharing a non-zero Telegram `grouped_id` into

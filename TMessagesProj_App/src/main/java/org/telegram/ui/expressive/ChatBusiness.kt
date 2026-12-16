@@ -281,6 +281,9 @@ internal fun nativeSendRestriction(key: ChatKey, kind: MediaKind? = null, metada
                 MediaKind.Video -> ChatObject.canSendVideo(chat)
                 MediaKind.Document -> ChatObject.canSendDocument(chat)
                 MediaKind.Voice -> ChatObject.canSendVoice(chat)
+                MediaKind.Audio -> ChatObject.canSendMusic(chat)
+                MediaKind.Sticker, MediaKind.Gif, MediaKind.Game -> ChatObject.canSendStickers(chat)
+                MediaKind.Poll, MediaKind.Todo -> ChatObject.canSendPolls(chat)
                 else -> ChatObject.canSendPlain(chat)
             }) ||
             ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.canPost(chat)) return "当前没有发送${kind ?: "文字"}的权限。"
@@ -634,7 +637,7 @@ private const val HANDOFF_WATCH_MS = 10 * 60_000L
 private const val HANDOFF_PATIENCE_MS = 3_000L
 
 /** A message that was submitted goes out even if its chat is left right away. */
-private val submissionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+internal val submissionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
 /** Frees the composer once Telegram has taken [pending] over, whether or not its chat is still open. */
 private fun watchHandoff(key: ChatKey, pending: LocalChatDraft, store: ChatDraftStore, business: ChatBusiness) {
@@ -676,8 +679,16 @@ internal fun LocalChatDraft.hasCachedHandoff(messages: List<CachedMessage>): Boo
     return handoff.complete
 }
 
-internal fun CachedMessage.isOutgoingSubmission(state: Int): Boolean = mine && id < 0 && sendState == state &&
-    source != null && source.id == id && source.random_id != 0L && !source.params?.get("expressive_submission").isNullOrBlank()
+/** An own message that is not at the server. Not only the composer sends them: also the stickers, a forward, or a reply from a notification. */
+internal fun CachedMessage.isOutgoingSubmission(state: Int): Boolean = mine && !service && id < 0 && sendState == state &&
+    source != null && source.id == id && source.random_id != 0L
+
+/** It waits to be sent, or could not be sent. In a secret chat, what has arrived has a negative id as well. */
+internal val CachedMessage.unsent: Boolean get() = mine && id < 0 && sendState != MessageObject.MESSAGE_SEND_STATE_SENT
+
+/** Sends what failed in a [row] again, in the order in which it was written. What was an album arrives as single messages. */
+internal suspend fun ChatBusiness.retryRow(row: List<CachedMessage>) =
+    row.filter { it.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) }.sortedByDescending { it.id }.forEach { retry(it) }
 
 internal fun sameOutgoingSubmission(original: CachedMessage, fresh: CachedMessage, requiredState: Int): Boolean {
     val source = original.source ?: return false

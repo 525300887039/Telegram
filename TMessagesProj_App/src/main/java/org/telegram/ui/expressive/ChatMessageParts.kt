@@ -141,6 +141,6 @@ internal fun MessageFooter(
                 contentColor = MaterialTheme.colorScheme.onErrorContainer
             ),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-        ) { Text(if (message.source?.grouped_id != 0L) "仅重试此项" else "重试原消息") }
+        ) { Text(if (message.source?.grouped_id != 0L) "逐条重试" else "重试原消息") }
     }
 }

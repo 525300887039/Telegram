@@ -1720,10 +1720,12 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         }
         // Manual retry selects one failed item; only unsent recovery can reconstruct the whole group.
         TLRPC.Message original = messageObject.messageOwner;
-        if (!unsent && messageObject.isSendError() && original.params != null && original.params.containsKey("expressive_submission") &&
-                (original.grouped_id != 0 || original.params.containsKey("groupId"))) {
-            original.params.remove("groupId");
-            original.params.remove("final");
+        if (!unsent && messageObject.isSendError() &&
+                (original.grouped_id != 0 || original.params != null && original.params.containsKey("groupId"))) {
+            if (original.params != null) {
+                original.params.remove("groupId");
+                original.params.remove("final");
+            }
             original.grouped_id = 0;
             original.flags &= ~TLObject.FLAG_17;
         }

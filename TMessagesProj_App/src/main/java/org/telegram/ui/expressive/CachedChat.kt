@@ -1460,10 +1460,10 @@ private class FollowState {
                             onReply = { save(draft.withReply(message.id)) },
                             onActions = if (messageActions != null && !message.service) ({ screen.actionTarget = message }) else null,
                             onComments = if (message.hasComments && onOpenComments != null && !message.service) ({ onOpenComments(message) }) else null,
-                            onRetry = if (business != null && message.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) ({
+                            onRetry = if (business != null && item.messages.any { it.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) }) ({
                                 screen.retrying = message.id
                                 scope.launch {
-                                    runCatching { business.retry(message) }.onFailure { screen.actionError = it.message }
+                                    runCatching { business.retryRow(item.messages) }.onFailure { screen.actionError = it.message }
                                     screen.retrying = null; onRefresh()
                                 }
                             }) else null

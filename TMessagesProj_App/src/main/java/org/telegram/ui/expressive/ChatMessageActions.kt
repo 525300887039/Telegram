@@ -198,9 +198,8 @@ internal fun sendProtectedCopy(
     val text = source.message.orEmpty()
     val media = source.media
     val helper = SendMessagesHelper.getInstance(slot)
-    val hasRealMedia = media != null && media !is TLRPC.TL_messageMediaEmpty && media !is TLRPC.TL_messageMediaWebPage
-    if (!hasRealMedia) {
-        check(text.isNotBlank()) { "此消息没有可复制的内容。" }
+    val local = protectedCopyFile(slot, source)
+    if (local == null) {
         val params = SendMessagesHelper.SendMessageParams.of(text, targetDialogId).apply {
             if (!source.entities.isNullOrEmpty()) entities = ArrayList(source.entities)
             replyToTopMsg = replyTop
@@ -210,11 +209,6 @@ internal fun sendProtectedCopy(
         helper.sendMessage(params)
         return
     }
-    val local = listOfNotNull(
-        source.attachPath?.takeIf { it.isNotBlank() }?.let { java.io.File(it) },
-        runCatching { FileLoader.getInstance(slot).getPathToMessage(source) }.getOrNull(),
-        runCatching { cachedMedia(source, slot)?.file }.getOrNull()
-    ).firstOrNull { it.isFile && it.length() > 0L } ?: error("受保护的媒体需先下载到本机后才能以副本转发。")
     val caption = text.takeIf { it.isNotBlank() }
     val isPhoto = media is TLRPC.TL_messageMediaPhoto
     val isVideo = !isPhoto && MessageObject.isVideoMessage(source)
@@ -233,10 +227,58 @@ internal fun sendProtectedCopy(
     } else {
         val paths = arrayListOf(local.absolutePath)
         SendMessagesHelper.prepareSendingDocuments(
-            AccountInstance.getInstance(slot), paths, paths, null, caption, media.document?.mime_type,
+            AccountInstance.getInstance(slot), paths, paths, null, caption, media?.document?.mime_type,
             targetDialogId, replyTop, replyTop, null, null, null, notify, 0, null, null, 0L, false, 0L
         )
     }
+}
+
+/** The downloaded file that [sendProtectedCopy] sends again, or null for a message without one. Fails if there is nothing to send yet. */
+internal fun protectedCopyFile(slot: Int, source: TLRPC.Message): java.io.File? {
+    val media = source.media
+    if (media == null || media is TLRPC.TL_messageMediaEmpty || media is TLRPC.TL_messageMediaWebPage) {
+        check(!source.message.isNullOrBlank()) { "此消息没有可复制的内容。" }
+        return null
+    }
+    return listOfNotNull(
+        source.attachPath?.takeIf { it.isNotBlank() }?.let { java.io.File(it) },
+        runCatching { FileLoader.getInstance(slot).getPathToMessage(source) }.getOrNull(),
+        runCatching { cachedMedia(source, slot)?.file }.getOrNull()
+    ).firstOrNull { it.isFile && it.length() > 0L } ?: error("受保护的媒体需先下载到本机后才能以副本转发。")
+}
+
+/**
+ * Why a chat that can be written to would not take this message. [SendMessagesHelper] leaves such a message out and only returns
+ * a number; the server would refuse the rest. The conditions are those of both.
+ */
+internal fun forwardKindRestriction(slot: Int, targetDialogId: Long, source: TLRPC.Message): String? {
+    val controller = MessagesController.getInstance(slot)
+    val message = MessageObject(slot, source, false, false)
+    val media = source.media
+    val voice = MessageObject.isVoiceMessage(source)
+    val round = MessageObject.isRoundVideoMessage(source)
+    if (targetDialogId > 0) return if ((voice || round) && controller.getUserFull(targetDialogId)?.voice_messages_forbidden == true) {
+        "对方不接收语音和视频消息。"
+    } else null
+    val chat = controller.getChat(-targetDialogId) ?: return null
+    val sticker = message.isSticker || message.isAnimatedSticker || message.isGif || message.isGame
+    val refused = when {
+        sticker -> if (ChatObject.canSendStickers(chat)) null else "贴纸和 GIF"
+        media is TLRPC.TL_messageMediaPhoto -> if (ChatObject.canSendPhoto(chat)) null else "图片"
+        media is TLRPC.TL_messageMediaPoll || media is TLRPC.TL_messageMediaToDo -> if (ChatObject.canSendPolls(chat)) null else "投票"
+        media is TLRPC.TL_messageMediaDocument -> when {
+            voice && !ChatObject.canSendVoice(chat) -> "语音"
+            round && !ChatObject.canSendRoundVideo(chat) -> "视频消息"
+            message.isMusic && !ChatObject.canSendMusic(chat) -> "音乐"
+            message.isVideo && !ChatObject.canSendVideo(chat) -> "视频"
+            !ChatObject.canSendDocument(chat) -> "文件"
+            else -> null
+        }
+        media == null || media is TLRPC.TL_messageMediaEmpty || media is TLRPC.TL_messageMediaWebPage ->
+            if (ChatObject.canSendPlain(chat)) null else "文字"
+        else -> null
+    }
+    return refused?.let { "该会话不允许发送$it，没有转发。" }
 }
 
 private fun resolveForwardTopMessage(
@@ -273,12 +315,17 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
     fun reactionsFor(message: CachedMessage): List<ReactionOption> =
         reactionChoices(nativeAvailableReactions(key), message, controller.getChatMaxUniqReactions(key.dialogId))
     fun deleteSources(sources: List<TLRPC.Message>, forAll: Boolean) {
+        // What has not left this device is taken out of the queue, and its upload stops. Nobody else has to be told.
+        val (unsent, sent) = sources.partition { it.id < 0 && it.send_state != MessageObject.MESSAGE_SEND_STATE_SENT }
+        if (unsent.isNotEmpty()) SendMessagesHelper.getInstance(key.account.slot)
+            .cancelSendingMessage(unsent.mapTo(ArrayList()) { MessageObject(key.account.slot, it, false, false) })
+        if (sent.isEmpty()) return
         val chat = currentChat()
         // The server keeps no copy of a secret chat. The other device deletes only what it is told to over the encrypted chat.
         val secretChat = secretChatOf(key.account.slot, key.dialogId)
-        val randomIds = if (secretChat != null) secretDeleteRandomIds(sources) else null
+        val randomIds = if (secretChat != null) secretDeleteRandomIds(sent) else null
         val revoke = if (chat != null && ChatObject.isChannel(chat)) true else forAll
-        controller.deleteMessages(sources.mapTo(ArrayList()) { it.id }, randomIds, secretChat, key.dialogId, key.topicId.toInt(), revoke, CHAT_MODE_DEFAULT)
+        controller.deleteMessages(sent.mapTo(ArrayList()) { it.id }, randomIds, secretChat, key.dialogId, key.topicId.toInt(), revoke, CHAT_MODE_DEFAULT)
     }
     return ChatMessageActions(
         canEdit = { message ->
@@ -291,13 +338,14 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             val source = message.source
             val secret = isSecretDialog(key.dialogId)
             source != null && (
-                (secret && message.id < 0) ||
+                message.unsent || (secret && message.id < 0) ||
                     (message.id > 0 && runCatching { MessageObject(key.account.slot, source, false, false).canDeleteMessage(false, currentChat()) }.getOrDefault(false))
                 )
         },
         canDeleteForAll = { message ->
             val chat = currentChat()
             when {
+                message.unsent -> false
                 isSecretDialog(key.dialogId) -> false
                 key.dialogId == key.account.userId -> false
                 key.dialogId > 0 -> true
@@ -467,12 +515,18 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             val protectedCopies = chat?.noforwards == true || sources.any { it.noforwards }
             if (protectedCopies) {
                 check(sources.all { canSendProtectedCopy(key.account.slot, it, chat) }) { "当前会话受转发保护限制。" }
+                sources.forEach { protectedCopyFile(key.account.slot, it) }
             } else {
                 check(sources.all { MessageObject(key.account.slot, it, false, false).canForwardMessage() }) { "部分所选消息不允许转发。" }
             }
+            val comment = options.comment.trim()
+            // Before anything leaves: a second attempt would send the comment, and what the chat did take, once more.
+            sources.firstNotNullOfOrNull { forwardKindRestriction(key.account.slot, target.dialogId, it) }?.let { error(it) }
+            check(comment.isEmpty() || target.dialogId > 0 || controller.getChat(-target.dialogId).let { it == null || ChatObject.canSendPlain(it) }) {
+                "该会话不允许发送文字，请去掉附加留言。"
+            }
             val replyTop = resolveForwardTopMessage(controller, key.account.slot, target)
             val helper = SendMessagesHelper.getInstance(key.account.slot)
-            val comment = options.comment.trim()
             if (comment.isNotEmpty()) {
                 helper.sendMessage(SendMessagesHelper.SendMessageParams.of(comment, target.dialogId).apply {
                     replyToTopMsg = replyTop
@@ -484,7 +538,8 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 sources.forEach { sendProtectedCopy(key.account.slot, it, target.dialogId, replyTop, notify = !options.silent) }
             } else {
                 val objs = ArrayList(sources.map { MessageObject(key.account.slot, it, false, false) })
-                helper.sendMessage(objs, target.dialogId, options.hideSender || options.hideCaptions, options.hideCaptions, !options.silent, 0, replyTop, -1, 0L)
+                val refused = helper.sendMessage(objs, target.dialogId, options.hideSender || options.hideCaptions, options.hideCaptions, !options.silent, 0, replyTop, -1, 0L)
+                check(refused == 0) { "该会话没有接收全部所选消息，请打开会话核对。" }
             }
         },
         availableReactions = ::reactionsFor,
@@ -869,6 +924,8 @@ internal fun MessageActionDialogs(
                                 Checkbox(checked = forAll, onCheckedChange = { if (!busy) forAll = it })
                                 Text("同时为对方删除", style = MaterialTheme.typography.bodyMedium)
                             }
+                        } else if (msg.unsent) {
+                            Text("这条消息还没有发出，删除后不会再发送。", style = MaterialTheme.typography.bodyMedium)
                         } else if (actions.alwaysDeletesForPeer()) {
                             Text("这是私密聊天，对方设备上的这条消息也会一并删除。", style = MaterialTheme.typography.bodyMedium)
                         }
@@ -1028,6 +1085,8 @@ internal fun BatchDeleteDialog(
                         Checkbox(checked = forAll, onCheckedChange = { if (!busy) forAll = it })
                         Text("同时为对方删除", style = MaterialTheme.typography.bodyMedium)
                     }
+                } else if (messages.all { it.unsent }) {
+                    Text("这些消息还没有发出，删除后不会再发送。", style = MaterialTheme.typography.bodyMedium)
                 } else if (actions.alwaysDeletesForPeer()) {
                     Text("这是私密聊天，对方设备上的这些消息也会一并删除。", style = MaterialTheme.typography.bodyMedium)
                 }

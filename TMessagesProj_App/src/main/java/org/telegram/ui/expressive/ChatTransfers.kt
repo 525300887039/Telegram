@@ -79,7 +79,7 @@ internal fun nativeMediaTransfer(key: ChatKey, message: CachedMessage, upload: B
     val attachment = downloadAttachment(message, key.account.slot)
     val source = message.source ?: return null
     if (!upload && attachment == null) return null
-    if (upload && (message.media == null || !message.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SENDING))) return null
+    if (upload && (message.media == null || !hasUpload(source) || !message.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SENDING))) return null
     val loader = FileLoader.getInstance(key.account.slot)
     val name = if (upload) uploadPath(source, key.account.slot) else FileLoader.getAttachFileName(attachment)
     fun checkIdentity() {
@@ -118,6 +118,10 @@ internal fun nativeMediaTransfer(key: ChatKey, message: CachedMessage, upload: B
         }
     )
 }
+/** Only what comes from this device is uploaded. The server has a number for the file of a forward or a sticker already. */
+internal fun hasUpload(message: TLRPC.Message): Boolean = !message.params?.get("expressive_submission").isNullOrBlank() ||
+    message.media?.let { it.document?.id == 0L || it.photo?.id == 0L } == true
+
 internal fun uploadPath(message: TLRPC.Message, account: Int): String = if (message.media is TLRPC.TL_messageMediaPhoto)
     message.media.photo?.sizes?.lastOrNull()?.let { FileLoader.getInstance(account).getPathToAttach(it, true).absolutePath }.orEmpty()
     else message.attachPath.orEmpty()

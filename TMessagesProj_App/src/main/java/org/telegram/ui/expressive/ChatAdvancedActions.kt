@@ -17,6 +17,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
@@ -468,19 +469,26 @@ internal fun AdvancedForwardDialog(
             Button(enabled = !busy && picked.isNotEmpty(), onClick = {
                 busy = true; error = null
                 val chosen = picked.toList()
-                scope.launch {
+                // Goes on to the last chat also when the app is left meanwhile, which closes this dialog.
+                submissionScope.launch {
                     val failed = ArrayList<String>()
                     for (target in chosen) {
-                        try { actions.forwardWithOptions(messages, target, options) }
-                        catch (c: CancellationException) { throw c }
+                        try {
+                            actions.forwardWithOptions(messages, target, options)
+                            // Trying again is for the others only.
+                            picked.remove(target)
+                        } catch (c: CancellationException) { throw c }
                         catch (e: Exception) { failed += "${target.name}：${e.message ?: "失败"}" }
                     }
                     busy = false
+                    val done = chosen.size - failed.size
                     if (failed.isEmpty()) {
-                        onFeedback(if (chosen.size == 1) "已转发到 ${chosen[0].name}" else "已转发到 ${chosen.size} 个会话")
+                        onFeedback(if (done == 1) "已转发到 ${chosen[0].name}" else "已转发到 $done 个会话")
                         onDone()
                     } else {
-                        error = failed.joinToString("\n")
+                        val result = (if (done > 0) "已转发到 $done 个会话，下面的没有成功：\n" else "转发没有成功：\n") + failed.joinToString("\n")
+                        error = result
+                        if (!scope.isActive) onFeedback(result)
                     }
                 }
             }) { Text(if (busy) "转发中…" else "转发（${picked.size}）") }

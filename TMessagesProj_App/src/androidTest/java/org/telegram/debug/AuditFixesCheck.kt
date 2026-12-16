@@ -29,6 +29,7 @@ import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.UnconfirmedAuthController
 import org.telegram.messenger.UserConfig
 import org.telegram.messenger.browser.Browser
+import org.telegram.messenger.checkReplyKept
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.NativeByteBuffer
 import org.telegram.tgnet.TLRPC
@@ -97,6 +98,15 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("custom emoji: drawn as a picture") { checkCustomEmoji(activity) }
         part("core texts: follow a Chinese system") { checkCoreTextLanguage() }
         part("language card: offers the Chinese pack until it is here or declined") { checkLanguageCard(activity) }
+        part("chat list: calls and pinned messages are told in words") { checkServiceTexts() }
+        part("chat list: says what clearing a history does") { checkClearedHistory() }
+        part("open chat: buttons lead through its mentions and reactions") { checkUnreadJumps(activity) }
+        part("turning the device: the panes keep what they remember") { checkPanesKeepState(activity) }
+        part("recording: not lost when the chat or the app is left") { checkRecordingIsKept(activity, folder, ChatDraftStore(prefs)) }
+        part("voice messages and music: one after the other") { checkPlaysOn(activity, folder) }
+        part("streamed video: stops loading when it is closed, unless it is a download") { checkStreamEndsWithPlayer(activity) }
+        part("a sticker that could not be sent: again or away") { checkFailedSticker(activity, ChatDraftStore(prefs)) }
+        part("reply to a notification of a locked app: kept as a draft") { checkReplyKept { label, condition -> await(label, condition) } }
     } finally {
         prefs.edit().clear().commit()
         folder.deleteRecursively()
@@ -118,7 +128,7 @@ internal fun ReadOnlyDialogsCheck.show(activity: Activity, content: @Composable 
 }
 
 /** Like tap(), but without waiting for the UI to go idle: it never does while a player runs. */
-private fun ReadOnlyDialogsCheck.press(text: String) {
+internal fun ReadOnlyDialogsCheck.press(text: String) {
     val label = nodes().first { it.text?.toString() == text }
     val button = generateSequence(label) { it.parent }.first { it.isClickable }
     check(button.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "Cannot press $text" }

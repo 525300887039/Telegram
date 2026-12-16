@@ -63,7 +63,8 @@ internal val LocalChatMediaActive = staticCompositionLocalOf { true }
 internal val LocalChatInView = compositionLocalOf { true }
 
 private val VIEWER_KINDS = setOf(MediaKind.Photo, MediaKind.Video, MediaKind.Voice, MediaKind.Audio, MediaKind.Document, MediaKind.Gif, MediaKind.Sticker)
-private val GALLERY_KINDS = setOf(MediaKind.Photo, MediaKind.Video, MediaKind.Gif)
+/** What is picked, and paged through, together. */
+internal val GALLERY_KINDS = setOf(MediaKind.Photo, MediaKind.Video, MediaKind.Gif)
 
 /**
  * P2-B3: photos / videos / GIFs page through every loaded visual item of the chat (not only the album);

@@ -76,6 +76,8 @@ internal fun buildShareFileName(
         }
     }
     val hasExt = base.substringAfterLast('.', "").let { it.isNotEmpty() && it.length <= 8 && it != base }
+    // SendMessagesHelper knows a GIF by its name alone.
+    if (kind == MediaKind.Gif) return if (base.endsWith(".gif")) base else (if (hasExt) base.substringBeforeLast('.') else base) + ".gif"
     return if (hasExt || ext.isNullOrBlank()) base else "$base.$ext"
 }
 
@@ -95,7 +97,9 @@ internal data class StagedShareFile(
     val name: String,
     val mime: String,
     val kind: MediaKind,
-    val bytes: Long
+    val bytes: Long,
+    /** Of a photo: how it goes out. */
+    val quality: PhotoQuality = PhotoQuality.Standard
 )
 
 internal fun extractPendingShare(intent: Intent?): ExpressivePendingShare? {
@@ -180,7 +184,7 @@ internal fun extractPendingShare(intent: Intent?): ExpressivePendingShare? {
 }
 
 /** Staging root that AndroidUtilities.isInternalUri() accepts (Telegram cache dir, then external cache). */
-private fun shareStagingRoot(context: Context): File {
+internal fun shareStagingRoot(context: Context): File {
     val candidates = listOfNotNull(
         runCatching { FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE) }.getOrNull(),
         context.externalCacheDir,
@@ -245,7 +249,8 @@ private suspend fun stageShareUris(
                 }
             } ?: error("无法读取系统共享的内容（$displayName）。")
             require(file.length() > 0L) { "不能发送空文件（$displayName）。" }
-            out.add(StagedShareFile(file.absolutePath, displayName, mime, kind, file.length()))
+            val quality = if (kind == MediaKind.Photo) photoQuality(file) else PhotoQuality.Standard
+            out.add(StagedShareFile(file.absolutePath, displayName, mime, kind, file.length(), quality))
         } catch (t: Throwable) {
             file.delete()
             throw t
@@ -292,36 +297,27 @@ internal fun dispatchShareToTarget(
         return
     }
 
-    val mediaFiles = staged.filter { it.kind == MediaKind.Photo || it.kind == MediaKind.Video }
-    // GIFs go through the document route so they stay animated instead of being compressed to a still photo.
-    val docFiles = staged.filter { it.kind == MediaKind.Document || it.kind == MediaKind.Gif }
-    var captionSent = false
+    val (gifs, rest) = staged.partition { it.kind == MediaKind.Gif }
+    // Where files are not allowed, a long picture can only be a sharper photo.
+    val chat = if (targetDialogId < 0) MessagesController.getInstance(accountSlot).getChat(-targetDialogId) else null
+    val files = chat == null || ChatObject.canSendDocument(chat)
+    val (mediaFiles, docFiles) = rest.partition { it.kind == MediaKind.Video || (it.kind == MediaKind.Photo && (it.quality != PhotoQuality.Original || !files)) }
+    // A text that is short enough goes along with whatever is first.
+    val separateText = trimmed.length > 1024
+    var firstCaption = trimmed.takeIf { it.isNotEmpty() && !separateText }
+    fun takeCaption(): String? = firstCaption.also { firstCaption = null }
 
-    if (mediaFiles.isNotEmpty()) {
-        val mediaList = ArrayList<SendMessagesHelper.SendingMediaInfo>(mediaFiles.size)
-        mediaFiles.forEachIndexed { idx, file ->
-            mediaList.add(
-                SendMessagesHelper.SendingMediaInfo().apply {
-                    path = file.path
-                    isVideo = file.kind == MediaKind.Video
-                    forceImage = file.kind == MediaKind.Photo
-                    if (idx == 0 && docFiles.isEmpty() && trimmed.isNotEmpty() && trimmed.length <= 1024) {
-                        caption = trimmed
-                        captionSent = true
-                    }
-                }
-            )
-        }
+    fun sendMedia(media: ArrayList<SendMessagesHelper.SendingMediaInfo>, album: Boolean) {
         SendMessagesHelper.prepareSendingMedia(
             AccountInstance.getInstance(accountSlot),
-            mediaList,
+            media,
             targetDialogId,
             null,
             null,
             null,
             null,
             false,
-            mediaList.size > 1,
+            album,
             null,
             true,
             0,
@@ -338,36 +334,52 @@ internal fun dispatchShareToTarget(
         )
     }
 
+    if (mediaFiles.isNotEmpty()) {
+        val infos = mediaFiles.mapTo(ArrayList(mediaFiles.size)) { file ->
+            SendMessagesHelper.SendingMediaInfo().apply {
+                path = file.path
+                isVideo = file.kind == MediaKind.Video
+                forceImage = file.kind == MediaKind.Photo
+                highQuality = file.quality != PhotoQuality.Standard
+                caption = takeCaption()
+            }
+        }
+        // The helper only looks at highQuality on its way to an album, also to one of a single photo.
+        sendMedia(infos, infos.size > 1 || infos.first().highQuality)
+    }
+    // One by one, and not as files: in an album they would be still pictures, and as files nobody would see them move.
+    gifs.forEach { file -> sendMedia(arrayListOf(SendMessagesHelper.SendingMediaInfo().apply { path = file.path; caption = takeCaption() }), false) }
+
     if (docFiles.isNotEmpty()) {
         val paths = ArrayList<String>(docFiles.map { it.path })
-        val captionArg = if (!captionSent && trimmed.isNotEmpty() && trimmed.length <= 1024) {
-            captionSent = true
-            trimmed
-        } else null
-        SendMessagesHelper.prepareSendingDocuments(
-            AccountInstance.getInstance(accountSlot),
-            paths,
-            paths,
-            null,
-            captionArg,
-            docFiles.firstOrNull()?.mime,
-            targetDialogId,
-            null,
-            null,
-            null,
-            null,
-            null,
-            true,
-            0,
-            null,
-            null,
-            0L,
-            false,
-            0L
-        )
+        val fileCaption = takeCaption()
+        // Files are prepared apart from the pictures, and would overtake them.
+        SendMessagesHelper.afterPreparedMedia {
+            SendMessagesHelper.prepareSendingDocuments(
+                AccountInstance.getInstance(accountSlot),
+                paths,
+                paths,
+                null,
+                fileCaption,
+                docFiles.firstOrNull()?.mime,
+                targetDialogId,
+                null,
+                null,
+                null,
+                null,
+                null,
+                true,
+                0,
+                null,
+                null,
+                0L,
+                false,
+                0L
+            )
+        }
     }
 
-    if (!captionSent && trimmed.isNotEmpty()) {
+    if (separateText) {
         val params = SendMessagesHelper.SendMessageParams.of(trimmed, targetDialogId).apply {
             notify = true
         }
@@ -484,7 +496,7 @@ internal fun ExpressiveShareSheetScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    "${f.name} · ${AndroidUtilities.formatFileSize(f.bytes)}",
+                                    "${f.name} · ${AndroidUtilities.formatFileSize(f.bytes)}" + if (f.quality != PhotoQuality.Standard) " · ${f.quality.label}" else "",
                                     style = MaterialTheme.typography.bodySmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis

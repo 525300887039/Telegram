@@ -50,7 +50,9 @@ internal fun selectDownloadPhotoSize(
     if (usable.isEmpty()) return null
     val largest = usable.maxByOrNull { it.w.toLong() * it.h }!!
     if (largestIsLocal(largest)) return largest
-    return usable.minByOrNull { kotlin.math.abs(maxOf(it.w, it.h) - side) + if (maxOf(it.w, it.h) < side) 1 else 0 } ?: largest
+    val closest = usable.minByOrNull { kotlin.math.abs(maxOf(it.w, it.h) - side) + if (maxOf(it.w, it.h) < side) 1 else 0 } ?: largest
+    // Of a long screenshot, 1280 pixels are a strip that nobody can read.
+    return if (side == EXPRESSIVE_PHOTO_SIDE && minOf(closest.w, closest.h) in 1 until EASY_PHOTO_SIDE) largest else closest
 }
 
 /** Messages that are on the server, and those of secret chats: their ids are negative, and nobody else keeps them. */

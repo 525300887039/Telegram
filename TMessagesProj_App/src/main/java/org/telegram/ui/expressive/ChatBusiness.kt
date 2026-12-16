@@ -344,12 +344,22 @@ internal fun buildCommentThreadRootPlaceholder(dialogId: Long, rootId: Int, peer
         message = ""
     }
 
-private data class PreparedAlbum(
-    val media: ArrayList<SendMessagesHelper.SendingMediaInfo>,
+/** What goes out at once: albums, and between them the messages that cannot be part of one. */
+private class PreparedParts(
+    val parts: List<PreparedPart>,
     val reply: MessageObject?,
     val top: MessageObject?,
     val quote: org.telegram.messenger.ReplyQuote?
 )
+
+private class PreparedPart(
+    val album: ArrayList<SendMessagesHelper.SendingMediaInfo>? = null,
+    val single: SendMessagesHelper.SendMessageParams? = null
+)
+
+/** The draft of one message among several. The first of them has the text. */
+private fun LocalChatDraft.only(item: IndexedValue<DraftAttachment>): LocalChatDraft =
+    withAttachments(listOf(item.value)).let { if (item.index == 0) it else it.copy(text = "", entitySpans = emptyList()) }
 
 internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = null, permissions: ChatPermissions? = null): ChatBusiness {
     val controller = MessagesController.getInstance(key.account.slot)
@@ -370,23 +380,42 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
             ?.takeIf { it.replyable && (it.id > 0 || (allowNegativeReply && it.id < 0 && it.sendState == 0)) }?.source
             ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
     }
+    /** Slow mode lets one message, or one album, through at a time. */
+    fun oneAtATime(): Boolean {
+        val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
+        return chat?.slowmode_enabled == true && !ChatObject.hasAdminRights(chat)
+    }
+    fun checkSentKind(params: SendMessagesHelper.SendMessageParams) =
+        checkCurrent(MediaKind.fromLabel(params.params["expressive_media_kind"]))
     suspend fun dispatchWithOptions(draft: LocalChatDraft, token: String, expected: NativeDraft, options: SendOptions) {
         val attachments = draft.allAttachments
+        val files = restriction(MediaKind.Document) == null
         val firstKind = attachments.firstOrNull()?.kind
         if (options.scheduleDate > 0) {
             val nowSec = ConnectionsManager.getInstance(key.account.slot).currentTime
             validateScheduleDate(options.scheduleDate, nowSec)?.let { throw NotSubmitted(it) }
         }
         if (attachments.size >= 2) {
-            val (preparedList, replyObj, topObj, quoteObj) = try {
+            val prepared = try {
                 attachments.forEach { checkCurrent(it.kind) }
                 val sender = sendAsId()
                 val reply = loadReplySource(draft)
                 val top = resolveThreadTopMessage(key)
                 if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
                 check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-                val prepared = prepareGroupedMediaInfo(ApplicationLoader.applicationContext, key, draft, token)
+                val parts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    albumParts(attachments) { it.standsAlone(it.photoQuality(files)) }
+                }
+                check(parts.size == 1 || !oneAtATime()) { "慢速模式下一次只能发送一条消息。动图和很长的图片不能放进相册，请分开发送。" }
+                val prepared = parts.map { part ->
+                    val item = part.singleOrNull() ?: return@map PreparedPart(album = prepareGroupedMediaInfo(ApplicationLoader.applicationContext, key, draft, token, part))
+                    val params = attachmentSendParams(ApplicationLoader.applicationContext, key, draft.only(item), reply, top, token, options, files)
+                    params.params["expressive_album_index"] = item.index.toString()
+                    params.params["expressive_keep_draft"] = "1"
+                    PreparedPart(single = params)
+                }
                 attachments.forEach { checkCurrent(it.kind) }
+                prepared.forEach { part -> part.single?.let(::checkSentKind) }
                 check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
                 check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
                 val topMessageObj = top?.let { MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = !key.isCommentThread } }
@@ -394,34 +423,40 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                 val quoteObj = if (replyMessageObj != null && draftQuoteText(draft, reply?.message) != null) {
                     runCatching { org.telegram.messenger.ReplyQuote.from(replyMessageObj, draft.quoteStart, draft.quoteEnd) }.getOrNull()
                 } else null
-                PreparedAlbum(prepared, replyMessageObj, topMessageObj, quoteObj)
+                PreparedParts(prepared, replyMessageObj, topMessageObj, quoteObj)
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
-            val forceDoc = attachments.any { it.kind == MediaKind.Document }
-            SendMessagesHelper.prepareSendingMedia(
-                AccountInstance.getInstance(key.account.slot),
-                preparedList,
-                key.dialogId,
-                replyObj,
-                topObj,
-                null,
-                quoteObj,
-                forceDoc,
-                !forceDoc,
-                null,
-                options.notify,
-                options.scheduleDate,
-                0,
-                0,
-                false,
-                null,
-                null,
-                0L,
-                false,
-                0L,
-                0L,
-                null
-            )
+            for (part in prepared.parts) {
+                val album = part.album
+                if (album == null) {
+                    SendMessagesHelper.afterPreparedMedia { SendMessagesHelper.getInstance(key.account.slot).sendMessage(part.single) }
+                    continue
+                }
+                SendMessagesHelper.prepareSendingMedia(
+                    AccountInstance.getInstance(key.account.slot),
+                    album,
+                    key.dialogId,
+                    prepared.reply,
+                    prepared.top,
+                    null,
+                    prepared.quote,
+                    false,
+                    true,
+                    null,
+                    options.notify,
+                    options.scheduleDate,
+                    0,
+                    0,
+                    false,
+                    null,
+                    null,
+                    0L,
+                    false,
+                    0L,
+                    0L,
+                    null
+                )
+            }
         } else {
             val params = try {
                 checkCurrent(firstKind)
@@ -433,7 +468,7 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                 if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
                 check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
                 val prepared = if (attachments.isEmpty()) textSendParams(key, draft, reply, top, token, options)
-                else attachmentSendParams(ApplicationLoader.applicationContext, key, draft, reply, top, token, options)
+                else attachmentSendParams(ApplicationLoader.applicationContext, key, draft, reply, top, token, options, files).also(::checkSentKind)
                 checkCurrent(firstKind)
                 check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
                 check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
@@ -959,8 +994,9 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
     LaunchedEffect(key, draft.submission, busy) {
         if (draft.submission.isNotEmpty() && !busy) { delay(HANDOFF_PATIENCE_MS); uncertain = true }
     }
+    val takesFiles = business.mediaPermission(MediaKind.Document) == null
     if ((hasPickerProvider || pickerController.canCapture) && (!sending || uncertain)) {
-        AttachmentBannerAndPreview(draft, pickerController, onDraft)
+        AttachmentBannerAndPreview(draft, pickerController, onDraft, takesFiles)
     }
     ChatVoiceRecorderBar(voiceController, voiceTriggerNonce)
 
@@ -1311,6 +1347,7 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
             destination = business.destination(),
             key = key,
             draft = draft,
+            files = takesFiles,
             options = sendOptions,
             busy = busy,
             onConfirm = { submit(native, draft, sendOptions) },

@@ -268,12 +268,15 @@ internal fun ConfirmSendDialog(
     destination: String,
     key: ChatKey,
     draft: LocalChatDraft,
+    /** Whether the chat takes files. */
+    files: Boolean,
     options: SendOptions,
     busy: Boolean,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val attachments = draft.allAttachments
+    val qualities = rememberPhotoQualities(attachments, files)
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text("发送到当前会话") },
@@ -285,10 +288,11 @@ internal fun ConfirmSendDialog(
                     Text(options.summary(), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
                 }
                 if (attachments.size == 1) {
-                    CachedMediaContent(attachments.first().media(), audioEnabled = false)
+                    CachedMediaContent(attachments.first().media(qualities[attachments.first().path] ?: PhotoQuality.Standard), audioEnabled = false)
                 } else if (attachments.size > 1) {
                     Text("共 ${attachments.size} 个媒体附件：${attachments.joinToString("、") { it.name }}", style = MaterialTheme.typography.bodySmall)
                 }
+                attachmentNote(attachments, qualities)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 Text(draft.text)
                 if (draft.replyId != 0) Text("回复消息 #${draft.replyId}")
                 Text("确认后使用 Telegram 发送；相同的原生草稿会被消费。本机保留已提交副本。")

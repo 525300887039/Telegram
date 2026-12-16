@@ -89,12 +89,17 @@ internal data class DraftAttachment(
             }
         }
 
-    fun media() = CachedMedia(
+    fun media(quality: PhotoQuality = PhotoQuality.Standard) = CachedMedia(
         kind = kind,
         title = name,
-        detail = AndroidUtilities.formatFileSize(bytes) + if (kind == MediaKind.Photo) " · 压缩图片" else " · 原文件",
+        detail = AndroidUtilities.formatFileSize(bytes) + " · " + when (kind) {
+            MediaKind.Photo -> quality.label
+            MediaKind.Gif -> "动图"
+            else -> "原文件"
+        },
         file = File(path),
-        image = if (kind == MediaKind.Photo) File(path) else null,
+        image = if (kind == MediaKind.Photo || kind == MediaKind.Gif) File(path) else null,
+        isGif = kind == MediaKind.Gif,
         waveform = waveform
     )
 
@@ -137,7 +142,7 @@ internal data class DraftAttachment(
 internal const val MAX_DRAFT_ATTACHMENTS = 10
 
 internal fun LocalChatDraft.canAddCapture(): Boolean = submission.isEmpty() &&
-    allAttachments.size < MAX_DRAFT_ATTACHMENTS && allAttachments.all { it.kind == MediaKind.Photo || it.kind == MediaKind.Video }
+    allAttachments.size < MAX_DRAFT_ATTACHMENTS && allAttachments.all { it.kind in GALLERY_KINDS }
 
 internal val LocalAttachmentPicker = staticCompositionLocalOf<(suspend (MediaKind) -> Uri?)?> { null }
 internal val LocalMultiAttachmentPicker = staticCompositionLocalOf<(suspend (MediaKind) -> List<Uri>)?> { null }
@@ -177,11 +182,17 @@ internal suspend fun importAttachment(context: Context, key: ChatKey, uri: Uri, 
 
 private suspend fun copyAttachment(context: Context, key: ChatKey, uri: Uri, kind: MediaKind, file: File): DraftAttachment {
     require(uri.scheme == "content") { "请选择系统文件提供器中的文件。" }
-    require(kind in listOf(MediaKind.Photo, MediaKind.Video, MediaKind.Document))
+    require(kind in listOf(MediaKind.Photo, MediaKind.Video, MediaKind.Gif, MediaKind.Document))
     val resolver = context.contentResolver
     val mime = resolver.getType(uri)?.takeIf { it.length <= 128 && it.matches(Regex("[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+")) }
         ?.lowercase(java.util.Locale.ROOT) ?: "application/octet-stream"
-    require(kind == MediaKind.Document || mime.startsWith(if (kind == MediaKind.Photo) "image/" else "video/")) { "所选文件类型不匹配。" }
+    val type = when (kind) {
+        MediaKind.Photo -> "image/"
+        MediaKind.Gif -> "image/gif"
+        MediaKind.Video -> "video/"
+        else -> ""
+    }
+    require(mime.startsWith(type)) { "所选文件类型不匹配。" }
     val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
         if (it.moveToFirst()) it.getString(0) else null
     }.orEmpty().replace(Regex("[\\p{Cntrl}/\\\\]"), "_").take(200).ifBlank { "附件" }
@@ -210,29 +221,31 @@ internal fun validateAttachment(context: Context, key: ChatKey, attachment: Draf
     val maxBytes = maxAttachmentBytesForAccount(key.account.slot)
     require(file.canonicalFile.parentFile == attachmentDirectory(context, key).canonicalFile) { "附件不属于当前会话。" }
     require(file.isFile && file.length() == attachment.bytes && attachment.bytes in 1 until maxBytes) { "附件已移除或超出大小限制，请重新选择。" }
-    require(attachment.kind in listOf(MediaKind.Photo, MediaKind.Video, MediaKind.Document, MediaKind.Voice))
+    require(attachment.kind in listOf(MediaKind.Photo, MediaKind.Video, MediaKind.Gif, MediaKind.Document, MediaKind.Voice))
 }
 
+/** An album out of [part] of the attachments, each with its place in the draft. The first of them all has the text. */
 internal suspend fun prepareGroupedMediaInfo(
     context: Context,
     key: ChatKey,
     draft: LocalChatDraft,
-    token: String
+    token: String,
+    part: List<IndexedValue<DraftAttachment>> = draft.allAttachments.withIndex().toList()
 ): ArrayList<SendMessagesHelper.SendingMediaInfo> = withContext(Dispatchers.IO) {
-    val list = draft.allAttachments
-    require(list.size in 2..MAX_DRAFT_ATTACHMENTS) { "批量相册支持 2 至 $MAX_DRAFT_ATTACHMENTS 个媒体附件。" }
+    require(part.size in 2..MAX_DRAFT_ATTACHMENTS) { "批量相册支持 2 至 $MAX_DRAFT_ATTACHMENTS 个媒体附件。" }
     val captionLimit = serverCaptionLimit(key.account.slot)
     require(draft.text.length <= captionLimit) { "媒体说明最多 $captionLimit 字符，草稿保留。" }
-    val result = ArrayList<SendMessagesHelper.SendingMediaInfo>(list.size)
+    val result = ArrayList<SendMessagesHelper.SendingMediaInfo>(part.size)
     val builtEntities = buildTlMessageEntities(draft.text, draft.entitySpans) { uid ->
         MessagesController.getInstance(key.account.slot).getInputUser(uid)
     }
-    list.forEachIndexed { idx, att ->
+    part.forEach { (idx, att) ->
         validateAttachment(context, key, att)
         val info = SendMessagesHelper.SendingMediaInfo().apply {
             path = att.path
             isVideo = att.kind == MediaKind.Video
             forceImage = att.kind == MediaKind.Photo
+            highQuality = att.photoQuality() in setOf(PhotoQuality.Sharp, PhotoQuality.Original)
             if (idx == 0 && draft.text.isNotBlank()) {
                 caption = draft.text
                 if (builtEntities.isNotEmpty()) entities = builtEntities
@@ -245,7 +258,10 @@ internal suspend fun prepareGroupedMediaInfo(
     result
 }
 
-/** Builds local TL media only. sendMessage remains the sole native handoff after final identity checks. */
+/**
+ * Builds local TL media only. sendMessage remains the sole native handoff after final identity checks. Without [files], which not every
+ * chat takes, a long picture is not made one.
+ */
 internal suspend fun attachmentSendParams(
     context: Context,
     key: ChatKey,
@@ -253,27 +269,33 @@ internal suspend fun attachmentSendParams(
     reply: TLRPC.Message?,
     top: TLRPC.Message?,
     token: String,
-    options: SendOptions = SendOptions()
+    options: SendOptions = SendOptions(),
+    files: Boolean = true
 ): SendMessagesHelper.SendMessageParams = withContext(Dispatchers.IO) {
     val attachment = checkNotNull(draft.primaryAttachment)
     validateAttachment(context, key, attachment)
+    val quality = attachment.photoQuality(files)
+    val kind = if (quality == PhotoQuality.Original) MediaKind.Document else attachment.kind
     val captionLimit = serverCaptionLimit(key.account.slot)
     require(draft.text.length <= captionLimit) { "媒体说明最多 $captionLimit 字符，草稿保留。" }
     val result = withContext(Dispatchers.Main) { textSendParams(key, draft, reply, top, token, options) }
     result.message = null
     result.caption = draft.text
     result.path = attachment.path
-    result.params["expressive_media_kind"] = attachment.kind.label
-    if (attachment.kind == MediaKind.Document) result.params["forceDocument"] = "1"
-    if (attachment.kind == MediaKind.Photo) {
-        result.photo = SendMessagesHelper.getInstance(key.account.slot).generatePhotoSizes(attachment.path, null)
+    result.params["expressive_media_kind"] = kind.label
+    if (kind == MediaKind.Document) result.params["forceDocument"] = "1"
+    if (kind == MediaKind.Photo) {
+        val sharp = quality == PhotoQuality.Sharp
+        result.photo = SendMessagesHelper.getInstance(key.account.slot).generatePhotoSizes(null, attachment.path, null, sharp)
             ?: error("图片无法解码，请作为文件发送。")
+        result.sendingHighQuality = sharp
     } else {
         result.document = TLRPC.TL_document().apply {
             file_reference = byteArrayOf(); size = attachment.bytes; mime_type = attachment.mime
             date = (System.currentTimeMillis() / 1000).toInt()
-            attributes.add(TLRPC.TL_documentAttributeFilename().apply { file_name = attachment.name })
-            if (attachment.kind == MediaKind.Voice) {
+            if (kind == MediaKind.Gif) describeGif(File(attachment.path), isSecretDialog(key.dialogId))
+            else attributes.add(TLRPC.TL_documentAttributeFilename().apply { file_name = attachment.name })
+            if (kind == MediaKind.Voice) {
                 val reader = MediaMetadataRetriever()
                 val durationSec = try {
                     java.io.FileInputStream(attachment.path).use { reader.setDataSource(it.fd) }
@@ -295,7 +317,7 @@ internal suspend fun attachmentSendParams(
                         waveform = wf
                     }
                 })
-            } else if (attachment.kind == MediaKind.Video) {
+            } else if (kind == MediaKind.Video) {
                 val reader = MediaMetadataRetriever()
                 try {
                     java.io.FileInputStream(attachment.path).use { reader.setDataSource(it.fd) }
@@ -430,16 +452,14 @@ internal fun rememberAttachmentPickerController(
                         val original = current.allAttachments
                         val uris = if (multiPicker != null) multiPicker(kind) else listOfNotNull(singlePicker?.invoke(kind))
                         if (uris.isNotEmpty()) {
-                            val existing = if (kind == MediaKind.Photo && original.all { it.kind == MediaKind.Photo || it.kind == MediaKind.Video }) original else emptyList()
+                            val existing = if (kind == MediaKind.Photo && original.all { it.kind in GALLERY_KINDS }) original else emptyList()
                             if (existing.size + uris.size > MAX_DRAFT_ATTACHMENTS) {
                                 error("单组相册最多支持 $MAX_DRAFT_ATTACHMENTS 个媒体附件，已拒绝超限选择。")
                             }
                             val imported = ArrayList<DraftAttachment>(uris.size)
                             try {
                                 for (uri in uris) {
-                                    val effectiveKind = if (kind == MediaKind.Photo &&
-                                        context.contentResolver.getType(uri)?.startsWith("video/") == true) MediaKind.Video else kind
-                                    imported.add(importAttachment(context, key, uri, effectiveKind))
+                                    imported.add(importAttachment(context, key, uri, pickedKind(kind, context.contentResolver.getType(uri))))
                                 }
                             } catch (e: Throwable) {
                                 imported.forEach { File(it.path).delete() }
@@ -492,7 +512,8 @@ internal fun rememberAttachmentPickerController(
 internal fun AttachmentBannerAndPreview(
     draft: LocalChatDraft,
     controller: AttachmentPickerController,
-    onDraft: (LocalChatDraft) -> Unit
+    onDraft: (LocalChatDraft) -> Unit,
+    files: Boolean = true
 ) {
     if (controller.selecting) {
         Text("正在读取所选文件…", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -501,6 +522,7 @@ internal fun AttachmentBannerAndPreview(
         Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
     }
     val all = draft.allAttachments
+    val qualities = rememberPhotoQualities(all, files)
     if (all.isNotEmpty()) {
         val totalBytes = all.sumOf { it.bytes }
         Surface(
@@ -513,7 +535,7 @@ internal fun AttachmentBannerAndPreview(
                     val attachment = all.first()
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         val icon = when (attachment.kind) {
-                            MediaKind.Photo -> ExpressiveIcons.Image
+                            MediaKind.Photo, MediaKind.Gif -> ExpressiveIcons.Image
                             MediaKind.Video -> ExpressiveIcons.Video
                             MediaKind.Voice -> ExpressiveIcons.Mic
                             else -> ExpressiveIcons.File
@@ -578,12 +600,15 @@ internal fun AttachmentBannerAndPreview(
                         }
                     }
                 }
+                attachmentNote(all, qualities)?.let {
+                    Text(it, Modifier.padding(horizontal = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
         controller.previewIndex?.let { idx ->
             val selectedAtt = all.getOrNull(idx)
             if (selectedAtt != null) {
-                LocalMediaViewer(listOf(CachedMessage(1, draft.text, 0, true, false, media = selectedAtt.media())), 1) { controller.closePreview() }
+                LocalMediaViewer(listOf(CachedMessage(1, draft.text, 0, true, false, media = selectedAtt.media(qualities[selectedAtt.path] ?: PhotoQuality.Standard))), 1) { controller.closePreview() }
             }
         }
     }

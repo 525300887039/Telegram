@@ -147,6 +147,7 @@ internal fun ExpressiveExoVideo(
             .build()
         ExoPlayer.Builder(context)
             .setAudioAttributes(audioAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
             .build()
             .apply {
                 val factory = ExtendedDefaultDataSourceFactory(context, "Mozilla/5.0", stream)

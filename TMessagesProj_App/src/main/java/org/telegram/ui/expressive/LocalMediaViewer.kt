@@ -1,6 +1,9 @@
 package org.telegram.ui.expressive
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
@@ -399,6 +402,22 @@ internal fun decodeTelegramWaveform(raw: ByteArray?, seed: Int, barCount: Int = 
     }
 }
 
+/** Calls [pause] when headphones are taken off while something is [playing]: it would go on through the speaker for everybody to hear. */
+@Composable
+internal fun HeadphonesOffEffect(playing: Boolean, pause: () -> Unit) {
+    val context = LocalContext.current
+    val latestPause by rememberUpdatedState(pause)
+    DisposableEffect(context, playing) {
+        val receiver = if (!playing) null else object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) latestPause()
+            }
+        }
+        receiver?.let { context.registerReceiver(it, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)) }
+        onDispose { receiver?.let(context::unregisterReceiver) }
+    }
+}
+
 /** A file-only player shared by audio cards and the viewer. It never marks media as listened. */
 @Composable
 internal fun LocalPlayback(
@@ -461,6 +480,7 @@ internal fun LocalPlayback(
         onDispose { lifecycle.removeObserver(observer); release(); audio.abandonAudioFocus(focus) }
     }
     LaunchedEffect(active) { if (!active) { pause(); audio.abandonAudioFocus(focus) } }
+    HeadphonesOffEffect(playing) { pause(); audio.abandonAudioFocus(focus) }
     LaunchedEffect(playing) {
         while (playing) {
             delay(200)

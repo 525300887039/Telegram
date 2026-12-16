@@ -69,9 +69,12 @@ public final class ExpressiveEntryIntent {
         return matchesNotificationOwner(intent, slot, user.getClientUserId(), user.loginTime) ? slot : -1;
     }
 
+    static boolean isAppLocked() {
+        return SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter || AndroidUtilities.needShowPasscode(false);
+    }
+
     static int unlockedNotificationAccount(Intent intent) {
-        if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter || AndroidUtilities.needShowPasscode(false)) return -1;
-        return notificationAccount(intent);
+        return isAppLocked() ? -1 : notificationAccount(intent);
     }
 
     @SuppressWarnings("unchecked")

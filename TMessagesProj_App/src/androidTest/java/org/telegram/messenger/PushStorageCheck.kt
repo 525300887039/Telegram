@@ -1,8 +1,11 @@
 package org.telegram.messenger
 
+import android.app.Instrumentation
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import androidx.collection.LongSparseArray
 import org.json.JSONObject
 import org.telegram.SQLite.SQLiteDatabase
@@ -44,6 +47,28 @@ internal fun checkPushIdentity(context: Context) {
         }
     } finally {
         pending.forEach { it.cancel() }
+    }
+}
+
+/** What becomes of a reply that was written into a notification of an app that is locked by now. */
+internal fun Instrumentation.checkReplyKept(await: (String, () -> Boolean) -> Unit) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return // Nobody can look at the notifications there.
+    val account = AccountInstance.getInstance(0)
+    val drafts = account.mediaDataController
+    val chat = DialogObject.makeEncryptedDialogId(9315) // The draft of a secret chat stays on the device.
+    val tag = NotificationsController.replyKeptTag(0, chat)
+    val manager = targetContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    fun keep(text: String, messageId: Int) = runOnMainSync { WearReplyReceiver.keepAsDraft(account, text, chat, 0, messageId) }
+    fun draft() = drafts.getDraft(chat, 0)?.let { it.message to it.reply_to?.reply_to_msg_id }
+    try {
+        keep("马上到", 18)
+        check(draft() == "马上到" to 18) { "The draft is ${draft()}" }
+        await("a notification that says so") { manager.activeNotifications.any { it.tag == tag } }
+        keep("带上伞", 19)
+        check(draft() == "马上到\n带上伞" to 18) { "The second reply left ${draft()}" }
+    } finally {
+        runOnMainSync { drafts.cleanDraft(chat, 0, false) }
+        manager.activeNotifications.filter { it.tag == tag }.forEach { manager.cancel(it.tag, it.id) }
     }
 }
 

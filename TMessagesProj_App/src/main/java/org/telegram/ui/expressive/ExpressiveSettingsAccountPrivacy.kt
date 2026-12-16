@@ -37,6 +37,7 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
     var resetting by remember { mutableStateOf(false) }
     var confirmResetOpen by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var contactJoinedError by remember(accountSlot) { mutableStateOf<String?>(null) }
 
     val nc = remember(accountSlot, revision) { NotificationsController.getInstance(accountSlot) }
     val prefs = remember(accountSlot, revision) { MessagesController.getNotificationsSettings(accountSlot) }
@@ -86,7 +87,7 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
 
     val inAppSound = remember(accountSlot, revision) { prefs.getBoolean("EnableInAppSounds", true) }
     val inAppVibrate = remember(accountSlot, revision) { prefs.getBoolean("EnableInAppVibrate", true) }
-    val inAppPreview = remember(accountSlot, revision) { prefs.getBoolean("EnableInAppPreview", true) }
+    val inAppPopup = remember(accountSlot, revision) { prefs.getBoolean("EnableInAppPopup", true) }
     val inChatSound = remember(accountSlot, revision) { prefs.getBoolean("EnableInChatSound", true) }
     val badgeNumber = remember(accountSlot, revision) { nc.showBadgeNumber }
     val contactJoined = remember(accountSlot, revision) { prefs.getBoolean("EnableContactJoined", true) }
@@ -101,6 +102,19 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
         prefs.edit().putBoolean(key, newValue).apply()
         after?.invoke()
         revision++
+    }
+
+    /** The server sends these messages, or does not. The switch goes back if it did not take the change. */
+    fun setContactJoined(want: Boolean) {
+        fun show(on: Boolean) = toggleBooleanPref("EnableContactJoined", on) { MessagesController.getInstance(accountSlot).enableJoined = on }
+        show(want)
+        contactJoinedError = null
+        ConnectionsManager.getInstance(accountSlot).sendRequest(TL_account.setContactSignUpNotification().apply { silent = !want }) { _, error ->
+            if (error != null) AndroidUtilities.runOnUIThread {
+                if (prefs.getBoolean("EnableContactJoined", true) == want) show(!want)
+                contactJoinedError = formatExpressiveRpcError(ExpressiveRpcException(error.code, error.text.orEmpty()), "设置失败，请重试")
+            }
+        }
     }
 
     LazyColumn(
@@ -305,10 +319,10 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                 )
                 HorizontalDivider()
                 SettingsSwitchRow(
-                    title = "应用内横幅预览",
-                    subtitle = "在应用内显示新消息悬浮通知横幅",
-                    checked = inAppPreview,
-                    onCheckedChange = { toggleBooleanPref("EnableInAppPreview", it) }
+                    title = "应用内横幅",
+                    subtitle = "使用应用时，其他聊天的新消息在屏幕上方弹出",
+                    checked = inAppPopup,
+                    onCheckedChange = { toggleBooleanPref("EnableInAppPopup", it) }
                 )
                 HorizontalDivider()
                 SettingsSwitchRow(
@@ -336,13 +350,9 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                 HorizontalDivider()
                 SettingsSwitchRow(
                     title = "联系人加入 Telegram 提醒",
-                    subtitle = "通讯录好友新注册 Telegram 时接收通知",
+                    subtitle = contactJoinedError ?: "通讯录好友新注册 Telegram 时接收通知",
                     checked = contactJoined,
-                    onCheckedChange = { want ->
-                        toggleBooleanPref("EnableContactJoined", want) {
-                            MessagesController.getInstance(accountSlot).enableJoined = want
-                        }
-                    }
+                    onCheckedChange = ::setContactJoined
                 )
                 HorizontalDivider()
                 SettingsSwitchRow(

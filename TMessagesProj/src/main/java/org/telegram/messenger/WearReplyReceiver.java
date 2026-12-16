@@ -25,7 +25,7 @@ public class WearReplyReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         ApplicationLoader.postInitApplication();
-        int currentAccount = ExpressiveEntryIntent.unlockedNotificationAccount(intent);
+        int currentAccount = ExpressiveEntryIntent.notificationAccount(intent);
         if (currentAccount < 0) return;
         Bundle remoteInput = RemoteInput.getResultsFromIntent(intent);
         if (remoteInput == null) {
@@ -49,7 +49,7 @@ public class WearReplyReceiver extends BroadcastReceiver {
                 Utilities.globalQueue.postRunnable(() -> {
                     TLRPC.User user1 = accountInstance.getMessagesStorage().getUserSync(dialogId);
                     AndroidUtilities.runOnUIThread(() -> {
-                        if (user1 == null || ExpressiveEntryIntent.unlockedNotificationAccount(intent) != currentAccount) return;
+                        if (user1 == null || ExpressiveEntryIntent.notificationAccount(intent) != currentAccount) return;
                         accountInstance.getMessagesController().putUser(user1, true);
                         sendMessage(accountInstance, text, dialogId, topicId, maxId, voiceMsgIds);
                     });
@@ -62,7 +62,7 @@ public class WearReplyReceiver extends BroadcastReceiver {
                 Utilities.globalQueue.postRunnable(() -> {
                     TLRPC.Chat chat1 = accountInstance.getMessagesStorage().getChatSync(-dialogId);
                     AndroidUtilities.runOnUIThread(() -> {
-                        if (chat1 == null || ExpressiveEntryIntent.unlockedNotificationAccount(intent) != currentAccount) return;
+                        if (chat1 == null || ExpressiveEntryIntent.notificationAccount(intent) != currentAccount) return;
                         accountInstance.getMessagesController().putChat(chat1, true);
                         sendMessage(accountInstance, text, dialogId, topicId, maxId, voiceMsgIds);
                     });
@@ -74,6 +74,10 @@ public class WearReplyReceiver extends BroadcastReceiver {
     }
 
     private void sendMessage(AccountInstance accountInstance, CharSequence text, long dialog_id, long topicId, int max_id, int[] voiceMsgIds) {
+        if (ExpressiveEntryIntent.isAppLocked()) {
+            keepAsDraft(accountInstance, text.toString(), dialog_id, topicId, max_id);
+            return;
+        }
         MessageObject replyToMsgId = null;
         MessageObject replyToTopMsgId = null;
         if (max_id != 0) {
@@ -105,5 +109,31 @@ public class WearReplyReceiver extends BroadcastReceiver {
         if (topicId == 0) {
             accountInstance.getMessagesController().markDialogAsRead(dialog_id, max_id, max_id, 0, false, topicId, 0, true, 0);
         }
+    }
+
+    /**
+     * The app was locked after its notification had offered the reply, and nothing is sent from a locked app. What was
+     * written goes into the message field of the chat, below anything that is there already, and a notification says so.
+     */
+    static void keepAsDraft(AccountInstance accountInstance, String text, long dialogId, long topicId, int maxId) {
+        MediaDataController drafts = accountInstance.getMediaDataController();
+        TLRPC.DraftMessage draft = drafts.getDraft(dialogId, topicId);
+        if (draft instanceof TLRPC.TL_draftMessageEmpty) draft = null;
+        int replyId = draft == null ? maxId : draft.reply_to == null ? 0 : draft.reply_to.reply_to_msg_id;
+        TLRPC.TL_message reply = null;
+        if (replyId != 0) {
+            reply = new TLRPC.TL_message();
+            reply.message = "";
+            reply.id = replyId;
+            reply.dialog_id = dialogId;
+            reply.peer_id = accountInstance.getMessagesController().getPeer(dialogId);
+        }
+        if (draft == null) {
+            drafts.saveDraft(dialogId, topicId, text, null, reply, null, null, 0, false, false);
+        } else {
+            String before = TextUtils.isEmpty(draft.message) ? "" : draft.message + "\n";
+            drafts.saveDraft(dialogId, topicId, before + text, draft.entities, reply, null, draft.suggested_post, draft.effect, draft.no_webpage, false, draft.rich_message);
+        }
+        accountInstance.getNotificationsController().showReplyKept(dialogId, topicId);
     }
 }

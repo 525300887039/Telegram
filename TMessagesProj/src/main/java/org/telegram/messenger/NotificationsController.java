@@ -3182,6 +3182,49 @@ public class NotificationsController extends BaseController implements Notificat
         notificationsQueue.postRunnable(() -> showOrUpdateNotification(false));
     }
 
+    static String replyKeptTag(int account, long dialogId) {
+        return "reply:" + account + ":" + dialogId;
+    }
+
+    /** Says that a reply from a notification was not sent because the app is locked, and leads to the chat that has its text now. */
+    void showReplyKept(long dialogId, long topicId) {
+        notificationsQueue.postRunnable(() -> {
+            // The system shows the reply as being sent until its notification changes. The messages may not be loaded here yet.
+            if (pushMessages.isEmpty()) {
+                notificationManager.cancel(dialogNotificationTag(currentAccount, dialogId), notificationId);
+            } else {
+                showOrUpdateNotification(false);
+            }
+            Intent intent = ExpressiveEntryIntent.createMainIntent(ApplicationLoader.applicationContext);
+            intent.setAction("com.tmessages.openchat" + Math.random() + Integer.MAX_VALUE);
+            intent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            if (DialogObject.isChatDialog(dialogId)) {
+                intent.putExtra("chatId", -dialogId);
+            } else {
+                intent.putExtra("userId", dialogId);
+            }
+            ExpressiveEntryIntent.putNotificationTarget(intent, currentAccount, getUserConfig().getClientUserId(), getUserConfig().loginTime, 0, topicId);
+            String text = LocaleController.getString(R.string.NotificationReplyKept);
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(ApplicationLoader.applicationContext)
+                    .setContentTitle(LocaleController.getString(R.string.NotificationReplyKeptTitle))
+                    .setContentText(text)
+                    .setStyle(new NotificationCompat.BigTextStyle().bigText(text))
+                    .setSmallIcon(R.drawable.notification)
+                    .setColor(0xff11acfa)
+                    .setAutoCancel(true)
+                    .setContentIntent(PendingIntent.getActivity(ApplicationLoader.applicationContext, 0, intent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT));
+            if (Build.VERSION.SDK_INT >= 26) {
+                checkOtherNotificationsChannel();
+                builder.setChannelId(OTHER_NOTIFICATIONS_CHANNEL);
+            }
+            try {
+                notificationManager.notify(replyKeptTag(currentAccount, dialogId), notificationId, builder.build());
+            } catch (SecurityException e) {
+                FileLog.e(e);
+            }
+        });
+    }
+
     // Android identifies notifications by (tag, id). The group of stories uses key 0, never its first author.
     static String dialogNotificationTag(int account, long dialogKey) {
         return "messages:" + account + ":" + dialogKey;
@@ -6322,8 +6365,6 @@ public class NotificationsController extends BaseController implements Notificat
             if (mfChat != null) {
                 return LocaleController.formatString(R.string.MonoforumTitle, mfChat.title);
             }
-        } else if (chat.linked_monoforum_id != 0) {
-            return LocaleController.formatString(R.string.MonoforumTitle, chat.title);
         }
         return chat.title;
     }

@@ -328,11 +328,16 @@ internal suspend fun loadCachedMessages(key: ChatKey, query: CacheQuery = CacheQ
 
 /** After a restart only the database knows most of the people and chats that [rows] name. Storage queue only. */
 private fun loadCachedPeers(slot: Int, rows: List<CachedMessage>) {
-    val controller = MessagesController.getInstance(slot)
-    val storage = MessagesStorage.getInstance(slot)
     val users = ArrayList<Long>()
     val chats = ArrayList<Long>()
     rows.forEach { row -> row.source?.let { MessagesStorage.addUsersAndChatsFromMessage(it, users, chats, null) } }
+    loadStoredPeers(slot, users, chats)
+}
+
+/** Reads into memory what is not there yet. Storage queue only. */
+internal fun loadStoredPeers(slot: Int, users: List<Long>, chats: List<Long>) {
+    val controller = MessagesController.getInstance(slot)
+    val storage = MessagesStorage.getInstance(slot)
     controller.putUsers(storage.getUsers(users.filterTo(ArrayList()) { controller.getUser(it) == null }), true)
     val missing = storage.getChats(chats.filterTo(ArrayList()) { controller.getChat(it) == null })
     controller.putChats(missing.filterTo(ArrayList()) { it !is TLRPC.TL_community }, true)

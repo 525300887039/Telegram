@@ -4,6 +4,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -406,17 +407,23 @@ internal fun AdvancedForwardDialog(
     onDone: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val primary = remember(messages) { actions.forwardTargets() }
-    val extra = remember(messages) { actions.extraForwardTargets(primary.map { it.dialogId }.toSet()) }
+    var loaded by remember(messages) { mutableIntStateOf(0) }
+    val primary = remember(messages, loaded) { actions.forwardTargets() }
+    val extra = remember(primary) { actions.extraForwardTargets(primary.map { it.dialogId }.toSet()) }
     val targets = remember(primary, extra) { primary + extra }
     var query by remember { mutableStateOf("") }
+    val found = rememberFound(actions, query, actions.findForwardTargets)
     val picked = remember { mutableStateListOf<ForwardTarget>() }
     var options by remember { mutableStateOf(ForwardOptions()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val asCopy = remember(messages) { messages.any { actions.forwardAsCopy(it) } }
-    val filtered = targets.filter { query.isBlank() || it.name.contains(query.trim(), ignoreCase = true) }
+    // What was picked stays in sight, also when the list has not got to it yet.
+    val filtered = (if (query.isBlank()) picked.filter { it !in targets } + targets
+        else targets.filter { it.name.contains(query.trim(), ignoreCase = true) } + found).distinctBy { it.dialogId to it.topicId }
+    val position = rememberLazyListState()
+    LoadAtEnd(position, enabled = query.isBlank()) { actions.moreForwardTargets().also { more -> if (more) loaded++ } }
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         shape = RoundedCornerShape(28.dp),
@@ -428,7 +435,7 @@ internal fun AdvancedForwardDialog(
                     leadingIcon = { Icon(ExpressiveIcons.Search, null, Modifier.size(18.dp)) },
                     placeholder = { Text("搜索会话、归档或联系人") }, modifier = Modifier.fillMaxWidth()
                 )
-                LazyColumn(Modifier.heightIn(max = 240.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                LazyColumn(Modifier.heightIn(max = 240.dp), position, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     items(filtered, key = { "${it.dialogId}:${it.topicId}" }) { target ->
                         val selected = picked.any { it.dialogId == target.dialogId && it.topicId == target.topicId }
                         Row(

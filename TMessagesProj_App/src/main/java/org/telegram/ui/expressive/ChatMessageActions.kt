@@ -75,6 +75,10 @@ internal class ChatMessageActions(
     },
     /** P2-B5: archived chats and contacts beyond [forwardTargets]; argument = dialog ids already listed. */
     val extraForwardTargets: (Set<Long>) -> List<ForwardTarget> = { emptyList() },
+    /** Waits until [forwardTargets] has more chats than now. False when that was all. */
+    val moreForwardTargets: suspend () -> Boolean = { false },
+    /** Chats by their name, also those that neither list has. */
+    val findForwardTargets: suspend (String) -> List<ForwardTarget> = { emptyList() },
     val forwardWithOptions: suspend (List<CachedMessage>, ForwardTarget, ForwardOptions) -> Unit = { list, target, _ ->
         forwardBatch(list, target)
     },
@@ -144,6 +148,30 @@ internal fun nativeForwardRestriction(account: DialogAccount, targetDialogId: Lo
     val peer = controller.getInputPeer(targetDialogId)
     if (peer == null || peer is TLRPC.TL_inputPeerEmpty) return "目标会话地址尚未就绪。"
     return null
+}
+
+/** A chat, or every open topic of a forum, as something to forward to. */
+private fun nativeForwardTargets(account: DialogAccount, dialogId: Long): List<ForwardTarget> {
+    if (!DialogObject.isUserDialog(dialogId) && !DialogObject.isChatDialog(dialogId)) return emptyList()
+    val controller = MessagesController.getInstance(account.slot)
+    val user = if (DialogObject.isUserDialog(dialogId)) controller.getUser(dialogId) else null
+    val chat = if (user == null) controller.getChat(-dialogId) else null
+    val peer = user ?: chat
+    val kind = when {
+        dialogId == account.userId -> PeerKind.Self
+        chat != null && ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
+        chat != null -> PeerKind.Group
+        else -> PeerKind.User
+    }
+    val title = if (kind == PeerKind.Self) "收藏消息" else DialogObject.getDialogTitle(peer).ifBlank { "会话 $dialogId" }
+    val avatar = if (kind == PeerKind.Self) null else localAvatarFile(account.slot, peer)
+    if (chat == null || !ChatObject.isForum(chat)) return listOf(ForwardTarget(dialogId, title, kind, avatar))
+    val openTopics = controller.topicsController.getTopics(chat.id).orEmpty().filter { !it.closed && !it.hidden }
+    if (openTopics.isEmpty()) return listOf(ForwardTarget(dialogId, "$title · 默认话题", kind, avatar, topicId = 1L, topicTitle = "默认话题"))
+    return openTopics.map { topic ->
+        val name = topic.title.orEmpty().ifBlank { "话题 #${topic.id}" }
+        ForwardTarget(dialogId, "$title · $name", kind, avatar, topicId = topic.id.toLong(), topicTitle = name)
+    }
 }
 
 private suspend fun sendMessageUpdateRequest(
@@ -426,35 +454,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         },
         forwardTargets = {
             if (!key.account.isCurrent()) emptyList() else {
-                val dialogs = controller.getDialogs(0)
-                    .filter { DialogObject.isUserDialog(it.id) || DialogObject.isChatDialog(it.id) }
-                val mapped = dialogs.flatMap { d ->
-                    val user = if (DialogObject.isUserDialog(d.id)) controller.getUser(d.id) else null
-                    val chat = if (user == null) controller.getChat(-d.id) else null
-                    val peer = user ?: chat
-                    val kind = when {
-                        d.id == key.account.userId -> PeerKind.Self
-                        chat != null && ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
-                        chat != null -> PeerKind.Group
-                        else -> PeerKind.User
-                    }
-                    val title = if (kind == PeerKind.Self) "收藏消息" else DialogObject.getDialogTitle(peer).ifBlank { "会话 ${d.id}" }
-                    val avatar = if (kind == PeerKind.Self) null else localAvatarFile(key.account.slot, peer)
-                    if (chat != null && ChatObject.isForum(chat)) {
-                        val openTopics = controller.topicsController.getTopics(chat.id).orEmpty()
-                            .filter { !it.closed && !it.hidden }
-                        if (openTopics.isNotEmpty()) {
-                            openTopics.map { topic ->
-                                val tTitle = topic.title.orEmpty().ifBlank { "话题 #${topic.id}" }
-                                ForwardTarget(d.id, "$title · $tTitle", kind, avatar, topicId = topic.id.toLong(), topicTitle = tTitle)
-                            }
-                        } else {
-                            listOf(ForwardTarget(d.id, "$title · 默认话题", kind, avatar, topicId = 1L, topicTitle = "默认话题"))
-                        }
-                    } else {
-                        listOf(ForwardTarget(d.id, title, kind, avatar))
-                    }
-                }
+                val mapped = controller.getDialogs(0).flatMap { nativeForwardTargets(key.account, it.id) }
                 val self = mapped.firstOrNull { it.kind == PeerKind.Self }
                     ?: ForwardTarget(key.account.userId, "收藏消息", PeerKind.Self, null)
                 listOf(self) + mapped.filter { it.dialogId != self.dialogId }
@@ -499,6 +499,8 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         },
         pinScope = { nativePinScope(key) },
         extraForwardTargets = { existing -> nativeExtraForwardTargets(key, existing) },
+        moreForwardTargets = { loadMoreChats(key.account) },
+        findForwardTargets = { query -> findStoredChats(key.account, query).flatMap { nativeForwardTargets(key.account, it) } },
         forwardWithOptions = { messages, target, options ->
             checkActiveAccount()
             val restriction = nativeForwardRestriction(key.account, target.dialogId, target.topicId)

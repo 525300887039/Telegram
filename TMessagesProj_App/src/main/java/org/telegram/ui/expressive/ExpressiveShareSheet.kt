@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -253,38 +254,29 @@ private suspend fun stageShareUris(
     out
 }
 
-private fun loadShareableDialogs(account: DialogAccount): List<ChatSelection> {
-    if (!account.isCurrent()) return emptyList()
+/** Null for a chat that nothing can be sent to. */
+private fun shareTarget(account: DialogAccount, dialogId: Long): ChatSelection? {
+    if (dialogId == account.userId) return ChatSelection(account, dialogId, "收藏消息", PeerKind.Self, null)
+    if (nativeForwardRestriction(account, dialogId) != null) return null
     val controller = MessagesController.getInstance(account.slot)
-    val dialogs = controller.getDialogs(0).orEmpty()
-    val seen = HashSet<Long>()
-    val result = ArrayList<ChatSelection>(dialogs.size + 1)
-
-    val saved = ChatSelection(account, account.userId, "收藏消息", PeerKind.Self, null)
-    seen.add(account.userId)
-    result.add(saved)
-
-    for (d in dialogs) {
-        if (!seen.add(d.id)) continue
-        if (!DialogObject.isUserDialog(d.id) && !DialogObject.isChatDialog(d.id)) continue
-        if (nativeForwardRestriction(account, d.id) != null) continue
-        val user = if (d.id > 0) controller.getUser(d.id) else null
-        val chat = if (d.id < 0) controller.getChat(-d.id) else null
-        val peerObj = user ?: chat ?: continue
-        val kind = when {
-            d.id == account.userId -> PeerKind.Self
-            d.id > 0 -> PeerKind.User
-            chat != null && ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
-            else -> PeerKind.Group
-        }
-        val title = if (kind == PeerKind.Self) "收藏消息"
-        else DialogObject.getDialogTitle(peerObj).ifBlank { "会话 ${d.id}" }
-        result.add(ChatSelection(account, d.id, title, kind, localAvatarFile(account.slot, peerObj)))
+    val chat = if (dialogId < 0) controller.getChat(-dialogId) else null
+    val peer = chat ?: controller.getUser(dialogId) ?: return null
+    val kind = when {
+        chat == null -> PeerKind.User
+        ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
+        else -> PeerKind.Group
     }
-    return result
+    return ChatSelection(account, dialogId, DialogObject.getDialogTitle(peer).ifBlank { "会话 $dialogId" }, kind, localAvatarFile(account.slot, peer))
 }
 
-private fun dispatchShareToTarget(
+private fun loadShareableDialogs(account: DialogAccount): List<ChatSelection> {
+    if (!account.isCurrent()) return emptyList()
+    val dialogs = MessagesController.getInstance(account.slot).getDialogs(0).orEmpty().map { it.id }
+    return (listOf(account.userId) + dialogs).distinct().mapNotNull { shareTarget(account, it) }
+}
+
+/** Hands everything that is shared to Telegram: pictures and videos first, then GIFs, then files. */
+internal fun dispatchShareToTarget(
     accountSlot: Int,
     targetDialogId: Long,
     captionText: String,
@@ -430,8 +422,9 @@ internal fun ExpressiveShareSheetScreen(
     var error by remember(pending.token) { mutableStateOf<String?>(pending.unsupportedReason) }
 
     LaunchedEffect(pending.token, targets) {
-        if (pending.preselectedDialogId != 0L && selected.isEmpty()) {
-            targets.firstOrNull { it.dialogId == pending.preselectedDialogId }?.let { selected.add(it) }
+        if (pending.preselectedDialogId != 0L && selected.isEmpty() && account.isCurrent()) {
+            runCatching { loadStoredChat(account, pending.preselectedDialogId) }.onFailure { if (it is CancellationException) throw it }
+            if (selected.isEmpty()) shareTarget(account, pending.preselectedDialogId)?.let { selected.add(it) }
         }
     }
 
@@ -454,14 +447,18 @@ internal fun ExpressiveShareSheetScreen(
         }
     }
 
-    val filteredTargets = remember(targets, query) {
-        val needle = query.trim()
-        if (needle.isEmpty()) targets
-        else targets.filter { it.name.contains(needle, ignoreCase = true) }
-    }
+    val found = rememberFound(account, query) { wanted -> findStoredChats(account, wanted).mapNotNull { shareTarget(account, it) } }
+    val needle = query.trim()
+    val listed = remember(targets) { targets.mapTo(HashSet()) { it.dialogId } }
+    // What was picked stays in sight, also when the list has not got to it yet.
+    val filteredTargets = if (needle.isEmpty()) selected.filter { it.dialogId !in listed } + targets
+        else (targets.filter { it.name.contains(needle, ignoreCase = true) } + found).distinctBy { it.dialogId }
+    val listState = rememberLazyListState()
+    LoadAtEnd(listState, enabled = needle.isEmpty()) { loadMoreChats(account) }
 
     Column(Modifier.fillMaxSize()) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)

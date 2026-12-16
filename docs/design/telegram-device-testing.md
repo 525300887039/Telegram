@@ -71,6 +71,14 @@ Release 正式包有以下禁止事项：
 
    脚本只读取 `TMessagesProj_App/build/intermediates/built_in_kotlinc/` 下对应变体的 class。若目录缺失，按报错提示重新构建，不要使用旧工具链残留的 `build/tmp/kotlin-classes/`。
 
+   再检查 APK 里有没有过大的方法，结果必须是 `OK`。超过 255 个寄存器的方法，编译和单测都能通过，装到设备上却会在用到它时崩溃；Release 会内联，所以 Debug 包正常不代表 Release 正常：
+
+   ```powershell
+   node docs/design/check-dex-registers.mjs TMessagesProj_App/build/outputs/apk/arm64/release/app.apk
+   # 以下仅用于双变体完整验收
+   node docs/design/check-dex-registers.mjs TMessagesProj_App/build/outputs/apk/afat/release/app.apk
+   ```
+
    完整验收时，分别核对 `TMessagesProj_App/build/outputs/apk/{arm64,afat}/release/` 下的 `output-metadata.json` 和 `app.apk`。两个 APK 的 `versionName` 必须与 `gradle.properties` 中的 `APP_VERSION_NAME` 一致，`versionCode` 按[构建插件](../../buildSrc/src/main/kotlin/org/telegram/plugin/TelegramBuildAppPlugin.kt)计算，当前两者均为 `APP_VERSION_CODE × 10 + 9`。用 `apksigner verify --verbose --print-certs` 逐包验签，核对签名者和体积（arm64 ≤ 38 MiB，afat ≤ 65 MiB）。再对照 `git rev-parse HEAD` 检查两个 APK 内 `META-INF/version-control-info.textproto` 的 `revision`，版本或提交不符时停止验收。验签通过不代表可以分发，发布密钥不得使用仓库里的示例密钥。
 
 3. 跑任何真机 UI 自动化之前，先确认平板前台没有被其他应用占用，并且屏幕亮着、已经解锁：

@@ -345,51 +345,16 @@ private class FollowState {
         Text("本机草稿读取失败，已保留原数据。请返回后重试。", Modifier.padding(16.dp))
         return
     }
+    val screen = remember(target) { ChatScreenState() }
     var draft by remember(target) { mutableStateOf(restored.getOrThrow()) }
-    var tooLong by remember(target) { mutableStateOf(false) }
     var viewer by rememberSaveable(target) { mutableStateOf<Int?>(null) }
     val scope = rememberCoroutineScope()
-    var retrying by remember(target) { mutableStateOf<Int?>(null) }
-    var actionError by remember(target) { mutableStateOf<String?>(null) }
-    var feedback by remember(target) { mutableStateOf<String?>(null) }
-    var actionTarget by remember(target) { mutableStateOf<CachedMessage?>(null) }
     var searchOpen by rememberSaveable(target) { mutableStateOf(autoOpenSearch) }
     LaunchedEffect(autoOpenSearch) { if (autoOpenSearch) searchOpen = true }
     var searchQuery by rememberSaveable(target) { mutableStateOf("") }
     // Where a step through the matches starts. Kept by message, because loading more of them moves the rows.
     var searchedMessageId by remember(target, searchQuery) { mutableIntStateOf(0) }
-    var selectedIds by remember(target) { mutableStateOf<Set<Int>>(emptySet()) }
-    var batchForwardOpen by remember(target) { mutableStateOf(false) }
-    // P2-B5: cloud search, pinned list and sticker-set preview.
-    var cloudHits by remember(target) { mutableStateOf<List<CloudSearchHit>>(emptyList()) }
-    var cloudCursor by remember(target) { mutableIntStateOf(0) }
-    var cloudSearching by remember(target) { mutableStateOf(false) }
-    var cloudQuery by remember(target) { mutableStateOf("") }
-    var pinnedListOpen by remember(target) { mutableStateOf(false) }
-    var secretInfoOpen by remember(target) { mutableStateOf(false) }
-    var stickerSetInput by remember(target) { mutableStateOf<org.telegram.tgnet.TLRPC.InputStickerSet?>(null) }
-    var batchDeleteOpen by remember(target) { mutableStateOf(false) }
-    var highlightMessageId by remember(target) { mutableStateOf<Int?>(null) }
-    var pendingJumpId by remember(target) { mutableStateOf<Int?>(null) }
-    var emojiPanelOpen by remember(target) { mutableStateOf(false) }
-    var replyKeyboardOpen by remember(target) { mutableStateOf(false) }
-    var dismissedReplyKeyboardMsgId by remember(target) { mutableIntStateOf(0) }
-    var sendReviewActive by remember(target) { mutableStateOf(false) }
-    var scheduledItems by remember(target) { mutableStateOf<List<ScheduledMessageItem>>(emptyList()) }
-    var scheduledQueueOpen by remember(target) { mutableStateOf(false) }
-    var scheduledRefreshNonce by remember(target) { mutableIntStateOf(0) }
-    var pendingBotCallbackKey by remember(target) { mutableStateOf<String?>(null) }
-    var botCallbackAlert by remember(target) { mutableStateOf<String?>(null) }
-    var urlAuthPrompt by remember(target) { mutableStateOf<Pair<Int, UrlAuthOutcome.Ask>?>(null) }
-    var switchInlinePick by remember(target) { mutableStateOf<String?>(null) }
-    var specialBarBusy by remember(target) { mutableStateOf(false) }
-    var specialBarNotice by remember(target) { mutableStateOf<String?>(null) }
-    var externalSendNonce by remember(target) { mutableIntStateOf(0) }
-    var externalDraftToSend by remember(target) { mutableStateOf<LocalChatDraft?>(null) }
-    var keyboardSending by remember(target) { mutableStateOf(false) }
-    var keyboardConfirm by remember(target) { mutableStateOf<Pair<ActiveReplyKeyboard, String>?>(null) }
     val composeContext = LocalContext.current
-    var textEditRevision by remember(target) { mutableIntStateOf(0) }
     fun save(next: LocalChatDraft) {
         var saved = runCatching { store.read(target) }.getOrNull()?.let { composerEdit(it, next) } ?: next
         if (draft.submission.isEmpty() && (saved.text != draft.text || saved.replyId != draft.replyId)) saved = saved.copy(synced = false)
@@ -400,25 +365,25 @@ private class FollowState {
     /** A bot keyboard button sends its own text; whatever is typed or attached in the composer stays there. */
     fun sendKeyboardButton(keyboard: ActiveReplyKeyboard, text: String) {
         val sender = business ?: return
-        if (keyboardSending || draft.submission.isNotEmpty()) return
-        keyboardSending = true
+        if (screen.keyboardSending || draft.submission.isNotEmpty()) return
+        screen.keyboardSending = true
         val replyId = draft.replyId
         scope.launch {
             try {
                 submitReplyKeyboardText(sender, text, replyId)
-                actionError = null
+                screen.actionError = null
                 if (keyboard.singleUse) {
-                    dismissedReplyKeyboardMsgId = keyboard.messageId
-                    replyKeyboardOpen = false
+                    screen.dismissedReplyKeyboardMsgId = keyboard.messageId
+                    screen.replyKeyboardOpen = false
                 }
                 if (replyId != 0 && draft.replyId == replyId && draft.submission.isEmpty()) save(draft.withReply(0))
                 onRefresh()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                actionError = failure.message.orEmpty().ifBlank { "发送失败，请重试。" }
+                screen.actionError = failure.message.orEmpty().ifBlank { "发送失败，请重试。" }
             } finally {
-                keyboardSending = false
+                screen.keyboardSending = false
             }
         }
     }
@@ -440,8 +405,8 @@ private class FollowState {
         draft = draft.copy(synced = true)
         store.write(target, draft)
     }
-    LaunchedEffect(draft.text, draft.replyId, draft.submission, business, sendReviewActive) {
-        if (business?.syncNativeDraft != null && draft.submission.isEmpty() && !sendReviewActive) {
+    LaunchedEffect(draft.text, draft.replyId, draft.submission, business, screen.sendReviewActive) {
+        if (business?.syncNativeDraft != null && draft.submission.isEmpty() && !screen.sendReviewActive) {
             delay(1500)
             business.syncEditedDraft(draft)
             markSynced()
@@ -460,9 +425,9 @@ private class FollowState {
         onRegisterBackHandler {
             when {
                 viewer != null -> { viewer = null; true }
-                emojiPanelOpen -> { emojiPanelOpen = false; true }
-                replyKeyboardOpen -> { replyKeyboardOpen = false; true }
-                selectedIds.isNotEmpty() -> { selectedIds = emptySet(); true }
+                screen.emojiPanelOpen -> { screen.emojiPanelOpen = false; true }
+                screen.replyKeyboardOpen -> { screen.replyKeyboardOpen = false; true }
+                screen.selectedIds.isNotEmpty() -> { screen.selectedIds = emptySet(); true }
                 searchOpen -> { searchOpen = false; searchQuery = ""; true }
                 else -> false
             }
@@ -471,36 +436,33 @@ private class FollowState {
     }
 
     val typingCallback by rememberUpdatedState(onTypingActivity)
-    /** 0 = no typing action outstanding. */
-    var lastTypingSentMs by remember(target) { mutableLongStateOf(0L) }
     fun cancelTyping() {
-        if (lastTypingSentMs != 0L) {
-            lastTypingSentMs = 0L
+        if (screen.lastTypingSentMs != 0L) {
+            screen.lastTypingSentMs = 0L
             typingCallback?.invoke(false)
         }
     }
     // Only actual input should advertise typing, not restoration, importing a draft or returning to the app.
     val hostActive = LocalChatMediaActive.current
     // What was written on another device goes on here, unless something else is in the composer.
-    var cloudDraftNonce by remember(target) { mutableIntStateOf(0) }
-    LaunchedEffect(target, business, hostActive, cloudDraftNonce) {
-        if (!hostActive || sendReviewActive) return@LaunchedEffect
+    LaunchedEffect(target, business, hostActive, screen.cloudDraftNonce) {
+        if (!hostActive || screen.sendReviewActive) return@LaunchedEffect
         val newer = business?.newerDraft(draft) ?: return@LaunchedEffect
         composerCursor.pendingSelection = TextRange(newer.text.length)
         store.write(target, newer)
         draft = newer
     }
-    LaunchedEffect(textEditRevision, draft.submission, hostActive, bottomBarMode) {
+    LaunchedEffect(screen.textEditRevision, draft.submission, hostActive, bottomBarMode) {
         if (!hostActive || draft.submission.isNotEmpty() || bottomBarMode != ChatBottomBarMode.Normal) {
-            textEditRevision = 0
+            screen.textEditRevision = 0
         }
-        if (textEditRevision == 0 || draft.text.isBlank()) {
+        if (screen.textEditRevision == 0 || draft.text.isBlank()) {
             cancelTyping()
             return@LaunchedEffect
         }
         val now = android.os.SystemClock.elapsedRealtime()
-        if (typingDelayBeforeNextSend(now, lastTypingSentMs) == 0L) {
-            lastTypingSentMs = now
+        if (typingDelayBeforeNextSend(now, screen.lastTypingSentMs) == 0L) {
+            screen.lastTypingSentMs = now
             typingCallback?.invoke(true)
         }
         delay(6_000L)
@@ -510,10 +472,10 @@ private class FollowState {
         onDispose { cancelTyping() }
     }
 
-    LaunchedEffect(highlightMessageId) {
-        if (highlightMessageId != null) {
+    LaunchedEffect(screen.highlightMessageId) {
+        if (screen.highlightMessageId != null) {
             delay(2000)
-            highlightMessageId = null
+            screen.highlightMessageId = null
         }
     }
 
@@ -521,7 +483,7 @@ private class FollowState {
     val messages = result?.getOrNull() ?: lastMessages
     SideEffect { if (result?.isSuccess == true) lastMessages = messages }
     val ownReactions = remember(target, messageActions) {
-        OwnReactions(send = { message, reactions -> messageActions?.setReactions?.invoke(message, reactions) }, onRefused = { feedback = it })
+        OwnReactions(send = { message, reactions -> messageActions?.setReactions?.invoke(message, reactions) }, onRefused = { screen.feedback = it })
     }
     SideEffect { ownReactions.update(messages) }
     val displayItems = remember(messages) { buildChatDisplayItems(messages) }
@@ -529,19 +491,19 @@ private class FollowState {
     LaunchedEffect(activeReplyKeyboard?.messageId) {
         val kb = activeReplyKeyboard
         if (kb == null) {
-            replyKeyboardOpen = false
-        } else if (kb.messageId != dismissedReplyKeyboardMsgId && !kb.singleUse) {
-            replyKeyboardOpen = true
+            screen.replyKeyboardOpen = false
+        } else if (kb.messageId != screen.dismissedReplyKeyboardMsgId && !kb.singleUse) {
+            screen.replyKeyboardOpen = true
         }
     }
 
     var positionRestored by remember(target, initialAnchorId) { mutableStateOf(false) }
     var returningToLatest by remember(target, initialAnchorId) { mutableStateOf(false) }
-    val positionSettled = positionRestored && !returningToLatest && pendingJumpId == null && result?.isSuccess == true
+    val positionSettled = positionRestored && !returningToLatest && screen.pendingJumpId == null && result?.isSuccess == true
     val chatInView = hostActive && LocalChatInView.current && viewer == null
-    LaunchedEffect(target, scheduledProvider, hostActive, scheduledRefreshNonce) {
+    LaunchedEffect(target, scheduledProvider, hostActive, screen.scheduledRefreshNonce) {
         if (scheduledProvider != null && hostActive) {
-            runCatching { scheduledProvider.load() }.onSuccess { scheduledItems = it }
+            runCatching { scheduledProvider.load() }.onSuccess { screen.scheduledItems = it }
         }
     }
     val secretDialog = isSecretDialog(target.dialogId)
@@ -610,7 +572,7 @@ private class FollowState {
         val observer = NotificationCenter.NotificationCenterDelegate { event, slot, args ->
             if (slot != target.account.slot) return@NotificationCenterDelegate
             if (event == NotificationCenter.messageReceivedByServer) {
-                if (args.getOrNull(3) == target.dialogId && args.getOrNull(6) == true) scheduledRefreshNonce++
+                if (args.getOrNull(3) == target.dialogId && args.getOrNull(6) == true) screen.scheduledRefreshNonce++
                 return@NotificationCenterDelegate
             }
             if (event == NotificationCenter.didReceiveNewMessages && args.firstOrNull() == target.dialogId && args.getOrNull(2) != true &&
@@ -619,7 +581,7 @@ private class FollowState {
                 sentHere++
             }
             if (event == NotificationCenter.newDraftReceived) {
-                if (args.firstOrNull() == target.dialogId) cloudDraftNonce++
+                if (args.firstOrNull() == target.dialogId) screen.cloudDraftNonce++
                 return@NotificationCenterDelegate
             }
             val token = draft.submission
@@ -627,7 +589,7 @@ private class FollowState {
             if (observed.token != token) observed = DraftHandoff(draft)
             observed.observe(event, args, target)
             if (event == NotificationCenter.didReceiveNewMessages && args.firstOrNull() == target.dialogId && args.getOrNull(2) == true &&
-                observed.complete) scheduledRefreshNonce++
+                observed.complete) screen.scheduledRefreshNonce++
             handoff = if (observed.complete) token else ""
         }
         val events = HANDOFF_EVENTS + intArrayOf(NotificationCenter.messageReceivedByServer, NotificationCenter.newDraftReceived)
@@ -645,22 +607,22 @@ private class FollowState {
             val next = store.read(target)
             if (next.composerText != draft.composerText) composerCursor.pendingSelection = TextRange(next.composerText.length)
             draft = next
-        }.onFailure { actionError = it.message }
+        }.onFailure { screen.actionError = it.message }
     }
 
     // A jump target that never shows up (deleted / inaccessible) must not stay pending forever.
-    LaunchedEffect(pendingJumpId) {
-        val waiting = pendingJumpId ?: return@LaunchedEffect
+    LaunchedEffect(screen.pendingJumpId) {
+        val waiting = screen.pendingJumpId ?: return@LaunchedEffect
         delay(12_000)
-        if (pendingJumpId == waiting) {
-            pendingJumpId = null
-            feedback = "目标消息已被删除或无法访问。"
+        if (screen.pendingJumpId == waiting) {
+            screen.pendingJumpId = null
+            screen.feedback = "目标消息已被删除或无法访问。"
         }
     }
     // Every jump ends here, if need be after history.open(msgId) loaded the target. Rows that load on the way move the
     // target, so they start the scroll again.
-    LaunchedEffect(displayItems, hasNewer, pendingJumpId) {
-        val jumpId = pendingJumpId ?: return@LaunchedEffect
+    LaunchedEffect(displayItems, hasNewer, screen.pendingJumpId) {
+        val jumpId = screen.pendingJumpId ?: return@LaunchedEffect
         val idx = displayItems.indexOfFirst { jumpId in it.allIds }
         if (idx >= 0) {
             try {
@@ -668,26 +630,26 @@ private class FollowState {
             } catch (stopped: kotlinx.coroutines.CancellationException) {
                 if (!isActive) throw stopped // Still active: a finger took the list over, and the jump is done.
             }
-            highlightMessageId = jumpId
-            pendingJumpId = null
+            screen.highlightMessageId = jumpId
+            screen.pendingJumpId = null
         }
     }
 
     fun jumpToMessage(msgId: Int) {
         if (msgId == 0) return
         searchedMessageId = msgId
-        pendingJumpId = null
+        screen.pendingJumpId = null
         if (displayItems.any { msgId in it.allIds }) {
-            pendingJumpId = msgId
+            screen.pendingJumpId = msgId
         } else if (onJumpToMessage != null) {
-            pendingJumpId = msgId
+            screen.pendingJumpId = msgId
             if (onEnsureJumpTarget != null && msgId > 0) {
                 scope.launch {
                     val found = runCatching { onEnsureJumpTarget(msgId) }.getOrDefault(false)
-                    if (!isActive || pendingJumpId != msgId) return@launch
+                    if (!isActive || screen.pendingJumpId != msgId) return@launch
                     if (!found) {
-                        pendingJumpId = null
-                        feedback = "目标消息已被删除或无法访问。"
+                        screen.pendingJumpId = null
+                        screen.feedback = "目标消息已被删除或无法访问。"
                     } else {
                         onJumpToMessage(msgId)
                     }
@@ -696,7 +658,7 @@ private class FollowState {
                 onJumpToMessage(msgId)
             }
         } else {
-            feedback = "原消息未缓存，可先拉取云端历史"
+            screen.feedback = "原消息未缓存，可先拉取云端历史"
         }
     }
 
@@ -715,27 +677,27 @@ private class FollowState {
             }
             is MessageEntityClick.Username -> {
                 if (onOpenUsername != null) onOpenUsername(click.username)
-                else feedback = "已点击 @${click.username}"
+                else screen.feedback = "已点击 @${click.username}"
             }
             is MessageEntityClick.Url -> {
                 if (onOpenUrl != null) onOpenUrl(click.url)
-                else feedback = "链接：${click.url}"
+                else screen.feedback = "链接：${click.url}"
             }
             is MessageEntityClick.Email -> runCatching {
                 composeContext.startActivity(android.content.Intent(android.content.Intent.ACTION_SENDTO, android.net.Uri.parse("mailto:${click.address}"))
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-            }.onFailure { feedback = "没有可处理邮件的应用：${click.address}" }
+            }.onFailure { screen.feedback = "没有可处理邮件的应用：${click.address}" }
             is MessageEntityClick.Phone -> runCatching {
                 composeContext.startActivity(android.content.Intent(android.content.Intent.ACTION_DIAL, android.net.Uri.parse("tel:${click.number.filter { it.isDigit() || it == '+' }}"))
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-            }.onFailure { feedback = "无法打开拨号：${click.number}" }
+            }.onFailure { screen.feedback = "无法打开拨号：${click.number}" }
             is MessageEntityClick.MentionUser -> {
                 if (onOpenUserProfile != null) onOpenUserProfile(click.userId)
-                else feedback = "用户 ${click.userId}"
+                else screen.feedback = "用户 ${click.userId}"
             }
             is MessageEntityClick.CopyCode -> {
                 runCatching { copyTextToClipboard(composeContext, click.code) }
-                feedback = "已复制代码块"
+                screen.feedback = "已复制代码块"
             }
         }
     }
@@ -778,8 +740,8 @@ private class FollowState {
         follow.running = false
     }
 
-    val selectedMessages = remember(messages, selectedIds) { messages.filter { it.id in selectedIds } }
-    val multiSelectMode = selectedIds.isNotEmpty()
+    val selectedMessages = remember(messages, screen.selectedIds) { messages.filter { it.id in screen.selectedIds } }
+    val multiSelectMode = screen.selectedIds.isNotEmpty()
     val showScrollToBottom by remember(position, hasNewer, waiting) {
         derivedStateOf { hasNewer || position.firstVisibleItemIndex > 2 || waiting > 0 && position.canScrollBackward }
     }
@@ -807,8 +769,8 @@ private class FollowState {
     LaunchedEffect(searchOpen, searchQuery) { searchMatches.firstOrNull()?.let { jumpToMessage(displayItems[it].lead.id) } }
     fun returnToLatest() {
         if (onLatest == null) return
-        pendingJumpId = null
-        highlightMessageId = null
+        screen.pendingJumpId = null
+        screen.highlightMessageId = null
         returningToLatest = true
         onLatest()
     }
@@ -833,7 +795,7 @@ private class FollowState {
                 val index = displayItems.indexOfFirst { anchorId in it.allIds }
                 position.scrollToItem(index.coerceAtLeast(0), if (index < 0 || explicit) 0 else draft.offset)
             }
-            if (explicit) highlightMessageId = initialAnchorId
+            if (explicit) screen.highlightMessageId = initialAnchorId
             positionRestored = true
         }
     }
@@ -907,11 +869,11 @@ private class FollowState {
             onShown = { if (autoMarkReadEnabled) onContentSeen?.invoke(listOf(it), true) }
         ) { viewer = null }
     }
-    urlAuthPrompt?.let { (authMsgId, ask) ->
+    screen.urlAuthPrompt?.let { (authMsgId, ask) ->
         var allowWrite by remember(ask) { mutableStateOf(ask.requestWrite) }
         var authBusy by remember(ask) { mutableStateOf(false) }
         AlertDialog(
-            onDismissRequest = { if (!authBusy) urlAuthPrompt = null },
+            onDismissRequest = { if (!authBusy) screen.urlAuthPrompt = null },
             title = { Text("登录 ${ask.domain}？") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -932,27 +894,27 @@ private class FollowState {
                     authBusy = true
                     scope.launch {
                         val finalUrl = runCatching { nativeAcceptUrlAuth(target, authMsgId, ask, allowWrite) }
-                            .onFailure { actionError = formatExpressiveRpcError(it, "授权登录失败") }
+                            .onFailure { screen.actionError = formatExpressiveRpcError(it, "授权登录失败") }
                             .getOrNull()
                         authBusy = false
-                        urlAuthPrompt = null
+                        screen.urlAuthPrompt = null
                         if (finalUrl != null) onOpenUrl?.invoke(finalUrl)
                     }
                 }) { Text(if (authBusy) "登录中…" else "登录并打开") }
             },
             dismissButton = {
                 Row {
-                    TextButton(enabled = !authBusy, onClick = { urlAuthPrompt = null; onOpenUrl?.invoke(ask.url) }) { Text("仅打开链接") }
-                    TextButton(enabled = !authBusy, onClick = { urlAuthPrompt = null }) { Text(Ex.cancel) }
+                    TextButton(enabled = !authBusy, onClick = { screen.urlAuthPrompt = null; onOpenUrl?.invoke(ask.url) }) { Text("仅打开链接") }
+                    TextButton(enabled = !authBusy, onClick = { screen.urlAuthPrompt = null }) { Text(Ex.cancel) }
                 }
             }
         )
     }
-    switchInlinePick?.let { queryText ->
+    screen.switchInlinePick?.let { queryText ->
         val pickTargets = remember(queryText) { messageActions?.forwardTargets?.invoke().orEmpty() }
         var pickFilter by remember(queryText) { mutableStateOf("") }
         AlertDialog(
-            onDismissRequest = { switchInlinePick = null },
+            onDismissRequest = { screen.switchInlinePick = null },
             title = { Text("选择要发送行内查询的会话") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -964,7 +926,7 @@ private class FollowState {
                             Text(
                                 t.name,
                                 Modifier.fillMaxWidth().clickable {
-                                    switchInlinePick = null
+                                    screen.switchInlinePick = null
                                     onOpenDialogWithDraft?.invoke(t.dialogId, t.topicId, queryText)
                                 }.padding(vertical = 10.dp),
                                 maxLines = 1,
@@ -975,12 +937,12 @@ private class FollowState {
                     if (pickTargets.isEmpty()) Text("暂无可选会话", style = MaterialTheme.typography.bodySmall)
                 }
             },
-            confirmButton = { TextButton(onClick = { switchInlinePick = null }) { Text(Ex.cancel) } }
+            confirmButton = { TextButton(onClick = { screen.switchInlinePick = null }) { Text(Ex.cancel) } }
         )
     }
-    keyboardConfirm?.let { (keyboard, text) ->
+    screen.keyboardConfirm?.let { (keyboard, text) ->
         AlertDialog(
-            onDismissRequest = { keyboardConfirm = null },
+            onDismissRequest = { screen.keyboardConfirm = null },
             title = { Text("发送到当前会话") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -989,56 +951,56 @@ private class FollowState {
                     if (draft.replyId != 0) Text("回复消息 #${draft.replyId}", style = MaterialTheme.typography.bodySmall)
                 }
             },
-            confirmButton = { TextButton(onClick = { keyboardConfirm = null; sendKeyboardButton(keyboard, text) }) { Text("确认发送") } },
-            dismissButton = { TextButton(onClick = { keyboardConfirm = null }) { Text(Ex.cancel) } }
+            confirmButton = { TextButton(onClick = { screen.keyboardConfirm = null; sendKeyboardButton(keyboard, text) }) { Text("确认发送") } },
+            dismissButton = { TextButton(onClick = { screen.keyboardConfirm = null }) { Text(Ex.cancel) } }
         )
     }
-    botCallbackAlert?.let { alertMsg ->
+    screen.botCallbackAlert?.let { alertMsg ->
         AlertDialog(
-            onDismissRequest = { botCallbackAlert = null },
+            onDismissRequest = { screen.botCallbackAlert = null },
             title = { Text("机器人提示") },
             text = { Text(alertMsg) },
-            confirmButton = { TextButton(onClick = { botCallbackAlert = null }) { Text(Ex.ok) } }
+            confirmButton = { TextButton(onClick = { screen.botCallbackAlert = null }) { Text(Ex.ok) } }
         )
     }
-    if (scheduledQueueOpen && scheduledProvider != null) {
+    if (screen.scheduledQueueOpen && scheduledProvider != null) {
         ChatScheduledQueueDialog(
             provider = scheduledProvider,
-            initialItems = scheduledItems,
-            onChanged = { scheduledItems = it },
-            onFeedback = { feedback = it; actionError = null },
-            onDismiss = { scheduledQueueOpen = false }
+            initialItems = screen.scheduledItems,
+            onChanged = { screen.scheduledItems = it },
+            onFeedback = { screen.feedback = it; screen.actionError = null },
+            onDismiss = { screen.scheduledQueueOpen = false }
         )
     }
-    if (secretInfoOpen) {
-        SecretChatInfoDialog(target.account.slot, target.dialogId, onFeedback = { feedback = it }, onDismiss = { secretInfoOpen = false })
+    if (screen.secretInfoOpen) {
+        SecretChatInfoDialog(target.account.slot, target.dialogId, onFeedback = { screen.feedback = it }, onDismiss = { screen.secretInfoOpen = false })
     }
-    if (pinnedListOpen) {
-        PinnedMessagesDialog(key = target, onJump = { id -> jumpToMessage(id) }, onDismiss = { pinnedListOpen = false })
+    if (screen.pinnedListOpen) {
+        PinnedMessagesDialog(key = target, onJump = { id -> jumpToMessage(id) }, onDismiss = { screen.pinnedListOpen = false })
     }
-    stickerSetInput?.let { input ->
+    screen.stickerSetInput?.let { input ->
         StickerSetLinkDialog(
             accountSlot = target.account.slot,
             shortName = (input as? org.telegram.tgnet.TLRPC.TL_inputStickerSetShortName)?.short_name.orEmpty(),
             emoji = false,
-            onDismiss = { stickerSetInput = null },
+            onDismiss = { screen.stickerSetInput = null },
             inputOverride = input
         )
     }
     if (messageActions != null) {
         val mediaCaptionLimit = serverCaptionLimit(target.account.slot)
-        val actionRow = actionTarget?.let { chosen -> displayItems.firstOrNull { chosen.id in it.allIds }?.messages ?: listOf(chosen) }.orEmpty()
+        val actionRow = screen.actionTarget?.let { chosen -> displayItems.firstOrNull { chosen.id in it.allIds }?.messages ?: listOf(chosen) }.orEmpty()
         MessageActionDialogs(
             account = target.account,
-            selectedMessage = actionTarget,
+            selectedMessage = screen.actionTarget,
             actions = messageActions,
             canReply = draft.submission.isEmpty(),
             onReply = { save(draft.withReply(it.id)) },
-            onFeedback = { feedback = it; actionError = null },
+            onFeedback = { screen.feedback = it; screen.actionError = null },
             onRefresh = onRefresh,
-            onDismiss = { actionTarget = null },
+            onDismiss = { screen.actionTarget = null },
             pinnedMessageId = pinnedMessageId,
-            onEnterMultiSelect = { selectedIds = actionRow.map { it.id }.toSet() },
+            onEnterMultiSelect = { screen.selectedIds = actionRow.map { it.id }.toSet() },
             onQuoteReply = { msg, start, end ->
                 save(draft.copy(replyId = msg.id, quoteReplyId = msg.id, quoteStart = start, quoteEnd = end))
             },
@@ -1046,22 +1008,22 @@ private class FollowState {
             row = actionRow,
             ownReactions = ownReactions
         )
-        if (batchForwardOpen && selectedMessages.isNotEmpty()) {
+        if (screen.batchForwardOpen && selectedMessages.isNotEmpty()) {
             AdvancedForwardDialog(
                 messages = selectedMessages,
                 actions = messageActions,
-                onFeedback = { feedback = it; actionError = null },
-                onDone = { batchForwardOpen = false; selectedIds = emptySet(); onRefresh() },
-                onDismiss = { batchForwardOpen = false }
+                onFeedback = { screen.feedback = it; screen.actionError = null },
+                onDone = { screen.batchForwardOpen = false; screen.selectedIds = emptySet(); onRefresh() },
+                onDismiss = { screen.batchForwardOpen = false }
             )
         }
-        if (batchDeleteOpen && selectedMessages.isNotEmpty()) {
+        if (screen.batchDeleteOpen && selectedMessages.isNotEmpty()) {
             BatchDeleteDialog(
                 messages = selectedMessages,
                 actions = messageActions,
-                onFeedback = { feedback = it; actionError = null },
-                onDone = { batchDeleteOpen = false; selectedIds = emptySet(); onRefresh() },
-                onDismiss = { batchDeleteOpen = false }
+                onFeedback = { screen.feedback = it; screen.actionError = null },
+                onDone = { screen.batchDeleteOpen = false; screen.selectedIds = emptySet(); onRefresh() },
+                onDismiss = { screen.batchDeleteOpen = false }
             )
         }
     }
@@ -1081,8 +1043,8 @@ private class FollowState {
                     TextButton(
                         onClick = {
                             runCatching { onMarkRead() }
-                                .onSuccess { feedback = "已标记为已读"; actionError = null }
-                                .onFailure { actionError = it.message }
+                                .onSuccess { screen.feedback = "已标记为已读"; screen.actionError = null }
+                                .onFailure { screen.actionError = it.message }
                         },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) {
@@ -1100,7 +1062,7 @@ private class FollowState {
                     ) { Text("最新消息") }
                 }
                 if (isSecretDialog(target.dialogId)) {
-                    TextButton(onClick = { secretInfoOpen = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                    TextButton(onClick = { screen.secretInfoOpen = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
                         Text("🔒 加密信息")
                     }
                 }
@@ -1127,12 +1089,12 @@ private class FollowState {
                         Text("Reaction 排行")
                     }
                 }
-                if (scheduledProvider != null && scheduledItems.isNotEmpty()) {
+                if (scheduledProvider != null && screen.scheduledItems.isNotEmpty()) {
                     TextButton(
-                        onClick = { scheduledQueueOpen = true },
+                        onClick = { screen.scheduledQueueOpen = true },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) {
-                        Text("定时 · ${scheduledItems.size}")
+                        Text("定时 · ${screen.scheduledItems.size}")
                     }
                 }
                 if (onLoadCloudLatest != null) {
@@ -1180,7 +1142,7 @@ private class FollowState {
                     overflow = TextOverflow.Ellipsis
                 )
                 if (onJumpToMessage != null) {
-                    TextButton(onClick = { pinnedListOpen = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("全部") }
+                    TextButton(onClick = { screen.pinnedListOpen = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("全部") }
                 }
             }
         }
@@ -1231,12 +1193,12 @@ private class FollowState {
                     }
                     if (onJumpToMessage != null) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                            val showingCloud = cloudQuery == searchQuery.trim() && cloudQuery.isNotEmpty()
+                            val showingCloud = screen.cloudQuery == searchQuery.trim() && screen.cloudQuery.isNotEmpty()
                             Text(
                                 when {
-                                    cloudSearching -> "正在搜索云端历史…"
-                                    showingCloud && cloudHits.isEmpty() -> "云端无匹配"
-                                    showingCloud -> "云端 ${cloudCursor + 1} / ${cloudHits.size}：${cloudHits.getOrNull(cloudCursor)?.preview.orEmpty()}"
+                                    screen.cloudSearching -> "正在搜索云端历史…"
+                                    showingCloud && screen.cloudHits.isEmpty() -> "云端无匹配"
+                                    showingCloud -> "云端 ${screen.cloudCursor + 1} / ${screen.cloudHits.size}：${screen.cloudHits.getOrNull(screen.cloudCursor)?.preview.orEmpty()}"
                                     else -> "未加载的历史可搜索云端"
                                 },
                                 Modifier.weight(1f),
@@ -1245,32 +1207,32 @@ private class FollowState {
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            if (showingCloud && cloudHits.size > 1) {
+                            if (showingCloud && screen.cloudHits.size > 1) {
                                 TextButton(
-                                    enabled = cloudCursor < cloudHits.lastIndex,
-                                    onClick = { cloudCursor = stepCloudCursor(cloudCursor, cloudHits.size, older = true); jumpToMessage(cloudHits[cloudCursor].id) },
+                                    enabled = screen.cloudCursor < screen.cloudHits.lastIndex,
+                                    onClick = { screen.cloudCursor = stepCloudCursor(screen.cloudCursor, screen.cloudHits.size, older = true); jumpToMessage(screen.cloudHits[screen.cloudCursor].id) },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                                 ) { Text("上一条") }
                                 TextButton(
-                                    enabled = cloudCursor > 0,
-                                    onClick = { cloudCursor = stepCloudCursor(cloudCursor, cloudHits.size, older = false); jumpToMessage(cloudHits[cloudCursor].id) },
+                                    enabled = screen.cloudCursor > 0,
+                                    onClick = { screen.cloudCursor = stepCloudCursor(screen.cloudCursor, screen.cloudHits.size, older = false); jumpToMessage(screen.cloudHits[screen.cloudCursor].id) },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                                 ) { Text("下一条") }
                             } else {
                                 TextButton(
-                                    enabled = !cloudSearching,
+                                    enabled = !screen.cloudSearching,
                                     onClick = {
                                         val q = searchQuery.trim()
-                                        cloudSearching = true
+                                        screen.cloudSearching = true
                                         scope.launch {
                                             try {
-                                                cloudHits = nativeCloudSearch(target, q)
-                                                cloudQuery = q
-                                                cloudCursor = 0
-                                                cloudHits.firstOrNull()?.let { jumpToMessage(it.id) }
+                                                screen.cloudHits = nativeCloudSearch(target, q)
+                                                screen.cloudQuery = q
+                                                screen.cloudCursor = 0
+                                                screen.cloudHits.firstOrNull()?.let { jumpToMessage(it.id) }
                                             } catch (c: kotlinx.coroutines.CancellationException) { throw c }
-                                            catch (e: Exception) { feedback = formatExpressiveRpcError(e, "云端搜索失败") }
-                                            finally { cloudSearching = false }
+                                            catch (e: Exception) { screen.feedback = formatExpressiveRpcError(e, "云端搜索失败") }
+                                            finally { screen.cloudSearching = false }
                                         }
                                     },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
@@ -1292,10 +1254,10 @@ private class FollowState {
     val collapseReadOnlyComposer = isReadOnlyChannel &&
         draft.text.isEmpty() && draft.replyId == 0 && !draft.hasAttachments && draft.submission.isEmpty()
     // Where there is no composer, its place for errors is missing too.
-    val composerShown = selectedIds.isEmpty() && bottomBarMode == ChatBottomBarMode.Normal && !collapseReadOnlyComposer
-    val failure = actionError.takeIf { !composerShown }
-    (failure ?: feedback)?.let { note ->
-        ChatNote(note, failed = failure != null, onClose = { if (failure != null) actionError = null else feedback = null })
+    val composerShown = screen.selectedIds.isEmpty() && bottomBarMode == ChatBottomBarMode.Normal && !collapseReadOnlyComposer
+    val failure = screen.actionError.takeIf { !composerShown }
+    (failure ?: screen.feedback)?.let { note ->
+        ChatNote(note, failed = failure != null, onClose = { if (failure != null) screen.actionError = null else screen.feedback = null })
     }
     if (result?.isFailure == true) {
         Surface(
@@ -1384,9 +1346,9 @@ private class FollowState {
                 val groupedWithBelow = !message.service && displayItems.getOrNull(index - 1).let { it == null || it.key != dividerKey } && sameBubbleGroup(newerMsg, message)
                 val selectableIds = remember(item) { item.allIds.filter { it > 0 } }
                 val selectable = selectableIds.isNotEmpty() && !message.service && messageActions != null
-                val isSelected = selectableIds.isNotEmpty() && selectableIds.all { it in selectedIds }
+                val isSelected = selectableIds.isNotEmpty() && selectableIds.all { it in screen.selectedIds }
                 fun toggleSelection() {
-                    selectedIds = if (isSelected) selectedIds - selectableIds.toSet() else selectedIds + selectableIds
+                    screen.selectedIds = if (isSelected) screen.selectedIds - selectableIds.toSet() else screen.selectedIds + selectableIds
                 }
                 Column(Modifier.fillMaxWidth().padding(top = if (groupedWithAbove) 3.dp else 10.dp)) {
                 if (showDateDivider) {
@@ -1444,7 +1406,7 @@ private class FollowState {
                     }
                     val bubbleBorder = when {
                         isSelected -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
-                        focusedMatchId in item.allIds || highlightMessageId in item.allIds -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+                        focusedMatchId in item.allIds || screen.highlightMessageId in item.allIds -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
                         else -> null
                     }
                     val bubbleActions = remember(item, draft.submission, messageActions, isSelected) {
@@ -1457,7 +1419,7 @@ private class FollowState {
                             }
                             if (messageActions != null && !message.service) {
                                 add(CustomAccessibilityAction("打开消息操作") {
-                                    actionTarget = message
+                                    screen.actionTarget = message
                                     true
                                 })
                             }
@@ -1489,20 +1451,20 @@ private class FollowState {
                             bare = bare,
                             secret = secretDialog,
                             replyEnabled = draft.submission.isEmpty(),
-                            retryEnabled = retrying == null,
+                            retryEnabled = screen.retrying == null,
                             onReact = when {
                                 messageActions?.setReactions == null || !messageActions.canReact(reactionHost) -> null
                                 multiSelectMode && selectable -> { _ -> toggleSelection() }
                                 else -> { reaction -> ownReactions.toggle(reactionHost, reaction, messageActions.maxReactions()) }
                             },
                             onReply = { save(draft.withReply(message.id)) },
-                            onActions = if (messageActions != null && !message.service) ({ actionTarget = message }) else null,
+                            onActions = if (messageActions != null && !message.service) ({ screen.actionTarget = message }) else null,
                             onComments = if (message.hasComments && onOpenComments != null && !message.service) ({ onOpenComments(message) }) else null,
                             onRetry = if (business != null && message.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) ({
-                                retrying = message.id
+                                screen.retrying = message.id
                                 scope.launch {
-                                    runCatching { business.retry(message) }.onFailure { actionError = it.message }
-                                    retrying = null; onRefresh()
+                                    runCatching { business.retry(message) }.onFailure { screen.actionError = it.message }
+                                    screen.retrying = null; onRefresh()
                                 }
                             }) else null
                         )
@@ -1537,9 +1499,9 @@ private class FollowState {
                                     selected = isSelected,
                                     onOpenViewer = if (message.media?.file != null || message.media?.image != null) ({
                                         val set = stickerSetOfMessage(message.source)
-                                        if (set != null) stickerSetInput = set else viewer = message.id
+                                        if (set != null) screen.stickerSetInput = set else viewer = message.id
                                     }) else null,
-                                    onLongPress = { if (selectable) toggleSelection() else if (messageActions != null) actionTarget = message },
+                                    onLongPress = { if (selectable) toggleSelection() else if (messageActions != null) screen.actionTarget = message },
                                     onClickAction = if (multiSelectMode && selectable) ({ toggleSelection() }) else null
                                 )
                                 if (business != null) {
@@ -1599,7 +1561,7 @@ private class FollowState {
                                             val set = message.takeIf { it.media?.isSticker == true }?.let { stickerSetOfMessage(it.source) }
                                             when {
                                                 multiSelectMode && selectable -> toggleSelection()
-                                                set != null -> stickerSetInput = set
+                                                set != null -> screen.stickerSetInput = set
                                                 else -> viewer = message.id
                                             }
                                         },
@@ -1612,11 +1574,11 @@ private class FollowState {
                                                 scope.launch {
                                                     runCatching { vote(message, optionBytes) }
                                                         .onSuccess {
-                                                            feedback = if (optionBytes.isEmpty()) "已撤回投票" else "已提交投票"
-                                                            actionError = null
+                                                            screen.feedback = if (optionBytes.isEmpty()) "已撤回投票" else "已提交投票"
+                                                            screen.actionError = null
                                                             onRefresh()
                                                         }
-                                                        .onFailure { actionError = it.message }
+                                                        .onFailure { screen.actionError = it.message }
                                                 }
                                             }
                                         },
@@ -1635,56 +1597,56 @@ private class FollowState {
                             InlineKeyboardGrid(
                                 messageId = message.id,
                                 rows = message.inlineKeyboard,
-                                pendingKey = pendingBotCallbackKey,
+                                pendingKey = screen.pendingBotCallbackKey,
                                 onButtonClick = { rowIdx, colIdx, itemBtn ->
                                     when (val action = itemBtn.action) {
                                         is InlineButtonAction.Callback -> {
                                             if (action.requiresPassword) {
-                                                feedback = "该按钮需要两步验证密码确认，当前暂不支持。"
+                                                screen.feedback = "该按钮需要两步验证密码确认，当前暂不支持。"
                                             } else if (onBotCallback != null) {
                                                 val btnKey = "${message.id}:$rowIdx:$colIdx"
-                                                pendingBotCallbackKey = btnKey
+                                                screen.pendingBotCallbackKey = btnKey
                                                 scope.launch {
                                                     runCatching { onBotCallback(message, action.data) }
                                                         .onSuccess { res ->
                                                             if (res.alert && !res.message.isNullOrBlank()) {
-                                                                botCallbackAlert = res.message
+                                                                screen.botCallbackAlert = res.message
                                                             } else if (!res.message.isNullOrBlank()) {
-                                                                feedback = res.message
+                                                                screen.feedback = res.message
                                                             }
                                                             res.url?.let { targetUrl ->
                                                                 if (onOpenUrl != null) onOpenUrl(targetUrl)
-                                                                else feedback = "链接：$targetUrl"
+                                                                else screen.feedback = "链接：$targetUrl"
                                                             }
                                                             onRefresh()
                                                         }
-                                                        .onFailure { err -> actionError = err.message ?: "回调请求失败" }
-                                                    pendingBotCallbackKey = null
+                                                        .onFailure { err -> screen.actionError = err.message ?: "回调请求失败" }
+                                                    screen.pendingBotCallbackKey = null
                                                 }
                                             } else {
-                                                feedback = "当前环境不支持回调按钮"
+                                                screen.feedback = "当前环境不支持回调按钮"
                                             }
                                         }
                                         is InlineButtonAction.Url -> {
                                             if (onOpenUrl != null && action.url.isNotBlank()) onOpenUrl(action.url)
-                                            else feedback = "链接：${action.url}"
+                                            else screen.feedback = "链接：${action.url}"
                                         }
                                         is InlineButtonAction.UrlAuth -> {
                                             val btnKey = "${message.id}:$rowIdx:$colIdx"
-                                            pendingBotCallbackKey = btnKey
+                                            screen.pendingBotCallbackKey = btnKey
                                             scope.launch {
                                                 when (val outcome = runCatching { nativeRequestUrlAuth(target, message.id, action.buttonId, action.url) }
                                                     .getOrElse { UrlAuthOutcome.Open(action.url) }) {
-                                                    is UrlAuthOutcome.Open -> onOpenUrl?.invoke(outcome.url) ?: run { feedback = "链接：${outcome.url}" }
-                                                    is UrlAuthOutcome.Ask -> urlAuthPrompt = message.id to outcome
+                                                    is UrlAuthOutcome.Open -> onOpenUrl?.invoke(outcome.url) ?: run { screen.feedback = "链接：${outcome.url}" }
+                                                    is UrlAuthOutcome.Ask -> screen.urlAuthPrompt = message.id to outcome
                                                 }
-                                                pendingBotCallbackKey = null
+                                                screen.pendingBotCallbackKey = null
                                             }
                                         }
                                         is InlineButtonAction.CopyText -> {
                                             runCatching { copyTextToClipboard(composeContext, action.copyText) }
-                                                .onSuccess { feedback = "已复制内容" }
-                                                .onFailure { actionError = it.message }
+                                                .onSuccess { screen.feedback = "已复制内容" }
+                                                .onFailure { screen.actionError = it.message }
                                         }
                                         is InlineButtonAction.SwitchInline -> {
                                             val botUser = runCatching {
@@ -1699,19 +1661,19 @@ private class FollowState {
                                             }.getOrNull()
                                             val queryText = buildSwitchInlineQuery(botUser, action.query).take(4096)
                                             if (!action.samePeer && onOpenDialogWithDraft != null) {
-                                                switchInlinePick = queryText
+                                                screen.switchInlinePick = queryText
                                             } else if (draft.submission.isEmpty()) {
                                                 composerCursor.pendingSelection = TextRange(queryText.length)
                                                 save(draft.copy(text = queryText, attachment = null, attachments = emptyList(), entitySpans = emptyList()))
-                                                feedback = "已填入行内查询内容"
+                                                screen.feedback = "已填入行内查询内容"
                                             }
                                         }
                                         is InlineButtonAction.UserProfile -> {
                                             if (onOpenUserProfile != null && action.userId > 0L) onOpenUserProfile(action.userId)
-                                            else feedback = "用户 ID：${action.userId}"
+                                            else screen.feedback = "用户 ID：${action.userId}"
                                         }
                                         is InlineButtonAction.Unsupported -> {
-                                            feedback = action.reason
+                                            screen.feedback = action.reason
                                         }
                                     }
                                 }
@@ -1807,15 +1769,15 @@ private class FollowState {
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("已选 ${selectedMessages.size} 条消息", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    TextButton(onClick = { selectedIds = emptySet() }) { Text("退出多选") }
+                    TextButton(onClick = { screen.selectedIds = emptySet() }) { Text("退出多选") }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                     FilledTonalButton(
                         enabled = anyCopyable,
                         onClick = {
                             runCatching { messageActions.copyBatch(selectedMessages) }
-                                .onSuccess { feedback = "已批量复制 ${selectedMessages.size} 条消息"; selectedIds = emptySet(); actionError = null }
-                                .onFailure { actionError = it.message }
+                                .onSuccess { screen.feedback = "已批量复制 ${selectedMessages.size} 条消息"; screen.selectedIds = emptySet(); screen.actionError = null }
+                                .onFailure { screen.actionError = it.message }
                         },
                         shape = RoundedCornerShape(16.dp)
                     ) {
@@ -1825,7 +1787,7 @@ private class FollowState {
                     }
                     FilledTonalButton(
                         enabled = allForwardable,
-                        onClick = { batchForwardOpen = true },
+                        onClick = { screen.batchForwardOpen = true },
                         shape = RoundedCornerShape(16.dp)
                     ) {
                         Icon(ExpressiveIcons.Forward, null, Modifier.size(16.dp))
@@ -1834,7 +1796,7 @@ private class FollowState {
                     }
                     FilledTonalButton(
                         enabled = allDeletable,
-                        onClick = { batchDeleteOpen = true },
+                        onClick = { screen.batchDeleteOpen = true },
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = MaterialTheme.colorScheme.errorContainer,
                             contentColor = MaterialTheme.colorScheme.onErrorContainer
@@ -1851,31 +1813,31 @@ private class FollowState {
     } else if (bottomBarMode != ChatBottomBarMode.Normal) {
         ChatSpecialBottomBar(
             mode = bottomBarMode,
-            busy = specialBarBusy,
-            notice = specialBarNotice,
+            busy = screen.specialBarBusy,
+            notice = screen.specialBarNotice,
             onJoinChannel = {
                 val joinFn = onJoinChannel
-                if (!specialBarBusy && joinFn != null) {
-                    specialBarBusy = true
-                    specialBarNotice = null
+                if (!screen.specialBarBusy && joinFn != null) {
+                    screen.specialBarBusy = true
+                    screen.specialBarNotice = null
                     scope.launch {
                         runCatching { joinFn() }
-                            .onSuccess { msg -> specialBarNotice = msg; feedback = msg; actionError = null }
-                            .onFailure { specialBarNotice = it.message ?: "加入失败" }
-                        specialBarBusy = false
+                            .onSuccess { msg -> screen.specialBarNotice = msg; screen.feedback = msg; screen.actionError = null }
+                            .onFailure { screen.specialBarNotice = it.message ?: "加入失败" }
+                        screen.specialBarBusy = false
                     }
                 }
             },
             onBotStart = {
                 val startFn = onBotStart
-                if (!specialBarBusy && startFn != null) {
-                    specialBarBusy = true
-                    specialBarNotice = null
+                if (!screen.specialBarBusy && startFn != null) {
+                    screen.specialBarBusy = true
+                    screen.specialBarNotice = null
                     scope.launch {
                         runCatching { startFn() }
-                            .onSuccess { specialBarNotice = null; actionError = null }
-                            .onFailure { specialBarNotice = it.message ?: "启动失败" }
-                        specialBarBusy = false
+                            .onSuccess { screen.specialBarNotice = null; screen.actionError = null }
+                            .onFailure { screen.specialBarNotice = it.message ?: "启动失败" }
+                        screen.specialBarBusy = false
                     }
                 }
             }
@@ -1916,17 +1878,17 @@ private class FollowState {
                         when {
                             keyEvent.key == Key.Escape -> {
                                 when {
-                                    emojiPanelOpen -> { emojiPanelOpen = false; true }
-                                    replyKeyboardOpen -> { replyKeyboardOpen = false; true }
+                                    screen.emojiPanelOpen -> { screen.emojiPanelOpen = false; true }
+                                    screen.replyKeyboardOpen -> { screen.replyKeyboardOpen = false; true }
                                     searchOpen -> { searchOpen = false; searchQuery = ""; true }
-                                    selectedIds.isNotEmpty() -> { selectedIds = emptySet(); true }
+                                    screen.selectedIds.isNotEmpty() -> { screen.selectedIds = emptySet(); true }
                                     else -> false
                                 }
                             }
                             keyEvent.key == Key.Enter && keyEvent.isCtrlPressed -> {
                                 if (business != null && draft.submission.isEmpty() && (draft.text.isNotBlank() || draft.hasAttachments)) {
-                                    externalDraftToSend = draft
-                                    externalSendNonce++
+                                    screen.externalDraftToSend = draft
+                                    screen.externalSendNonce++
                                     true
                                 } else false
                             }
@@ -1960,11 +1922,11 @@ private class FollowState {
                 }
             }
             if (store.writeFailed) TextButton(onClick = { store.flush() }, modifier = Modifier.padding(horizontal = 12.dp)) { Text("草稿保存失败，点此重试") }
-            if (tooLong) {
+            if (screen.tooLong) {
                 val activeLimit = composerTextLimit(target.account.slot, draft.hasAttachments)
                 Text("草稿最多 $activeLimit 字符，原内容已保留", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
-            actionError?.let { Text(it, Modifier.padding(horizontal = 12.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            screen.actionError?.let { Text(it, Modifier.padding(horizontal = 12.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             if (business != null) {
                 NativeChatActions(
                     key = target,
@@ -1972,35 +1934,35 @@ private class FollowState {
                     store = store,
                     business = business,
                     confirmBeforeSend = confirmBeforeSend,
-                    tooLong = tooLong,
-                    onTooLongChange = { tooLong = it },
+                    tooLong = screen.tooLong,
+                    onTooLongChange = { screen.tooLong = it },
                     onDraft = ::save,
                     onRefresh = onRefresh,
-                    onSendReviewChange = { sendReviewActive = it },
-                    onTextEdited = { textEditRevision++ },
+                    onSendReviewChange = { screen.sendReviewActive = it },
+                    onTextEdited = { screen.textEditRevision++ },
                     hasStickerProvider = stickerProvider != null,
-                    emojiPanelOpen = emojiPanelOpen,
+                    emojiPanelOpen = screen.emojiPanelOpen,
                     onToggleEmojiPanel = {
-                        emojiPanelOpen = !emojiPanelOpen
-                        if (emojiPanelOpen) replyKeyboardOpen = false
+                        screen.emojiPanelOpen = !screen.emojiPanelOpen
+                        if (screen.emojiPanelOpen) screen.replyKeyboardOpen = false
                     },
                     replyKeyboardPlaceholder = activeReplyKeyboard?.placeholder.orEmpty(),
                     hasReplyKeyboard = activeReplyKeyboard != null,
-                    replyKeyboardOpen = replyKeyboardOpen,
+                    replyKeyboardOpen = screen.replyKeyboardOpen,
                     onToggleReplyKeyboard = {
-                        replyKeyboardOpen = !replyKeyboardOpen
-                        if (replyKeyboardOpen) emojiPanelOpen = false
+                        screen.replyKeyboardOpen = !screen.replyKeyboardOpen
+                        if (screen.replyKeyboardOpen) screen.emojiPanelOpen = false
                     },
-                    externalSendNonce = externalSendNonce,
-                    externalDraftToSend = externalDraftToSend,
-                    onExternalSendConsumed = { externalDraftToSend = null },
+                    externalSendNonce = screen.externalSendNonce,
+                    externalDraftToSend = screen.externalDraftToSend,
+                    onExternalSendConsumed = { screen.externalDraftToSend = null },
                     cursorState = composerCursor
                 )
             } else {
                 Text("本机草稿 · 不发送或同步", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 OutlinedTextField(
                     value = draft.text,
-                    onValueChange = { tooLong = it.length > 4096; if (!tooLong) save(draft.copy(text = it)) },
+                    onValueChange = { screen.tooLong = it.length > 4096; if (!screen.tooLong) save(draft.copy(text = it)) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -2008,16 +1970,16 @@ private class FollowState {
                     enabled = draft.submission.isEmpty(),
                     maxLines = 3,
                     shape = RoundedCornerShape(26.dp),
-                    isError = tooLong,
+                    isError = screen.tooLong,
                     leadingIcon = if (stickerProvider != null) ({
                         IconButton(
                             enabled = draft.submission.isEmpty(),
-                            onClick = { emojiPanelOpen = !emojiPanelOpen }
+                            onClick = { screen.emojiPanelOpen = !screen.emojiPanelOpen }
                         ) {
                             Icon(
                                 ExpressiveIcons.Emoji,
-                                contentDescription = if (emojiPanelOpen) "收起表情面板" else "打开表情与贴纸面板",
-                                tint = if (emojiPanelOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                contentDescription = if (screen.emojiPanelOpen) "收起表情面板" else "打开表情与贴纸面板",
+                                tint = if (screen.emojiPanelOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -2029,7 +1991,7 @@ private class FollowState {
                     )
                 )
             }
-            if (emojiPanelOpen && stickerProvider != null) {
+            if (screen.emojiPanelOpen && stickerProvider != null) {
                 CompositionLocalProvider(LocalChatMediaActive provides (LocalChatMediaActive.current && viewer == null)) {
                     ChatEmojiStickerPanel(
                         provider = stickerProvider,
@@ -2037,38 +1999,38 @@ private class FollowState {
                             val before = draft.composerText
                             val selection = if (business == null) TextRange(before.length) else composerCursor.selection
                             val (nextText, nextSel) = insertAtSelection(before, selection, emoji)
-                            tooLong = nextText.length > composerTextLimit(target.account.slot, draft.hasAttachments && draft.submission.isEmpty())
-                            if (!tooLong) {
+                            screen.tooLong = nextText.length > composerTextLimit(target.account.slot, draft.hasAttachments && draft.submission.isEmpty())
+                            if (!screen.tooLong) {
                                 composerCursor.pendingSelection = nextSel
-                                if (nextText != before) textEditRevision++
+                                if (nextText != before) screen.textEditRevision++
                                 save(draft.withComposerText(nextText))
                             }
                         },
                         onStickerSent = { msg ->
-                            feedback = msg
+                            screen.feedback = msg
                             if (draft.replyId != 0 && draft.submission.isEmpty()) save(draft.withReply(0))
                             onRefresh()
                         },
-                        onClose = { emojiPanelOpen = false },
+                        onClose = { screen.emojiPanelOpen = false },
                         confirmBeforeSend = confirmBeforeSend,
                         replyToId = if (draft.submission.isEmpty()) draft.replyId else 0
                     )
                 }
-            } else if (replyKeyboardOpen && activeReplyKeyboard != null) {
+            } else if (screen.replyKeyboardOpen && activeReplyKeyboard != null) {
                 ReplyKeyboardPanel(
                     keyboard = activeReplyKeyboard,
-                    enabled = draft.submission.isEmpty() && !keyboardSending,
+                    enabled = draft.submission.isEmpty() && !screen.keyboardSending,
                     onButtonTap = { btn ->
                         when {
-                            !btn.isSupported -> feedback = btn.unsupportedHint ?: "暂不支持该快捷键盘按钮"
+                            !btn.isSupported -> screen.feedback = btn.unsupportedHint ?: "暂不支持该快捷键盘按钮"
                             business == null -> save(draft.copy(text = btn.text.take(4096), entitySpans = emptyList()))
-                            confirmBeforeSend -> keyboardConfirm = activeReplyKeyboard to btn.text
+                            confirmBeforeSend -> screen.keyboardConfirm = activeReplyKeyboard to btn.text
                             else -> sendKeyboardButton(activeReplyKeyboard, btn.text)
                         }
                     },
                     onDismiss = {
-                        dismissedReplyKeyboardMsgId = activeReplyKeyboard.messageId
-                        replyKeyboardOpen = false
+                        screen.dismissedReplyKeyboardMsgId = activeReplyKeyboard.messageId
+                        screen.replyKeyboardOpen = false
                     }
                 )
             }

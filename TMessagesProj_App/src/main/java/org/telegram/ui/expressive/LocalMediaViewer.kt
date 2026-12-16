@@ -262,7 +262,7 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
                                         account = accountSlot,
                                         active = active && !gifPaused,
                                         preserveNativeSize = false,
-                                        maxSidePx = 640,
+                                        maxSidePx = 1280,
                                         fallbackImage = media.image,
                                         contentDescription = media.title,
                                         modifier = Modifier.viewerMediaBounds(ratio)

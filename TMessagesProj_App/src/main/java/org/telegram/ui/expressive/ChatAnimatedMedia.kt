@@ -1,6 +1,7 @@
 package org.telegram.ui.expressive
 
 import android.graphics.Bitmap
+import android.os.SystemClock
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -21,9 +22,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -31,6 +31,7 @@ import org.telegram.messenger.AnimatedFileNative
 import org.telegram.messenger.RLottieNative
 import org.telegram.messenger.SharedConfig
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 internal fun computeScaledFrameDimensions(
     srcWidth: Int,
@@ -105,18 +106,20 @@ internal fun AnimatedLottieStickerView(
     val stamp = remember(file) { file.lastModified() }
     var frameBitmap by remember(file, stamp) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(file, stamp) { mutableStateOf(false) }
+    val stoppedAt = remember(file, stamp) { longArrayOf(0L) }
 
     DisposableEffect(file, stamp) {
         onDispose { frameBitmap = null }
     }
 
     LaunchedEffect(file, stamp, active, hostActive) {
+        val animate = active && hostActive && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter
+        if (!animate && frameBitmap != null) return@LaunchedEffect // A pause keeps the picture it stopped at.
         failed = false
         if (!file.isFile || file.length() <= 0L) {
             failed = true
             return@LaunchedEffect
         }
-        val shouldAnimate = active && hostActive && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter
         // P2-A3: at most 3 native animation decoders run at once; others keep their static fallback.
         ExpressiveAnimationDecoders.permits.withPermit {
         withContext(Dispatchers.Default) {
@@ -128,42 +131,30 @@ internal fun AnimatedLottieStickerView(
                 withContext(Dispatchers.Main) { failed = true }
                 return@withContext
             }
-            val ring = Array(3) { Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888) }
-            var lastRingImage: ImageBitmap? = null
             try {
-                val frameCount = lottie.frameCount.coerceAtLeast(1)
-                val fps = lottie.fps.coerceIn(15, 30)
-                val stepMs = (1000L / fps).coerceAtLeast(33L)
-                var ringIdx = 0
-                var frame = 0
-                lottie.getFrame(0, ring[0], true)
-                if (!shouldAnimate || frameCount == 1) {
-                    val still = ring[0].copy(Bitmap.Config.ARGB_8888, false).asImageBitmap()
-                    withContext(Dispatchers.Main) { frameBitmap = still }
-                    return@withContext
-                }
-                lastRingImage = ring[0].asImageBitmap()
-                withContext(Dispatchers.Main) { frameBitmap = lastRingImage }
-                while (isActive && hostActive && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
-                    delay(stepMs)
-                    frame = (frame + 1) % frameCount
-                    ringIdx = (ringIdx + 1) % ring.size
-                    val rendered = lottie.getFrame(frame, ring[ringIdx], true)
-                    if (rendered >= 0) {
-                        val img = ring[ringIdx].asImageBitmap()
-                        lastRingImage = img
-                        withContext(Dispatchers.Main) { frameBitmap = img }
+                val clock = LottieClock(lottie.fps, lottie.frameCount)
+                val still = !animate || lottie.frameCount == 1
+                // One picture is on screen and the one before may still be drawn there, so the next needs a third bitmap.
+                // None of them is ever recycled by hand (P2-A3): the GC takes them once nothing draws them anymore.
+                val ring = Array(if (still) 1 else 3) { Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888) }
+                var picture = stoppedAt[0]
+                var turn = 0
+                lottie.getFrame(clock.frame(picture), ring[0], true)
+                withContext(Dispatchers.Main) { frameBitmap = ring[0].asImageBitmap() }
+                val started = SystemClock.uptimeMillis() - clock.dueMs(picture)
+                while (!still && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
+                    ensureActive()
+                    picture = clock.after(picture, SystemClock.uptimeMillis() - started)
+                    turn = (turn + 1) % ring.size
+                    val drawn = lottie.getFrame(clock.frame(picture), ring[turn], true) >= 0
+                    delay(started + clock.dueMs(picture) - SystemClock.uptimeMillis())
+                    if (drawn) withContext(Dispatchers.Main) {
+                        frameBitmap = ring[turn].asImageBitmap()
+                        stoppedAt[0] = picture
                     }
                 }
             } finally {
-                withContext(NonCancellable + Dispatchers.Main) {
-                    if (frameBitmap === lastRingImage) {
-                        frameBitmap = null
-                    }
-                }
                 lottie.recycle()
-                // P2-A3: never recycle() ring bitmaps here — RenderThread may still draw the last frame.
-                // They are released by GC once the composition no longer references them.
             }
         }
         }
@@ -189,13 +180,65 @@ internal fun AnimatedLottieStickerView(
     }
 }
 
+/**
+ * Decodes a looping video and hands over each picture when it is due, until the caller is cancelled. With [animate] off, or
+ * for a video of a single picture, there is only one. False when the file cannot be played.
+ */
+internal suspend fun playVideoFile(
+    file: File,
+    account: Int,
+    preserveNativeSize: Boolean,
+    maxSidePx: Int,
+    animate: Boolean = true,
+    fromMs: Long = 0L,
+    show: suspend (picture: Bitmap, rotation: Float, time: Long) -> Unit
+): Boolean = withContext(Dispatchers.Default) {
+    if (!file.isFile || file.length() <= 0L) return@withContext false
+    val params = IntArray(AnimatedFileNative.PARAM_NUM_COUNT)
+    val decoder = runCatching {
+        AnimatedFileNative.createDecoderFrom(file.absolutePath, params, account, 0L, null, false)
+    }.getOrNull() ?: return@withContext false
+    try {
+        val (width, height) = computeScaledFrameDimensions(decoder.width, decoder.height, preserveNativeSize, maxSidePx)
+            ?: return@withContext false
+        val rotation = decoder.rotation.toFloat()
+        // P2-A3: never recycled by hand, the screen may still draw the last ones; the GC takes them after that.
+        val buffers = arrayOfNulls<Bitmap>(VIDEO_BUFFERS)
+        var shown = false
+        if (fromMs > 0L) decoder.seekToMs(fromMs, true)
+        playVideoFrames(
+            frameMs = 1000L / (decoder.fps.takeIf { it in 1..240 } ?: 20),
+            durationMs = decoder.getDuration(TimeUnit.MILLISECONDS).toLong(),
+            now = SystemClock::uptimeMillis,
+            wait = { delay(it) },
+            decode = { buffer ->
+                val ended = shown && (!animate || decoder.isStaticVideoDetected || SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter)
+                val bitmap = buffers[buffer] ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { buffers[buffer] = it }
+                when {
+                    ended -> null
+                    // One broken frame does not stop the rest.
+                    (1..3).any { decoder.getVideoFrame(bitmap, false, 0f, 0f, true) != 0 } -> decoder.getProgress(TimeUnit.MILLISECONDS).toLong()
+                    else -> null
+                }
+            },
+            show = { buffer, time ->
+                show(checkNotNull(buffers[buffer]), rotation, time)
+                shown = true
+            }
+        )
+        shown
+    } finally {
+        decoder.recycle()
+    }
+}
+
 @Composable
 internal fun AnimatedVideoFrameView(
     file: File,
     account: Int,
     active: Boolean,
     preserveNativeSize: Boolean,
-    maxSidePx: Int = 360,
+    maxSidePx: Int = 640, // Drawing it smaller than it is takes longer, not shorter.
     fallbackImage: File? = null,
     contentDescription: String = "动图",
     modifier: Modifier = Modifier
@@ -205,80 +248,24 @@ internal fun AnimatedVideoFrameView(
     var frameBitmap by remember(file, stamp) { mutableStateOf<ImageBitmap?>(null) }
     var frameRotation by remember(file, stamp) { mutableFloatStateOf(0f) }
     var failed by remember(file, stamp) { mutableStateOf(false) }
+    val stoppedAt = remember(file, stamp) { longArrayOf(0L) }
 
     DisposableEffect(file, stamp) {
         onDispose { frameBitmap = null }
     }
 
     LaunchedEffect(file, stamp, active, hostActive) {
+        val animate = active && hostActive && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter
+        if (!animate && frameBitmap != null) return@LaunchedEffect // A pause keeps the picture it stopped at.
         failed = false
-        if (!file.isFile || file.length() <= 0L) {
-            failed = true
-            return@LaunchedEffect
-        }
-        val shouldAnimate = active && hostActive && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter
         ExpressiveAnimationDecoders.permits.withPermit {
-        withContext(Dispatchers.Default) {
-            val params = IntArray(AnimatedFileNative.PARAM_NUM_COUNT)
-            val decoder = runCatching {
-                AnimatedFileNative.createDecoderFrom(file.absolutePath, params, account, 0L, null, false)
-            }.getOrNull()
-            if (decoder == null) {
-                withContext(Dispatchers.Main) { failed = true }
-                return@withContext
-            }
-            val dims = computeScaledFrameDimensions(decoder.width, decoder.height, preserveNativeSize, maxSidePx)
-            if (dims == null) {
-                decoder.recycle()
-                withContext(Dispatchers.Main) { failed = true }
-                return@withContext
-            }
-            val (bmpW, bmpH) = dims
-            val rotation = decoder.rotation.toFloat()
-            val ring = Array(3) { Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888) }
-            var lastRingImage: ImageBitmap? = null
-            try {
-                val fps = decoder.fps.takeIf { it > 0 }?.coerceIn(12, 24) ?: 20
-                val stepMs = (1000L / fps).coerceAtLeast(42L)
-                var ringIdx = 0
-                val okFirst = decoder.getVideoFrame(ring[0], false, 0f, 0f, true)
-                if (okFirst == 0) {
-                    withContext(Dispatchers.Main) { failed = true }
-                    return@withContext
-                }
-                if (!shouldAnimate) {
-                    val still = ring[0].copy(Bitmap.Config.ARGB_8888, false).asImageBitmap()
-                    withContext(Dispatchers.Main) {
-                        frameRotation = rotation
-                        frameBitmap = still
-                    }
-                    return@withContext
-                }
-                lastRingImage = ring[0].asImageBitmap()
+            failed = !playVideoFile(file, account, preserveNativeSize, maxSidePx, animate, stoppedAt[0]) { picture, rotation, time ->
                 withContext(Dispatchers.Main) {
                     frameRotation = rotation
-                    frameBitmap = lastRingImage
+                    frameBitmap = picture.asImageBitmap()
+                    stoppedAt[0] = time
                 }
-                while (isActive && hostActive && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
-                    delay(stepMs)
-                    ringIdx = (ringIdx + 1) % ring.size
-                    val ok = decoder.getVideoFrame(ring[ringIdx], false, 0f, 0f, true)
-                    if (ok != 0) {
-                        val img = ring[ringIdx].asImageBitmap()
-                        lastRingImage = img
-                        withContext(Dispatchers.Main) { frameBitmap = img }
-                    }
-                }
-            } finally {
-                withContext(NonCancellable + Dispatchers.Main) {
-                    if (frameBitmap === lastRingImage) {
-                        frameBitmap = null
-                    }
-                }
-                decoder.recycle()
-                // P2-A3: ring bitmaps are left to GC (see AnimatedLottieStickerView).
             }
-        }
         }
     }
 
@@ -391,7 +378,6 @@ internal fun GifBubbleView(
                 account = accountSlot,
                 active = active,
                 preserveNativeSize = false,
-                maxSidePx = 360,
                 fallbackImage = media.image,
                 contentDescription = media.title,
                 modifier = Modifier.fillMaxSize()

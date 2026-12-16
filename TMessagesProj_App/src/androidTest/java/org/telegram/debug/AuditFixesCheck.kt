@@ -20,6 +20,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.messenger.MessagesController
 import org.telegram.messenger.MessagesStorage
@@ -66,6 +68,7 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("bot keyboard: a button sends its own text, and the draft in the composer stays") { checkBotKeyboard(activity, ChatDraftStore(prefs)) }
         part("video: the finished download takes over without starting again") { checkPlayback(activity, folder) }
         part("screen: stays on while a video plays, and only then") { checkScreenLock(activity, folder) }
+        part("GIFs: run at the speed they were made for") { checkAnimationSpeed(activity, folder) }
         part("mentions and reactions: seen after a moment on screen, not under a call, in the background or in passing") { checkSeenContent(activity, ChatDraftStore(prefs)) }
         part("viewer: every page that is shown counts as opened") { checkViewerPages(activity, folder) }
         part("cache: a mention read earlier does not come back") { checkStoredReadState(folder) }
@@ -231,8 +234,8 @@ private fun ReadOnlyDialogsCheck.checkBotKeyboard(activity: Activity, store: Cha
 }
 
 // ---- Playback ----
-private fun ReadOnlyDialogsCheck.clip(folder: File, name: String) = File(folder, name).also { file ->
-    context.assets.open("expressive-local-video.mp4").use { input -> file.outputStream().use { input.copyTo(it) } }
+private fun ReadOnlyDialogsCheck.clip(folder: File, name: String, asset: String = "expressive-local-video.mp4") = File(folder, name).also { file ->
+    context.assets.open(asset).use { input -> file.outputStream().use { input.copyTo(it) } }
 }
 
 private val videoSource = TLRPC.TL_message().apply { id = 21 }
@@ -282,6 +285,44 @@ private fun ReadOnlyDialogsCheck.checkScreenLock(activity: Activity, folder: Fil
     await("screen released at the end") { !screenHeld() }
     press("退出全屏")
     await("back from full screen") { has("全屏") }
+}
+
+private fun ReadOnlyDialogsCheck.checkAnimationSpeed(activity: Activity, folder: File) {
+    fun check(asset: String, durationMs: Long, pictures: ClosedFloatingPointRange<Float>) {
+        val shown = ArrayList<Pair<Long, Long>>()
+        runBlocking {
+            withTimeoutOrNull(4_000) {
+                playVideoFile(clip(folder, asset, asset), 0, false, 640) { _, _, time -> shown.add(SystemClock.uptimeMillis() to time) }
+            }
+        }
+        check(shown.size > 20) { "$asset: only ${shown.size} pictures" }
+        val wall = (shown.last().first - shown.first().first) / 1000f
+        val speed = shown.zipWithNext { (_, a), (_, b) -> if (b > a) b - a else durationMs - a + b }.sum() / 1000f / wall
+        val rate = (shown.size - 1) / wall
+        check(speed in 0.95f..1.05f && rate in pictures) { "$asset runs at $speed of its speed, $rate pictures a second" }
+    }
+    check("expressive-local-video.mp4", 6_000, 9f..11f) // 10 frames a second
+    check("expressive-60fps.mp4", 1_000, 27f..33f) // Every other one is enough.
+    // On screen: a pause keeps the picture.
+    var paused by mutableStateOf(false)
+    val file = clip(folder, "gif.mp4", "expressive-60fps.mp4")
+    show(activity) { AnimatedVideoFrameView(file, 0, active = !paused, preserveNativeSize = false, contentDescription = "动图", modifier = Modifier.size(240.dp)) }
+    await("the GIF") { hasDescription("动图") }
+    fun picture(): Int = checkNotNull(uiAutomation.takeScreenshot()).let { shot ->
+        val bounds = android.graphics.Rect().also { area -> nodes().first { it.contentDescription?.toString() == "动图" }.getBoundsInScreen(area) }
+        val soft = shot.copy(Bitmap.Config.ARGB_8888, false)
+        val pixels = IntArray(bounds.width() * bounds.height())
+        soft.getPixels(pixels, 0, bounds.width(), bounds.left, bounds.top, bounds.width(), bounds.height())
+        pixels.contentHashCode()
+    }
+    check(List(5) { picture().also { SystemClock.sleep(70) } }.toSet().size > 1) { "The GIF does not move" }
+    runOnMainSync { paused = true }
+    SystemClock.sleep(200)
+    val stopped = picture()
+    SystemClock.sleep(300)
+    check(picture() == stopped) { "The GIF goes on although it is paused" }
+    runOnMainSync { paused = false }
+    await("the GIF goes on") { picture() != stopped }
 }
 
 // ---- Seen mentions and reactions ----

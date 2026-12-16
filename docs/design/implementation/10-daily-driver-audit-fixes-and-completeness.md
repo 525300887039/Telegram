@@ -543,3 +543,32 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 - 方法超过 255 个寄存器时，D8 和 R8 会生成系统拒绝加载的类，打开聊天就会崩溃。编译和单元测试都不会报错，Debug 正常也不代表 Release 正常。
 - 每次构建正式版后运行 [check-dex-registers.mjs](../check-dex-registers.mjs)，`0b2652b9c` 的结果是 239。
 - 新的状态放进 [ChatScreenState.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatScreenState.kt)，新的界面放进 [ChatMessageParts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageParts.kt) 等单独的函数。每个参数约占三个寄存器，最费。
+
+## 十二、2026-12-16 日常使用检查后的第二批修复
+
+这一批修会话列表、通知、发送失败的消息，以及录音和播放。设备检查在 [ListsAndPlaybackCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ListsAndPlaybackCheck.kt)，随 `fixes` 套件运行；不需要设备的部分在 [ExpressiveListsAndPlaybackTest.kt](../../../TMessagesProj_App/src/test/java/org/telegram/ui/expressive/ExpressiveListsAndPlaybackTest.kt)。
+
+| 现象 | 原因 | 现在的做法 | 主要文件 |
+| --- | --- | --- | --- |
+| 草稿盖住新消息；来电、加群、置顶只显示「系统通知」 | 有草稿就显示草稿，不比较时间；列表没有使用服务消息的完整文字 | 有更新的未读消息时显示消息；列表与聊天共用同一套服务消息文字 | [DialogModels.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/DialogModels.kt)、[CachedMessageContent.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedMessageContent.kt) |
+| 找不到提到自己的消息和新回应 | 聊天里没有入口 | 右下角有两个按钮，从最早的一条开始逐条跳转，长按全部标为已读 | [ChatUnreadJumps.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatUnreadJumps.kt) |
+| 话题群的未读数不准，读完也不消失 | 每个话题单独计数，读完一个话题不会减少会话的总数 | 列表显示有新内容的话题数；在「全部消息」里看到某个话题的最后一条，就把该话题标为已读 | [ForumTopicCounts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ForumTopicCounts.kt)、[ChatSeenContent.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatSeenContent.kt) |
+| 打开聊天再回来，文件夹、搜索和筛选都没了；返回键直接退出应用 | 这些状态随列表一起销毁；返回键不知道列表里有什么 | 状态按账号单独保存；返回键依次取消多选、清空搜索、回到「全部」，最后才退出 | [DialogListView.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/DialogListView.kt)、[ReadOnlyDialogs.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ReadOnlyDialogs.kt) |
+| 断网时看不出来 | 界面没有显示连接状态 | 断开超过 0.8 秒，标题下显示「等待网络…」「连接中…」等 | [ChatHeaderState.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatHeaderState.kt) |
+| 应用锁定后，在通知里回复的文字丢失 | 锁定时不发送，也没有提示 | 仍然不发送；文字放进该聊天的输入框，并发一条通知说明 | [WearReplyReceiver.java](../../../TMessagesProj/src/main/java/org/telegram/messenger/WearReplyReceiver.java)、[NotificationsController.java](../../../TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java) |
+| 「应用内横幅」和「联系人加入」两个开关不起作用 | 一个写入了没有代码读取的设置，另一个没有告诉服务器 | 改用正确的设置；服务器拒绝时开关退回并提示 | [ExpressiveSettingsAccountPrivacy.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveSettingsAccountPrivacy.kt) |
+| 失败的消息不能删除；贴纸、GIF 和转发失败后不能重试 | 只认输入框发出的消息 | 所有没有发出的消息都能删除和重试，删除时取消上传；相册逐条重试 | [ChatMessageActions.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageActions.kt)、[ChatBusiness.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt) |
+| 转发到多个会话时离开应用会中断，再试一次又重复发送；对方不允许的类型被直接略过 | 转发随对话框一起取消；没有记录哪些会话已经成功 | 转发在后台做完；成功的会话从选择中移除；发送前先检查权限 | [ChatAdvancedActions.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatAdvancedActions.kt) |
+| 旋转屏幕会关闭图片、停止视频、删除录音 | 窗口宽度变化时，列表和聊天全部重建 | 两个面板带着状态移动到新位置 | [ExpressiveWindowLayout.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveWindowLayout.kt) |
+| 录音时离开聊天或应用，录音被删除；提示音会录进语音 | 录音属于界面，界面关闭就清理；播放提示音的代码不知道正在录音 | 停下并保存，回到聊天时再次显示「语音试听」；不会顶掉草稿里的其他附件；录音时不播放提示音 | [ChatVoiceRecorder.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatVoiceRecorder.kt)、[MediaController.java](../../../TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java) |
+| 语音和音乐播完就停 | 每次只交给播放器一条消息 | 语音接着播下一条，音乐播放聊天里的其他音乐，播放条有「下一首」 | [ExpressiveAudioPlayerBar.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveAudioPlayerBar.kt) |
+| 切换应用会关掉查看器 | 离开前台一律关闭 | 只有限时媒体才关闭，其他的暂停后保留 | [LocalMediaViewer.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/LocalMediaViewer.kt) |
+| 看一眼视频就会下载整个文件 | 关闭播放器时没有取消下载；读取线程被要求停止时又重新请求 | 关闭时取消；读取被打断时立即结束。用户主动下载的不受影响 | [ExpressiveVideoPlayer.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveVideoPlayer.kt)、[FileStreamLoadOperation.java](../../../TMessagesProj/src/main/java/org/telegram/messenger/FileStreamLoadOperation.java) |
+
+修改这些地方时注意：
+
+- `ExpressiveAdaptiveShell` 的三种布局都要通过 `list(listPane)` 和 `detail(detailPane)` 显示面板。直接调用 `listPane()`，或者把面板放进 `BoxWithConstraints`，旋转后状态又会丢失。
+- 合并上游时保留 `FileStreamLoadOperation.read()` 里的 `InterruptedIOException`。上游在这里返回 0，播放器会当成「读到 0 字节」继续读，并重新发起下载。
+- 界面自己的录音器不经过 `MediaController`，开始和结束时要设置 `MediaController.composerRecording`。
+- `5f03bbe92` 的正式版里，寄存器最多的方法是 205 个。
+- 没有做：播放语音时贴近耳朵切换到听筒。它需要在带距离传感器的真机上验证。

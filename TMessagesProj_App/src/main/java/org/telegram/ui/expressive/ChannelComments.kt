@@ -92,6 +92,7 @@ internal fun ColumnScope.ChannelCommentsScreen(
     loader: ChannelCommentsLoader = remember { nativeChannelCommentsLoader() },
     onOpenUsername: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
+    onOpenPeer: ((dialogId: Long, messageId: Int) -> Unit)? = null,
     onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
     onAccountGone: () -> Unit = {}
 ) {
@@ -212,6 +213,7 @@ internal fun ColumnScope.ChannelCommentsScreen(
         messageActions = remember(target) { nativeChatMessageActions(target, context) },
         onOpenUsername = onOpenUsername,
         onOpenUrl = onOpenUrl,
+        onOpenPeer = onOpenPeer,
         stickerProvider = remember(target) { nativeStickerPanelProvider(target) },
         onOpenDialogWithDraft = null,
         initialAnchorId = commentAnchorId,

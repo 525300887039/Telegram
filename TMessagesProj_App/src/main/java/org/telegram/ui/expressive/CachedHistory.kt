@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.telegram.SQLite.SQLiteCursor
 import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
@@ -22,6 +23,10 @@ internal data class CacheQuery(
 /** Server ids rise with every message. The local ids of a secret chat fall. */
 internal fun isNewerMessage(id: Int, than: Int, secret: Boolean): Boolean = if (secret) id < than else id > than
 
+
+/** What a message says in a line about it, such as a reply to it. What is hidden in it stays hidden. */
+internal val CachedMessage.preview: String
+    get() = (if (hasTextSpoiler) maskSpoilerText(text, entities) else text).ifBlank { "媒体消息" }.take(180)
 
 internal fun formatSpecialReplyPreview(
     header: TLRPC.MessageReplyHeader?,
@@ -171,6 +176,21 @@ internal fun recordMissingMessages(database: SQLiteDatabase, key: ChatKey) {
     else if (!recorded && !open) database.change("REPLACE INTO ${spec.holesTable} VALUES(${spec.holesArgs.joinToString { "?" }}, 0, ?)", args)
 }
 
+/** The message in a [column] of the row, or null when there is none that can be read. */
+internal fun SQLiteCursor.message(column: Int): TLRPC.Message? = byteBufferValue(column)?.let { buffer ->
+    try { TLRPC.Message.TLdeserialize(buffer, buffer.readInt32(false), false) } finally { buffer.reuse() }
+}
+
+/** The [CachedMessage.preview] of the message with this [id], or null when the cache does not have it. Storage queue only. */
+internal fun cachedPreview(database: SQLiteDatabase, spec: CachedMessagesSqlSpec, id: Int, ignoredRestrictions: Set<String>): String? {
+    val cursor = database.queryFinalized("SELECT data, ttl FROM ${spec.replyTable} WHERE ${spec.replyScope} AND mid = ?", *(spec.replyArgsPrefix + id).toTypedArray())
+    try {
+        if (!cursor.next()) return null
+        val source = cursor.message(0) ?: return "原消息无法读取 #$id"
+        return cachedMessage(source, id, source.date, source.out, cursor.intValue(1), ignoredRestrictions).preview
+    } finally { cursor.dispose() }
+}
+
 /** All SQL is confined to the selected account's storage queue and dialog/topic. */
 internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: CacheQuery = CacheQuery()): List<CachedMessage> {
     require(isSupportedDialogId(key.dialogId))
@@ -211,8 +231,10 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
             try { if (c.next()) c.intValue(0) else 0 } finally { c.dispose() }
         }.getOrDefault(0)
     }
-    val readStateSelect = if (hasTableColumn(database, table, "read_state")) "read_state" else "0"
-    val cursor = database.queryFinalized("SELECT mid, data, date, out, ttl, send_state, $readStateSelect FROM $table WHERE $where ORDER BY date $order, mid $midOrder$limit", *args.toTypedArray())
+    fun column(name: String, other: String = "0") = if (hasTableColumn(database, table, name)) name else other
+    val cursor = database.queryFinalized(
+        "SELECT mid, data, date, out, ttl, send_state, ${column("read_state")}, ${column("media")}, ${column("forwards")}, ${column("replies_data", "NULL")} " +
+            "FROM $table WHERE $where ORDER BY date $order, mid $midOrder$limit", *args.toTypedArray())
     val ignoredRestrictions = ignoredRestrictionReasonsForAccount(key.account.slot)
     val messages = ArrayList<CachedMessage>()
     try {
@@ -227,6 +249,14 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
             message.dialog_id = key.dialogId; message.send_state = cursor.intValue(5)
             // The stored payload keeps the flag the message arrived with; what was read since is only in read_state.
             if ((cursor.intValue(6) and 2) != 0) message.media_unread = false
+            // The same goes for how often it was seen and forwarded, and for its comments.
+            if ((message.flags and TLRPC.MESSAGE_FLAG_HAS_VIEWS) != 0) {
+                message.views = maxOf(message.views, cursor.intValue(7))
+                message.forwards = maxOf(message.forwards, cursor.intValue(8))
+            }
+            cursor.byteBufferValue(9)?.let { replies ->
+                try { TLRPC.MessageReplies.TLdeserialize(replies, replies.readInt32(false), false)?.let { message.replies = it } } finally { replies.reuse() }
+            }
             if (message.id < 0) {
                 val random = database.queryFinalized("SELECT random_id FROM randoms_v2 WHERE mid = ? AND uid = ?", message.id, key.dialogId)
                 try { if (random.next()) message.random_id = random.longValue(0) } finally { random.dispose() }
@@ -270,25 +300,7 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
             } else if (header.reply_to_scheduled || !header.quote_text.isNullOrBlank()) {
                 formatSpecialReplyPreview(header, replyId, null)
             } else {
-                val cachedText = replies.getOrPut(replyId) {
-                    val replyArgs = ArrayList<Any>(spec.replyArgsPrefix).apply { add(replyId) }
-                    val replyCursor = database.queryFinalized("SELECT data, ttl FROM ${spec.replyTable} WHERE ${spec.replyScope} AND mid = ?", *replyArgs.toTypedArray())
-                    try {
-                        if (!replyCursor.next()) "" else {
-                            val buffer = replyCursor.byteBufferValue(0)
-                            if (buffer == null) "原消息无法读取 #$replyId" else try {
-                                val source = TLRPC.Message.TLdeserialize(buffer, buffer.readInt32(false), false)
-                                if (source == null) {
-                                    "原消息无法读取 #$replyId"
-                                } else {
-                                    val cached = cachedMessage(source, replyId, source.date, source.out, replyCursor.intValue(1), ignoredRestrictions)
-                                    val raw = if (cached.hasTextSpoiler) maskSpoilerText(cached.text, cached.entities) else cached.text
-                                    raw.ifBlank { "媒体消息" }.take(180)
-                                }
-                            } finally { buffer.reuse() }
-                        }
-                    } finally { replyCursor.dispose() }
-                }.takeIf { it.isNotEmpty() }
+                val cachedText = replies.getOrPut(replyId) { cachedPreview(database, spec, replyId, ignoredRestrictions).orEmpty() }.takeIf { it.isNotEmpty() }
                 formatSpecialReplyPreview(header, replyId, cachedText)
             }
             row.copy(replyPreview = preview)

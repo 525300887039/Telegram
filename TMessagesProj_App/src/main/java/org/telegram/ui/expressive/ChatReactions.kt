@@ -1,11 +1,9 @@
 package org.telegram.ui.expressive
 
-import android.os.SystemClock
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -23,7 +21,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -158,31 +155,6 @@ internal suspend fun nativeSetReactions(key: ChatKey, message: CachedMessage, re
 
 /** Telegram reports reactions by itself only on the own messages. The official apps ask for those in view as often as this. */
 internal const val REACTION_POLL_MS = 15_000L
-private const val REACTION_POLL_STEP_MS = 1_500L
-
-/** Keeps the reactions on the messages in view up to date. */
-@Composable
-internal fun ReactionPollEffect(
-    items: List<ChatDisplayItem>, position: LazyListState, active: Boolean, poll: (suspend (List<CachedMessage>) -> Unit)?
-) {
-    val rows by rememberUpdatedState(items)
-    LaunchedEffect(position, active, poll) {
-        if (!active || poll == null) return@LaunchedEffect
-        val asked = HashMap<Int, Long>()
-        while (true) {
-            delay(REACTION_POLL_STEP_MS)
-            val now = SystemClock.elapsedRealtime()
-            val due = position.layoutInfo.visibleItemsInfo
-                .flatMap { row -> rows.getOrNull(row.index)?.takeIf { it.key == row.key }?.messages.orEmpty() }
-                .filter { message ->
-                    message.id > 0 && !message.mine && !message.service && asked[message.id].let { it == null || now - it >= REACTION_POLL_MS }
-                }
-            if (due.isEmpty()) continue
-            due.forEach { asked[it.id] = now }
-            poll(due)
-        }
-    }
-}
 
 /** Whether [new] shows something else than [old]. Every update is written to the database and loads the chat again. */
 internal fun reactionsChanged(old: TLRPC.MessageReactions?, new: TLRPC.MessageReactions?): Boolean {

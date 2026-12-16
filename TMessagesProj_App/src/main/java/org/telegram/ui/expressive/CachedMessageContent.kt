@@ -175,6 +175,8 @@ internal data class CachedMessage(val id: Int, val text: String, val date: Int, 
     val hasComments: Boolean = false,
     val commentsCount: Int = 0,
     val commentsChannelId: Long = 0L,
+    /** How often a message of a channel was seen. */
+    val views: Int = 0,
     val autoDeleteSeconds: Int = 0,
     val secretMediaTtlSeconds: Int = 0,
     val hasTextSpoiler: Boolean = false,
@@ -521,6 +523,7 @@ internal fun cachedMessage(
         hasComments = hasComments,
         commentsCount = if (hasComments) replies!!.replies else 0,
         commentsChannelId = if (hasComments) -replies!!.channel_id else 0L,
+        views = if (!service && (message.flags and TLRPC.MESSAGE_FLAG_HAS_VIEWS) != 0) message.views else 0,
         autoDeleteSeconds = autoDelete,
         secretMediaTtlSeconds = secretTtl,
         hasTextSpoiler = hasTextSpoiler,
@@ -905,6 +908,8 @@ internal fun cachedRichText(
     onOpenMedia: (() -> Unit)? = null,
     audioEnabled: Boolean = true,
     onClickReply: ((Int) -> Unit)? = null,
+    /** Goes to where a forwarded message comes from. */
+    onOpenOrigin: (() -> Unit)? = null,
     onEntityClick: ((MessageEntityClick) -> Unit)? = null,
     onVotePoll: ((List<ByteArray>) -> Unit)? = null,
     accountSlot: Int = 0,
@@ -912,9 +917,7 @@ internal fun cachedRichText(
     /** How the file is coming along; only for media that shows it on its picture ([CachedMedia.transferOnPicture]). */
     transfer: (@Composable () -> Unit)? = null
 ) {
-    if (message.forwarded.isNotBlank()) {
-        Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-    }
+    if (message.forwarded.isNotBlank()) PeerName("转发自 ${message.forwarded}", onOpenOrigin, onLongPressMedia)
     if (message.replyPreview.isNotBlank()) {
         Surface(
             color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),

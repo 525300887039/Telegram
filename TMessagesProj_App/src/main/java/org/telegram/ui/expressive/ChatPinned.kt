@@ -1,0 +1,135 @@
+package org.telegram.ui.expressive
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import org.telegram.SQLite.SQLiteDatabase
+import org.telegram.messenger.FileLog
+import org.telegram.messenger.MessageObject
+import org.telegram.messenger.MessagesController
+import org.telegram.messenger.MessagesStorage
+import org.telegram.tgnet.TLRPC
+import kotlin.math.abs
+
+/** The newest pinned message, and what it says once that is known. */
+@Immutable
+internal data class PinnedMessage(val id: Int, val text: String? = null)
+
+/** [current] is false when the server may know better. */
+internal data class StoredPin(val message: PinnedMessage?, val current: Boolean)
+
+/** So many are asked for at once. When the newest is taken down, the next one is known already. */
+private const val PINS = 20
+
+/** A forum keeps the pins of all its topics together. So many of them are looked at for one that belongs to the topic. */
+private const val FORUM_PINS = 100
+
+/**
+ * The newest pinned message that the database has for the chat, or for the topic. The data of the chat names one as well, which is
+ * newer where no news of the pins came in; [answered] tells that the server has listed them since. Storage queue only.
+ */
+internal fun readPinnedMessage(database: SQLiteDatabase, key: ChatKey, answered: Boolean): StoredPin {
+    val spec = cachedMessagesSqlSpec(key)
+    val ignored = ignoredRestrictionReasonsForAccount(key.account.slot)
+    var newest: PinnedMessage? = null
+    val pins = database.queryFinalized("SELECT mid, data FROM chat_pinned_v2 WHERE uid = ? ORDER BY mid DESC LIMIT $FORUM_PINS", key.dialogId)
+    try {
+        while (newest == null && pins.next()) {
+            val id = pins.intValue(0)
+            // The cached message follows its edits; the copy that was pinned does not.
+            val text = cachedPreview(database, spec, id, ignored) ?: pins.message(1)
+                ?.takeIf { key.topicId == 0L || MessageObject.getTopicId(key.account.slot, it, MessagesStorage.FORUM_TYPE_CHAT) == key.topicId }
+                ?.let { cachedMessage(it, id, it.date, it.out, 0, ignored).preview }
+            if (text != null || key.topicId == 0L) newest = PinnedMessage(id, text)
+        }
+    } finally { pins.dispose() }
+    if (key.topicId != 0L) return StoredPin(newest, current = newest != null)
+    if (answered) return StoredPin(newest, current = true)
+    val details = if (key.dialogId > 0) "user_settings" else "chat_settings_v2"
+    val cursor = database.queryFinalized("SELECT pinned FROM $details WHERE uid = ?", abs(key.dialogId))
+    val named = try { if (cursor.next()) cursor.intValue(0) else 0 } finally { cursor.dispose() }
+    val shown = if (named > (newest?.id ?: 0)) PinnedMessage(named, cachedPreview(database, spec, named, ignored)) else newest
+    return StoredPin(shown, current = (shown == null || shown.text != null) && named == (newest?.id ?: 0))
+}
+
+/** What the data of the chat in memory says, until the database has been read. */
+private fun namedPin(key: ChatKey): PinnedMessage? {
+    if (!key.account.isCurrent() || key.topicId != 0L || isSecretDialog(key.dialogId)) return null
+    val controller = MessagesController.getInstance(key.account.slot)
+    val id = if (key.dialogId > 0) controller.getUserFull(key.dialogId)?.pinned_msg_id else controller.getChatFull(-key.dialogId)?.pinned_msg_id
+    return id?.takeIf { it > 0 }?.let { PinnedMessage(it) }
+}
+
+/**
+ * Asks the server what is pinned in the chat, or in the topic, and keeps the answer in the database. The chat hears from there that
+ * something has changed.
+ */
+private suspend fun fetchPinnedMessages(key: ChatKey) {
+    val slot = key.account.slot
+    val answer = nativeSearchMessages(key, "", pinnedOnly = true, limit = PINS)
+    val messages = answer.messages.filter { it.id > 0 && it !is TLRPC.TL_messageEmpty && it !is TLRPC.TL_messageService }
+        .associateTo(HashMap()) { it.id to MessageObject(slot, it, false, false) }
+    val wholeChat = key.topicId == 0L
+    if (messages.isEmpty() && !wholeChat) return // Says nothing about the pins of the other topics.
+    MessagesStorage.getInstance(slot).updatePinnedMessages(
+        key.dialogId, ArrayList(messages.keys.sortedDescending()), true, maxOf(answer.count, messages.size),
+        if (wholeChat) 0 else 1, // 0 replaces all the pins of the chat.
+        wholeChat && answer.messages.size < PINS, messages
+    )
+}
+
+/**
+ * What is pinned in the chat, or in the topic. The message is mostly far above those that are loaded, and may not be on this device at
+ * all. The server is asked about it once for as long as the chat is open. It is looked up again whenever one of [changes] is another.
+ */
+@Composable
+internal fun rememberPinnedMessage(key: ChatKey, vararg changes: Any?): PinnedMessage? {
+    val scope = rememberCoroutineScope()
+    var pinned by remember(key) { mutableStateOf(namedPin(key)) }
+    var asked by remember(key) { mutableStateOf(false) }
+    var answered by remember(key) { mutableStateOf(false) }
+    LaunchedEffect(key, *changes) {
+        if (isSecretDialog(key.dialogId)) return@LaunchedEffect
+        val stored = readStorage(key, StoredPin(pinned, current = true)) { readPinnedMessage(it, key, answered) }
+        pinned = stored.message
+        if (stored.current || asked || !permissionIdentityValid(key)) return@LaunchedEffect
+        asked = true
+        scope.launch {
+            try { fetchPinnedMessages(key); answered = true } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) { FileLog.e(failure) }
+        }
+    }
+    return pinned
+}
+
+/** The pinned message over the chat. A tap goes to it. */
+@Composable
+internal fun PinnedMessageBar(text: String?, onJump: () -> Unit, onShowAll: (() -> Unit)?) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "跳转到置顶消息", onClick = onJump)
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(ExpressiveIcons.Pin, contentDescription = "置顶消息", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+            Text(
+                if (text == null) "置顶消息" else "置顶：${text.replace('\n', ' ')}",
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (onShowAll != null) TextButton(onClick = onShowAll, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("全部") }
+        }
+    }
+}

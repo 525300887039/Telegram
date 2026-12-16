@@ -139,39 +139,3 @@ internal fun rememberChatHeaderSubtitle(selection: ChatSelection, topicId: Long 
         }
     }
 }
-
-/** Latest pinned message id from chat_pinned_v2 (kept current by didLoadPinnedMessages / updates). */
-internal suspend fun loadNativePinnedMessageId(key: ChatKey, metadata: PermissionMetadata? = null): Int {
-    val fallback = readNativePinnedMessageId(key, metadata)
-    if (!key.account.isCurrent() || isSecretDialog(key.dialogId)) return fallback
-    val res = kotlinx.coroutines.suspendCancellableCoroutine<Pair<Int?, Int?>> { cont ->
-        val storage = MessagesStorage.getInstance(key.account.slot)
-        storage.storageQueue.postRunnable {
-            val result = runCatching {
-                val mid = storage.database.queryFinalized("SELECT mid FROM chat_pinned_v2 WHERE uid = ? ORDER BY mid DESC LIMIT 1", key.dialogId).let { c ->
-                    try { if (c.next()) c.intValue(0) else 0 } finally { c.dispose() }
-                }
-                val cnt = storage.database.queryFinalized("SELECT count FROM chat_pinned_count WHERE uid = ?", key.dialogId).let { c ->
-                    try { if (c.next()) c.intValue(0) else null } finally { c.dispose() }
-                }
-                mid to cnt
-            }.getOrDefault(null to null)
-            AndroidUtilities.runOnUIThread { if (cont.isActive) cont.resumeWith(Result.success(result)) }
-        }
-    }
-    val (stored, pinCount) = res
-    // Once chat_pinned_count records 0 pins (after unpinning the last one), ignore stale ChatFull/UserFull.
-    if (pinCount == 0 && (stored ?: 0) <= 0) return 0
-    // chat_pinned_v2 may be empty when pins were never synced locally; fall back to ChatFull then.
-    return stored?.takeIf { it > 0 } ?: fallback
-}
-
-internal fun readNativePinnedMessageId(key: ChatKey, metadata: PermissionMetadata? = null): Int {
-    if (!key.account.isCurrent() || isSecretDialog(key.dialogId)) return 0
-    val controller = MessagesController.getInstance(key.account.slot)
-    return if (key.dialogId > 0) {
-        metadata?.userFull?.pinned_msg_id ?: controller.getUserFull(key.dialogId)?.pinned_msg_id ?: 0
-    } else {
-        controller.getChatFull(-key.dialogId)?.pinned_msg_id ?: 0
-    }
-}

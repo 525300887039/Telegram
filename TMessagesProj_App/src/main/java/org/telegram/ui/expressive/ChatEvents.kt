@@ -65,6 +65,7 @@ internal fun classifyChatEvent(id: Int, args: Array<out Any?>, dialogId: Long): 
         NotificationCenter.pinnedInfoDidLoad,
         NotificationCenter.didLoadPinnedMessages -> reloadIf((args.getOrNull(0) as? Long) == dialogId)
         NotificationCenter.threadMessagesRead -> reloadIf((args.getOrNull(0) as? Long) == dialogId)
+        NotificationCenter.didUpdateMessagesViews -> reloadIf(countsChanged(args, dialogId))
         NotificationCenter.messagesReadContent -> {
             // 0 stands for any private chat or basic group: the server names only the messages.
             val did = args.getOrNull(0) as? Long ?: 0L
@@ -127,9 +128,9 @@ internal val CHAT_OBSERVED_EVENTS: IntArray get() = intArrayOf(
     NotificationCenter.encryptedChatUpdated,
     // The preview of a link is looked up only after the message is here.
     NotificationCenter.didReceivedWebpages,
-    // P1-1: read receipts, reactions, polls and pins.
+    // P1-1: read receipts, reactions, polls, pins and view counts.
     NotificationCenter.messagesRead, NotificationCenter.threadMessagesRead, NotificationCenter.messagesReadContent,
-    NotificationCenter.didUpdateReactions,
+    NotificationCenter.didUpdateReactions, NotificationCenter.didUpdateMessagesViews,
     NotificationCenter.didUpdatePollResults, NotificationCenter.didLoadPinnedMessages, NotificationCenter.pinnedInfoDidLoad
 )
 

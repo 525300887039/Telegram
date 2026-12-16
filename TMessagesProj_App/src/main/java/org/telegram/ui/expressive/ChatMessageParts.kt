@@ -1,5 +1,7 @@
 package org.telegram.ui.expressive
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -14,6 +16,7 @@ import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import org.telegram.messenger.DialogObject
 import org.telegram.messenger.MessageObject
 
 // Parts of CachedChatBody, which has to stay well below the 255 registers that D8 can handle (see ChatComposerParts.kt).
@@ -39,6 +42,32 @@ internal fun ChatNote(text: String, failed: Boolean, onClose: () -> Unit) {
             TextButton(onClick = onClose, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text(Ex.gotIt) }
         }
     }
+}
+
+/** Someone that a message names: a person or a chat, and the post there that it is about. */
+internal data class PeerLink(val dialogId: Long, val messageId: Int = 0)
+
+internal val CachedMessage.writer: PeerLink? get() = if (senderId != 0L) PeerLink(senderId) else null
+
+/** Where a forwarded message comes from. Who hides behind a mere name stays unknown. */
+internal val CachedMessage.origin: PeerLink?
+    get() {
+        val header = source?.fwd_from ?: return null
+        val peer = DialogObject.getPeerDialogId(header.from_id)
+        return if (peer != 0L) PeerLink(peer, if (peer < 0) header.channel_post else 0) else null
+    }
+
+/** The name of someone, over a message. A tap leads there; held down, it is a part of the message like any other. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun PeerName(text: String, onOpen: (() -> Unit)?, onLongPress: (() -> Unit)?, modifier: Modifier = Modifier) {
+    Text(
+        text,
+        if (onOpen == null) modifier else modifier.combinedClickable(onClickLabel = "打开", onLongClick = onLongPress, onClick = onOpen),
+        color = MaterialTheme.colorScheme.primary,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold
+    )
 }
 
 /** What stands below the content of a message: its reactions, when it was sent and read, and what can be done with it. */
@@ -71,6 +100,7 @@ internal fun MessageFooter(
             if (!bare) {
                 Text(
                     time +
+                        (if (message.views > 0) " · ${shortCount(message.views)} 浏览" else "") +
                         (if (message.edited) " · 已编辑" else "") +
                         (if (message.antiDeleted) " · 已防撤回" else "") +
                         (if (message.autoDeleteSeconds > 0) " · 自动删除 ${formatTtlDuration(message.autoDeleteSeconds)}" else "") +

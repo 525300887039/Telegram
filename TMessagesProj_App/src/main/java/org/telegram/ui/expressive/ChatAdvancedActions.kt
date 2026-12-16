@@ -147,7 +147,11 @@ private fun hitFromMessage(slot: Int, m: TLRPC.Message): CloudSearchHit {
 }
 
 /** P2-B5: messages.search across the whole cloud history of this chat (topic-aware). */
-internal suspend fun nativeCloudSearch(key: ChatKey, query: String, pinnedOnly: Boolean = false, offsetId: Int = 0, limit: Int = 50): List<CloudSearchHit> {
+internal suspend fun nativeCloudSearch(key: ChatKey, query: String, pinnedOnly: Boolean = false, offsetId: Int = 0, limit: Int = 50): List<CloudSearchHit> =
+    nativeSearchMessages(key, query, pinnedOnly, offsetId, limit).messages
+        .filter { it.id > 0 && it !is TLRPC.TL_messageEmpty }.map { hitFromMessage(key.account.slot, it) }
+
+internal suspend fun nativeSearchMessages(key: ChatKey, query: String, pinnedOnly: Boolean, offsetId: Int = 0, limit: Int): TLRPC.messages_Messages {
     val slot = key.account.slot
     val controller = MessagesController.getInstance(slot)
     val peer = controller.getInputPeer(key.dialogId)
@@ -166,7 +170,7 @@ internal suspend fun nativeCloudSearch(key: ChatKey, query: String, pinnedOnly: 
     val res = sendExpressiveRpc(slot, req) as? TLRPC.messages_Messages ?: error("搜索结果格式异常。")
     controller.putUsers(res.users, false)
     controller.putChats(res.chats, false)
-    return res.messages.filter { it.id > 0 && it !is TLRPC.TL_messageEmpty }.map { hitFromMessage(slot, it) }
+    return res
 }
 
 internal fun nativePinScope(key: ChatKey): PinScope {

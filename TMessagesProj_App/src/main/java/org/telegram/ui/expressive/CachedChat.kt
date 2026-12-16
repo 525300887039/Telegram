@@ -81,7 +81,7 @@ private class FollowState {
     onOpenComments: ((CachedMessage) -> Unit)? = null,
     onOpenUsername: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
-    onOpenUserProfile: ((Long) -> Unit)? = null,
+    onOpenPeer: ((dialogId: Long, messageId: Int) -> Unit)? = null,
     onOpenDialogWithDraft: ((Long, Long, String) -> Unit)? = null,
     onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
     onAccountGone: () -> Unit
@@ -191,10 +191,7 @@ private class FollowState {
             isInterfaceUpdate(id, args, MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE)
         }
         val readState = remember(target, generation, readRevision) { nativeChatReadState(target) ?: ChatReadState() }
-        // P1-1: pinned banner follows local pin storage (own pin/unpin and remote updates) with ChatFull fallback.
-        val pinnedMessageId by produceState(readNativePinnedMessageId(target, metadata), target, generation, permissions.ready) {
-            value = loadNativePinnedMessageId(target, metadata)
-        }
+        val pinned = rememberPinnedMessage(target, generation, permissions.ready)
         val stickerProvider = remember(target) { nativeStickerPanelProvider(target) }
         val scheduledProvider = remember(target) { nativeScheduledMessagesProvider(target) }
         val isBroadcastChannel = remember(target, generation) {
@@ -244,7 +241,8 @@ private class FollowState {
                 generation++
             },
             messageActions = messageActions,
-            pinnedMessageId = pinnedMessageId,
+            pinnedMessageId = pinned?.id ?: 0,
+            pinnedText = pinned?.text,
             autoOpenSearch = autoOpenSearch,
             draftReloadNonce = draftReloadNonce,
             onEnsureJumpTarget = { msgId -> ensureMessageCached(target, msgId) },
@@ -281,7 +279,7 @@ private class FollowState {
                 generation++
             },
             onBotCallback = { msg, data -> nativeSendBotCallback(target, msg.id, data) },
-            onOpenUserProfile = onOpenUserProfile,
+            onOpenPeer = onOpenPeer,
             onOpenDialogWithDraft = onOpenDialogWithDraft,
             onRefresh = { generation++ }
         )
@@ -319,6 +317,8 @@ private class FollowState {
     onMarkRead: (() -> Unit)? = null,
     messageActions: ChatMessageActions? = null,
     pinnedMessageId: Int = 0,
+    /** What the pinned message says, for as long as it is not among the loaded ones. */
+    pinnedText: String? = null,
     autoOpenSearch: Boolean = false,
     draftReloadNonce: Int = 0,
     onEnsureJumpTarget: (suspend (Int) -> Boolean)? = null,
@@ -342,7 +342,8 @@ private class FollowState {
     onJoinChannel: (suspend () -> String)? = null,
     onBotStart: (suspend () -> Unit)? = null,
     onBotCallback: (suspend (CachedMessage, ByteArray) -> BotCallbackResult)? = null,
-    onOpenUserProfile: ((Long) -> Unit)? = null,
+    /** Goes to a person or a chat that a message names, or to a message there. */
+    onOpenPeer: ((dialogId: Long, messageId: Int) -> Unit)? = null,
     onOpenDialogWithDraft: ((Long, Long, String) -> Unit)? = null,
     onRefresh: () -> Unit
 ) {
@@ -518,7 +519,7 @@ private class FollowState {
     NewestSeenEffect(displayItems, position, chatInView && positionSettled, secretDialog) { message ->
         if (seen.let { it == null || isNewerMessage(message.id, it.id, secretDialog) }) seen = message
     }
-    ReactionPollEffect(displayItems, position, chatInView, messageActions?.pollReactions)
+    LiveMessagesEffect(displayItems, position, chatInView, messageActions)
     val newestId = messages.newestReadable(secretDialog)?.id
     val seenLatest = !hasNewer && newestId != null && seen?.id == newestId
     val autoMarkCallback by rememberUpdatedState(onAutoMarkAsRead)
@@ -698,7 +699,7 @@ private class FollowState {
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
             }.onFailure { screen.feedback = "无法打开拨号：${click.number}" }
             is MessageEntityClick.MentionUser -> {
-                if (onOpenUserProfile != null) onOpenUserProfile(click.userId)
+                if (onOpenPeer != null) onOpenPeer(click.userId, 0)
                 else screen.feedback = "用户 ${click.userId}"
             }
             is MessageEntityClick.CopyCode -> {
@@ -1125,34 +1126,11 @@ private class FollowState {
             }
         }
     }
-    if (pinnedMessageId > 0) {
-        val pinnedMsg = messages.firstOrNull { it.id == pinnedMessageId }
-        val pinnedLabel = pinnedMsg?.text?.replace('\n', ' ')?.take(80)?.ifBlank { "媒体消息" }
-            ?: "置顶消息 #$pinnedMessageId"
-        Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "跳转到置顶消息") { jumpToMessage(pinnedMessageId) }
-        ) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(ExpressiveIcons.Pin, contentDescription = "置顶消息", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-                Text(
-                    "置顶：$pinnedLabel",
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (onJumpToMessage != null) {
-                    TextButton(onClick = { screen.pinnedListOpen = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("全部") }
-                }
-            }
-        }
-    }
+    if (pinnedMessageId > 0) PinnedMessageBar(
+        messages.firstOrNull { it.id == pinnedMessageId }?.preview ?: pinnedText,
+        onJump = { jumpToMessage(pinnedMessageId) },
+        onShowAll = if (onJumpToMessage != null) ({ screen.pinnedListOpen = true }) else null
+    )
     if (searchOpen) {
         val searchFocus = remember { FocusRequester() }
         LaunchedEffect(Unit) { if (searchQuery.isEmpty()) searchFocus.requestFocus() } // A tapped hashtag is complete.
@@ -1356,6 +1334,15 @@ private class FollowState {
                 fun toggleSelection() {
                     screen.selectedIds = if (isSelected) screen.selectedIds - selectableIds.toSet() else screen.selectedIds + selectableIds
                 }
+                val onHold = if (selectable) ({ toggleSelection() }) else null
+                /** Where a tap on a name in this message leads. */
+                fun follow(peer: PeerLink?): (() -> Unit)? = when {
+                    peer == null -> null
+                    multiSelectMode && selectable -> ({ toggleSelection() })
+                    peer.messageId > 0 && peer.dialogId == target.dialogId -> ({ jumpToMessage(peer.messageId) })
+                    onOpenPeer == null -> null
+                    else -> ({ onOpenPeer(peer.dialogId, peer.messageId) })
+                }
                 Column(Modifier.fillMaxWidth().padding(top = if (groupedWithAbove) 3.dp else 10.dp)) {
                 if (showDateDivider) {
                     ChatDateDivider(formatChatDatePill(message.date))
@@ -1489,13 +1476,7 @@ private class FollowState {
                                 horizontalAlignment = if (message.mine) Alignment.End else Alignment.Start
                             ) {
                                 if (message.sender.isNotEmpty() && !message.mine && !groupedWithAbove) {
-                                    Text(
-                                        message.sender,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                                    )
+                                    PeerName(message.sender, follow(message.writer), onHold, Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
                                 }
                                 FramelessStickerBubbleContainer(
                                     message = message,
@@ -1539,12 +1520,10 @@ private class FollowState {
                         ) {
                             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 if (message.sender.isNotEmpty() && !message.service && !message.mine && !groupedWithAbove) {
-                                    Text(message.sender, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                                    PeerName(message.sender, follow(message.writer), onHold)
                                 }
                                 if (item is ChatDisplayItem.Album) {
-                                    if (message.forwarded.isNotBlank()) {
-                                        Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                                    }
+                                    if (message.forwarded.isNotBlank()) PeerName("转发自 ${message.forwarded}", follow(message.origin), onHold)
                                     CachedAlbumGrid(
                                         items = item.items,
                                         onOpenItem = { openedId -> if (multiSelectMode && selectable) toggleSelection() else viewer = openedId },
@@ -1571,9 +1550,10 @@ private class FollowState {
                                                 else -> viewer = message.id
                                             }
                                         },
-                                        onLongPressMedia = if (selectable) ({ toggleSelection() }) else null,
+                                        onLongPressMedia = onHold,
                                         audioEnabled = viewer == null,
                                         onClickReply = ::jumpToMessage,
+                                        onOpenOrigin = follow(message.origin),
                                         onEntityClick = entityClickHandler,
                                         onVotePoll = messageActions?.votePoll?.let { vote ->
                                             { optionBytes ->
@@ -1675,7 +1655,7 @@ private class FollowState {
                                             }
                                         }
                                         is InlineButtonAction.UserProfile -> {
-                                            if (onOpenUserProfile != null && action.userId > 0L) onOpenUserProfile(action.userId)
+                                            if (onOpenPeer != null && action.userId > 0L) onOpenPeer(action.userId, 0)
                                             else screen.feedback = "用户 ID：${action.userId}"
                                         }
                                         is InlineButtonAction.Unsupported -> {

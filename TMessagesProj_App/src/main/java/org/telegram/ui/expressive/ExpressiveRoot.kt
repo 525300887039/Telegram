@@ -327,16 +327,17 @@ internal fun ExpressiveRootScreen(
         }
     }
 
-    fun openUserProfileById(userId: Long) {
+    /** The profile of a person, or another chat, at its message [messageId] if there is one. A chat named in itself ([from]) leads to its profile. */
+    fun openPeer(dialogId: Long, messageId: Int, from: Long) {
         val acc = activeAccount ?: return
         scope.launch {
-            val sel = resolveDialogSelectionById(acc, userId)
-            if (sel != null) {
-                hideKeyboardNow()
-                nav.push(ExpressiveDestination.Profile(sel))
-            } else {
-                Toast.makeText(context, "未在本地缓存找到该用户资料", Toast.LENGTH_SHORT).show()
+            val sel = resolveDialogSelectionById(acc, dialogId)
+            if (sel == null) {
+                Toast.makeText(context, if (dialogId > 0L) "找不到这个用户的资料" else "找不到这个会话", Toast.LENGTH_SHORT).show()
+                return@launch
             }
+            hideKeyboardNow()
+            if (dialogId > 0L || dialogId == from) nav.push(ExpressiveDestination.Profile(sel)) else nav.openChat(sel, initialAnchorId = messageId)
         }
     }
 
@@ -995,7 +996,7 @@ internal fun ExpressiveRootScreen(
                                             },
                                             onOpenUsername = { username -> openUsernameTarget(username) },
                                             onOpenUrl = callbacks.onOpenUrl,
-                                            onOpenUserProfile = { userId -> openUserProfileById(userId) },
+                                            onOpenPeer = { dialogId, messageId -> openPeer(dialogId, messageId, from = reading.dialogId) },
                                             onOpenDialogWithDraft = { dialogId, topicId, text ->
                                                 scope.launch {
                                                     val sel = resolveDialogSelectionById(reading.account, dialogId, 0, topicId)
@@ -1087,6 +1088,7 @@ internal fun ExpressiveRootScreen(
                                         store = chatDrafts,
                                         onOpenUsername = { username -> openUsernameTarget(username) },
                                         onOpenUrl = callbacks.onOpenUrl,
+                                        onOpenPeer = { dialogId, messageId -> openPeer(dialogId, messageId, from = destination.selection.dialogId) },
                                         onRegisterBackHandler = onRegisterChatBackHandler,
                                         onAccountGone = { nav.clearForAccountChange() }
                                     )

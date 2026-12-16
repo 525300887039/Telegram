@@ -84,10 +84,10 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
                 permission = "媒体权限已撤销"
                 check(runCatching { submitChatDraft(key, native, draft, store, business) }.isFailure && sends == 0)
                 permission = null
-                native = NativeDraft("冲突草稿", token = "changed")
-                check(runCatching { submitChatDraft(key, native, draft, store, business) }.isFailure && sends == 0)
-                native = NativeDraft()
+                // What another device is writing does not hold the message up.
+                native = NativeDraft("另一台设备的草稿", token = "changed")
                 val submitted = submitChatDraft(key, native, draft, store, business)
+                native = NativeDraft()
                 check(submitted.attachment == imported && submitted.submission.isNotBlank() && sends == 1)
                 check(runCatching { submitChatDraft(key, native, draft, store, business) }.isFailure && sends == 1)
                 val next = store.nextDraft(key, submitted.submission)

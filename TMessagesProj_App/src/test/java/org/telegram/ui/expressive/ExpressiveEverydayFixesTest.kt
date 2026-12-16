@@ -57,12 +57,16 @@ class ExpressiveEverydayFixesTest {
     }
 
     @Test
-    fun onlyTextTypedOverTheCloudDraftUsesItUp() {
-        assertFalse(SendOptions().leavesDraft(cloudDraft, hasAttachments = false))
-        assertTrue(SendOptions().leavesDraft(cloudDraft, hasAttachments = true))
-        assertTrue(SendOptions().leavesDraft(cloudDraft.copy(simple = false), hasAttachments = false))
-        assertTrue(SendOptions().leavesDraft(NativeDraft(), hasAttachments = false))
-        assertTrue(SendOptions(keepDraft = true).leavesDraft(cloudDraft, hasAttachments = false))
+    fun onlyTheTextOfTheCloudDraftUsesItUp() {
+        val photo = DraftAttachment("photo.jpg", "photo.jpg", "image/jpeg", MediaKind.Photo, 1)
+        val same = LocalChatDraft(cloudDraft.text)
+        assertFalse(SendOptions().leavesDraft(cloudDraft, same))
+        assertTrue(SendOptions().leavesDraft(cloudDraft, same.withAttachments(listOf(photo))))
+        assertTrue(SendOptions().leavesDraft(cloudDraft.copy(simple = false), same))
+        assertTrue(SendOptions().leavesDraft(cloudDraft, LocalChatDraft("另一句话")))
+        assertTrue(SendOptions().leavesDraft(cloudDraft, same.withReply(5)))
+        assertTrue(SendOptions().leavesDraft(NativeDraft(), LocalChatDraft("另一句话")))
+        assertTrue(SendOptions(keepDraft = true).leavesDraft(cloudDraft, same))
     }
 
     @Test

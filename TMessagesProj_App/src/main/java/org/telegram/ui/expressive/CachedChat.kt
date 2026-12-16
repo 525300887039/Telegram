@@ -390,9 +390,11 @@ private class FollowState {
     val composeContext = LocalContext.current
     var textEditRevision by remember(target) { mutableIntStateOf(0) }
     fun save(next: LocalChatDraft) {
-        business?.draftChanged(draft, next)
-        store.write(target, next)
-        draft = next
+        var saved = runCatching { store.read(target) }.getOrNull()?.let { composerEdit(it, next) } ?: next
+        if (draft.submission.isEmpty() && (saved.text != draft.text || saved.replyId != draft.replyId)) saved = saved.copy(synced = false)
+        business?.draftChanged(draft, saved)
+        store.write(target, saved)
+        draft = saved
     }
     /** A bot keyboard button sends its own text; whatever is typed or attached in the composer stays there. */
     fun sendKeyboardButton(keyboard: ActiveReplyKeyboard, text: String) {
@@ -430,16 +432,25 @@ private class FollowState {
 
     // A scroll, restore or close must never upload a cached draft from an earlier visit.
     val latestBusiness by rememberUpdatedState(business)
+    fun markSynced() {
+        if (draft.synced || draft.submission.isNotEmpty() || draft.text.isEmpty() && draft.replyId == 0) return
+        if (latestBusiness?.let { it.syncNativeDraft != null && it.matchesCloud(draft) } != true) return
+        if (runCatching { store.read(target) }.getOrNull() != draft) return // Another text was put in here just now.
+        draft = draft.copy(synced = true)
+        store.write(target, draft)
+    }
     LaunchedEffect(draft.text, draft.replyId, draft.submission, business, sendReviewActive) {
         if (business?.syncNativeDraft != null && draft.submission.isEmpty() && !sendReviewActive) {
             delay(1500)
             business.syncEditedDraft(draft)
+            markSynced()
         }
     }
     DisposableEffect(target) {
         onDispose {
-            store.flush()
             latestBusiness?.syncEditedDraft(draft)
+            markSynced()
+            store.flush()
         }
     }
 
@@ -469,6 +480,15 @@ private class FollowState {
     }
     // Only actual input should advertise typing, not restoration, importing a draft or returning to the app.
     val hostActive = LocalChatMediaActive.current
+    // What was written on another device goes on here, unless something else is in the composer.
+    var cloudDraftNonce by remember(target) { mutableIntStateOf(0) }
+    LaunchedEffect(target, business, hostActive, cloudDraftNonce) {
+        if (!hostActive || sendReviewActive) return@LaunchedEffect
+        val newer = business?.newerDraft(draft) ?: return@LaunchedEffect
+        composerCursor.pendingSelection = TextRange(newer.text.length)
+        store.write(target, newer)
+        draft = newer
+    }
     LaunchedEffect(textEditRevision, draft.submission, hostActive, bottomBarMode) {
         if (!hostActive || draft.submission.isNotEmpty() || bottomBarMode != ChatBottomBarMode.Normal) {
             textEditRevision = 0
@@ -592,43 +612,33 @@ private class FollowState {
                 follow.sentHere = true
                 sentHere++
             }
+            if (event == NotificationCenter.newDraftReceived) {
+                if (args.firstOrNull() == target.dialogId) cloudDraftNonce++
+                return@NotificationCenterDelegate
+            }
             val token = draft.submission
             if (token.isEmpty()) return@NotificationCenterDelegate
             if (observed.token != token) observed = DraftHandoff(draft)
-            when (event) {
-                NotificationCenter.messageSendError -> (args.firstOrNull() as? Int)?.let(observed::remove)
-                NotificationCenter.messagesDeleted -> {
-                    val channel = args.getOrNull(1) as? Long ?: 0L
-                    if (channel != 0L && channel != -target.dialogId) return@NotificationCenterDelegate
-                    for (id in args.firstOrNull() as? List<*> ?: return@NotificationCenterDelegate) {
-                        if (id is Int && (id < 0 || channel != 0L)) observed.remove(id)
-                    }
-                }
-                NotificationCenter.didReceiveNewMessages -> {
-                    if (args.firstOrNull() != target.dialogId) return@NotificationCenterDelegate
-                    for (row in args.getOrNull(1) as? List<*> ?: return@NotificationCenterDelegate) {
-                        val item = row as? MessageObject ?: continue
-                        if (item.currentAccount != slot || item.dialogId != target.dialogId) continue
-                        val msg = item.messageOwner ?: continue
-                        if (msg.out) observed.record(msg.id, msg, msg.send_state)
-                    }
-                    if (observed.complete && args.getOrNull(2) == true) scheduledRefreshNonce++
-                }
-            }
+            observed.observe(event, args, target)
+            if (event == NotificationCenter.didReceiveNewMessages && args.firstOrNull() == target.dialogId && args.getOrNull(2) == true &&
+                observed.complete) scheduledRefreshNonce++
             handoff = if (observed.complete) token else ""
         }
-        val events = intArrayOf(NotificationCenter.didReceiveNewMessages, NotificationCenter.messageReceivedByServer,
-            NotificationCenter.messageSendError, NotificationCenter.messagesDeleted)
+        val events = HANDOFF_EVENTS + intArrayOf(NotificationCenter.messageReceivedByServer, NotificationCenter.newDraftReceived)
         events.forEach { center?.addObserver(observer, it) }
         onDispose { events.forEach { center?.removeObserver(observer, it) } }
     }
-    LaunchedEffect(messages, draft.submission, business, handoff) {
+    LaunchedEffect(messages, draft.submission, business, handoff, ChatDraftStore.submissionsEnded) {
         val token = draft.submission
         if (business == null || token.isEmpty()) return@LaunchedEffect
-        if (handoff != token && !draft.hasCachedHandoff(messages)) return@LaunchedEffect
         runCatching {
-            draft = store.nextDraft(target, token)
-            business.consumeCaption(token)
+            if (store.read(target).submission == token) {
+                if (handoff != token && !draft.hasCachedHandoff(messages)) return@LaunchedEffect
+                finishSubmission(target, token, store, business)
+            }
+            val next = store.read(target)
+            if (next.composerText != draft.composerText) composerCursor.pendingSelection = TextRange(next.composerText.length)
+            draft = next
         }.onFailure { actionError = it.message }
     }
 
@@ -691,12 +701,10 @@ private class FollowState {
                 searchQuery = click.tag
             }
             is MessageEntityClick.BotCommand -> {
-                if (draft.submission.isEmpty()) {
-                    val nextText = if (draft.text.isBlank()) click.command else "${draft.text.trimEnd()} ${click.command}"
-                    if (nextText.length <= composerTextLimit(target.account.slot, draft.hasAttachments)) {
-                        composerCursor.pendingSelection = TextRange(nextText.length)
-                        save(draft.copy(text = nextText))
-                    }
+                val nextText = draft.composerText.let { if (it.isBlank()) click.command else "${it.trimEnd()} ${click.command}" }
+                if (nextText.length <= composerTextLimit(target.account.slot, draft.hasAttachments && draft.submission.isEmpty())) {
+                    composerCursor.pendingSelection = TextRange(nextText.length)
+                    save(draft.withComposerText(nextText))
                 }
             }
             is MessageEntityClick.Username -> {
@@ -2023,7 +2031,7 @@ private class FollowState {
                     } else false
                 }
         ) {
-            if (draft.replyId != 0) {
+            if (draft.replyId != 0 && draft.submission.isEmpty()) {
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     shape = RoundedCornerShape(16.dp),
@@ -2043,7 +2051,7 @@ private class FollowState {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
-                        TextButton(enabled = draft.submission.isEmpty(), onClick = { save(draft.withReply(0)) }) { Text("取消回复") }
+                        TextButton(onClick = { save(draft.withReply(0)) }) { Text("取消回复") }
                     }
                 }
             }
@@ -2122,15 +2130,14 @@ private class FollowState {
                     ChatEmojiStickerPanel(
                         provider = stickerProvider,
                         onInsertEmoji = { emoji ->
-                            if (draft.submission.isEmpty()) {
-                                val selection = if (business == null) TextRange(draft.text.length) else composerCursor.selection
-                                val (nextText, nextSel) = insertAtSelection(draft.text, selection, emoji)
-                                tooLong = nextText.length > composerTextLimit(target.account.slot, draft.hasAttachments)
-                                if (!tooLong) {
-                                    composerCursor.pendingSelection = nextSel
-                                    if (nextText != draft.text) textEditRevision++
-                                    save(draft.copy(text = nextText, entitySpans = adjustEntitySpansForTextEdit(draft.text, nextText, draft.entitySpans)))
-                                }
+                            val before = draft.composerText
+                            val selection = if (business == null) TextRange(before.length) else composerCursor.selection
+                            val (nextText, nextSel) = insertAtSelection(before, selection, emoji)
+                            tooLong = nextText.length > composerTextLimit(target.account.slot, draft.hasAttachments && draft.submission.isEmpty())
+                            if (!tooLong) {
+                                composerCursor.pendingSelection = nextSel
+                                if (nextText != before) textEditRevision++
+                                save(draft.withComposerText(nextText))
                             }
                         },
                         onStickerSent = { msg ->

@@ -2,6 +2,7 @@ package org.telegram.ui.expressive
 
 import android.content.SharedPreferences
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.json.JSONArray
@@ -43,7 +44,11 @@ internal data class LocalChatDraft(
     /** P2-B5: quote-reply range; only valid while [quoteReplyId] == [replyId]. */
     val quoteReplyId: Int = 0,
     val quoteStart: Int = 0,
-    val quoteEnd: Int = 0
+    val quoteEnd: Int = 0,
+    /** Typed after [submission], while that was still on its way: the text of the next draft. */
+    val nextText: String = "",
+    /** The draft in the cloud is the same. If it is another one later, it was changed on another device. */
+    val synced: Boolean = false
 ) {
     val allAttachments: List<DraftAttachment>
         get() = if (attachments.isNotEmpty()) attachments else listOfNotNull(attachment)
@@ -53,6 +58,13 @@ internal data class LocalChatDraft(
         get() = allAttachments.isNotEmpty()
     fun withAttachments(list: List<DraftAttachment>): LocalChatDraft =
         copy(attachment = list.firstOrNull(), attachments = list)
+
+    /** What the composer shows. A submission that is on its way has left it, and the next message can be typed. */
+    val composerText: String
+        get() = if (submission.isEmpty()) text else nextText
+    fun withComposerText(next: String): LocalChatDraft =
+        if (submission.isEmpty()) copy(text = next, entitySpans = adjustEntitySpansForTextEdit(text, next, entitySpans))
+        else copy(nextText = next)
 }
 
 internal const val ATTACHMENT_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L
@@ -75,7 +87,9 @@ internal fun releaseDraftAttachmentFiles(removed: List<DraftAttachment>) {
 internal fun LocalChatDraft.withReply(replyId: Int): LocalChatDraft = copy(replyId = replyId, quoteReplyId = 0, quoteStart = 0, quoteEnd = 0)
 
 internal fun LocalChatDraft.resetAfterSubmission(): LocalChatDraft = copy(
-    text = "",
+    text = nextText,
+    nextText = "",
+    synced = false,
     replyId = 0,
     quoteReplyId = 0,
     quoteStart = 0,
@@ -86,11 +100,30 @@ internal fun LocalChatDraft.resetAfterSubmission(): LocalChatDraft = copy(
     entitySpans = emptyList()
 )
 
+/** A submission that came to nothing: its text is back, followed by what was typed since. */
+internal fun LocalChatDraft.resumeAfterFailure(): LocalChatDraft = copy(
+    submission = "",
+    text = listOf(text, nextText).filter { it.isNotBlank() }.joinToString("\n"),
+    nextText = "",
+    synced = synced && nextText.isBlank()
+)
+
+/**
+ * What becomes of [stored] when the composer hands over [next]. The composer can be a frame behind: it may still hold a
+ * submission that has ended meanwhile, or not know yet that one has begun. Only what was typed since counts then.
+ */
+internal fun composerEdit(stored: LocalChatDraft, next: LocalChatDraft): LocalChatDraft = when {
+    next.submission == stored.submission -> next
+    next.submission.isNotEmpty() -> stored.withComposerText(next.composerText)
+    next.allAttachments != stored.allAttachments -> next
+    stored.text.startsWith(next.text) -> stored
+    else -> stored.withComposerText(next.text.removePrefix(stored.text))
+}
+
 /** Editing remains local; submission is a separate explicit action, persisted before handoff. */
 internal class ChatDraftStore(private val prefs: SharedPreferences, private val attachments: File? = null) {
     var writeFailed by mutableStateOf(false)
         private set
-
     fun flush(): Boolean {
         writeFailed = !prefs.edit().commit()
         return !writeFailed
@@ -116,7 +149,9 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             entitySpans = entitySpans,
             quoteReplyId = json.optInt("quote_reply"),
             quoteStart = json.optInt("quote_start"),
-            quoteEnd = json.optInt("quote_end")
+            quoteEnd = json.optInt("quote_end"),
+            nextText = json.optString("next_text"),
+            synced = json.optBoolean("synced")
         )
     }
 
@@ -139,6 +174,8 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                 .put("attachments", arr)
                 .apply {
                     if (spansArr.length() > 0) put("entity_spans", spansArr)
+                    if (draft.nextText.isNotEmpty()) put("next_text", draft.nextText)
+                    if (draft.synced) put("synced", true)
                 }
                 .toString()
         ).apply()
@@ -152,6 +189,20 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         check(flush()) { "提交副本保存失败，原草稿保留。" }
         return previous.resetAfterSubmission()
             .also { write(key, it); check(flush()) { "新草稿保存失败，请重试。" } }
+    }
+
+    /** [failed]: nothing was sent. Otherwise Telegram has taken the message over. */
+    fun endSubmission(key: ChatKey, submission: String, failed: Boolean) {
+        val current = read(key)
+        if (submission.isEmpty() || current.submission != submission) return
+        if (failed) { write(key, current.resumeAfterFailure()); flush() } else nextDraft(key, submission)
+        submissionsEnded++
+    }
+
+    companion object {
+        /** Changes when a submission ended. Its chat may have been left and opened again since it began. */
+        var submissionsEnded by mutableIntStateOf(0)
+            private set
     }
 
     fun submittedCopies(key: ChatKey): List<String> = prefs.all.filterKeys { it.startsWith("${key.storageKey}:sent:") }

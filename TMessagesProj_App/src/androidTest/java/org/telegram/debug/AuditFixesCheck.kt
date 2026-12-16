@@ -79,6 +79,10 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("new messages: the list follows them as far as they were seen") { checkFollowing(activity, ChatDraftStore(prefs)) }
         part("history: no message is left out on the way to the first or the last one") { checkHistoryPages(activity, ChatDraftStore(prefs)) }
         part("history: the database knows which messages are missing") { checkHistoryRecord() }
+        part("composer: the next message can be typed while the last one is on its way") { checkComposerWhileSending(activity, ChatDraftStore(prefs)) }
+        part("composer: a message goes out after its chat was left") { checkSendingAfterLeaving(activity, ChatDraftStore(prefs)) }
+        part("drafts: another device's goes on here, and does not hold up a message") { checkDraftsElsewhere(activity, ChatDraftStore(prefs)) }
+        part("Ctrl+Enter: sends once") { checkCtrlEnter(activity, ChatDraftStore(prefs)) }
         part("comments: only a real reply shows a quote") { checkThreadHeaders(folder) }
         part("cached messages: names after a restart") { checkSenderNames() }
         part("chat list: a chat that moves up is in view at the top") { checkChatListTop(activity) }
@@ -369,7 +373,7 @@ private fun ReadOnlyDialogsCheck.checkViewerPages(activity: Activity, folder: Fi
 
 // ---- What the cache remembers ----
 private fun checkStoredReadState(folder: File) {
-    val db = SQLiteDatabase(File(folder, "read-state.db").absolutePath)
+    val db = SQLiteDatabase(File(folder, "read-state.db").apply { delete() }.absolutePath) // A run that was cut short leaves it.
     try {
         MessagesStorage.createTables(db)
         val key = ChatKey(DialogAccount(0, 101), -9211)

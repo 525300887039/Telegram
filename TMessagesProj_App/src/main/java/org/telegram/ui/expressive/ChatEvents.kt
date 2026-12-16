@@ -3,6 +3,7 @@ package org.telegram.ui.expressive
 import androidx.compose.runtime.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import org.telegram.messenger.MessageObject
 import org.telegram.messenger.MessagesController
 import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.support.LongSparseIntArray
@@ -95,6 +96,10 @@ internal fun classifyChatEvent(id: Int, args: Array<out Any?>, dialogId: Long): 
             val mask = args.getOrNull(0) as? Int ?: 0
             reloadIf(mask and CHAT_RELEVANT_UPDATE_MASK != 0)
         }
+        NotificationCenter.didReceivedWebpages -> {
+            val changed = args.getOrNull(0) as? List<*>
+            reloadIf(changed.orEmpty().any { it is TLRPC.Message && MessageObject.getDialogId(it) == dialogId })
+        }
         NotificationCenter.updateMessageMedia -> {
             val msg = args.getOrNull(0) as? TLRPC.Message
             reloadIf(msg == null || msg.dialog_id == 0L || msg.dialog_id == dialogId)
@@ -120,6 +125,8 @@ internal val CHAT_OBSERVED_EVENTS: IntArray get() = intArrayOf(
     NotificationCenter.blockedUsersDidLoad, NotificationCenter.channelRightsUpdated,
     NotificationCenter.contentSettingsLoaded,
     NotificationCenter.encryptedChatUpdated,
+    // The preview of a link is looked up only after the message is here.
+    NotificationCenter.didReceivedWebpages,
     // P1-1: read receipts, reactions, polls and pins.
     NotificationCenter.messagesRead, NotificationCenter.threadMessagesRead, NotificationCenter.messagesReadContent,
     NotificationCenter.didUpdateReactions,

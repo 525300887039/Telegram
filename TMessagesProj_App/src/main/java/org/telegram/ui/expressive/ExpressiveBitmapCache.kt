@@ -14,7 +14,8 @@ import java.io.File
  */
 internal object ExpressiveBitmapCache {
     private val maxBytes: Int = run {
-        val runtimeLimit = (Runtime.getRuntime().maxMemory() / 16L).coerceIn(4L * 1024L * 1024L, 24L * 1024L * 1024L)
+        // A screen of pictures at their full sharpness takes some 15 MB.
+        val runtimeLimit = (Runtime.getRuntime().maxMemory() / 8L).coerceIn(8L * 1024L * 1024L, 48L * 1024L * 1024L)
         runtimeLimit.toInt()
     }
 

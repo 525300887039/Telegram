@@ -47,12 +47,23 @@ internal fun shouldAutoDownloadThumb(
     return sizeBytes <= policy.maxThumbBytes
 }
 
+/** The longest side of the small copies that stand for a file. */
+private const val THUMB_SIDE = 320
+
 /** P0-2: recoverable failures (e.g. FILE_REFERENCE_EXPIRED) may retry this many times before the key stays locked. */
 internal const val AUTO_DOWNLOAD_MAX_RETRIES = 2
 
 /** Returns true when a failed request key should be released for another attempt. */
 internal fun shouldReleaseFailedAutoDownload(previousFailures: Int, canceled: Boolean): Boolean =
     !canceled && previousFailures < AUTO_DOWNLOAD_MAX_RETRIES
+
+/** The small copy of a photo, a file or the picture of a link. */
+internal fun thumbSize(media: TLRPC.MessageMedia?): TLRPC.PhotoSize? = when (media) {
+    is TLRPC.TL_messageMediaPhoto -> selectDownloadPhotoSize(media.photo?.sizes, THUMB_SIDE)
+    is TLRPC.TL_messageMediaDocument -> selectDownloadPhotoSize(media.document?.thumbs, THUMB_SIDE)
+    is TLRPC.TL_messageMediaWebPage -> media.webpage?.let { selectDownloadPhotoSize(it.photo?.sizes ?: it.document?.thumbs, THUMB_SIDE) }
+    else -> null
+}
 
 internal object ChatAutoDownloadCoordinator {
     private val requestedKeys = HashSet<String>()
@@ -132,10 +143,32 @@ internal object ChatAutoDownloadCoordinator {
         }
     }
 
+    /** Loads the small copy that a list shows of a photo, a file or a link. */
+    fun requestThumb(account: Int, message: CachedMessage) {
+        val source = message.source ?: return
+        val media = source.media ?: return
+        if (message.media?.image != null || !hasRemoteMedia(source) || isTtlSecretMedia(media)) return
+        if (!UserConfig.isValidAccount(account) || !UserConfig.getInstance(account).isClientActivated) return
+        val policy = currentPolicy()
+        if (!policy.enabled) return
+        val size = thumbSize(media) ?: return
+        val location = when (media) {
+            is TLRPC.TL_messageMediaPhoto -> ImageLocation.getForPhoto(size, media.photo)
+            is TLRPC.TL_messageMediaDocument -> ImageLocation.getForDocument(size, media.document)
+            else -> media.webpage?.let { linkPictureLocation(it, size) }
+        } ?: return
+        if (!shouldAutoDownloadThumb(size.size.toLong(), false, policy)) return
+        ensureFailureObserver(account)
+        val name = FileLoader.getAttachFileName(size)
+        if (name.isNullOrBlank() || !markRequested("thumb:$account:$name", name)) return
+        val loader = FileLoader.getInstance(account)
+        if (!loader.isLoadingFile(name)) loader.loadFile(location, resolveFileRefParent(account, source), null, FileLoader.PRIORITY_NORMAL, 1)
+    }
+
     fun requestMessageMediaAutoDownload(account: Int, message: CachedMessage) {
         val source = message.source ?: return
         val mediaModel = message.media ?: return
-        if (source.id <= 0 || !message.replyable) return
+        if (!hasRemoteMedia(source) || !message.replyable) return
         if (!UserConfig.isValidAccount(account) || !UserConfig.getInstance(account).isClientActivated) return
         val tlMedia = source.media ?: return
         val policy = currentPolicy()
@@ -150,8 +183,8 @@ internal object ChatAutoDownloadCoordinator {
 
         when (tlMedia) {
             is TLRPC.TL_messageMediaPhoto -> {
-                if (mediaModel.image != null) return
-                val photo = tlMedia.photo?.takeIf { it.id != 0L } ?: return
+                if (mediaModel.file != null) return
+                val photo = tlMedia.photo?.takeIf { it.id != 0L || isSecretDialog(source.dialog_id) } ?: return
                 if (nativeMode == 0) return
                 val photoSize = selectDownloadPhotoSize(photo.sizes) ?: return
                 if (!shouldAutoDownloadPhoto(photoSize.size.toLong(), isSecret, policy)) return
@@ -162,10 +195,22 @@ internal object ChatAutoDownloadCoordinator {
                     loader.loadFile(loc, parent, null, FileLoader.PRIORITY_NORMAL, 0)
                 }
             }
+            is TLRPC.TL_messageMediaWebPage -> {
+                val page = tlMedia.webpage ?: return
+                if (mediaModel.image != null || (page.photo != null && nativeMode == 0)) return
+                val size = linkPictureSize(tlMedia, page) ?: return
+                if (!shouldAutoDownloadPhoto(size.size.toLong(), isSecret, policy)) return
+                val name = FileLoader.getAttachFileName(size)
+                if (name.isNullOrBlank() || !markRequested("link:$account:$name", name)) return
+                if (!loader.isLoadingFile(name)) {
+                    val loc = linkPictureLocation(page, size) ?: return
+                    loader.loadFile(loc, parent, null, FileLoader.PRIORITY_NORMAL, 0)
+                }
+            }
             is TLRPC.TL_messageMediaDocument -> {
                 val doc = tlMedia.document?.takeIf { it.id != 0L && it.dc_id > 0 } ?: return
                 if (mediaModel.image == null && !doc.thumbs.isNullOrEmpty()) {
-                    val thumb = FileLoader.getClosestPhotoSizeWithSize(doc.thumbs, 320, false, null, true)
+                    val thumb = FileLoader.getClosestPhotoSizeWithSize(doc.thumbs, THUMB_SIDE, false, null, true)
                     if (thumb != null && thumb !is TLRPC.TL_photoStrippedSize && thumb !is TLRPC.TL_photoPathSize) {
                         if (shouldAutoDownloadThumb(thumb.size.toLong(), isSecret, policy)) {
                             val thumbName = FileLoader.getAttachFileName(thumb)

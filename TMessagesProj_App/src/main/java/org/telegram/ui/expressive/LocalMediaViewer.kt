@@ -8,10 +8,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculatePan
-import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
@@ -25,21 +22,22 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.min
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -47,18 +45,14 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.telegram.messenger.FileLoader
 import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.SharedConfig
-import org.telegram.tgnet.TLRPC
 import java.io.File
 import java.util.Locale
-import kotlin.math.abs
-import kotlin.math.roundToInt
 
 internal val LocalChatMediaActive = staticCompositionLocalOf { true }
 
@@ -86,6 +80,37 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
         .sortedWith(compareBy<CachedMessage> { it.date }.thenBy { it.id })
 }
 
+/** Hands the file of a page to another app, or saves a copy of it where other apps find it. */
+@Stable
+private class ViewerExport(private val scope: CoroutineScope) {
+    var allowed: (CachedMessage) -> Boolean = { false }
+    var open: (suspend (CachedMessage) -> Unit)? = null
+    var save: (suspend (CachedMessage) -> Result<String>)? = null
+
+    /** The message whose file is being saved. */
+    var saving by mutableStateOf<Int?>(null)
+        private set
+
+    /** How the last attempt ended. */
+    var outcome by mutableStateOf<String?>(null)
+
+    fun offers(row: CachedMessage) = row.media?.file != null && allowed(row)
+
+    fun open(row: CachedMessage) {
+        val open = open ?: return
+        scope.launch { runCatching { open(row) }.onFailure { outcome = it.message ?: "无法使用系统应用打开" } }
+    }
+
+    fun save(row: CachedMessage) {
+        val save = save ?: return
+        if (saving != null) return
+        saving = row.id
+        scope.launch {
+            try { outcome = save(row).getOrElse { it.message ?: "保存失败" } } finally { saving = null }
+        }
+    }
+}
+
 @Composable internal fun LocalMediaViewer(
     messages: List<CachedMessage>,
     selected: Int,
@@ -104,391 +129,237 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
     val scope = rememberCoroutineScope()
     var current by rememberSaveable(selected) { mutableIntStateOf(selected) }
     val pagerState = rememberPagerState(initialPage = items.indexOfFirst { it.id == selected }.coerceAtLeast(0)) { items.size }
-    LaunchedEffect(pagerState, items) {
-        snapshotFlow { pagerState.currentPage }.collect { p -> items.getOrNull(p)?.let { current = it.id } }
+    // By its key: older and newer items join the list while the page stays the same.
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.layoutInfo.visiblePagesInfo.firstOrNull { it.index == pagerState.currentPage }?.key as? Int }
+            .collect { id -> if (id != null) current = id }
     }
-    var dismissFraction by remember { mutableFloatStateOf(0f) }
-    var exportFeedback by remember(current) { mutableStateOf<String?>(null) }
-    var saving by remember(current) { mutableStateOf(false) }
-    val index = items.indexOfFirst { it.id == current }
-    val row = items.getOrNull(index)
+    val row = items.firstOrNull { it.id == current }
     val latestOnShown by rememberUpdatedState(onShown)
     LaunchedEffect(row?.id) { row?.let { latestOnShown(it) } }
+    val export = remember(scope) { ViewerExport(scope) }
+    export.allowed = canExport
+    export.open = onOpenExternal
+    export.save = onSaveToLocal
+    LaunchedEffect(current) { export.outcome = null }
     val forceSecure = !SharedConfig.disableFlagSecureEnabled &&
         (protectedChat || items.any { it.source?.noforwards == true || it.secretMediaTtlSeconds > 0 })
-    var fileLoadGen by remember(accountSlot) { mutableIntStateOf(0) }
-    DisposableEffect(accountSlot) {
-        val center = NotificationCenter.getInstance(accountSlot)
-        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> fileLoadGen++ }
-        center.addObserver(obs, NotificationCenter.fileLoaded)
-        center.addObserver(obs, NotificationCenter.fileLoadFailed)
-        onDispose {
-            center.removeObserver(obs, NotificationCenter.fileLoaded)
-            center.removeObserver(obs, NotificationCenter.fileLoadFailed)
-        }
-    }
+    var dismissFraction by remember { mutableFloatStateOf(0f) }
+    var controls by rememberSaveable { mutableStateOf(true) }
+    var barHeight by remember { mutableStateOf(72.dp) }
+    val loaded = rememberNotificationRevision(accountSlot, NotificationCenter.fileLoaded)
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false,
         securePolicy = if (forceSecure) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit)) {
+        val density = LocalDensity.current
         Surface(
             Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.surface.copy(alpha = (1f - dismissFraction * 0.55f).coerceIn(0.45f, 1f))
         ) {
-            Column(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("本机媒体", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                        val rowExportable = row != null && row.media?.file != null && canExport(row)
-                        if (rowExportable && onOpenExternal != null) {
-                            TextButton(
-                                onClick = {
-                                    val target = row ?: return@TextButton
-                                    scope.launch { runCatching { onOpenExternal(target) }.onFailure { exportFeedback = it.message ?: "无法使用系统应用打开" } }
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                            ) { Text("外部打开") }
-                        }
-                        if (rowExportable && onSaveToLocal != null) {
-                            TextButton(
-                                enabled = !saving,
-                                onClick = {
-                                    val target = row ?: return@TextButton
-                                    saving = true
-                                    scope.launch {
-                                        val res = onSaveToLocal(target)
-                                        saving = false
-                                        exportFeedback = res.getOrElse { it.message ?: "保存失败" }
-                                    }
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                            ) { Text(if (saving) "保存中…" else "保存") }
-                        }
-                        FilledTonalButton(onClick = onClose, shape = RoundedCornerShape(16.dp), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
-                            Icon(ExpressiveIcons.Close, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("关闭查看器")
-                        }
-                    }
-                }
-                exportFeedback?.let { msg ->
-                    Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                        Text(msg, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                    }
-                }
-                if (row == null) Text("消息已移除，请返回聊天。") else HorizontalPager(
+            Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                if (items.isEmpty()) Text("消息已移除，请返回聊天。", Modifier.padding(top = barHeight).padding(14.dp)) else HorizontalPager(
                     state = pagerState,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    modifier = Modifier.fillMaxSize(),
                     key = { items[it].id },
                     pageSpacing = 12.dp
                 ) { page ->
-                val row = items[page]
-                val isCurrentPage = page == pagerState.currentPage
-                // The dialog has its own view tree; playback must observe the original host's pause.
-                CompositionLocalProvider(LocalLifecycleOwner provides hostOwner, LocalChatMediaActive provides (active && isCurrentPage)) {
-                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                key(accountSlot, row.source?.dialog_id, row.id) {
-                    val active = active && isCurrentPage
-                    val media = checkNotNull(row.media)
-                    val rowExportable = media.file != null && canExport(row)
-                    if (row.secretMediaTtlSeconds > 0 && isCurrentPage && row.media?.file != null) SecretMediaLifecycle(row, accountSlot, onExpired = onClose)
-                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (row.secretMediaTtlSeconds > 0) {
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                val notice = when {
-                                    row.secretMediaTtlSeconds == Int.MAX_VALUE && SharedConfig.repeatViewOnceEnabled ->
-                                        "阅后即焚媒体 · 已开启本地重复查看"
-                                    row.secretMediaTtlSeconds == Int.MAX_VALUE ->
-                                        "阅后即焚媒体（受防截屏保护）"
-                                    else -> "限时媒体 · ${formatTtlDuration(row.secretMediaTtlSeconds)}"
-                                }
-                                Text(
-                                    notice,
-                                    Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                            }
-                        }
-                        Text(media.title, style = MaterialTheme.typography.titleMedium)
-                        val image = when {
-                            media.kind == MediaKind.Photo -> media.file
-                            media.kind == MediaKind.Document -> media.image
-                            media.isSticker && !media.isAnimatedSticker && !media.isVideoSticker -> media.file ?: media.image
-                            else -> null
-                        }
-                        if (media.isSticker && media.file != null && (media.isAnimatedSticker || media.isVideoSticker)) {
-                            Box(
-                                Modifier.fillMaxWidth().heightIn(min = 240.dp, max = 360.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (media.isAnimatedSticker) {
-                                    AnimatedLottieStickerView(
-                                        file = media.file,
-                                        active = active,
-                                        sizePx = 420,
-                                        fallbackImage = media.image,
-                                        fallbackEmoji = media.stickerEmoji,
-                                        modifier = Modifier.size(280.dp)
-                                    )
-                                } else {
-                                    AnimatedVideoFrameView(
-                                        file = media.file,
-                                        account = accountSlot,
-                                        active = active,
-                                        preserveNativeSize = true,
-                                        fallbackImage = media.image,
-                                        contentDescription = media.title,
-                                        modifier = Modifier.size(280.dp)
-                                    )
-                                }
-                            }
-                        } else if (media.isGif && media.file != null) {
-                            var gifPaused by remember(row.id) { mutableStateOf(false) }
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Surface(
-                                    shape = RoundedCornerShape(18.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                                    onClick = { gifPaused = !gifPaused },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    val ratio = if (media.width > 0 && media.height > 0) {
-                                        (media.width.toFloat() / media.height.toFloat()).coerceIn(0.45f, 2.5f)
-                                    } else 1.4f
-                                    AnimatedVideoFrameView(
-                                        file = media.file,
-                                        account = accountSlot,
-                                        active = active && !gifPaused,
-                                        preserveNativeSize = false,
-                                        maxSidePx = 1280,
-                                        fallbackImage = media.image,
-                                        contentDescription = media.title,
-                                        modifier = Modifier.viewerMediaBounds(ratio)
-                                    )
-                                }
-                                Text(
-                                    if (gifPaused) "GIF 已暂停 · 点击画面恢复循环" else "GIF 循环播放中 · 点击画面暂停",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        } else if (image != null) {
-                            val origState by produceState<Pair<File?, Boolean>>(null to false, row.id, image, fileLoadGen) {
-                                value = if (media.kind != MediaKind.Photo || row.id <= 0 || media.secretTtlSeconds > 0) {
-                                    null to false
-                                } else {
-                                    withContext(Dispatchers.IO) {
-                                        val photo = (row.source?.media as? TLRPC.TL_messageMediaPhoto)?.photo
-                                        val origSize = largestOriginalPhotoSize(photo)
-                                        val origFile = origSize?.let { sz ->
-                                            runCatching { FileLoader.getInstance(accountSlot).getPathToAttach(sz, true) }
-                                                .getOrNull()
-                                                ?.takeIf { f -> f.isFile && f.length() > 0L }
-                                        }
-                                        origFile to (origSize != null && origFile == null)
-                                    }
-                                }
-                            }
-                            val displayImage = origState.first ?: image
-                            val canLoadOriginal = origState.second
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                ZoomableLocalImage(
-                                    file = displayImage,
-                                    onDismiss = onClose,
-                                    onDismissFractionChange = { dismissFraction = it }
-                                )
-                                if (canLoadOriginal) {
-                                    val origSize = remember(row.id) {
-                                        largestOriginalPhotoSize((row.source?.media as? TLRPC.TL_messageMediaPhoto)?.photo)
-                                    }
-                                    val origName = remember(origSize) { origSize?.let { FileLoader.getAttachFileName(it) }.orEmpty() }
-                                    val origLoading = origName.isNotEmpty() && runCatching { FileLoader.getInstance(accountSlot).isLoadingFile(origName) }.getOrDefault(false)
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                        FilledTonalButton(
-                                            enabled = !origLoading,
-                                            onClick = {
-                                                startOriginalPhotoDownload(accountSlot, row)
-                                                fileLoadGen++
-                                            },
-                                            shape = RoundedCornerShape(14.dp),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                                        ) { Text(if (origLoading) "正在加载原图…" else "加载原图") }
-                                    }
-                                }
-                            }
-                        } else if (media.kind == MediaKind.Video && row.source != null && row.id > 0 && media.secretTtlSeconds == 0)
-                            ExpressiveExoVideo(accountSlot, row, active = active, forceSecure = forceSecure)
-                        else if (media.kind in listOf(MediaKind.Video, MediaKind.Voice, MediaKind.Audio) && media.file != null)
-                            LocalPlayback(
-                                file = media.file,
-                                video = media.kind == MediaKind.Video,
-                                waveform = media.waveform,
-                                isVoice = media.kind == MediaKind.Voice
-                            )
-                        else if (media.file == null) Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("文件未在本机缓存。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                if (row.id > 0) FilledTonalButton(onClick = { startViewerDownload(accountSlot, row) }) { Text("在此下载") }
-                            }
-                        }
-                        else Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("此文件暂不支持内置预览。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                if (rowExportable && (onOpenExternal != null || onSaveToLocal != null)) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        if (onOpenExternal != null) {
-                                            FilledTonalButton(onClick = {
-                                                scope.launch { runCatching { onOpenExternal(row) }.onFailure { exportFeedback = it.message ?: "无法使用系统应用打开" } }
-                                            }, shape = RoundedCornerShape(14.dp)) {
-                                                Text("用系统应用打开")
-                                            }
-                                        }
-                                        if (onSaveToLocal != null) {
-                                            OutlinedButton(
-                                                enabled = !saving,
-                                                onClick = {
-                                                    saving = true
-                                                    scope.launch {
-                                                        val res = onSaveToLocal(row)
-                                                        saving = false
-                                                        exportFeedback = res.getOrElse { it.message ?: "保存失败" }
-                                                    }
-                                                },
-                                                shape = RoundedCornerShape(14.dp)
-                                            ) { Text(if (saving) "保存中…" else "保存到本地") }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if (media.detail.isNotBlank()) Text(media.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (!row.source?.message.isNullOrBlank()) Text(row.text, style = MaterialTheme.typography.bodyLarge)
+                    val item = items[page]
+                    val inView = page == pagerState.currentPage
+                    val pages: @Composable () -> Unit = {
+                        if (items.size > 1) ViewerPages(page, items.size) { scope.launch { pagerState.animateScrollToPage(it) } }
                     }
-                    if (items.size > 1) Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween) {
-                            TextButton(onClick = { scope.launch { pagerState.animateScrollToPage(page - 1) } }, enabled = page > 0) { Text("上一项") }
-                            Text("${page + 1} / ${items.size}", style = MaterialTheme.typography.labelLarge)
-                            TextButton(onClick = { scope.launch { pagerState.animateScrollToPage(page + 1) } }, enabled = page < items.lastIndex) { Text("下一项") }
+                    // The dialog has its own view tree; playback must observe the original host's pause.
+                    CompositionLocalProvider(LocalLifecycleOwner provides hostOwner, LocalChatMediaActive provides (active && inView)) {
+                        key(accountSlot, item.source?.dialog_id, item.id) {
+                            if (item.media?.fillsPage == true) Box(Modifier.fillMaxSize()) {
+                                PicturePage(
+                                    row = item, accountSlot = accountSlot, current = inView, controls = controls, loaded = loaded,
+                                    onToggleControls = { controls = !controls }, onDismiss = onClose, onDismissFractionChange = { dismissFraction = it }, pages = pages
+                                )
+                                // What is timed keeps counting also while the controls are hidden.
+                                if (item.secretMediaTtlSeconds > 0) Column(Modifier.padding(top = barHeight).padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    SecretMediaNotice(item, accountSlot, inView, onClose)
+                                }
+                            } else Column(Modifier.fillMaxSize().padding(start = 14.dp, top = barHeight, end = 14.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                MediaPage(item, accountSlot, active && inView, inView, forceSecure, export, onClose, Modifier.weight(1f))
+                                pages()
+                            }
                         }
                     }
-                    if (items.size > 1) Text("左右滑动浏览已加载的媒体", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                }
-                }
+                if (controls || row?.media?.fillsPage != true) Column(
+                    Modifier.align(Alignment.TopCenter).onSizeChanged { barHeight = with(density) { it.height.toDp() } }.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ViewerBar(row, export, onClose)
+                    export.outcome?.let { text ->
+                        Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                            Text(text, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                        }
+                    }
                 }
             }
         }
     }
 }
 
+/** The page is the picture, with everything else on top of it. Pictures sent as files have to be here for that. */
+private val CachedMedia.fillsPage: Boolean
+    get() = kind == MediaKind.Photo || (kind == MediaKind.Document && file != null && image == file) ||
+        (isSticker && !isAnimatedSticker && !isVideoSticker && (file ?: image) != null)
+
 @Composable
-private fun ZoomableLocalImage(
-    file: File,
-    onDismiss: () -> Unit,
-    onDismissFractionChange: (Float) -> Unit
+private fun ViewerBar(row: CachedMessage?, export: ViewerExport, onClose: () -> Unit) {
+    val narrow = LocalConfiguration.current.screenWidthDp < 480
+    OnPicture {
+        Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(row?.media?.title.orEmpty(), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val detail = row?.media?.detail.orEmpty()
+                if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (row != null && export.offers(row)) {
+                if (export.open != null) TextButton(onClick = { export.open(row) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text("外部打开") }
+                if (export.save != null) TextButton(enabled = export.saving == null, onClick = { export.save(row) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
+                    Text(if (export.saving != null) "保存中…" else "保存")
+                }
+            }
+            if (narrow) IconButton(onClick = onClose) { Icon(ExpressiveIcons.Close, contentDescription = "关闭查看器", modifier = Modifier.size(20.dp)) }
+            else FilledTonalButton(onClick = onClose, shape = RoundedCornerShape(16.dp), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
+                Icon(ExpressiveIcons.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("关闭查看器")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ViewerPages(page: Int, count: Int, onGo: (Int) -> Unit) = OnPicture {
+    Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = { onGo(page - 1) }, enabled = page > 0) { Text("上一项") }
+        Text("${page + 1} / $count", style = MaterialTheme.typography.labelLarge)
+        TextButton(onClick = { onGo(page + 1) }, enabled = page < count - 1) { Text("下一项") }
+    }
+}
+
+/** A page with a video, a sticker, something to listen to, or a file. */
+@Composable
+private fun MediaPage(
+    row: CachedMessage,
+    accountSlot: Int,
+    active: Boolean,
+    inView: Boolean,
+    forceSecure: Boolean,
+    export: ViewerExport,
+    onClose: () -> Unit,
+    modifier: Modifier
 ) {
-    var attempt by remember { mutableIntStateOf(0) }
-    var scale by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
-    var dismissOffsetY by remember { mutableFloatStateOf(0f) }
-    val dismissThresholdPx = with(LocalDensity.current) { 140.dp.toPx() }
-    val result by produceState<Result<android.graphics.Bitmap?>?>(null, file, attempt) {
-        value = null
-        value = withContext(Dispatchers.IO) { runCatching { decodeCachedImage(file, 2048) } }
+    val media = checkNotNull(row.media)
+    val file = media.file
+    val messageVideo = media.kind == MediaKind.Video && row.source != null && media.secretTtlSeconds == 0
+    var paused by remember { mutableStateOf(false) }
+    RoomyPage(
+        // A video has its controls below it.
+        least = when {
+            messageVideo || (media.kind == MediaKind.Video && file != null) -> 300.dp
+            file != null && (media.isGif || media.isSticker) -> 200.dp
+            else -> null
+        },
+        modifier = modifier,
+        head = { if (row.secretMediaTtlSeconds > 0) SecretMediaNotice(row, accountSlot, inView, onClose) },
+        media = {
+            when {
+                file != null && media.isAnimatedSticker -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    AnimatedLottieStickerView(file, active, sizePx = 420, fallbackImage = media.image, fallbackEmoji = media.stickerEmoji, modifier = Modifier.sizeIn(maxWidth = 280.dp, maxHeight = 280.dp).aspectRatio(1f))
+                }
+                file != null && media.isVideoSticker -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    AnimatedVideoFrameView(file, accountSlot, active, preserveNativeSize = true, fallbackImage = media.image, contentDescription = media.title, modifier = Modifier.sizeIn(maxWidth = 280.dp, maxHeight = 280.dp).aspectRatio(1f))
+                }
+                file != null && media.isGif -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    val ratio = if (media.width > 0 && media.height > 0) media.width.toFloat() / media.height else 1.4f
+                    AnimatedVideoFrameView(
+                        file, accountSlot, active && !paused, preserveNativeSize = false, maxSidePx = 1280, fallbackImage = media.image, contentDescription = media.title,
+                        modifier = Modifier.aspectRatio(ratio.coerceIn(0.3f, 4f)).clip(RoundedCornerShape(18.dp)).clickable { paused = !paused }
+                    )
+                }
+                messageVideo -> ExpressiveExoVideo(accountSlot, row, active, Modifier.fillMaxSize(), forceSecure)
+                file != null && media.kind == MediaKind.Video -> LocalPlayback(file, video = true, modifier = Modifier.fillMaxSize())
+                file != null && (media.kind == MediaKind.Voice || media.kind == MediaKind.Audio) -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LocalPlayback(file, waveform = media.waveform, isVoice = media.kind == MediaKind.Voice)
+                }
+                else -> ViewerFile(row, accountSlot, media, export)
+            }
+        },
+        caption = {
+            if (file != null && media.isGif) Text(
+                if (paused) "GIF 已暂停 · 点击画面恢复循环" else "GIF 循环播放中 · 点击画面暂停",
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (!row.source?.message.isNullOrBlank()) Text(row.text, style = MaterialTheme.typography.bodyLarge)
+        }
+    )
+}
+
+/**
+ * A page from top to bottom. The [media] gets the height that the rest leaves free, but no less than [least]: then the page scrolls.
+ * Of a long [caption] only the beginning is allowed for. Without [least], the media is as tall as it wants to be.
+ */
+@Composable
+private fun RoomyPage(least: Dp?, modifier: Modifier, head: @Composable () -> Unit, media: @Composable () -> Unit, caption: @Composable () -> Unit) {
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val page = constraints.maxHeight
+        Layout(contents = listOf(head, media, caption), modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) { (above, middle, below), limits ->
+            val free = limits.copy(minHeight = 0, maxHeight = Constraints.Infinity)
+            val gap = 10.dp.roundToPx()
+            val top = above.map { it.measure(free) }
+            val bottom = below.map { it.measure(free) }
+            val taken = top.sumOf { it.height + gap } + minOf(bottom.sumOf { it.height + gap }, 64.dp.roundToPx())
+            val center = middle.map { it.measure(if (least == null) free else Constraints.fixed(limits.maxWidth, maxOf(page - taken, least.roundToPx()))) }
+            val all = top + center + bottom
+            layout(limits.maxWidth, maxOf(limits.minHeight, all.sumOf { it.height + gap } - gap)) {
+                var y = 0
+                all.forEach { it.place(0, y); y += it.height + gap }
+            }
+        }
     }
-    val bitmap = result?.getOrNull()
-    DisposableEffect(Unit) { onDispose { onDismissFractionChange(0f) } }
-    if (bitmap != null) {
-        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLowest, modifier = Modifier.fillMaxWidth()) {
-            Box(
-                Modifier
-                    .viewerMediaBounds((bitmap.width.toFloat() / bitmap.height.coerceAtLeast(1)).coerceIn(0.4f, 2.5f))
-                    .clip(RoundedCornerShape(20.dp))
-                    .clipToBounds()
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                if (scale > 1.05f) {
-                                    scale = 1f
-                                    offset = Offset.Zero
-                                } else {
-                                    scale = 2.5f
-                                }
-                            }
-                        )
+}
+
+/** A file that nothing here can show: what it looks like, if that is known, and what can be done with it. */
+@Composable
+private fun ViewerFile(row: CachedMessage, accountSlot: Int, media: CachedMedia, export: ViewerExport) {
+    val thumb = rememberPicture(media.image, media.imageStamp, 512).bitmap ?: rememberInlinePreview(media.preview)
+    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (thumb != null && media.secretTtlSeconds == 0) Image(
+                thumb, contentDescription = media.title, modifier = Modifier.pictureBounds(pictureRatio(thumb.width, thumb.height) ?: 1f, 200.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop
+            )
+            if (media.file == null) {
+                Text("文件未在本机缓存。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                ViewerFileDownload(row, accountSlot)
+            } else {
+                Text("此文件暂不支持内置预览。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (export.offers(row)) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (export.open != null) FilledTonalButton(onClick = { export.open(row) }, shape = RoundedCornerShape(14.dp)) { Text("用系统应用打开") }
+                    if (export.save != null) OutlinedButton(enabled = export.saving == null, onClick = { export.save(row) }, shape = RoundedCornerShape(14.dp)) {
+                        Text(if (export.saving != null) "保存中…" else "保存到本地")
                     }
-                    .pointerInput(dismissThresholdPx) {
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            var draggingToDismiss = false
-                            do {
-                                val event = awaitPointerEvent()
-                                val pressedCount = event.changes.count { it.pressed }
-                                if (pressedCount == 0) break
-                                val zoomChange = event.calculateZoom()
-                                val panChange = event.calculatePan()
-                                if (pressedCount > 1 || scale > 1.02f) {
-                                    draggingToDismiss = false
-                                    dismissOffsetY = 0f
-                                    onDismissFractionChange(0f)
-                                    val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
-                                    scale = nextScale
-                                    val maxX = size.width * (nextScale - 1f) / 2f
-                                    val maxY = size.height * (nextScale - 1f) / 2f
-                                    offset = Offset(
-                                        (offset.x + panChange.x).coerceIn(-maxX, maxX),
-                                        (offset.y + panChange.y).coerceIn(-maxY, maxY)
-                                    )
-                                    event.changes.forEach { if (it.pressed) it.consume() }
-                                } else if (panChange.y > 0f || draggingToDismiss) {
-                                    if (!draggingToDismiss && panChange.y > abs(panChange.x) * 1.2f && panChange.y > 4f) {
-                                        draggingToDismiss = true
-                                    }
-                                    if (draggingToDismiss) {
-                                        dismissOffsetY = (dismissOffsetY + panChange.y).coerceAtLeast(0f)
-                                        onDismissFractionChange((dismissOffsetY / (dismissThresholdPx * 1.6f)).coerceIn(0f, 1f))
-                                        event.changes.forEach { if (it.pressed) it.consume() }
-                                    }
-                                }
-                            } while (event.changes.any { it.pressed })
-                            if (draggingToDismiss) {
-                                if (dismissOffsetY >= dismissThresholdPx) {
-                                    onDismissFractionChange(0f)
-                                    onDismiss()
-                                } else {
-                                    dismissOffsetY = 0f
-                                    onDismissFractionChange(0f)
-                                }
-                            }
-                        }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                val dragScale = (1f - (dismissOffsetY / (dismissThresholdPx * 4f)).coerceIn(0f, 0.18f))
-                Image(bitmap.asImageBitmap(), "全屏本机图片", Modifier.fillMaxSize().graphicsLayer {
-                    scaleX = scale * dragScale
-                    scaleY = scale * dragScale
-                    translationX = offset.x
-                    translationY = offset.y + dismissOffsetY
-                }, contentScale = ContentScale.Fit)
+                }
             }
         }
-        Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-            Row(Modifier.padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = { scale = (scale + 1f).coerceAtMost(5f) }) { Text("放大") }
-                TextButton(onClick = { scale = 1f; offset = Offset.Zero }) { Text("适合屏幕") }
-                Text("${scale.roundToInt()}×", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(horizontal = 8.dp))
-                Text("双击/双指缩放 · 下滑关闭", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(end = 6.dp))
-            }
-        }
-    } else if (result == null) Text("正在读取图片…")
-    else {
-        Text("图片文件已移除或损坏。恢复本机文件后可重试。")
-        TextButton(onClick = { attempt++ }) { Text("重新读取图片") }
     }
+}
+
+/** Loads the file of a page when asked to, and says how that is going. */
+@Composable
+internal fun ViewerFileDownload(row: CachedMessage, accountSlot: Int) {
+    val name = remember(row.id) { downloadAttachment(row, accountSlot)?.let { FileLoader.getAttachFileName(it) } } ?: return
+    var state by rememberTransferState(accountSlot, name) { TransferState(FileLoader.getInstance(accountSlot).isLoadingFile(name)) }
+    if (state.error != null) Text("下载失败。", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+    if (state.running) {
+        val fraction = state.fraction
+        if (fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth()) else LinearProgressIndicator({ fraction }, Modifier.fillMaxWidth())
+        Text("下载中" + fraction?.let { " ${(it * 100).toInt()}%" }.orEmpty(), style = MaterialTheme.typography.labelMedium)
+    } else FilledTonalButton(onClick = { startViewerDownload(accountSlot, row); state = TransferState(true) }) { Text("在此下载") }
 }
 
 /** Decodes Telegram's 5-bit packed voice waveform bytes into normalized [0.15f..1f] bar heights. */
@@ -532,7 +403,9 @@ internal fun LocalPlayback(
     file: File,
     video: Boolean = false,
     waveform: ByteArray? = null,
-    isVoice: Boolean = false
+    isVoice: Boolean = false,
+    /** Of a video: it takes the height that its controls leave free. */
+    modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -594,13 +467,7 @@ internal fun LocalPlayback(
             else progress = runCatching { player?.currentPosition ?: progress }.getOrDefault(progress)
         }
     }
-    if (video) AndroidView(factory = { SurfaceView(it).apply {
-        this.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(surface: SurfaceHolder) { holder = surface; player?.setDisplay(surface) }
-            override fun surfaceChanged(surface: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
-            override fun surfaceDestroyed(surface: SurfaceHolder) { pause(); player?.setDisplay(null); holder = null; audio.abandonAudioFocus(focus) }
-        })
-    } }, update = { it.keepScreenOn = playing }, modifier = Modifier.viewerMediaBounds(ratio).semantics { contentDescription = "本机视频画面" })
+    @Composable fun Controls() {
     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     if (!video) {
         val fraction = if (duration > 0) (progress.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
@@ -703,16 +570,19 @@ internal fun LocalPlayback(
             }
         }
     }
-}
-
-/**
- * Full width in portrait, but never taller than half the screen (max 460dp), so that in landscape
- * the zoom / playback controls stay on screen. Width shrinks to keep the aspect ratio; centered.
- */
-@Composable
-internal fun Modifier.viewerMediaBounds(ratio: Float): Modifier {
-    val cap = min(460.dp, (LocalConfiguration.current.screenHeightDp / 2).dp).coerceAtLeast(200.dp)
-    return fillMaxWidth().wrapContentWidth(Alignment.CenterHorizontally).heightIn(max = cap).aspectRatio(ratio)
+    }
+    if (!video) Controls() else Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+            AndroidView(factory = { SurfaceView(it).apply {
+                this.holder.addCallback(object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(surface: SurfaceHolder) { holder = surface; player?.setDisplay(surface) }
+                    override fun surfaceChanged(surface: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+                    override fun surfaceDestroyed(surface: SurfaceHolder) { pause(); player?.setDisplay(null); holder = null; audio.abandonAudioFocus(focus) }
+                })
+            } }, update = { it.keepScreenOn = playing }, modifier = Modifier.aspectRatio(ratio).semantics { contentDescription = "本机视频画面" })
+        }
+        Controls()
+    }
 }
 
 private fun playbackTime(ms: Int): String = String.format(Locale.ROOT, "%d:%02d", ms / 60000, ms / 1000 % 60)
@@ -720,6 +590,22 @@ private fun playbackTime(ms: Int): String = String.format(Locale.ROOT, "%d:%02d"
 /** P1-8: whether opening this media must consume (destroy) it afterwards. */
 internal fun shouldConsumeSecretMedia(ttlSeconds: Int, outgoing: Boolean, repeatViewOnceEnabled: Boolean): Boolean =
     ttlSeconds > 0 && !outgoing && !repeatViewOnceEnabled
+
+/** Says that a file is timed or can be seen only once, and counts down while it is in view. */
+@Composable
+private fun SecretMediaNotice(row: CachedMessage, accountSlot: Int, inView: Boolean, onExpired: () -> Unit) {
+    Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
+        Text(
+            when {
+                row.secretMediaTtlSeconds == Int.MAX_VALUE && SharedConfig.repeatViewOnceEnabled -> "阅后即焚媒体 · 已开启本地重复查看"
+                row.secretMediaTtlSeconds == Int.MAX_VALUE -> "阅后即焚媒体（受防截屏保护）"
+                else -> "限时媒体 · ${formatTtlDuration(row.secretMediaTtlSeconds)}"
+            },
+            Modifier.padding(horizontal = 12.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer
+        )
+    }
+    if (inView && row.media?.file != null) SecretMediaLifecycle(row, accountSlot, onExpired)
+}
 
 /** P1-8: view-once / timed media: visible countdown, then readMessageContents + local file deletion. */
 @Composable

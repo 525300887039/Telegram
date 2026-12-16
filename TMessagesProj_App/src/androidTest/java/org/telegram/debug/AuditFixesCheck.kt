@@ -77,6 +77,9 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("login: the page keeps its connection awake, but only while it shows") { checkLoginConnection(activity) }
         part("new login: the card stays until it is answered, also over a restart and a failed answer") { checkUnconfirmedLogin(activity) }
         part("pictures: a tap opens them, a long press selects the message") { checkPicturesOpen(activity, folder, ChatDraftStore(prefs)) }
+        part("pictures: in their place before they are here, and then sharp") { checkPicturePlaces(activity, folder, ChatDraftStore(prefs)) }
+        part("links: the preview shows the picture of the page") { checkLinkPreview(activity, folder, ChatDraftStore(prefs)) }
+        part("viewer: a picture has the whole page") { checkPicturePage(activity, folder, clip(folder, "viewer.mp4")) }
         part("search in a chat: ready to type, and the list stays at the result that was chosen") { checkSearchStaysPut(activity, ChatDraftStore(prefs)) }
         part("opening a chat: at the first new message, and only what was in view is read") { checkChatOpening(activity, ChatDraftStore(prefs)) }
         part("new messages: the list follows them as far as they were seen") { checkFollowing(activity, ChatDraftStore(prefs)) }
@@ -338,7 +341,7 @@ private fun ReadOnlyDialogsCheck.checkSeenContent(activity: Activity, store: Cha
     fun TLRPC.Message.unreadMention() { mentioned = true; media_unread = true }
     val rows = (60 downTo 1).map { id ->
         when (id) {
-            60, 40, 25, 10 -> message(id) { unreadMention() }
+            60, 40, 20, 5 -> message(id) { unreadMention() }
             59 -> message(id, mine = true) {
                 reactions = TLRPC.TL_messageReactions().apply {
                     recent_reactions.add(TLRPC.TL_messagePeerReaction().apply {
@@ -393,12 +396,12 @@ private fun ReadOnlyDialogsCheck.checkSeenContent(activity: Activity, store: Cha
     await("a message that stays is reported") { 40 in seen() }
 
     runOnMainSync { foreground = false }
-    scrollTo(25)
+    scrollTo(20)
     SystemClock.sleep(SEEN_DWELL_MS * 3)
-    check(has("消息 25") && 25 !in seen()) { "Reported in the background" }
+    check(has("消息 20") && 20 !in seen()) { "Reported in the background" }
     runOnMainSync { foreground = true }
-    await("reported after coming back") { 25 in seen() }
-    check(58 !in seen() && 10 !in seen()) { "Reported too much: ${seen()}" }
+    await("reported after coming back") { 20 in seen() }
+    check(58 !in seen() && 5 !in seen()) { "Reported too much: ${seen()}" }
 }
 
 private fun ReadOnlyDialogsCheck.checkViewerPages(activity: Activity, folder: File) {
@@ -529,6 +532,7 @@ private fun ReadOnlyDialogsCheck.checkUnconfirmedLogin(activity: Activity) {
         runOnMainSync { checkNotNull(restarted).auths.mapTo(devices) { it.device } }
         return devices
     }
+    update(pending = false) // A run that was cut short leaves it.
     show(activity) { UnconfirmedLoginCard(account) }
     settle()
     check(!has("是我本人"))

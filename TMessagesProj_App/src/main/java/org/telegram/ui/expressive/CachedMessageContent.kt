@@ -1,10 +1,9 @@
 package org.telegram.ui.expressive
 
-import android.graphics.BitmapFactory
+import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -13,7 +12,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontFamily
@@ -22,8 +20,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
@@ -185,7 +181,13 @@ internal data class CachedMessage(val id: Int, val text: String, val date: Int, 
     val hasMediaSpoiler: Boolean = false,
     val inlineKeyboard: List<List<InlineKeyboardButtonItem>> = emptyList(),
     /** P1-1: own sent message not yet read by the peer (✓ delivered vs ✓✓ read). */
-    val unread: Boolean = false)
+    val unread: Boolean = false,
+    /** The formatting of [text] when that was put together from the blocks of a rich message. */
+    val richEntities: List<TLRPC.MessageEntity>? = null) {
+    /** There is something to read besides the media. */
+    val hasText: Boolean get() = media == null || richEntities != null || !source?.message.isNullOrBlank()
+    val entities: List<TLRPC.MessageEntity> get() = if (service) emptyList() else richEntities ?: source?.entities.orEmpty()
+}
 
 /** P1-1: an outgoing message is read when its read_state bit 1 is set or it is at/below read_outbox_max_id. */
 internal fun isOutgoingMessageRead(id: Int, readState: Int, outboxMaxId: Int, encrypted: Boolean = false): Boolean =
@@ -216,7 +218,24 @@ internal data class CachedMedia(val kind: MediaKind, val title: String, val deta
     val width: Int = 0,
     val height: Int = 0,
     val isRound: Boolean = false,
-    val durationSeconds: Int = 0)
+    val durationSeconds: Int = 0,
+    /** The tiny picture that came inside the message: there before anything is loaded. */
+    val preview: ByteArray? = null,
+    /** A file that is a picture, also while it is not here yet. */
+    val pictureFile: Boolean = false,
+    /** Link previews: the name of the site, and the picture if the page has one. */
+    val site: String = "",
+    val link: LinkPicture? = null) {
+    /** Shown as the picture itself instead of a card with an icon. */
+    val isPicture: Boolean get() = when (kind) {
+        MediaKind.Photo, MediaKind.Video -> !isRound
+        MediaKind.Document -> pictureFile || (image != null && image == file)
+        else -> false
+    }
+
+    /** Its place in the chat is the picture's, so the progress of the file is shown there too. */
+    val transferOnPicture: Boolean get() = secretTtlSeconds == 0 && (isPicture || isGif)
+}
 
 internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip> =
     message.reactions?.results.orEmpty().mapNotNull { rc ->
@@ -479,10 +498,11 @@ internal fun cachedMessage(
     if (hidden != null) return CachedMessage(id, hidden, date, mine, false, service = service, sendState = message.send_state)
     val secretTtl = (message.media?.ttl_seconds ?: 0).coerceAtLeast(0)
     val autoDelete = maxOf(ttl, message.ttl_period).coerceAtLeast(0)
-    val hasTextSpoiler = message.entities.orEmpty().any { it is TLRPC.TL_messageEntitySpoiler }
+    val rich = if (message.message.isNullOrBlank()) message.rich_message?.let(::RichMessageText)?.takeIf { it.text.isNotBlank() } else null
+    val hasTextSpoiler = (rich?.entities ?: message.entities.orEmpty()).any { it is TLRPC.TL_messageEntitySpoiler }
     val hasMediaSpoiler = message.media?.spoiler == true
     val fallback = describeMediaFallback(message.media).ifBlank { if (service) "服务消息" else "消息" }
-    val bodyText = message.message.orEmpty().ifBlank { if (service) formatServiceActionFallback(message.action) else fallback }
+    val bodyText = rich?.text ?: message.message.orEmpty().ifBlank { if (service) formatServiceActionFallback(message.action) else fallback }
     val replies = if (!service) message.replies else null
     val hasComments = replies != null && replies.comments && replies.channel_id != 0L
     return CachedMessage(
@@ -505,7 +525,8 @@ internal fun cachedMessage(
         secretMediaTtlSeconds = secretTtl,
         hasTextSpoiler = hasTextSpoiler,
         hasMediaSpoiler = hasMediaSpoiler,
-        inlineKeyboard = if (!service) extractInlineKeyboard(message.reply_markup) else emptyList()
+        inlineKeyboard = if (!service) extractInlineKeyboard(message.reply_markup) else emptyList(),
+        richEntities = rich?.entities
     )
 }
 
@@ -551,6 +572,12 @@ internal fun localAttachment(account: Int, attachment: TLObject, type: Int): Fil
     return listOfNotNull(mapped, standard, cache).firstOrNull { it.isFile && it.length() > 0 }
 }
 
+/** What the system can read as a picture. Others, such as SVG, are files like any other. */
+private val PICTURE_TYPES = setOfNotNull(
+    "image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif", "image/bmp",
+    "image/heic".takeIf { Build.VERSION.SDK_INT >= Build.VERSION_CODES.P }, "image/heif".takeIf { Build.VERSION.SDK_INT >= Build.VERSION_CODES.P }
+)
+
 internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
     val media = message.media ?: return null
     if (isExpiredSecretMedia(media)) {
@@ -561,15 +588,21 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             secretTtlSeconds = media.ttl_seconds.coerceAtLeast(0)
         )
     }
-    fun photo(sizes: List<TLRPC.PhotoSize>): File? = sizes.sortedByDescending { maxOf(it.w, it.h) }
-        .asSequence().mapNotNull { localAttachment(account, it, FileLoader.MEDIA_DIR_IMAGE) }.firstOrNull()
+    /** The largest copy that is here. */
+    fun local(sizes: List<TLRPC.PhotoSize>): Pair<TLRPC.PhotoSize, File>? = sizes
+        .filter { it !is TLRPC.TL_photoStrippedSize && it !is TLRPC.TL_photoPathSize }
+        .sortedByDescending { maxOf(it.w, it.h) }
+        .firstNotNullOfOrNull { size -> localAttachment(account, size, FileLoader.MEDIA_DIR_IMAGE)?.let { size to it } }
+    fun attached(): File? = message.attachPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile && it.length() > 0 }
     val secretTtl = media.ttl_seconds.coerceAtLeast(0)
     return when (media) {
         is TLRPC.TL_messageMediaPhoto -> {
             val sizes = media.photo?.sizes.orEmpty()
             val bestSize = sizes.maxByOrNull { maxOf(it.w, it.h) }
-            val image = photo(sizes)
-                ?: message.attachPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile && it.length() > 0 }
+            val local = local(sizes)
+            val wanted = selectDownloadPhotoSize(sizes)
+            // A smaller copy, which another page has loaded, stands in for the photo but does not replace it.
+            val file = local?.takeIf { (size, _) -> wanted == null || maxOf(size.w, size.h) >= maxOf(wanted.w, wanted.h) }?.second ?: attached()
             val title = when {
                 secretTtl == Int.MAX_VALUE -> "阅后即焚图片"
                 secretTtl > 0 -> "限时图片 (${formatTtlDuration(secretTtl)})"
@@ -579,12 +612,13 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             CachedMedia(
                 kind = MediaKind.Photo,
                 title = title,
-                file = image,
-                image = image,
+                file = file,
+                image = file ?: local?.second,
                 spoiler = media.spoiler,
                 secretTtlSeconds = secretTtl,
                 width = bestSize?.w ?: 0,
-                height = bestSize?.h ?: 0
+                height = bestSize?.h ?: 0,
+                preview = inlinePreview(sizes)
             )
         }
         is TLRPC.TL_messageMediaDocument -> {
@@ -596,8 +630,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 meta.isVideo -> FileLoader.MEDIA_DIR_VIDEO
                 else -> FileLoader.MEDIA_DIR_DOCUMENT
             }
-            val file = localAttachment(account, document, fileDir)
-                ?: message.attachPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile && it.length() > 0 }
+            val file = localAttachment(account, document, fileDir) ?: attached()
             val docName = FileLoader.getDocumentFileName(document).ifBlank { meta.rawFileName }
             val title = when {
                 meta.isSticker -> if (meta.stickerEmoji.isNotBlank()) "贴纸 ${meta.stickerEmoji}" else "贴纸"
@@ -614,12 +647,16 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                     document.mime_type
                 ).joinToString(" · ")
             }
-            val thumbFile = photo(document.thumbs)
+            val thumbs = document.thumbs.orEmpty()
+            val thumbFile = local(thumbs)?.second
+            val pictureFile = meta.kind == MediaKind.Document && document.mime_type?.lowercase(Locale.ROOT) in PICTURE_TYPES
             val previewImage = when {
                 meta.isSticker -> if (!meta.isAnimatedSticker && !meta.isVideoSticker) (file ?: thumbFile) else thumbFile
-                document.mime_type?.startsWith("image/") == true -> (file ?: thumbFile)
+                pictureFile -> file ?: thumbFile
                 else -> thumbFile
             }
+            // Files that do not tell their size have the shape of their thumbnail.
+            val shape = if (meta.width > 0 && meta.height > 0) null else thumbs.maxByOrNull { maxOf(it.w, it.h) }
             CachedMedia(
                 kind = meta.kind,
                 title = title,
@@ -634,10 +671,12 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 isVideoSticker = meta.isVideoSticker,
                 isGif = meta.isGif,
                 stickerEmoji = meta.stickerEmoji,
-                width = meta.width,
-                height = meta.height,
+                width = shape?.w ?: meta.width,
+                height = shape?.h ?: meta.height,
                 isRound = meta.isRound,
-                durationSeconds = meta.durationSeconds
+                durationSeconds = meta.durationSeconds,
+                preview = inlinePreview(thumbs),
+                pictureFile = pictureFile
             )
         }
         is TLRPC.TL_messageMediaContact -> CachedMedia(MediaKind.Contact, listOfNotNull(media.first_name, media.last_name).joinToString(" "), media.phone_number.orEmpty())
@@ -645,7 +684,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             CachedMedia(MediaKind.Location, media.title?.takeIf { it.isNotBlank() } ?: "实时位置", media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
         is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaVenue ->
             CachedMedia(MediaKind.Location, media.title?.takeIf { it.isNotBlank() } ?: "位置", media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
-        is TLRPC.TL_messageMediaWebPage -> media.webpage?.let { CachedMedia(MediaKind.WebPage, it.title?.takeIf { t -> t.isNotBlank() } ?: it.site_name.orEmpty(), it.description.orEmpty()) }
+        is TLRPC.TL_messageMediaWebPage -> media.webpage?.let { linkPreview(media, it, account) }
         is TLRPC.TL_messageMediaPoll -> {
             val poll = media.poll ?: return null
             val res = media.results
@@ -861,7 +900,9 @@ internal fun cachedRichText(
     onEntityClick: ((MessageEntityClick) -> Unit)? = null,
     onVotePoll: ((List<ByteArray>) -> Unit)? = null,
     accountSlot: Int = 0,
-    onLongPressMedia: (() -> Unit)? = null
+    onLongPressMedia: (() -> Unit)? = null,
+    /** How the file is coming along; only for media that shows it on its picture ([CachedMedia.transferOnPicture]). */
+    transfer: (@Composable () -> Unit)? = null
 ) {
     if (message.forwarded.isNotBlank()) {
         Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
@@ -883,35 +924,40 @@ internal fun cachedRichText(
             }
         }
     }
+    // A link preview stands below the text and other media above it, unless the sender turned that around.
+    val textFirst = (message.media?.kind == MediaKind.WebPage) != (message.source?.invert_media == true)
+    if (textFirst) CachedMessageText(message, onEntityClick)
     val webUrl = ((message.source?.media as? TLRPC.TL_messageMediaWebPage)?.webpage?.url)?.let(::normalizeEntityUrl)
     message.media?.let { media ->
-        if (media.kind == MediaKind.WebPage && webUrl != null && onEntityClick != null) {
+        if (media.kind == MediaKind.WebPage) {
             // P1-5: tapping a link-preview card opens its URL.
-            Box(Modifier.fillMaxWidth().clickable(onClickLabel = "打开网页") { onEntityClick(MessageEntityClick.Url(webUrl)) }) {
-                CachedMediaContent(media, null, audioEnabled, onVotePoll, accountSlot)
-            }
+            LinkPreviewCard(media, if (webUrl != null && onEntityClick != null) ({ onEntityClick(MessageEntityClick.Url(webUrl)) }) else null, onLongPressMedia)
         } else {
-            CachedMediaContent(media, onOpenMedia, audioEnabled, onVotePoll, accountSlot, sourceForPlayback = message.source, onLongPress = onLongPressMedia)
+            CachedMediaContent(media, onOpenMedia, audioEnabled, onVotePoll, accountSlot, sourceForPlayback = message.source, onLongPress = onLongPressMedia, transfer = transfer)
         }
     }
-    if (message.media == null || !message.source?.message.isNullOrBlank()) {
-        SpoilerAwareRichText(
-            messageId = message.id,
-            text = message.text,
-            entities = if (message.service) emptyList() else message.source?.entities.orEmpty(),
-            hasTextSpoiler = message.hasTextSpoiler && !message.service,
-            onEntityClick = onEntityClick
-        )
-    }
+    if (!textFirst) CachedMessageText(message, onEntityClick)
+}
+
+@Composable private fun CachedMessageText(message: CachedMessage, onEntityClick: ((MessageEntityClick) -> Unit)?) {
+    if (message.hasText) SpoilerAwareRichText(
+        messageId = message.id,
+        text = message.text,
+        entities = message.entities,
+        hasTextSpoiler = message.hasTextSpoiler && !message.service,
+        onEntityClick = onEntityClick
+    )
 }
 
 /** P1-8: round video message — circular preview with duration badge. */
 @Composable
 private fun RoundVideoBubble(media: CachedMedia, onOpen: (() -> Unit)?) {
     val cover = media.image ?: media.file
-    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, cover, media.imageStamp) {
+    val preview = rememberInlinePreview(media.preview)
+    val decoded by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, cover, media.imageStamp) {
         value = cover?.let { f -> runCatching { ExpressiveBitmapCache.getOrDecode(f, 360, decoder = ::decodePanelPreview) }.getOrNull() }
     }
+    val bitmap = decoded ?: preview
     Box(
         Modifier.size(200.dp).clip(androidx.compose.foundation.shape.CircleShape)
             .then(if (onOpen != null) Modifier.clickable(onClick = onOpen) else Modifier),
@@ -938,24 +984,6 @@ private fun RoundVideoBubble(media: CachedMedia, onOpen: (() -> Unit)?) {
     }
 }
 
-internal fun decodeCachedImage(file: File, maxSize: Int = 1024): android.graphics.Bitmap? {
-    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(file.absolutePath, options)
-    if (options.outWidth <= 0 || options.outHeight <= 0) return null
-    options.inSampleSize = 1
-    while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > maxSize) options.inSampleSize *= 2
-    options.inJustDecodeBounds = false
-    val bitmap = BitmapFactory.decodeFile(file.absolutePath, options) ?: return null
-    val orientation = AndroidUtilities.getImageOrientation(file.absolutePath)
-    if (orientation.first == 0 && orientation.second == 0) return bitmap
-    val matrix = android.graphics.Matrix().apply {
-        if (orientation.second != 0) postScale(if (orientation.second == 1) -1f else 1f, if (orientation.second == 2) -1f else 1f)
-        if (orientation.first != 0) postRotate(orientation.first.toFloat())
-    }
-    return android.graphics.Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-        .also { if (it !== bitmap) bitmap.recycle() }
-}
-
 /** Plays via MediaController only for real activated-account server documents; synthetic/local fixtures use LocalPlayback. */
 internal fun shouldUseNativeAudioPlayer(
     source: TLRPC.Message?,
@@ -974,7 +1002,8 @@ internal fun shouldUseNativeAudioPlayer(
     onVotePoll: ((List<ByteArray>) -> Unit)? = null,
     accountSlot: Int = 0,
     sourceForPlayback: TLRPC.Message? = null,
-    onLongPress: (() -> Unit)? = null
+    onLongPress: (() -> Unit)? = null,
+    transfer: (@Composable () -> Unit)? = null
 ) {
     if (media.isSticker && media.secretTtlSeconds == 0 && !media.spoiler) {
         StickerBubbleView(media, accountSlot, onOpen)
@@ -997,7 +1026,7 @@ internal fun shouldUseNativeAudioPlayer(
                 }
             }
         } else {
-            GifBubbleView(media, accountSlot, onOpen)
+            GifBubbleView(media, accountSlot, onOpen, onLongPress, transfer)
         }
         return
     }
@@ -1014,8 +1043,12 @@ internal fun shouldUseNativeAudioPlayer(
                     MediaKind.Video -> ExpressiveIcons.Video
                     else -> ExpressiveIcons.File
                 }
+                val cover = if ((media.kind == MediaKind.Document || media.kind == MediaKind.Audio) && !media.isPicture && media.secretTtlSeconds == 0 && !media.spoiler) {
+                    rememberPicture(media.image, media.imageStamp, 256).bitmap ?: rememberInlinePreview(media.preview)
+                } else null
                 Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                    Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
+                    if (cover != null) Image(cover, contentDescription = null, modifier = Modifier.size(48.dp), contentScale = ContentScale.Crop)
+                    else Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
                         Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(16.dp))
                     }
                 }
@@ -1131,8 +1164,8 @@ internal fun shouldUseNativeAudioPlayer(
                         color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
                 }
-            } else if (media.image != null) {
-                var spoilerRevealed by remember(media.image, media.title) { mutableStateOf(false) }
+            } else if (media.isPicture) {
+                var spoilerRevealed by remember { mutableStateOf(false) }
                 if (media.spoiler && !spoilerRevealed) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -1143,47 +1176,7 @@ internal fun shouldUseNativeAudioPlayer(
                             Text("剧透媒体 · 点击揭开预览", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSecondaryContainer)
                         }
                     }
-                } else {
-                    var attempt by remember(media.image) { mutableIntStateOf(0) }
-                    // P2-A2: no stat() during composition; check non-statting memory cache synchronously and validate on IO.
-                    val fileLen = media.imageStamp
-                    val cached = remember(media.image, media.imageStamp, fileLen, attempt) {
-                        if (attempt == 0) ExpressiveBitmapCache.getCached(media.image.absolutePath, 1024) else null
-                    }
-                    val result by produceState<Result<androidx.compose.ui.graphics.ImageBitmap?>?>(
-                        if (cached != null) Result.success(cached) else null,
-                        media.image, media.imageStamp, fileLen, attempt
-                    ) {
-                        if (attempt == 0) {
-                            val hit = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                ExpressiveBitmapCache.get(media.image, 1024)
-                            }
-                            if (hit != null) {
-                                value = Result.success(hit)
-                                return@produceState
-                            }
-                        }
-                        value = null
-                        value = runCatching { ExpressiveBitmapCache.getOrDecode(media.image, 1024, bypassCache = attempt > 0) }
-                    }
-                    val bitmap = result?.getOrNull()
-                    if (bitmap != null) {
-                        Image(
-                            bitmap,
-                            contentDescription = media.title,
-                            // The picture covers most of the bubble, so it also passes the bubble's long press on.
-                            modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp).clip(RoundedCornerShape(12.dp)).then(
-                                if (openViewer == null) Modifier
-                                else Modifier.combinedClickable(onClickLabel = "打开本机媒体", onLongClick = onLongPress, onClick = openViewer)
-                            ),
-                            contentScale = ContentScale.Fit
-                        )
-                    } else if (result == null) {
-                        Text("正在读取图片…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else {
-                        TextButton(onClick = { attempt++ }) { Text("图片缓存不可用，点击重试") }
-                    }
-                }
+                } else MessagePicture(media, openViewer, onLongPress, transfer = transfer)
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 if (media.kind in listOf(MediaKind.Photo, MediaKind.Document, MediaKind.Voice, MediaKind.Audio, MediaKind.Video)) {

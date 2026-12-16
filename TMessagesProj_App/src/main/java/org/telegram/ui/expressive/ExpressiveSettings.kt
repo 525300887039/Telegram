@@ -170,7 +170,7 @@ internal fun ExpressiveSettingsScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    ExpressiveAvatar(acc.name, acc.userId, PeerKind.User, acc.avatarFile, size = 34.dp)
+                                    ExpressiveAvatar(acc.name, acc.userId, PeerKind.User, acc.avatarFile, size = 34.dp, account = acc.slot)
                                     Column(Modifier.weight(1f)) {
                                         Text(acc.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                         Text("账号 ${acc.slot + 1}" + if (acc.active) " · 当前" else "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -27,11 +27,7 @@ internal fun formatDialogPreview(
     ignoredRestrictionReasons: Set<String> = emptySet()
 ): String {
     val safe = cachedMessage(message, message.id, message.date, message.out, message.ttl_period, ignoredRestrictionReasons)
-    val raw = if (safe.hasTextSpoiler && safe.source != null && !safe.source.message.isNullOrBlank()) {
-        maskSpoilerText(safe.source.message, safe.source.entities)
-    } else {
-        safe.text
-    }
+    val raw = if (safe.hasTextSpoiler) maskSpoilerText(safe.text, safe.entities) else safe.text
     return raw.replace('\n', ' ').trim()
 }
 

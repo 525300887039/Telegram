@@ -282,11 +282,7 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
                                     "原消息无法读取 #$replyId"
                                 } else {
                                     val cached = cachedMessage(source, replyId, source.date, source.out, replyCursor.intValue(1), ignoredRestrictions)
-                                    val raw = if (cached.hasTextSpoiler && cached.source != null && !cached.source.message.isNullOrBlank()) {
-                                        maskSpoilerText(cached.source.message, cached.source.entities)
-                                    } else {
-                                        cached.text
-                                    }
+                                    val raw = if (cached.hasTextSpoiler) maskSpoilerText(cached.text, cached.entities) else cached.text
                                     raw.ifBlank { "媒体消息" }.take(180)
                                 }
                             } finally { buffer.reuse() }

@@ -15,7 +15,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -922,33 +921,7 @@ internal fun ExpressiveProfileScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        val thumbBitmap by produceState<android.graphics.Bitmap?>(null, item.thumbFile) {
-                            value = item.thumbFile?.let { file ->
-                                withContext(Dispatchers.IO) { runCatching { decodeCachedImage(file, 160) }.getOrNull() }
-                            }
-                        }
-                        if (thumbBitmap != null) {
-                            Image(
-                                thumbBitmap!!.asImageBitmap(),
-                                contentDescription = item.title,
-                                modifier = Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)),
-                                contentScale = ContentScale.Crop
-                            )
-                        } else {
-                            Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                                Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
-                                    val icon = when (item.tab) {
-                                        SharedMediaTab.Media -> ExpressiveIcons.Image
-                                        SharedMediaTab.Files -> ExpressiveIcons.File
-                                        SharedMediaTab.Links -> ExpressiveIcons.Search
-                                        SharedMediaTab.Voice -> ExpressiveIcons.Mic
-                                        SharedMediaTab.Music -> ExpressiveIcons.Mic
-                                        SharedMediaTab.Gif -> ExpressiveIcons.Video
-                                    }
-                                    Icon(icon, null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(20.dp))
-                                }
-                            }
-                        }
+                        SharedItemPicture(item, snapshot.selection.account.slot)
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(item.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (item.subtitle.isNotBlank()) {
@@ -1002,6 +975,39 @@ internal fun ExpressiveProfileScreen(
                         ) { Text(if (loadingMore) "加载中…" else "加载更多${activeTab.label}") }
                     }
                 }
+            }
+        }
+    }
+}
+
+/** What a shared photo, file or link looks like: first as it came with the message, then from a small copy that is loaded for this. */
+@Composable
+private fun SharedItemPicture(item: SharedMediaItem, slot: Int) {
+    val message = item.cachedMessage
+    val media = message?.media
+    val covered = media == null || media.spoiler || media.secretTtlSeconds > 0
+    val size = remember(message) { if (covered) null else thumbSize(message?.source?.media) }
+    val name = remember(size) { size?.let { FileLoader.getAttachFileName(it) } }
+    val loaded = rememberNotificationRevision(slot, NotificationCenter.fileLoaded) { _, args -> name != null && args.firstOrNull() == name }
+    val file by produceState(item.thumbFile, item.thumbFile, size, loaded) {
+        value = item.thumbFile ?: size?.let { withContext(Dispatchers.IO) { runCatching { localAttachment(slot, it, FileLoader.MEDIA_DIR_IMAGE) }.getOrNull() } }
+        if (value == null && message != null) ChatAutoDownloadCoordinator.requestThumb(slot, message)
+    }
+    val picture = rememberPicture(file.takeIf { !covered }, 0L, 160).bitmap ?: rememberInlinePreview(media?.preview.takeIf { !covered })
+    if (picture != null) {
+        Image(picture, contentDescription = item.title, modifier = Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
+    } else {
+        Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                val icon = when (item.tab) {
+                    SharedMediaTab.Media -> ExpressiveIcons.Image
+                    SharedMediaTab.Files -> ExpressiveIcons.File
+                    SharedMediaTab.Links -> ExpressiveIcons.Search
+                    SharedMediaTab.Voice -> ExpressiveIcons.Mic
+                    SharedMediaTab.Music -> ExpressiveIcons.Mic
+                    SharedMediaTab.Gif -> ExpressiveIcons.Video
+                }
+                Icon(icon, null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(20.dp))
             }
         }
     }

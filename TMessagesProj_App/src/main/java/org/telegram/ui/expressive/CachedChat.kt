@@ -1364,14 +1364,14 @@ private class FollowState {
                 if (item is ChatDisplayItem.Album) {
                     item.items.forEach { albumItem ->
                         LaunchedEffect(albumItem.id, albumItem.media?.file, albumItem.media?.image) {
-                            if (albumItem.source != null && albumItem.media != null && albumItem.id > 0) {
+                            if (albumItem.source != null && albumItem.media != null) {
                                 ChatAutoDownloadCoordinator.requestMessageMediaAutoDownload(target.account.slot, albumItem)
                             }
                         }
                     }
                 } else {
                     LaunchedEffect(message.id, message.media?.file, message.media?.image) {
-                        if (message.source != null && message.media != null && message.id > 0) {
+                        if (message.source != null && message.media != null) {
                             ChatAutoDownloadCoordinator.requestMessageMediaAutoDownload(target.account.slot, message)
                         }
                     }
@@ -1477,6 +1477,7 @@ private class FollowState {
                         !message.media.spoiler &&
                         message.media.secretTtlSeconds == 0
                     val timeLabel = remember(message.date) { formatBubbleDateTime(message.date) }
+                    val transferOnPicture = business != null && item !is ChatDisplayItem.Album && message.media?.transferOnPicture == true
                     val reactionHost = item.messages.reactionHost()
                     val footer: @Composable (bare: Boolean) -> Unit = { bare ->
                         MessageFooter(
@@ -1576,9 +1577,11 @@ private class FollowState {
                                     if (message.forwarded.isNotBlank()) {
                                         Text("转发自 ${message.forwarded}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                                     }
-                                    CachedAlbumGrid(items = item.items, onOpenItem = { openedId ->
-                                        if (multiSelectMode && selectable) toggleSelection() else viewer = openedId
-                                    })
+                                    CachedAlbumGrid(
+                                        items = item.items,
+                                        onOpenItem = { openedId -> if (multiSelectMode && selectable) toggleSelection() else viewer = openedId },
+                                        transfer = if (business != null) ({ tile -> NativeMessageTransfer(target, tile, onRefresh, TransferBadge("")) }) else null
+                                    )
                                     val caption = message.source?.message
                                     if (!caption.isNullOrBlank()) {
                                         SpoilerAwareRichText(
@@ -1617,15 +1620,13 @@ private class FollowState {
                                                 }
                                             }
                                         },
-                                        accountSlot = target.account.slot
+                                        accountSlot = target.account.slot,
+                                        transfer = if (transferOnPicture) ({
+                                            NativeMessageTransfer(target, message, onRefresh, TransferBadge(formattedFileSize(message.source)))
+                                        }) else null
                                     )
                                 }
-                                if (business != null) {
-                                    val transferMsg = if (item is ChatDisplayItem.Album) {
-                                        item.items.firstOrNull { it.media?.file == null } ?: message
-                                    } else message
-                                    NativeMessageTransfer(target, transferMsg, onRefresh)
-                                }
+                                if (business != null && item !is ChatDisplayItem.Album && !transferOnPicture) NativeMessageTransfer(target, message, onRefresh)
                                 footer(false)
                             }
                         }

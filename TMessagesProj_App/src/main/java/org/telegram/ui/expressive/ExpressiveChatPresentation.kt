@@ -13,7 +13,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -206,7 +205,9 @@ internal fun FloatingDatePill(
 @Composable
 internal fun CachedAlbumGrid(
     items: List<CachedMessage>,
-    onOpenItem: (Int) -> Unit
+    onOpenItem: (Int) -> Unit,
+    /** How the file of an item is coming along, shown on its tile. */
+    transfer: (@Composable (CachedMessage) -> Unit)? = null
 ) {
     val gap = 4.dp
     Column(
@@ -216,27 +217,27 @@ internal fun CachedAlbumGrid(
         when (items.size) {
             2 -> {
                 Row(Modifier.fillMaxWidth().height(168.dp), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    AlbumMediaTile(items[0], Modifier.weight(1f).fillMaxHeight(), onOpenItem)
-                    AlbumMediaTile(items[1], Modifier.weight(1f).fillMaxHeight(), onOpenItem)
+                    AlbumMediaTile(items[0], Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
+                    AlbumMediaTile(items[1], Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
                 }
             }
             3 -> {
                 Row(Modifier.fillMaxWidth().height(224.dp), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    AlbumMediaTile(items[0], Modifier.weight(1.25f).fillMaxHeight(), onOpenItem)
+                    AlbumMediaTile(items[0], Modifier.weight(1.25f).fillMaxHeight(), onOpenItem, transfer)
                     Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(gap)) {
-                        AlbumMediaTile(items[1], Modifier.weight(1f).fillMaxWidth(), onOpenItem)
-                        AlbumMediaTile(items[2], Modifier.weight(1f).fillMaxWidth(), onOpenItem)
+                        AlbumMediaTile(items[1], Modifier.weight(1f).fillMaxWidth(), onOpenItem, transfer)
+                        AlbumMediaTile(items[2], Modifier.weight(1f).fillMaxWidth(), onOpenItem, transfer)
                     }
                 }
             }
             4 -> {
                 Row(Modifier.fillMaxWidth().height(132.dp), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    AlbumMediaTile(items[0], Modifier.weight(1f).fillMaxHeight(), onOpenItem)
-                    AlbumMediaTile(items[1], Modifier.weight(1f).fillMaxHeight(), onOpenItem)
+                    AlbumMediaTile(items[0], Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
+                    AlbumMediaTile(items[1], Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
                 }
                 Row(Modifier.fillMaxWidth().height(132.dp), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    AlbumMediaTile(items[2], Modifier.weight(1f).fillMaxHeight(), onOpenItem)
-                    AlbumMediaTile(items[3], Modifier.weight(1f).fillMaxHeight(), onOpenItem)
+                    AlbumMediaTile(items[2], Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
+                    AlbumMediaTile(items[3], Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
                 }
             }
             else -> {
@@ -245,7 +246,7 @@ internal fun CachedAlbumGrid(
                 items.chunked(cols).forEach { rowItems ->
                     Row(Modifier.fillMaxWidth().height(rowHeight), horizontalArrangement = Arrangement.spacedBy(gap)) {
                         rowItems.forEach { tile ->
-                            AlbumMediaTile(tile, Modifier.weight(1f).fillMaxHeight(), onOpenItem)
+                            AlbumMediaTile(tile, Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
                         }
                     }
                 }
@@ -276,29 +277,14 @@ internal fun CachedAlbumGrid(
 private fun AlbumMediaTile(
     message: CachedMessage,
     modifier: Modifier,
-    onOpenItem: (Int) -> Unit
+    onOpenItem: (Int) -> Unit,
+    transfer: (@Composable (CachedMessage) -> Unit)?
 ) {
     val media = message.media
     val maskedTile = media?.spoiler == true || message.secretMediaTtlSeconds > 0
-    val imageFile = if (maskedTile) null else media?.image
-    val bitmap by produceState<ImageBitmap?>(
-        initialValue = imageFile?.let { ExpressiveBitmapCache.getCached(it.absolutePath, 512) },
-        key1 = imageFile,
-        key2 = media?.imageStamp
-    ) {
-        if (imageFile == null) {
-            value = null
-            return@produceState
-        }
-        val cached = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            ExpressiveBitmapCache.get(imageFile, 512)
-        }
-        if (cached != null) {
-            value = cached
-            return@produceState
-        }
-        value = runCatching { ExpressiveBitmapCache.getOrDecode(imageFile, 512) }.getOrNull()
-    }
+    val picture = rememberPicture(media?.image.takeIf { !maskedTile }, media?.imageStamp ?: 0L, 800)
+    val preview = rememberInlinePreview(media?.preview.takeIf { !maskedTile })
+    val bitmap = picture.bitmap ?: preview
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
@@ -308,7 +294,7 @@ private fun AlbumMediaTile(
     ) {
         if (bitmap != null) {
             Image(
-                bitmap = bitmap!!,
+                bitmap = bitmap,
                 contentDescription = media?.title ?: "相册图片",
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop
@@ -339,6 +325,7 @@ private fun AlbumMediaTile(
                 )
             }
         }
+        if (transfer != null) Box(Modifier.align(Alignment.TopStart).padding(6.dp)) { transfer(message) }
         if (media?.kind == MediaKind.Video) {
             Surface(
                 shape = RoundedCornerShape(10.dp),

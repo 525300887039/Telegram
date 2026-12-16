@@ -32,6 +32,9 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.FileLoader
+import org.telegram.messenger.MessagesController
+import org.telegram.messenger.NotificationCenter
+import org.telegram.messenger.UserConfig
 import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 import java.io.File
@@ -191,14 +194,39 @@ internal fun formatDialogTime(epochSeconds: Int): String {
     return cachedDateFormat(if (sameYear) Ex.dateMonthDay else Ex.dateFull).format(Date(epochSeconds * 1000L))
 }
 
+/** The picture of a person or chat, loaded when it comes into view. Null until then, and for those without one. */
+@Composable
+private fun loadedAvatar(dialogId: Long, account: Int): File? {
+    val peer: TLObject? = remember(dialogId, account) {
+        if (dialogId == 0L || !UserConfig.isValidAccount(account) || !UserConfig.getInstance(account).isClientActivated) null
+        else MessagesController.getInstance(account).getUserOrChat(dialogId)
+    }
+    val name = remember(peer) {
+        when (peer) {
+            is TLRPC.User -> peer.photo?.photo_small
+            is TLRPC.Chat -> peer.photo?.photo_small
+            else -> null
+        }?.let { FileLoader.getAttachFileName(it) }
+    } ?: return null
+    val loaded = rememberNotificationRevision(account, NotificationCenter.fileLoaded) { _, args -> args.firstOrNull() == name }
+    val file by produceState<File?>(null, name, loaded) {
+        value = withContext(Dispatchers.IO) { localAvatarFile(account, peer) }
+        if (value == null) ChatAutoDownloadCoordinator.requestAvatarAutoDownload(account, peer)
+    }
+    return file
+}
+
 @Composable
 internal fun ExpressiveAvatar(
     name: String,
     dialogId: Long,
     kind: PeerKind = PeerKind.User,
     avatarFile: File? = null,
-    size: Dp = 46.dp
+    size: Dp = 46.dp,
+    account: Int = UserConfig.selectedAccount
 ) {
+    // Whoever shows up here for the first time has no picture on this device yet.
+    val avatarFile = avatarFile ?: if (kind == PeerKind.Self) null else loadedAvatar(dialogId, account)
     val shape = when (kind) {
         PeerKind.Channel -> RoundedCornerShape(topStart = 18.dp, topEnd = 10.dp, bottomEnd = 18.dp, bottomStart = 10.dp)
         PeerKind.Group -> RoundedCornerShape(16.dp)

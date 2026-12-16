@@ -50,7 +50,7 @@ internal fun resolveVideoPlaybackUri(slot: Int, row: CachedMessage, streamEnable
     if (!streamEnabled) return null
     val source = row.source ?: return null
     val doc = (source.media as? TLRPC.TL_messageMediaDocument)?.document ?: return null
-    if (source.id <= 0) return null
+    if (source.id <= 0) return null // What comes from a secret chat can only be read as a whole.
     return runCatching { FileStreamLoadOperation.prepareUri(slot, doc, MessageObject(slot, source, false, false)) }.getOrNull()
 }
 
@@ -102,10 +102,12 @@ internal fun ExpressiveExoVideo(
         }.also { opened[0] = it }
     }
     if (uri == null) {
-        Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("视频尚未下载（边下边播已关闭）。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                FilledTonalButton(onClick = { startViewerDownload(slot, row) }) { Text("下载视频") }
+        Box(modifier, contentAlignment = Alignment.Center) {
+            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(if (SharedConfig.streamMedia) "视频尚未下载。" else "视频尚未下载（边下边播已关闭）。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    ViewerFileDownload(row, slot)
+                }
             }
         }
         return
@@ -313,8 +315,8 @@ internal fun ExpressiveExoVideo(
         }
     } else {
         Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Box(Modifier.viewerMediaBounds(ratio).clip(RoundedCornerShape(16.dp)).background(Color.Black)) {
-                VideoSurface(Modifier.fillMaxSize())
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Box(Modifier.aspectRatio(ratio).clip(RoundedCornerShape(16.dp)).background(Color.Black)) { VideoSurface(Modifier.fillMaxSize()) }
             }
             Controls(MaterialTheme.colorScheme.onSurface)
         }

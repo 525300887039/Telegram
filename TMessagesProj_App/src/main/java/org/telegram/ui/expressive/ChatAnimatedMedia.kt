@@ -357,21 +357,21 @@ internal fun StickerBubbleView(
 internal fun GifBubbleView(
     media: CachedMedia,
     accountSlot: Int,
-    onOpen: (() -> Unit)? = null
+    onOpen: (() -> Unit)? = null,
+    onLongPress: (() -> Unit)? = null,
+    transfer: (@Composable () -> Unit)? = null
 ) {
     val active = LocalChatMediaActive.current
-    val ratio = if (media.width > 0 && media.height > 0) {
-        (media.width.toFloat() / media.height.toFloat()).coerceIn(0.6f, 2.0f)
-    } else 1.4f
+    val preview = rememberInlinePreview(media.preview)
     Box(
         modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(ratio)
+            .pictureBounds(pictureRatio(media.width, media.height) ?: 1.4f)
             .clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .then(if (onOpen != null) Modifier.clickable(onClick = onOpen) else Modifier)
+            .then(if (onOpen != null) Modifier.combinedClickable(onLongClick = onLongPress, onClick = onOpen) else Modifier)
     ) {
         val file = media.file
+        if (preview != null) Image(preview, contentDescription = media.title.takeIf { file == null && media.image == null }, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         when {
             file != null -> AnimatedVideoFrameView(
                 file = file,
@@ -389,10 +389,8 @@ internal fun GifBubbleView(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
-            else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("GIF 缓存中…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
         }
+        if (transfer != null) Box(Modifier.align(Alignment.Center).padding(8.dp)) { transfer() }
         Surface(
             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
             shape = RoundedCornerShape(8.dp),

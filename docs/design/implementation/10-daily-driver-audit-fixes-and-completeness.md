@@ -572,3 +572,29 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 - 界面自己的录音器不经过 `MediaController`，开始和结束时要设置 `MediaController.composerRecording`。
 - `5f03bbe92` 的正式版里，寄存器最多的方法是 205 个。
 - 没有做：播放语音时贴近耳朵切换到听筒。它需要在带距离传感器的真机上验证。
+
+## 十三、2026-12-17 日常使用检查后的第三批修复
+
+这一批修发送图片和动图、分享与转发的会话列表、置顶栏、名字和计数，以及拔掉耳机后的视频。设备检查在 [SendingAndReadingCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/SendingAndReadingCheck.kt)，随 `fixes` 套件运行；不需要设备的部分在 [ExpressiveSendingAndReadingTest.kt](../../../TMessagesProj_App/src/test/java/org/telegram/ui/expressive/ExpressiveSendingAndReadingTest.kt)。
+
+| 现象 | 原因 | 现在的做法 | 主要文件 |
+| --- | --- | --- | --- |
+| 长截图发出去看不清 | 照片一律缩到长边 1280 像素，长截图只剩窄窄一条 | 缩小后短边不足 540 像素时，改为长边 2560；仍不足 360 像素，或长宽比超过 10，就按原图文件发送。不能发文件的群里用 2560。发送前有一行说明 | [ChatMediaSending.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMediaSending.kt)、[ChatAttachments.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatAttachments.kt) |
+| 相册里选的 GIF 发出去不会动 | 系统相册把 GIF 当作照片交给应用，发送时又和照片一起压缩 | 按文件类型识别；动图单独成为一条消息，其余的仍是相册，顺序不变 | [ChatMediaSending.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMediaSending.kt)、[ChatBusiness.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt) |
+| 分享和转发时找不到较早的会话 | 只列出内存里的会话，也就是会话列表的第一页 | 滚到底继续加载；搜索时查本机数据库，包括还没有聊过的联系人 | [ChatTargets.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatTargets.kt)、[ExpressiveShareSheet.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveShareSheet.kt)、[ChatAdvancedActions.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatAdvancedActions.kt) |
+| 同时分享图片和文件，顺序会乱 | 两者在不同的队列里准备，文件先准备好就先发 | 文件等前面的图片准备好再发；说明跟着第一条 | [ExpressiveShareSheet.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveShareSheet.kt)、[SendMessagesHelper.java](../../../TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java) |
+| 置顶栏只有编号，没有内容 | 只在已经加载的消息里找，而置顶消息通常在很上面 | 先查本机数据库，没有就向服务器要一次；话题里只显示本话题的置顶 | [ChatPinned.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatPinned.kt) |
+| 点群里的名字、「转发自」没有反应 | 没有接上点击 | 名字打开资料；「转发自」打开来源，并定位到原来那条。隐藏了来源的不能点 | [ChatMessageParts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageParts.kt)、[ExpressiveRoot.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveRoot.kt) |
+| 看不到浏览数；投票结果和评论数不更新 | 浏览数没有显示；其余的只在加载时读一次 | 时间旁边显示浏览数；消息出现在屏幕上时计一次浏览，评论数随之更新；屏幕上的投票每 30 秒查询一次 | [ChatLiveMessages.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatLiveMessages.kt)、[CachedHistory.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedHistory.kt) |
+| 打开链接、名字或来源再返回，位置会差一段，最多将近一屏 | 最下面那条有一半以上在屏幕外时，保存的是上一条的末尾 | 保存最下面那条，以及它被遮住多少 | [CachedChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt) |
+| 拔掉耳机，视频继续外放 | 视频查看器和本机媒体预览没有处理耳机断开。音乐、语音和圆视频本来就会停 | 立即暂停 | [ExpressiveVideoPlayer.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveVideoPlayer.kt)、[LocalMediaViewer.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/LocalMediaViewer.kt) |
+
+修改这些地方时注意：
+
+- 会话资料大多只在内存里。`loadPermissionMetadata` 用 `putChatFull` 保存，不写数据库，所以 `chat_settings_v2` 里经常没有这个会话。需要资料里的字段时先问 `MessagesController`，数据库只作后备。第一次做置顶栏时只读了数据库，用造好的数据库检查全部通过，在正式版里却完全不显示；`checkNamedPin` 现在覆盖「只有内存里有编号」的情况。
+- 置顶消息不要改用 `MediaDataController.loadPinnedMessages`：请求失败时，它会清掉本机已有的置顶记录。
+- `LONGEST_PHOTO` 必须与 `ImageLoader.shouldSendImageAsDocument` 的长宽比上限（10）一致，否则发送前的说明与实际结果不符。
+- 合并上游时保留 `SendMessagesHelper.afterPreparedMedia`。
+- GIF 要以 `groupMedia = false` 交给 `prepareSendingMedia`，路径以小写 `.gif` 结尾。带说明又放进相册的 GIF 会变成静态图。
+- `24f921c9b` 的正式版里，寄存器最多的方法是 `CachedChatBody`，234 个，上限是 255。它每多一个参数，大约多占 3 个。不改它也可能变化：`996abb64c` 是 224 个，差别是 R8 有没有删掉一个 Compose 自动生成的参数。再加参数之前，先把 `onOpen…` 这类回调合成一个 data class。
+- 发送部分只用替身发送器检查过，没有用真实账号发送。

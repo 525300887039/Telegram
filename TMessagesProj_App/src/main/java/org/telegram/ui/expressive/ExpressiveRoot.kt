@@ -107,6 +107,7 @@ internal fun ExpressiveRootScreen(
 
     val listState = rememberLazyListState()
     val dialogListPositions = rememberDialogListPositions()
+    val dialogListViews = rememberDialogListViews()
     val chatState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val destination = nav.current
@@ -577,9 +578,11 @@ internal fun ExpressiveRootScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val connection = if (activeAccount != null && realDialogs) rememberConnectionNote(activeAccount.slot) else null
                                     val subtitle = when {
                                         inChat && debugDemoAllowed -> "在线 · 本地演示"
                                         nav.homeTab != HomeTab.Chats -> ""
+                                        connection != null -> connection
                                         realDialogs -> if (launcherHome) "" else "Expressive · 本机会话列表"
                                         debugDemoAllowed -> "Expressive · 交互演示"
                                         else -> ""
@@ -688,13 +691,24 @@ internal fun ExpressiveRootScreen(
                                         .padding(horizontal = 16.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        nav.homeTab.label,
-                                        style = MaterialTheme.typography.titleLarge,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            nav.homeTab.label,
+                                            style = MaterialTheme.typography.titleLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val connection = if (activeAccount != null && realDialogs) rememberConnectionNote(activeAccount.slot) else null
+                                        if (connection != null && nav.homeTab == HomeTab.Chats) {
+                                            Text(
+                                                connection,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                     if (debugDemoAllowed) {
                                         TextButton(onClick = {
                                             val nextDark = !dark
@@ -716,6 +730,8 @@ internal fun ExpressiveRootScreen(
                             ReadOnlyDialogs(
                                 visible = showRealList,
                                 listPositions = dialogListPositions,
+                                listViews = dialogListViews,
+                                onViewChanged = { nav.dialogList = it },
                                 drafts = chatDrafts,
                                 activeDialogId = (destination as? ExpressiveDestination.Chat)?.selection?.dialogId
                                     ?: (destination as? ExpressiveDestination.ChannelComments)?.selection?.dialogId,

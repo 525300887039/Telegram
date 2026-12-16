@@ -30,7 +30,7 @@ internal data class ChatKey(val account: DialogAccount, val dialogId: Long, val 
     val storageKey: String get() = "${account.key}:$dialogId:$topicId"
 }
 
-internal data class CachedTopic(val id: Long, val title: String)
+internal data class CachedTopic(val id: Long, val title: String, val unread: Int = 0)
 
 internal data class LocalChatDraft(
     val text: String = "",

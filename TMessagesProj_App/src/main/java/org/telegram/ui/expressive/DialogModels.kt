@@ -1,6 +1,7 @@
 package org.telegram.ui.expressive
 
 import androidx.compose.runtime.Immutable
+import org.telegram.messenger.ChatObject
 import org.telegram.messenger.UserConfig
 import org.telegram.tgnet.TLRPC
 import java.io.File
@@ -31,6 +32,18 @@ internal fun formatDialogPreview(
     return raw.replace('\n', ' ').trim()
 }
 
+/**
+ * The draft that a chat shows in place of its last message, as in the official app: not once something newer waits to be
+ * read, not where one cannot write, and not for a forum, where every topic has a draft of its own.
+ */
+internal fun shownDraft(draft: TLRPC.DraftMessage?, lastDate: Int, unread: Int, chat: TLRPC.Chat?): TLRPC.DraftMessage? = when {
+    draft == null || draft.message.isNullOrBlank() || unread > 0 && lastDate > draft.date -> null
+    chat == null -> draft
+    chat.left || chat.kicked || chat.forum -> null
+    ChatObject.isChannelAndNotMegaGroup(chat) && !chat.creator && chat.admin_rights?.post_messages != true -> null
+    else -> draft
+}
+
 internal data class DialogAccount(val slot: Int, val userId: Long, val loginTime: Int = 0) {
     val key: String get() = "$slot:$userId:$loginTime"
     fun isCurrent(): Boolean = UserConfig.getInstance(slot).let { it.clientUserId == userId && it.loginTime == loginTime }
@@ -56,7 +69,9 @@ internal data class DialogRow(
     val unreadReactions: Int = 0,
     val senderPrefix: String = "",
     val outState: DialogOutState = DialogOutState.None,
-    val online: Boolean = false
+    val online: Boolean = false,
+    /** A forum: [count] and the badges next to it are numbers of topics. */
+    val forum: Boolean = false
 ) {
     /** True while the row carries any badge that marking the chat as read takes away. */
     val hasUnread: Boolean get() = count > 0 || marked || mentions > 0 || unreadReactions > 0

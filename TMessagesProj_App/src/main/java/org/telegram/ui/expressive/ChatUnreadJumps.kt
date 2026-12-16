@@ -1,0 +1,217 @@
+package org.telegram.ui.expressive
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import org.telegram.messenger.*
+import org.telegram.tgnet.TLObject
+import org.telegram.tgnet.TLRPC
+
+/** The two kinds of unread content that have a button of their own in an open chat. */
+internal enum class UnreadJump(val sign: String, val title: String) { Mention("@", "提到你的消息"), Reaction("❤", "新回应") }
+
+/** A message to go to. [message] is there if the server sent it along. */
+internal data class UnreadJumpTarget(val id: Int, val message: CachedMessage? = null)
+
+/** Where the unread mentions and reactions of one chat or topic are. */
+internal class UnreadJumps(
+    val count: (UnreadJump) -> Int,
+    val next: suspend (UnreadJump) -> UnreadJumpTarget?,
+    val clear: (UnreadJump) -> Unit
+)
+
+/** The oldest of [ids] that is not in [visited] yet; after the last one the round starts again. */
+internal fun nextUnreadJump(ids: Collection<Int>, visited: MutableSet<Int>): Int? {
+    val sorted = ids.filter { it > 0 }.sorted()
+    val next = sorted.firstOrNull { it !in visited } ?: sorted.firstOrNull()?.also { visited.clear() } ?: return null
+    visited += next
+    return next
+}
+
+/** A comment thread and a secret chat keep no such counts. */
+private fun unreadJumpCount(key: ChatKey, kind: UnreadJump): Int {
+    if (key.isCommentThread || isSecretDialog(key.dialogId) || !key.account.isCurrent()) return 0
+    val controller = MessagesController.getInstance(key.account.slot)
+    val topic = if (key.topicId == 0L) null else controller.topicsController.findTopic(-key.dialogId, key.topicId) ?: return 0
+    val dialog = controller.dialogs_dict.get(key.dialogId) ?: return 0
+    return when (kind) {
+        UnreadJump.Mention -> topic?.unread_mentions_count ?: dialog.unread_mentions_count
+        UnreadJump.Reaction -> topic?.unread_reactions_count ?: dialog.unread_reactions_count
+    }
+}
+
+private const val UNREAD_JUMP_PAGE = 100
+
+/** The oldest unread ones, as the server has them. */
+private suspend fun loadUnread(key: ChatKey, kind: UnreadJump, known: Int): TLRPC.messages_Messages {
+    val slot = key.account.slot
+    val inputPeer = MessagesController.getInstance(slot).getInputPeer(key.dialogId)
+    suspend fun page(count: Int): TLRPC.messages_Messages {
+        // The list starts with the newest one, so the oldest page is as far down as there are unread ones.
+        val skip = (count - UNREAD_JUMP_PAGE).coerceAtLeast(0)
+        val request: TLObject = when (kind) {
+            UnreadJump.Mention -> TLRPC.TL_messages_getUnreadMentions().apply {
+                peer = inputPeer
+                if (key.topicId != 0L) { flags = flags or 1; top_msg_id = key.topicId.toInt() }
+                add_offset = skip
+                limit = UNREAD_JUMP_PAGE
+            }
+            UnreadJump.Reaction -> TLRPC.TL_messages_getUnreadReactions().apply {
+                peer = inputPeer
+                if (key.topicId != 0L) { flags = flags or 1; top_msg_id = key.topicId.toInt() }
+                add_offset = skip
+                limit = UNREAD_JUMP_PAGE
+            }
+        }
+        return sendTimedExpressiveRpc(slot, request, "网络超时，请稍后重试。") as? TLRPC.messages_Messages ?: error("没有收到消息列表，请重试。")
+    }
+    val first = page(known)
+    return if (first.messages.isEmpty() && first.count > 0 && known > UNREAD_JUMP_PAGE) page(first.count) else first
+}
+
+/** Those among them that are on this device, for when the server cannot be asked. */
+private suspend fun cachedUnread(key: ChatKey, kind: UnreadJump): List<Int> = readStorage(key, emptyList()) { database ->
+    val topic = key.topicId != 0L
+    val query = when (kind) {
+        UnreadJump.Mention -> (if (topic) "SELECT mid FROM messages_topics WHERE uid = ? AND topic_id = ?" else "SELECT mid FROM messages_v2 WHERE uid = ?") +
+            " AND mention = 1 AND read_state IN(0, 1)"
+        UnreadJump.Reaction -> (if (topic) "SELECT message_id FROM reaction_mentions_topics WHERE dialog_id = ? AND topic_id = ?"
+            else "SELECT message_id FROM reaction_mentions WHERE dialog_id = ?") + " AND state = 1"
+    }
+    val cursor = if (topic) database.queryFinalized(query, key.dialogId, key.topicId) else database.queryFinalized(query, key.dialogId)
+    try { buildList { while (cursor.next()) add(cursor.intValue(0)) } } finally { cursor.dispose() }
+}
+
+internal fun nativeUnreadJumps(key: ChatKey): UnreadJumps {
+    val slot = key.account.slot
+    val controller = MessagesController.getInstance(slot)
+    val visited = UnreadJump.entries.associateWith { HashSet<Int>() }
+    return UnreadJumps(
+        count = { unreadJumpCount(key, it) },
+        next = next@{ kind ->
+            check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
+            val page = try {
+                loadUnread(key, kind, unreadJumpCount(key, kind))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                val cached = nextUnreadJump(cachedUnread(key, kind), visited.getValue(kind)) ?: throw failure
+                return@next UnreadJumpTarget(cached)
+            }
+            check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
+            controller.putUsers(page.users, false)
+            controller.putChats(page.chats, false)
+            val id = nextUnreadJump(page.messages.map { it.id }, visited.getValue(kind))
+            if (id == null) {
+                check(page.count == 0) { "暂时取不到这条消息，请稍后重试。" }
+                // They were read elsewhere, and only the count is still here.
+                clearMentionAndReactionBadges(slot, key.dialogId, key.topicId, kind)
+                return@next null
+            }
+            val message = page.messages.first { it.id == id }
+            // The copy on this device may have been read already.
+            if (kind == UnreadJump.Mention) MessagesStorage.getInstance(slot).markMessageAsMention(key.dialogId, id)
+            UnreadJumpTarget(id, cachedMessage(message, id, message.date, message.out, message.ttl_period))
+        },
+        clear = { kind ->
+            if (permissionIdentityValid(key)) clearMentionAndReactionBadges(slot, key.dialogId, key.topicId, kind)
+        }
+    )
+}
+
+/**
+ * Buttons that lead through the unread mentions and reactions of an open chat, the oldest first. Holding one marks all of
+ * its kind as read. [onSeen] hears of every message gone to, and is null where nothing is marked as read by itself.
+ */
+@Composable
+internal fun UnreadJumpButtons(
+    key: ChatKey,
+    onSeen: ((messages: List<CachedMessage>, opened: Boolean) -> Unit)?,
+    onFeedback: (String) -> Unit,
+    jumps: UnreadJumps = remember(key) { nativeUnreadJumps(key) },
+    onJump: (Int) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var busy by remember(key) { mutableStateOf(false) }
+    val revision = rememberNotificationRevision(
+        key.account.slot, NotificationCenter.updateInterfaces, NotificationCenter.dialogsNeedReload, NotificationCenter.topicsDidLoaded,
+        NotificationCenter.updateMentionsCount, NotificationCenter.dialogsUnreadReactionsCounterChanged
+    ) { id, args ->
+        id != NotificationCenter.updateInterfaces ||
+            isInterfaceUpdate(id, args, MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE or MessagesController.UPDATE_MASK_REACTIONS_READ)
+    }
+    for (kind in UnreadJump.entries) {
+        val count = remember(jumps, kind, revision) { jumps.count(kind) }
+        if (count <= 0) continue
+        UnreadJumpButton(
+            kind = kind,
+            count = count,
+            onClick = {
+                if (!busy) {
+                    busy = true
+                    scope.launch {
+                        try {
+                            val target = jumps.next(kind)
+                            if (target != null) {
+                                onJump(target.id)
+                                target.message?.let { onSeen?.invoke(listOf(it), false) }
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            onFeedback(formatExpressiveRpcError(failure, "没有找到这条消息"))
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }
+            },
+            onClear = { jumps.clear(kind) }
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun UnreadJumpButton(kind: UnreadJump, count: Int, onClick: () -> Unit, onClear: () -> Unit) {
+    var menuOpen by remember { mutableStateOf(false) }
+    BadgedBox(badge = { Badge { Text(if (count > 999) "999+" else count.toString()) } }) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            shadowElevation = 3.dp,
+            modifier = Modifier
+                .size(40.dp)
+                .combinedClickable(
+                    role = Role.Button,
+                    onLongClickLabel = "全部标为已读",
+                    onLongClick = { menuOpen = true },
+                    onClick = onClick
+                )
+                .semantics { contentDescription = "跳到${kind.title}，还有 $count 条" }
+        ) {
+            Box(contentAlignment = Alignment.Center) { Text(kind.sign, fontWeight = FontWeight.Bold) }
+        }
+        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            DropdownMenuItem(
+                text = { Text("全部标为已读") },
+                leadingIcon = { Icon(ExpressiveIcons.DoneAll, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                onClick = { menuOpen = false; onClear() }
+            )
+        }
+    }
+}

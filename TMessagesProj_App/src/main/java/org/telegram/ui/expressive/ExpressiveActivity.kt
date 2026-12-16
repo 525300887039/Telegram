@@ -243,6 +243,7 @@ class ExpressiveActivity : FragmentActivity() {
                     AndroidUtilities.hideKeyboard(rootComposeView)
                     return
                 }
+                if (nav.dialogList?.cancelSelection() == true) return
                 val inner = chatBackHandler
                 if (activeChatSelection != null && inner != null && inner()) {
                     return
@@ -256,6 +257,7 @@ class ExpressiveActivity : FragmentActivity() {
                     nav.pop()
                     return
                 }
+                if (nav.dialogList?.stepBack() == true) return
                 moveTaskToBack(true)
             }
         })

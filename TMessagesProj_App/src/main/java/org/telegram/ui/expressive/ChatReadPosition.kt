@@ -87,9 +87,12 @@ internal fun nativeChatReadState(key: ChatKey): ChatReadState? {
         return ChatReadState(topic.unread_count, readUpTo = topic.read_inbox_max_id)
     }
     val dialog = controller.dialogs_dict.get(key.dialogId) ?: return null
-    // The memory has no position for a secret chat, and a forum has one for every topic instead.
-    val positioned = !isSecretDialog(key.dialogId) && !ChatObject.isForum(controller.getChat(-key.dialogId))
-    val readUpTo = if (positioned) maxOf(dialog.read_inbox_max_id, controller.dialogs_read_inbox_max.get(key.dialogId) ?: 0) else null
+    // The memory has no position for a secret chat, and a forum has one for every topic instead, with a count of its own.
+    if (ChatObject.isForum(controller.getChat(-key.dialogId))) {
+        val topics = controller.topicsController.getTopics(-key.dialogId).orEmpty()
+        return ChatReadState(maxOf(dialog.unread_count, topics.sumOf { it.unread_count }), dialog.unread_mark)
+    }
+    val readUpTo = if (isSecretDialog(key.dialogId)) null else maxOf(dialog.read_inbox_max_id, controller.dialogs_read_inbox_max.get(key.dialogId) ?: 0)
     return ChatReadState(dialog.unread_count, dialog.unread_mark, readUpTo)
 }
 
@@ -144,6 +147,7 @@ internal fun nativeMarkDialogAsRead(key: ChatKey, newest: CachedMessage?) {
     check(topId > 0) { "尚无可标记已读的消息。" }
     controller.markDialogAsRead(key.dialogId, topId, topId, maxDate, false, key.topicId, 0, true, 0)
     readTopicUpTo(key, topId, 0)
+    if (key.topicId == 0L) readForumTopics(key.account.slot, key.dialogId)
     clearMentionAndReactionBadges(key.account.slot, key.dialogId, key.topicId)
 }
 

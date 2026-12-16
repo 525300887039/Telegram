@@ -1,7 +1,9 @@
 package org.telegram.ui.expressive
 
 import androidx.compose.runtime.*
+import kotlinx.coroutines.delay
 import org.telegram.messenger.*
+import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLRPC
 
 internal data class ChatHeaderSubtitle(
@@ -53,8 +55,34 @@ internal fun isChatHeaderEvent(id: Int, args: Array<out Any?>, dialogId: Long): 
     else -> false
 }
 
+/** Says why nothing new arrives, or null while the app is connected. */
+internal fun connectionNote(state: Int): String? = when (state) {
+    ConnectionsManager.ConnectionStateWaitingForNetwork -> "等待网络…"
+    ConnectionsManager.ConnectionStateConnecting -> "连接中…"
+    ConnectionsManager.ConnectionStateConnectingToProxy -> "正在连接代理…"
+    ConnectionsManager.ConnectionStateUpdating -> "正在更新…"
+    else -> null
+}
+
+/** How long the app has to be without a connection before it says so. Most gaps are over sooner. */
+private const val CONNECTION_NOTE_DELAY_MS = 800L
+
+/** [connectionNote] for the account in [slot], once it has lasted for a moment. */
+@Composable
+internal fun rememberConnectionNote(slot: Int): String? {
+    val revision = rememberNotificationRevision(slot, NotificationCenter.didUpdateConnectionState)
+    val note = remember(slot, revision) { connectionNote(ConnectionsManager.getInstance(slot).connectionState) }
+    var shown by remember(slot) { mutableStateOf<String?>(null) }
+    LaunchedEffect(slot, note) {
+        if (note != null && shown == null) delay(CONNECTION_NOTE_DELAY_MS)
+        shown = note
+    }
+    return shown
+}
+
 @Composable
 internal fun rememberChatHeaderSubtitle(selection: ChatSelection, topicId: Long = 0L): ChatHeaderSubtitle {
+    rememberConnectionNote(selection.account.slot)?.let { return ChatHeaderSubtitle(it) }
     val dialogId = selection.dialogId
     val generation = rememberNotificationRevision(
         selection.account.slot,

@@ -34,14 +34,15 @@ internal fun CachedMessage.unseenReactions(): String? {
     return unread.joinToString(",", "reactions:$id:") { "${MessageObject.getPeerId(it.peer_id)}@${it.date}" }
 }
 
-/** What is still unseen, by list item key and then by name. Empty for nearly every chat. */
-internal fun unseenContent(items: List<ChatDisplayItem>): Map<Any, Map<String, CachedMessage>> {
+/** What is still unseen, by list item key and then by name, [topicEnds] being messages that close an unread topic. Empty for nearly every chat. */
+internal fun unseenContent(items: List<ChatDisplayItem>, topicEnds: Set<Int> = emptySet()): Map<Any, Map<String, CachedMessage>> {
     val out = HashMap<Any, Map<String, CachedMessage>>()
     for (item in items) {
         val names = LinkedHashMap<String, CachedMessage>()
         for (row in if (item is ChatDisplayItem.Album) item.items else listOf(item.lead)) {
             row.unseenMention()?.let { names[it] = row }
             row.unseenReactions()?.let { names[it] = row }
+            if (row.id in topicEnds) names["topic:${row.id}"] = row
         }
         if (names.isNotEmpty()) out[item.key] = names
     }
@@ -72,10 +73,11 @@ internal suspend fun <T> collectDwelled(visible: Flow<Set<T>>, dwellMs: Long, on
     }
 }
 
-/** Hands messages with unseen mentions or reactions to [onSeen] once they have been on screen for a moment. */
+/** Hands messages with unseen mentions or reactions, and in a forum those that end a topic, to [onSeen] once they have been on screen for a moment. */
 @Composable
-internal fun SeenContentEffect(items: List<ChatDisplayItem>, position: LazyListState, active: Boolean, onSeen: (List<CachedMessage>) -> Unit) {
-    val unseen by rememberUpdatedState(remember(items) { unseenContent(items) })
+internal fun SeenContentEffect(items: List<ChatDisplayItem>, position: LazyListState, active: Boolean, key: ChatKey? = null, onSeen: (List<CachedMessage>) -> Unit) {
+    val topicEnds = rememberUnreadTopicEnds(key)
+    val unseen by rememberUpdatedState(remember(items, topicEnds) { unseenContent(items, topicEnds) })
     val latestOnSeen by rememberUpdatedState(onSeen)
     LaunchedEffect(position, active) {
         if (!active) return@LaunchedEffect
@@ -107,6 +109,7 @@ internal class SeenContentReporter(private val key: ChatKey) {
     fun report(rows: List<CachedMessage>, opened: Boolean = false) {
         val slot = key.account.slot
         if (isSecretDialog(key.dialogId) || !permissionIdentityValid(key) || UserConfig.selectedAccount != slot) return
+        if (key.topicId == 0L) readForumTopics(slot, key.dialogId) { topic -> rows.any { it.id == topic.top_message } }
         val mentions = rows.filter { row -> row.unseenMention(opened)?.let(reported::add) == true }
         val reacted = rows.filter { row -> row.unseenReactions()?.let(reported::add) == true }
         if (mentions.isEmpty() && reacted.isEmpty()) return
@@ -184,8 +187,8 @@ private fun setUnreadReactions(slot: Int, dialogId: Long, count: Int) {
     NotificationCenter.getInstance(slot).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_REACTIONS_READ)
 }
 
-/** Marking a chat as read by hand leaves no badge behind, wherever the mentions and reactions are. */
-internal fun clearMentionAndReactionBadges(slot: Int, dialogId: Long, topicId: Long = 0L) {
+/** Marking a chat as read by hand leaves no badge behind, wherever the mentions and reactions are. [only] one kind of them, if given. */
+internal fun clearMentionAndReactionBadges(slot: Int, dialogId: Long, topicId: Long = 0L, only: UnreadJump? = null) {
     if (isSecretDialog(dialogId)) return
     val controller = MessagesController.getInstance(slot)
     val dialog = controller.dialogs_dict.get(dialogId) ?: return
@@ -193,12 +196,12 @@ internal fun clearMentionAndReactionBadges(slot: Int, dialogId: Long, topicId: L
     val topic = if (topicId == 0L) null else controller.topicsController.findTopic(-dialogId, topicId) ?: return
     val mentions = topic?.unread_mentions_count ?: dialog.unread_mentions_count
     val reactions = topic?.unread_reactions_count ?: dialog.unread_reactions_count
-    if (mentions > 0) {
+    if (mentions > 0 && only != UnreadJump.Reaction) {
         controller.markMentionsAsRead(dialogId, topicId)
         // The list shows the count of the whole forum, which reading a single topic leaves alone.
         if (topic != null) MessagesStorage.getInstance(slot).resetMentionsCount(dialogId, 0L, (dialog.unread_mentions_count - mentions).coerceAtLeast(0))
     }
-    if (reactions > 0) {
+    if (reactions > 0 && only != UnreadJump.Mention) {
         controller.markReactionsAsRead(dialogId, topicId)
         if (topic != null) setUnreadReactions(slot, dialogId, (dialog.unread_reactions_count - reactions).coerceAtLeast(0))
     }

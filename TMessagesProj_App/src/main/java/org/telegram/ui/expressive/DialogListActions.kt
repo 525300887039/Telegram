@@ -11,8 +11,34 @@ internal class DialogListActions(
     val mute: suspend (Long, Boolean) -> Unit = { _, _ -> },
     val archive: suspend (List<Long>, Boolean) -> Unit = { _, _ -> },
     val markRead: suspend (List<Long>, Boolean) -> Unit = { _, _ -> },
-    val delete: suspend (Long, Boolean, Boolean) -> Unit = { _, _, _ -> }
+    val delete: suspend (Long, Boolean, Boolean) -> Unit = { _, _, _ -> },
+    /** Whether clearing the history of this chat only drops the copy on this device. */
+    val clearsCacheOnly: (Long) -> Boolean = { false }
 )
+
+/** The server keeps the history of a channel and of a public group for everybody, so it cannot be cleared for one member. */
+internal fun clearsCacheOnly(chat: TLRPC.Chat?): Boolean =
+    ChatObject.isChannel(chat) && (chat?.megagroup != true || ChatObject.isPublic(chat))
+
+/** Why one more chat cannot be pinned, or null if it can. The server turns down what is over the limit, but nobody would hear of it. */
+internal fun pinLimitError(pinned: Int, limit: Int): String? =
+    if (pinned < limit) null else "最多置顶 $limit 个会话，请先取消一些置顶。"
+
+/** Secret chats are pinned on this device only and have a limit of their own. */
+private fun checkPinLimit(slot: Int, dialogId: Long) {
+    val controller = MessagesController.getInstance(slot)
+    val dialog = controller.dialogs_dict.get(dialogId) ?: return
+    if (dialog.pinned) return
+    val secret = isSecretDialog(dialogId)
+    val pinned = controller.getDialogs(dialog.folder_id).count { it.pinned && it !is TLRPC.TL_dialogFolder && isSecretDialog(it.id) == secret }
+    val premium = UserConfig.getInstance(slot).isPremium
+    val limit = when {
+        dialog.folder_id != 0 -> if (premium) controller.maxFolderPinnedDialogsCountPremium else controller.maxFolderPinnedDialogsCountDefault
+        premium -> controller.config.maxPinnedDialogsCountPremium.get()
+        else -> controller.config.maxPinnedDialogsCountDefault.get()
+    }
+    pinLimitError(pinned, limit)?.let { error(it) }
+}
 
 internal fun dialogAccountIdentityValid(account: DialogAccount): Boolean =
     account.isCurrent() &&
@@ -36,10 +62,11 @@ internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0):
                 pinDialogInFolder(account.slot, folderId, dialogId, pin)
                 return@pinLabel
             }
+            if (pin) checkPinLimit(account.slot, dialogId)
             val peer = controller.getInputPeer(dialogId)
             val ok = controller.pinDialog(dialogId, pin, peer, 0)
             if (pin && !ok) {
-                error("置顶数量已达上限或该会话无法置顶。")
+                error("该会话无法置顶。")
             }
         },
         mute = { dialogId, mute ->
@@ -77,6 +104,11 @@ internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0):
                     } else if (dialog?.unread_mark == true) {
                         controller.markDialogAsUnread(dialogId, controller.getInputPeer(dialogId), 0)
                     }
+                    // Every topic of a forum has to be read by itself.
+                    if (controller.isForum(dialogId) || controller.isMonoForumWithManageRights(dialogId)) {
+                        if (controller.topicsController.getTopics(-dialogId).isNullOrEmpty()) controller.markAllTopicsAsRead(dialogId)
+                        else readForumTopics(account.slot, dialogId)
+                    }
                     clearMentionAndReactionBadges(account.slot, dialogId)
                 } else {
                     val peer = controller.getInputPeer(dialogId)
@@ -86,9 +118,13 @@ internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0):
         },
         delete = { dialogId, onlyHistory, revoke ->
             checkActiveAccount()
-            if (onlyHistory) controller.deleteDialog(dialogId, 1, revoke)
-            else leaveAndDeleteDialog(account, dialogId, revoke)
-        }
+            when {
+                !onlyHistory -> leaveAndDeleteDialog(account, dialogId, revoke)
+                clearsCacheOnly(controller.getChat(-dialogId)) -> controller.deleteDialog(dialogId, 2, false)
+                else -> controller.deleteDialog(dialogId, 1, revoke)
+            }
+        },
+        clearsCacheOnly = { dialogId -> dialogId < 0 && clearsCacheOnly(controller.getChat(-dialogId)) }
     )
 }
 

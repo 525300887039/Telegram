@@ -76,6 +76,8 @@ internal sealed interface ExpressiveDestination {
 internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
     var homeTab by mutableStateOf(initialTab)
     var visibleChat by mutableStateOf<ChatKey?>(null)
+    /** The chat list on the screen. The back key undoes a selection, a search or a folder there before it leaves the app. */
+    var dialogList: DialogListView? = null
     private var leftChat: Pair<ChatKey, Long>? = null
 
     fun leaveChat(key: ChatKey) { leftChat = key to android.os.SystemClock.elapsedRealtime() }

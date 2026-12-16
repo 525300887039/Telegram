@@ -530,6 +530,30 @@ internal fun cachedMessage(
     )
 }
 
+/** What a service message says. [prepared] saves putting the text together again where the app has it already. */
+internal fun serviceMessageText(account: Int, source: TLRPC.Message, prepared: MessageObject? = null): String = runCatching {
+    // Only pure service formatting branches: topic emoji / billing branches can start other subsystems.
+    when (val action = source.action) {
+        is TLRPC.TL_messageActionChatCreate, is TLRPC.TL_messageActionChatAddUser,
+        is TLRPC.TL_messageActionChatDeleteUser, is TLRPC.TL_messageActionChatEditTitle,
+        is TLRPC.TL_messageActionChatEditPhoto, is TLRPC.TL_messageActionChatDeletePhoto,
+        is TLRPC.TL_messageActionChatJoinedByLink, is TLRPC.TL_messageActionChatJoinedByRequest,
+        is TLRPC.TL_messageActionChannelCreate, is TLRPC.TL_messageActionChatMigrateTo,
+        is TLRPC.TL_messageActionChannelMigrateFrom, is TLRPC.TL_messageActionPinMessage,
+        is TLRPC.TL_messageActionHistoryClear, is TLRPC.TL_messageActionSetMessagesTTL,
+        is TLRPC.TL_messageActionPhoneCall, is TLRPC.TL_messageActionConferenceCall, is TLRPC.TL_messageActionGroupCall,
+        is TLRPC.TL_messageActionGroupCallScheduled, is TLRPC.TL_messageActionInviteToGroupCall,
+        is TLRPC.TL_messageActionContactSignUp, is TLRPC.TL_messageActionUserJoined, is TLRPC.TL_messageActionUserUpdatedPhoto,
+        is TLRPC.TL_messageActionScreenshotTaken, is TLRPC.TL_messageEncryptedAction,
+        is TLRPC.TL_messageActionTodoCompletions, is TLRPC.TL_messageActionTodoAppendTasks,
+        is TLRPC.TL_messageActionPollAppendAnswer, is TLRPC.TL_messageActionPollDeleteAnswer,
+        is TLRPC.TL_messageActionNoForwardsToggle, is TLRPC.TL_messageActionNoForwardsRequest,
+        is TLRPC.TL_messageActionPaidMessagesPrice, is TLRPC.TL_messageActionPaidMessagesRefunded,
+        is TLRPC.TL_messageActionCustomAction -> (prepared ?: MessageObject(account, source, false, false)).messageText.toString()
+        else -> formatServiceActionFallback(action)
+    }
+}.getOrDefault("").ifBlank { formatServiceActionFallback(source.action) }
+
 internal fun enrichCachedMessage(row: CachedMessage, account: Int): CachedMessage {
     val controller = MessagesController.getInstance(account)
     fun name(id: Long): String = DialogObject.getDialogTitle(if (id > 0) controller.getUser(id) else controller.getChat(-id))
@@ -538,23 +562,7 @@ internal fun enrichCachedMessage(row: CachedMessage, account: Int): CachedMessag
     val forwarded = source?.fwd_from?.let { header ->
         header.from_name?.takeIf { it.isNotBlank() } ?: name(DialogObject.getPeerDialogId(header.from_id))
     }.orEmpty()
-    // Only pure service formatting branches: topic emoji / billing branches can start other subsystems.
-    val text = if (row.service && source != null) runCatching {
-        when (val action = source.action) {
-            is TLRPC.TL_messageActionChatCreate, is TLRPC.TL_messageActionChatAddUser,
-            is TLRPC.TL_messageActionChatDeleteUser, is TLRPC.TL_messageActionChatEditTitle,
-            is TLRPC.TL_messageActionChatEditPhoto, is TLRPC.TL_messageActionChatDeletePhoto,
-            is TLRPC.TL_messageActionChatJoinedByLink, is TLRPC.TL_messageActionChatJoinedByRequest,
-            is TLRPC.TL_messageActionChannelCreate, is TLRPC.TL_messageActionChatMigrateTo,
-            is TLRPC.TL_messageActionChannelMigrateFrom, is TLRPC.TL_messageActionPinMessage,
-            is TLRPC.TL_messageActionHistoryClear, is TLRPC.TL_messageActionSetMessagesTTL,
-            is TLRPC.TL_messageActionPhoneCall, is TLRPC.TL_messageActionGroupCall,
-            is TLRPC.TL_messageActionGroupCallScheduled, is TLRPC.TL_messageActionInviteToGroupCall,
-            is TLRPC.TL_messageActionContactSignUp, is TLRPC.TL_messageActionScreenshotTaken,
-            is TLRPC.TL_messageActionCustomAction -> MessageObject(account, source, false, false).messageText.toString()
-            else -> formatServiceActionFallback(action)
-        }.ifBlank { formatServiceActionFallback(source.action) }
-    }.getOrDefault(formatServiceActionFallback(source.action)) else row.text
+    val text = if (row.service && source != null) serviceMessageText(account, source) else row.text
     return row.copy(text = text, sender = if (row.mine) "我" else name(row.senderId), forwarded = forwarded)
 }
 

@@ -95,13 +95,15 @@ private class FollowState {
     val topicsController = MessagesController.getInstance(account.slot).topicsController
     val topics = remember(generation, selection) {
         topicsController.getTopics(-selection.dialogId).orEmpty()
-            .map { CachedTopic(it.id.toLong(), it.title.orEmpty()) }
+            .map { CachedTopic(it.id.toLong(), it.title.orEmpty(), it.unread_count) }
     }
+    val moreTopics = topics.isNotEmpty() && !topicsController.endIsReached(-selection.dialogId)
+    LaunchedEffect(selection) { preloadForumTopics(account.slot, selection.dialogId) }
     if (topicId != 0L && topics.isNotEmpty() && topicsController.endIsReached(-selection.dialogId) && topics.none { it.id == topicId }) {
         LaunchedEffect(topics) { topicId = 0 }
         return
     }
-    TopicSelector(topics, topicId) { topicId = it }
+    TopicSelector(topics, topicId, onMore = if (moreTopics) ({ topicsController.loadTopics(-selection.dialogId) }) else null) { topicId = it }
     val target = ChatKey(account, selection.dialogId, topicId)
     val context = LocalContext.current
     key(target) {
@@ -286,12 +288,16 @@ private class FollowState {
     }
 }
 
-@Composable internal fun TopicSelector(topics: List<CachedTopic>, selected: Long, onSelect: (Long) -> Unit) {
+@Composable internal fun TopicSelector(topics: List<CachedTopic>, selected: Long, onMore: (() -> Unit)? = null, onSelect: (Long) -> Unit) {
     if (topics.isEmpty()) return
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         (listOf(CachedTopic(0, "全部消息")) + topics).forEach { topic ->
-            FilterChip(selected == topic.id, { onSelect(topic.id) }, label = { Text(topic.title, maxLines = 1) })
+            FilterChip(
+                selected == topic.id, { onSelect(topic.id) },
+                label = { Text(if (topic.unread > 0) "${topic.title} · ${topic.unread}" else topic.title, maxLines = 1) }
+            )
         }
+        if (onMore != null) AssistChip(onMore, label = { Text("更多话题") })
     }
 }
 
@@ -528,7 +534,7 @@ private class FollowState {
         }
     }
     if (onContentSeen != null && autoMarkReadEnabled) {
-        SeenContentEffect(displayItems, position, chatInView && positionSettled) { onContentSeen(it, false) }
+        SeenContentEffect(displayItems, position, chatInView && positionSettled, target) { onContentSeen(it, false) }
     }
     // Messages count as waiting from the last one that was read, or from the end that the chat had when it was opened.
     var endWhenOpened by remember(target) { mutableStateOf<Int?>(null) }
@@ -1723,8 +1729,13 @@ private class FollowState {
         } else if (filling == HistoryPage.Newer) {
             LinearProgressIndicator(Modifier.align(Alignment.BottomCenter).fillMaxWidth())
         }
-        if (showScrollToBottom) {
-            Box(Modifier.align(Alignment.BottomEnd).padding(14.dp)) {
+        Column(
+            Modifier.align(Alignment.BottomEnd).padding(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            UnreadJumpButtons(target, if (autoMarkReadEnabled) onContentSeen else null, { screen.feedback = it }, onJump = ::jumpToMessage)
+            if (showScrollToBottom) {
                 BadgedBox(
                     badge = {
                         if (waiting > 0) {

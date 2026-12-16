@@ -321,6 +321,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         check(viewerItems(rows, 3).map { it.id } == listOf(1, 2, 3) && viewerItems(rows, 99).isEmpty())
         var opened by mutableStateOf(true)
         var hostActive by mutableStateOf(true)
+        var viewed by mutableStateOf(rows)
         runOnMainSync {
             owner.registry.currentState = Lifecycle.State.RESUMED
             checkNotNull(composeView(activity.window.decorView)).setContent {
@@ -329,7 +330,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
                         Column(Modifier.fillMaxSize().systemBarsPadding()) {
                             Text("查看器已返回，草稿仍在")
                             TextButton(onClick = { opened = true }) { Text("重开查看器") }
-                            if (opened) LocalMediaViewer(rows, 1) { opened = false }
+                            if (opened) LocalMediaViewer(viewed, 1) { opened = false }
                         }
                     }
                 }
@@ -385,7 +386,13 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         image.writeBytes(imageBytes)
         tap("重新读取图片"); await("restored image") { nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
         runOnMainSync { hostActive = false }
-        await("host fragment pause closes viewer") { !has("关闭查看器") && has("查看器已返回，草稿仍在") }
+        settle()
+        check(has("关闭查看器")) { "The picture is gone after a look at another app" }
+        runOnMainSync { hostActive = true; viewed = listOf(rows[0].copy(secretMediaTtlSeconds = 60)) }
+        settle()
+        check(has("关闭查看器"))
+        runOnMainSync { hostActive = false }
+        await("timed media does not stay open") { !has("关闭查看器") && has("查看器已返回，草稿仍在") }
         check(UserConfig.selectedAccount == originalAccount)
         store.retainAccounts(emptyList()); check(prefs.all.isEmpty())
         progress("PASS: ${if (skipVideoForEmulator) "image viewer (video BLOCKED)" else "file-only viewer"}${if (skipImeForEmulator) ", keyboard geometry SKIPPED" else ""} and isolated business callbacks; real server sending NOT executed")

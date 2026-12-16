@@ -29,6 +29,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.AudioAttributes
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.common.VideoSize
 import kotlinx.coroutines.delay
@@ -84,6 +87,26 @@ internal fun canPauseVideo(playWhenReady: Boolean, state: Int): Boolean =
 internal fun <T : Any> keepPlaybackSource(opened: T?, stillReadable: (T) -> Boolean, resolve: () -> T?): T? =
     opened?.takeIf(stillReadable) ?: resolve()
 
+/**
+ * A stream goes on to load the whole file, like a download, and has to be told when its player is gone. It closes a moment
+ * later than that and asks for more until then, so it is told once more at its end.
+ */
+private class StreamEnd(private val slot: Int, private val document: TLRPC.Document) : TransferListener {
+    @Volatile private var released = false
+
+    fun release() {
+        released = true
+        FileLoader.getInstance(slot).cancelLoadFile(document)
+    }
+
+    override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+        if (released) FileLoader.getInstance(slot).cancelLoadFile(document)
+    }
+    override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+    override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+    override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) = Unit
+}
+
 @Composable
 internal fun ExpressiveExoVideo(
     slot: Int,
@@ -112,6 +135,11 @@ internal fun ExpressiveExoVideo(
         }
         return
     }
+    // Null for a download that was asked for before: it goes on without the player.
+    val stream = remember(slot, dialog, row.id, document, uri) {
+        row.source?.media?.document?.takeIf { uri.scheme == "tg" && !FileLoader.getInstance(slot).isLoadingFile(FileLoader.getAttachFileName(it)) }
+            ?.let { StreamEnd(slot, it) }
+    }
     val player = remember(slot, dialog, row.id, document, uri) {
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -121,7 +149,7 @@ internal fun ExpressiveExoVideo(
             .setAudioAttributes(audioAttributes, true)
             .build()
             .apply {
-                val factory = ExtendedDefaultDataSourceFactory(context, "Mozilla/5.0")
+                val factory = ExtendedDefaultDataSourceFactory(context, "Mozilla/5.0", stream)
                 setMediaSource(ProgressiveMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri(uri)))
                 prepare()
             }
@@ -212,6 +240,7 @@ internal fun ExpressiveExoVideo(
         onDispose {
             player.removeListener(listener)
             player.release()
+            stream?.release()
             if (landscape) AndroidUtilities.findActivity(context)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }

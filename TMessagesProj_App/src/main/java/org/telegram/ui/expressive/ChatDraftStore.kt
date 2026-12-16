@@ -205,6 +205,21 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             private set
     }
 
+    /** A recording that was stopped, but is neither used nor thrown away yet. Null: it was. */
+    fun keepRecording(key: ChatKey, voice: VoiceRecording?) {
+        // Its file is an "attachment" here too, which keeps it from being cleared away.
+        val json = voice?.let { JSONObject().put("attachment", it.attachment().json()).put("seconds", it.seconds).toString() }
+        prefs.edit().putString("${key.storageKey}:voice", json).apply()
+    }
+
+    fun keptRecording(key: ChatKey): VoiceRecording? = prefs.getString("${key.storageKey}:voice", null)?.let { raw ->
+        runCatching {
+            val json = JSONObject(raw)
+            val voice = DraftAttachment.fromJson(json.getJSONObject("attachment"))
+            VoiceRecording(File(voice.path), voice.mime, voice.waveform, json.optInt("seconds"))
+        }.getOrNull()
+    }?.takeIf { it.file.isFile }
+
     fun submittedCopies(key: ChatKey): List<String> = prefs.all.filterKeys { it.startsWith("${key.storageKey}:sent:") }
         .values.map {
             JSONObject(it as String).let { json ->

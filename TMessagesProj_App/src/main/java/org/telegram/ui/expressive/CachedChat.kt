@@ -353,7 +353,7 @@ private class FollowState {
     }
     val screen = remember(target) { ChatScreenState() }
     var draft by remember(target) { mutableStateOf(restored.getOrThrow()) }
-    var viewer by rememberSaveable(target) { mutableStateOf<Int?>(null) }
+    var viewer by remember(target) { mutableStateOf<Int?>(null) }
     val scope = rememberCoroutineScope()
     var searchOpen by rememberSaveable(target) { mutableStateOf(autoOpenSearch) }
     LaunchedEffect(autoOpenSearch) { if (autoOpenSearch) searchOpen = true }
@@ -1279,7 +1279,7 @@ private class FollowState {
         }
     }
     Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
-        CompositionLocalProvider(LocalChatMediaActive provides (LocalChatMediaActive.current && viewer == null)) {
+        ChatMediaScope(target, messages, viewer == null) {
         Box(Modifier.fillMaxSize().expressiveChatBackground(MaterialTheme.colorScheme.surfaceContainer)) {
         // The first frame would show the end of the chat, whatever the place is that the list is about to go to.
         val placing = !positionRestored && !loading && result?.isSuccess == true && messages.isNotEmpty()

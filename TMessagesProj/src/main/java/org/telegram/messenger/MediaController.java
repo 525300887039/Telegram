@@ -1963,8 +1963,11 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         }
     }
 
+    /** The chat composer records with a recorder of its own. The sounds of the app would be in the recording. */
+    public volatile boolean composerRecording;
+
     public boolean isRecordingAudio() {
-        return recordStartRunnable != null || audioRecorderV2StartRunnable != null || recordingAudio != null;
+        return composerRecording || recordStartRunnable != null || audioRecorderV2StartRunnable != null || recordingAudio != null;
     }
 
     public int getRecordingGuid() {

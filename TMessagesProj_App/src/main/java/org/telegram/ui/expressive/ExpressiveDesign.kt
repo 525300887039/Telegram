@@ -330,6 +330,14 @@ internal object ExpressiveIcons {
             )
         }
     }
+    val SkipNext: ImageVector by lazy {
+        stroke("SkipNext") {
+            linePath(
+                { moveTo(6f, 5.5f); lineTo(15.5f, 12f); lineTo(6f, 18.5f); close() },
+                { moveTo(18.5f, 5.5f); lineTo(18.5f, 18.5f) }
+            )
+        }
+    }
     val Check: ImageVector by lazy {
         stroke("Check") {
             linePath({ moveTo(5f, 12.5f); lineTo(9.5f, 17f); lineTo(19f, 7f) })

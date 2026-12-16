@@ -125,7 +125,9 @@ private class ViewerExport(private val scope: CoroutineScope) {
     val items = remember(messages, selected) { viewerItems(messages, selected) }
     val active = LocalChatMediaActive.current
     val hostOwner = LocalLifecycleOwner.current
-    LaunchedEffect(active) { if (!active) onClose() }
+    // What plays is paused when the app is left, and the page is still there afterwards. Only what is timed does not stay open.
+    val timed = items.any { it.secretMediaTtlSeconds > 0 }
+    LaunchedEffect(active, timed) { if (!active && timed) onClose() }
     val scope = rememberCoroutineScope()
     var current by rememberSaveable(selected) { mutableIntStateOf(selected) }
     val pagerState = rememberPagerState(initialPage = items.indexOfFirst { it.id == selected }.coerceAtLeast(0)) { items.size }

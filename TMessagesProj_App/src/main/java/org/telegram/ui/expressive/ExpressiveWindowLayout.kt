@@ -8,8 +8,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 
 internal enum class ExpressiveWindowClass {
     Compact,   // < 600.dp
@@ -36,6 +38,13 @@ internal fun isReducedMotionEnabled(context: Context): Boolean = runCatching {
     Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
 }.getOrDefault(false)
 
+/** 45 % of what the rail and the dividers leave. From inside of BoxWithConstraints, the panes could not be moved. */
+private fun Modifier.listPaneWidth(): Modifier = layout { measurable, constraints ->
+    val width = ((constraints.maxWidth - 1.dp.roundToPx()) * 0.45f).roundToInt().coerceIn(140.dp.roundToPx(), 340.dp.roundToPx())
+    val pane = measurable.measure(constraints.copy(minWidth = width, maxWidth = width))
+    layout(pane.width, pane.height) { pane.place(0, 0) }
+}
+
 /**
  * Adaptive 3-tier shell driven solely by real-time BoxWithConstraints maxWidth:
  * - Compact (<600dp): single-pane stack (bottom NavigationBar owned by host Scaffold)
@@ -56,10 +65,14 @@ internal fun ExpressiveAdaptiveShell(
     listPane: @Composable () -> Unit,
     detailPane: @Composable () -> Unit
 ) {
+    // When the device is turned, the panes move with all that they remember: an open picture, a video that plays, what is
+    // being recorded. Composed anew, they would lose it.
+    val list = remember { movableContentOf<@Composable () -> Unit> { pane -> pane() } }
+    val detail = remember { movableContentOf<@Composable () -> Unit> { pane -> pane() } }
     when (windowClass) {
         ExpressiveWindowClass.Compact -> {
             Box(Modifier.fillMaxSize()) {
-                if (hasDetail) detailPane() else listPane()
+                if (hasDetail) detail(detailPane) else list(listPane)
             }
         }
         ExpressiveWindowClass.Medium -> {
@@ -68,27 +81,24 @@ internal fun ExpressiveAdaptiveShell(
                 VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                     Box(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
-                        if (hasDetail) detailPane() else listPane()
+                        if (hasDetail) detail(detailPane) else list(listPane)
                     }
                 }
             }
         }
         ExpressiveWindowClass.Expanded -> {
-            BoxWithConstraints(Modifier.fillMaxSize()) {
-                val listWidth = ((maxWidth - 74.dp) * 0.45f).coerceIn(140.dp, 340.dp)
-                Row(Modifier.fillMaxSize()) {
-                    ExpressiveNavRail(homeTab, onSelectTab, tabsEnabled, onOpenSavedMessages, savedMessagesSelected, railHeader)
-                    VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    Box(Modifier.width(listWidth).fillMaxHeight()) {
-                        listPane()
-                    }
-                    VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    Box(Modifier.weight(1f).fillMaxHeight()) {
-                        if (hasDetail) {
-                            detailPane()
-                        } else {
-                            ExpandedEmptyDetailCard(onNewChat, onOpenSavedMessages)
-                        }
+            Row(Modifier.fillMaxSize()) {
+                ExpressiveNavRail(homeTab, onSelectTab, tabsEnabled, onOpenSavedMessages, savedMessagesSelected, railHeader)
+                VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Box(Modifier.listPaneWidth().fillMaxHeight()) {
+                    list(listPane)
+                }
+                VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Box(Modifier.weight(1f).fillMaxHeight()) {
+                    if (hasDetail) {
+                        detail(detailPane)
+                    } else {
+                        ExpandedEmptyDetailCard(onNewChat, onOpenSavedMessages)
                     }
                 }
             }

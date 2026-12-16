@@ -29,7 +29,9 @@ internal data class GlobalAudioState(
     val progress: Float = 0f,
     val positionSec: Int = 0,
     val durationSec: Int = 0,
-    val speed: Float = 1f
+    val speed: Float = 1f,
+    /** There is other music to go on with. */
+    val hasNext: Boolean = false
 ) {
     val active: Boolean get() = messageId != 0
 }
@@ -75,7 +77,8 @@ private fun readGlobalAudioState(): GlobalAudioState {
         progress = obj.audioProgress.coerceIn(0f, 1f),
         positionSec = obj.audioProgressSec,
         durationSec = obj.duration.toInt(),
-        speed = mc.getPlaybackSpeed(!voice)
+        speed = mc.getPlaybackSpeed(!voice),
+        hasNext = obj.isMusic && mc.playlist.size > 1
     )
 }
 
@@ -113,10 +116,45 @@ internal fun rememberGlobalAudioState(): State<GlobalAudioState> {
     return GlobalAudioStateHolder.state
 }
 
+/** What else there is to hear in the chat that a message is played from. */
+internal class AudioQueue(val topicId: Long) {
+    var messages: List<CachedMessage> = emptyList()
+}
+
+internal val LocalAudioQueue = staticCompositionLocalOf<AudioQueue?> { null }
+
+/** The messages of a chat. Nothing moves in them while [active] is false. */
+@Composable
+internal fun ChatMediaScope(target: ChatKey, messages: List<CachedMessage>, active: Boolean, content: @Composable () -> Unit) {
+    val queue = remember(target) { AudioQueue(if (target.isCommentThread) 0L else target.topicId) }
+    SideEffect { queue.messages = messages }
+    CompositionLocalProvider(LocalChatMediaActive provides (LocalChatMediaActive.current && active), LocalAudioQueue provides queue, content = content)
+}
+
+/** The voice messages that come after the message [id]. [messages] begin with the newest. Those that can be heard only once have to be opened. */
+internal fun voicesAfter(id: Int, messages: List<CachedMessage>): List<CachedMessage> =
+    messages.subList(0, messages.indexOfFirst { it.id == id }.coerceAtLeast(0)).asReversed()
+        .filter { it.source != null && !it.unsent && it.media?.kind == MediaKind.Voice && it.media.secretTtlSeconds == 0 }
+
+/** Plays [start], and after it the voice messages that follow, or the other music of the chat. */
+internal fun playWithQueue(slot: Int, start: MessageObject, queue: AudioQueue?) {
+    val mc = MediaController.getInstance()
+    val messages = queue?.messages.orEmpty()
+    fun objects(rows: List<CachedMessage>) = rows.filter { it.id != start.id }
+        .mapTo(arrayListOf(start)) { MessageObject(slot, it.source, false, false).apply { mediaExists = it.media?.file != null } }
+    if (start.isVoice) {
+        mc.setVoiceMessagesPlaylist(if (mc.playMessage(start)) objects(voicesAfter(start.id, messages)) else null, false)
+    } else {
+        // It looks up the rest of the music, which is not loaded here, by itself.
+        mc.setPlaylist(objects(messages.filter { it.source != null && it.media?.kind == MediaKind.Audio }), start, 0L, true, null, queue?.topicId ?: 0L)
+    }
+}
+
 /** P2-B2: plays a voice / audio bubble through MediaController (notification controls, proximity, queue). */
 @Composable
 internal fun NativeMessageAudioPlayer(accountSlot: Int, source: TLRPC.Message, isVoice: Boolean) {
     val globalState = rememberGlobalAudioState()
+    val queue = LocalAudioQueue.current
     // A reload brings a new source that knows the message was played; the old one would report it once more.
     val messageObject = remember(accountSlot, source) { MessageObject(accountSlot, source, false, false) }
     // Bubbles that are not playing see a constant idle state and skip the per-tick progress updates.
@@ -136,7 +174,7 @@ internal fun NativeMessageAudioPlayer(accountSlot: Int, source: TLRPC.Message, i
                 onClick = {
                     if (isThis && global.playing) mc.pauseMessage(mc.playingMessageObject)
                     else if (isThis) mc.playMessage(mc.playingMessageObject)
-                    else mc.playMessage(messageObject)
+                    else playWithQueue(accountSlot, messageObject, queue)
                 },
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                 shape = RoundedCornerShape(14.dp)
@@ -193,6 +231,9 @@ internal fun ExpressiveAudioPlayerBar(
                     if (state.playing) mc.pauseMessage(obj) else mc.playMessage(obj)
                 }) { Text(if (state.playing) "暂停" else "播放") }
                 Text(state.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                if (state.hasNext) IconButton(onClick = { mc.playNextMessage() }) {
+                    Icon(ExpressiveIcons.SkipNext, contentDescription = "下一首", modifier = Modifier.size(20.dp))
+                }
                 TextButton(onClick = { mc.setPlaybackSpeed(!state.isVoice, nextPlaybackSpeed(state.speed)) }) {
                     Text(formatPlaybackSpeed(state.speed))
                 }

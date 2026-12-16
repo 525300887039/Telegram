@@ -946,12 +946,12 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
 
     if (sendOptions != SendOptions()) SendOptionsBanner(sendOptions, onClear = { sendOptions = SendOptions() })
 
-    val onVoiceReady = { voiceAtt: DraftAttachment -> onDraft(draft.withAttachments(listOf(voiceAtt))) }
     val voiceController = rememberVoiceRecorderController(
         key = key,
-        enabled = draft.submission.isEmpty(),
+        draft = draft,
         voiceRestriction = voiceRestriction,
-        onVoiceReady = onVoiceReady
+        store = store,
+        onVoiceReady = { voice -> onDraft(draft.withAttachments(listOf(voice))) }
     )
 
     // Usually the handoff takes no time. One that does not come needs a look at the messages.
@@ -962,14 +962,7 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
     if ((hasPickerProvider || pickerController.canCapture) && (!sending || uncertain)) {
         AttachmentBannerAndPreview(draft, pickerController, onDraft)
     }
-    ChatVoiceRecorderBar(
-        key = key,
-        enabled = draft.submission.isEmpty(),
-        voiceRestriction = voiceRestriction,
-        onVoiceReady = onVoiceReady,
-        triggerRecordNonce = voiceTriggerNonce,
-        controller = voiceController
-    )
+    ChatVoiceRecorderBar(voiceController, voiceTriggerNonce)
 
     if (draft.submission.isEmpty() && restriction == null) {
         ChatInputAssistStrip(
@@ -1209,7 +1202,7 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
                 }
             }
         } else {
-            VoiceRecordButton(key, enabled = draft.submission.isEmpty() && voiceRestriction == null, controller = voiceController)
+            VoiceRecordButton(key, enabled = voiceController.wanted, controller = voiceController)
         }
     }
 
@@ -1246,7 +1239,7 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
                 ComposerToolButton(
                     "录制语音",
                     onClick = { voiceTriggerNonce++; toolsOpen = false },
-                    enabled = draft.submission.isEmpty() && voiceRestriction == null,
+                    enabled = voiceController.wanted,
                     icon = ExpressiveIcons.Mic
                 )
                 ComposerToolButton(if (formatBarOpen) "隐藏格式栏" else "文本格式", onClick = { formatBarOpen = !formatBarOpen; toolsOpen = false })

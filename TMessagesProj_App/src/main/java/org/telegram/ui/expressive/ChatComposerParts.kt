@@ -149,7 +149,7 @@ internal fun VoiceRecordButton(key: ChatKey, enabled: Boolean, controller: Voice
                 contentDescription = "录制语音"
                 role = Role.Button
                 onClick(label = "录制语音") {
-                    if (enabled && !controller.recording && !controller.stopping && controller.recordedFile == null) {
+                    if (enabled && controller.free) {
                         controller.requestAndStartRecording()
                         true
                     } else false
@@ -160,26 +160,31 @@ internal fun VoiceRecordButton(key: ChatKey, enabled: Boolean, controller: Voice
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val downMs = android.os.SystemClock.uptimeMillis()
-                        if (controller.recording || controller.stopping || controller.recordedFile != null) {
-                            return@awaitEachGesture
-                        }
+                        if (!controller.free) return@awaitEachGesture
                         controller.beginHold()
                         var decided = RecordGesture.None
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            val dx = change.position.x - down.position.x
-                            val dy = change.position.y - down.position.y
-                            if (decided == RecordGesture.None) {
-                                decided = classifyRecordGesture(dx, dy, lockPx, cancelPx)
-                                when (decided) {
-                                    RecordGesture.Lock -> controller.lockHold()
-                                    RecordGesture.Cancel -> controller.cancelHold()
-                                    RecordGesture.None -> Unit
+                        var ended = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                val dx = change.position.x - down.position.x
+                                val dy = change.position.y - down.position.y
+                                if (decided == RecordGesture.None) {
+                                    decided = classifyRecordGesture(dx, dy, lockPx, cancelPx)
+                                    when (decided) {
+                                        RecordGesture.Lock -> controller.lockHold()
+                                        RecordGesture.Cancel -> controller.cancelHold()
+                                        RecordGesture.None -> Unit
+                                    }
                                 }
+                                if (!change.pressed) break
+                                change.consume()
                             }
-                            if (!change.pressed) break
-                            change.consume()
+                            ended = true
+                        } finally {
+                            // Turning the device takes the button away from the finger. The recording goes on without it.
+                            if (!ended) { controller.lockHold(); controller.finishHold(0L) }
                         }
                         if (decided == RecordGesture.None) {
                             controller.finishHold(android.os.SystemClock.uptimeMillis() - downMs)

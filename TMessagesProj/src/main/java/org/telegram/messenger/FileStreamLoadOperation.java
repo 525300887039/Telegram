@@ -29,6 +29,7 @@ import org.telegram.tgnet.TLRPC;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.RandomAccessFile;
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
@@ -230,8 +231,8 @@ public class FileStreamLoadOperation implements DataSource, FileLoadOperationStr
                     bytesTransferred(bytesRead);
                 }
             } catch (InterruptedException e) {
-                FileLog.e(e);
-                return C.RESULT_NOTHING_READ;
+                // The loader wants to stop. It would take any other answer for a number of bytes and read on, waiting for data.
+                throw new InterruptedIOException();
             } catch (Exception e) {
                 throw new IOException(e);
             }

@@ -1,0 +1,417 @@
+package org.telegram.debug
+
+import org.telegram.ui.expressive.*
+
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioManager
+import android.os.Handler
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import org.telegram.SQLite.SQLiteDatabase
+import org.telegram.messenger.ApplicationLoader
+import org.telegram.messenger.FileLoader
+import org.telegram.messenger.MessageObject
+import org.telegram.messenger.MessagesController
+import org.telegram.messenger.MessagesStorage
+import org.telegram.messenger.SendMessagesHelper
+import org.telegram.messenger.UserConfig
+import org.telegram.tgnet.TLRPC
+import java.io.File
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+
+// Pictures that are sent, what stands around a message, and the headphones. Like the repairs of the audit, this is for a
+// signed-out device: nothing is asked of an account, and what would be sent ends up in a list.
+
+private typealias Outgoing = SendMessagesHelper.SendMessageParams
+
+private val Outgoing.longestSide: Int get() = photo?.sizes.orEmpty().maxOfOrNull { maxOf(it.w, it.h) } ?: 0
+
+// ---- Sending ----
+
+/** Stands in for the only part that talks to Telegram, and keeps what it is handed. */
+private class KeptSender : SendMessagesHelper(0) {
+    val sent: MutableList<SendMessageParams> = Collections.synchronizedList(ArrayList())
+    override fun sendMessage(params: SendMessageParams) { sent += params }
+}
+
+/** The app sends with [sender] for the length of [work]. */
+private fun ReadOnlyDialogsCheck.sendingWith(sender: KeptSender, work: () -> Unit) {
+    @Suppress("UNCHECKED_CAST")
+    val senders = SendMessagesHelper::class.java.getDeclaredField("Instance").apply { isAccessible = true }.get(null) as Array<SendMessagesHelper?>
+    val own = SendMessagesHelper.getInstance(0)
+    senders[0] = sender
+    try { work() } finally {
+        senders[0] = own
+        runOnMainSync { stopListening(sender, 0) }
+        sender.sent.forEach { message -> message.photo?.sizes?.forEach { FileLoader.getInstance(0).getPathToAttach(it, true).delete() } }
+    }
+}
+
+/** Goes through all that the composer and the share sheet do, up to the door. */
+internal fun ReadOnlyDialogsCheck.checkPicturesGoOut() {
+    val app = ApplicationLoader.applicationContext
+    val controller = MessagesController.getInstance(0)
+    val account = DialogAccount(0, 0, UserConfig.getInstance(0).loginTime)
+    val friend = TLRPC.TL_user().apply { id = 9_400_001; access_hash = 1; first_name = "示例" }
+    fun group(number: Long, build: TLRPC.Chat.() -> Unit) = TLRPC.TL_channel().apply {
+        id = number; access_hash = 1; title = "示例群"; megagroup = true; photo = TLRPC.TL_chatPhotoEmpty()
+        default_banned_rights = TLRPC.TL_chatBannedRights()
+        build()
+    }
+    val slow = group(9_400_002) { slowmode_enabled = true }
+    val strict = group(9_400_003) { default_banned_rights.send_docs = true }
+    val here = ChatKey(account, friend.id)
+    val inSlow = ChatKey(account, -slow.id)
+    val inStrict = ChatKey(account, -strict.id)
+    val metadata = PermissionMetadata().apply { userFull = TLRPC.TL_userFull().apply { id = friend.id } }
+    runOnMainSync {
+        controller.putUser(friend, false)
+        for (chat in listOf(slow, strict)) { controller.putChat(chat, false); controller.putChatFull(TLRPC.TL_channelFull().apply { id = chat.id }) }
+    }
+    val sender = KeptSender()
+    val staging = File(shareStagingRoot(app), "check").apply { mkdirs() }
+    fun sentSince(before: Int, count: Int): List<Outgoing> {
+        await("$count messages go out") { sender.sent.size >= before + count }
+        SystemClock.sleep(200)
+        return sender.sent.drop(before).also { check(it.size == count) { "${it.size} messages went out, and not $count" } }
+    }
+    fun photo(key: ChatKey, name: String, width: Int, height: Int): DraftAttachment {
+        val file = picture(File(attachmentDirectory(app, key).apply { mkdirs() }, name), width, height)
+        return DraftAttachment(file.absolutePath, name, "image/png", MediaKind.Photo, file.length())
+    }
+    fun gif(key: ChatKey, name: String): DraftAttachment {
+        val file = movingGif(File(attachmentDirectory(app, key).apply { mkdirs() }, name))
+        return DraftAttachment(file.absolutePath, name, "image/gif", MediaKind.Gif, file.length())
+    }
+    fun send(key: ChatKey, vararg items: DraftAttachment): List<Outgoing> {
+        val before = sender.sent.size
+        val draft = LocalChatDraft("说明").withAttachments(items.toList()).copy(submission = "token")
+        val business = nativeChatBusiness(key, metadata)
+        runBlocking(Dispatchers.Main) { business.send(draft, draft.submission, business.readDraft()) }
+        return sentSince(before, items.size)
+    }
+    try {
+        sendingWith(sender) {
+            val mixed = send(here, photo(here, "a.png", 1080, 2400), photo(here, "b.png", 1200, 900), gif(here, "c.gif"), photo(here, "d.png", 1080, 6000))
+            check(mixed.all { it.peer == friend.id && it.params["expressive_submission"] == "token" && it.params["expressive_keep_draft"] == "1" })
+            check(mixed.map { it.params["expressive_album_index"] } == listOf("0", "1", "2", "3")) { "Order: ${mixed.map { it.params["expressive_album_index"] }}" }
+            check(mixed.map { it.caption.orEmpty() } == listOf("说明", "", "", "")) { "Texts: ${mixed.map { it.caption }}" }
+            val groups = mixed.map { it.params["groupId"] }
+            check(groups[0] != null && groups[0] == groups[1] && groups[2] == null && groups[3] == null) { "Albums: $groups" }
+            check(mixed[0].longestSide == 1280 && mixed[1].longestSide == 1200) { "A usual photo has ${mixed[0].longestSide} and ${mixed[1].longestSide} pixels" }
+            check(MessageObject.isGifDocument(mixed[2].document) && FileLoader.getDocumentFileName(mixed[2].document) == "animation.gif") { "The GIF does not move" }
+            check(mixed[3].longestSide == 2560 && mixed[3].sendingHighQuality) { "The long screenshot has ${mixed[3].longestSide} pixels" }
+
+            val album = send(here, photo(here, "e.png", 1200, 900), photo(here, "f.png", 1080, 6000))
+            check(album[0].params["groupId"] == album[1].params["groupId"] && album.map { it.longestSide } == listOf(1200, 2560)) { "In an album it has ${album[1].longestSide} pixels" }
+
+            val endless = photo(here, "g.png", 1080, 8000)
+            val whole = send(here, endless).single()
+            check(whole.photo == null && whole.params["forceDocument"] == "1" && whole.caption == "说明")
+            check(whole.document.size == endless.bytes && FileLoader.getDocumentFileName(whole.document) == "g.png") { "It is not the file that was picked" }
+
+            val sharper = send(inStrict, photo(inStrict, "h.png", 1080, 8000)).single()
+            check(sharper.document == null && sharper.longestSide == 2560) { "Where files are not allowed, it has to be a photo" }
+
+            val before = sender.sent.size
+            val refused = runCatching { send(inSlow, photo(inSlow, "i.png", 600, 400), gif(inSlow, "j.gif")) }.exceptionOrNull()
+            check(refused is NotSubmitted && refused.message.orEmpty().startsWith("慢速模式下一次只能发送一条消息") && sender.sent.size == before) { "In slow mode: $refused" }
+            send(inSlow, photo(inSlow, "k.png", 600, 400), photo(inSlow, "l.png", 600, 400)) // An album counts as one.
+
+            fun share(text: String, count: Int, vararg files: StagedShareFile): List<Outgoing> {
+                val first = sender.sent.size
+                runOnMainSync { dispatchShareToTarget(0, friend.id, text, files.toList()) }
+                return sentSince(first, count)
+            }
+            fun staged(file: File, mime: String, kind: MediaKind, quality: PhotoQuality = PhotoQuality.Standard) = StagedShareFile(file.absolutePath, file.name, mime, kind, file.length(), quality)
+            val shared = share("看这个", 3, staged(File(staging, "note.txt").apply { writeText("文件内容") }, "text/plain", MediaKind.Document),
+                staged(movingGif(File(staging, "m.gif")), "image/gif", MediaKind.Gif), staged(picture(File(staging, "n.png"), 1080, 6000), "image/png", MediaKind.Photo, PhotoQuality.Sharp))
+            check(shared[0].longestSide == 2560 && MessageObject.isGifDocument(shared[1].document) && shared[2].document?.mime_type == "text/plain") { "Shared: ${shared.map { it.document?.mime_type ?: "photo ${it.longestSide}" }}" }
+            check(shared.map { it.caption.orEmpty() } == listOf("看这个", "", "")) { "Texts: ${shared.map { it.caption }}" }
+            val long = share("字".repeat(1100), 2, staged(picture(File(staging, "o.png"), 600, 400), "image/png", MediaKind.Photo))
+            check(long.map { it.message.orEmpty().length }.sorted() == listOf(0, 1100) && long.all { it.caption.isNullOrEmpty() }) { "A text that is too long for a caption has to go by itself" }
+        }
+    } finally {
+        listOf(here, inSlow, inStrict).forEach { attachmentDirectory(app, it).deleteRecursively() }
+        staging.deleteRecursively()
+    }
+}
+
+/** The list starts with what is in memory, goes on where it ends, and a search has the rest. */
+internal fun ReadOnlyDialogsCheck.checkForwardList(activity: Activity) {
+    val far = ForwardTarget(900, "很久没聊的人")
+    var listed = 20
+    val asked = AtomicInteger()
+    val gone = Collections.synchronizedList(ArrayList<Long>())
+    val actions = ChatMessageActions(
+        forwardTargets = { (1..listed).map { ForwardTarget(it.toLong(), "会话 $it") } },
+        moreForwardTargets = { asked.incrementAndGet(); delay(100); (listed < 60).also { more -> if (more) listed += 20 } },
+        findForwardTargets = { query -> listOf(far, ForwardTarget(3, "会话 3")).filter { query in it.name } },
+        forwardWithOptions = { _, target, _ -> gone += target.dialogId }
+    )
+    show(activity) { AdvancedForwardDialog(listOf(post(1)), actions, onFeedback = {}, onDone = {}, onDismiss = {}) }
+    await("the beginning of the list") { has("会话 1") }
+    SystemClock.sleep(600)
+    check(asked.get() == 0) { "It reads on although the end is not in view" }
+    fun list() = generateSequence(nodes().first { it.text?.startsWith("会话 ") == true }) { it.parent }.first { it.isScrollable }
+    var pages = 0
+    while (!has("会话 60") && pages++ < 40) { list().performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD); settle(); SystemClock.sleep(150) }
+    check(has("会话 60")) { "The list ends early" }
+    SystemClock.sleep(1500)
+    check(asked.get() in 3..6) { "Asked ${asked.get()} times for more" }
+
+    search("很久")
+    await("somebody who is not in the list") { has("很久没聊的人") && !has("会话 60") }
+    tap("很久没聊的人")
+    await("picked") { has("转发（1）") }
+    search("")
+    await("who was picked stays in sight") { has("很久没聊的人") && has("会话 1") }
+    search("会话 3")
+    await("found twice, shown once") { !has("很久没聊的人") && nodes().count { it.text?.toString() == "会话 3" && it.className != "android.widget.EditText" } == 1 }
+    tap("转发（1）")
+    await("it goes there") { gone.toList() == listOf(900L) }
+}
+
+internal fun checkStoredChatNames(folder: File) {
+    val db = SQLiteDatabase(File(folder, "names.db").absolutePath)
+    fun run(sql: String) = db.executeFast(sql).stepThis().dispose()
+    try {
+        MessagesStorage.createTables(db)
+        listOf(11 to "李雷;;;lilei", 12 to "100% 折扣;;;sale_bot", 13 to "韩梅梅;;;hmm", 14 to "雷婷;;;").forEach { (id, name) -> run("INSERT INTO users VALUES($id, '$name', 0, NULL)") }
+        listOf(21 to "雷达小组", 22 to "a_b", 23 to "axb").forEach { (id, name) -> run("INSERT INTO chats VALUES($id, '$name', NULL)") }
+        listOf(11 to 100, 12 to 90, -21 to 300, -22 to 50, -23 to 40).forEach { (id, date) -> run("INSERT INTO dialogs(did, date) VALUES($id, $date)") }
+        listOf(11, 14).forEach { run("INSERT INTO contacts VALUES($it, 1)") }
+        fun found(query: String) = storedChatsByName(db, query)
+        check(found("雷") == listOf(-21L, 11L, 14L)) { "By a part of the name, the latest first and contacts without a chat last: ${found("雷")}" }
+        check(found("@LiLei") == listOf(11L)) { "By the username: ${found("@LiLei")}" }
+        check(found("%") == listOf(12L) && found("_") == listOf(12L, -22L) && found("a_b") == listOf(-22L)) { "Signs: ${found("%")} ${found("_")} ${found("a_b")}" }
+        check(found("韩").isEmpty() && found("  ").isEmpty()) { "Neither a contact nor a chat" }
+        check(storedChatsByName(db, "雷", limit = 1) == listOf(-21L))
+    } finally { db.close() }
+}
+
+// ---- What stands around a message ----
+private fun post(id: Int, text: String = "消息 $id", media: CachedMedia? = null, build: TLRPC.Message.() -> Unit = {}): CachedMessage {
+    val source = TLRPC.TL_message().apply { this.id = id; date = 1_700_000_000 + id * 60; message = text; build() }
+    return cachedMessage(source, id, source.date, false, 0).copy(media = media)
+}
+
+internal fun checkStoredPins(folder: File) {
+    val db = SQLiteDatabase(File(folder, "pins.db").absolutePath)
+    val chat = ChatKey(DialogAccount(0, 101), -9242)
+    fun run(sql: String) = db.executeFast(sql).stepThis().dispose()
+    fun message(id: Int, text: String, topic: Int = 0) = TLRPC.TL_message().apply {
+        this.id = id; date = id; message = text; flags = 256
+        peer_id = TLRPC.TL_peerChannel().apply { channel_id = 9242 }
+        from_id = TLRPC.TL_peerUser().apply { user_id = 7 }
+        if (topic != 0) {
+            flags = flags or 8
+            reply_to = TLRPC.TL_messageReplyHeader().apply { forum_topic = true; flags = 8 or 16; reply_to_msg_id = topic }
+        }
+    }
+    fun pin(key: ChatKey, id: Int, copy: TLRPC.Message? = null) {
+        val statement = db.executeFast("REPLACE INTO chat_pinned_v2 VALUES(?, ?, ?)")
+        try {
+            statement.bindLong(1, key.dialogId); statement.bindInteger(2, id)
+            if (copy == null) statement.bindNull(3) else statement.bindTlObject(3, copy)
+            statement.step()
+        } finally { statement.dispose() }
+    }
+    fun expect(label: String, key: ChatKey, wanted: StoredPin, answered: Boolean = false) {
+        val found = readPinnedMessage(db, key, answered)
+        check(found == wanted) { "$label: $found" }
+    }
+    try {
+        MessagesStorage.createTables(db)
+        expect("nothing is pinned", chat, StoredPin(null, current = true))
+        run("REPLACE INTO chat_settings_v2(uid, pinned) VALUES(9242, 50)")
+        expect("only its number is known", chat, StoredPin(PinnedMessage(50), current = false))
+        db.put(chat.dialogId, message(50, "活动公告"))
+        expect("read before, but the list of pins is old", chat, StoredPin(PinnedMessage(50, "活动公告"), current = false))
+        pin(chat, 50)
+        expect("everything fits", chat, StoredPin(PinnedMessage(50, "活动公告"), current = true))
+        pin(chat, 60, message(60, "新的公告"))
+        expect("a newer one came in", chat, StoredPin(PinnedMessage(60, "新的公告"), current = false))
+        expect("the server has listed them", chat, StoredPin(PinnedMessage(60, "新的公告"), current = true), answered = true)
+        db.put(chat.dialogId, message(60, "改过的公告"))
+        expect("edited since", chat, StoredPin(PinnedMessage(60, "改过的公告"), current = true), answered = true)
+        run("DELETE FROM chat_pinned_v2")
+        expect("taken down", chat, StoredPin(null, current = true), answered = true)
+
+        val friend = ChatKey(chat.account, 9243)
+        run("REPLACE INTO user_settings(uid, pinned) VALUES(9243, 4)")
+        expect("a private chat", friend, StoredPin(PinnedMessage(4), current = false))
+        pin(friend, 4, message(4, "地址"))
+        expect("a private chat, from the copy", friend, StoredPin(PinnedMessage(4, "地址"), current = true))
+
+        pin(chat, 71, message(71, "第三个话题", topic = 3)); pin(chat, 72, message(72, "第四个话题", topic = 4)); pin(chat, 73)
+        expect("a topic has its own", chat.copy(topicId = 3), StoredPin(PinnedMessage(71, "第三个话题"), current = true))
+        expect("another topic", chat.copy(topicId = 4), StoredPin(PinnedMessage(72, "第四个话题"), current = true))
+        expect("a topic without one", chat.copy(topicId = 5), StoredPin(null, current = false))
+    } finally { db.close() }
+}
+
+internal fun ReadOnlyDialogsCheck.checkPinnedBar(activity: Activity, store: ChatDraftStore) {
+    var text by mutableStateOf<String?>(null)
+    var rows by mutableStateOf(listOf(post(5)))
+    show(activity) {
+        CachedChatBody(ChatKey(DialogAccount(0, 101, 86), -9243), Result.success(rows), store, pinnedMessageId = 4321, pinnedText = text, onRefresh = {})
+    }
+    await("something is pinned") { has("置顶消息") }
+    check(nodes().none { it.text?.contains("4321") == true || it.contentDescription?.contains("4321") == true }) { "It shows a number" }
+    runOnMainSync { text = "活动公告\n周六见" }
+    await("what it says, in one line") { has("置顶：活动公告 周六见") }
+    runOnMainSync { rows = listOf(post(4322), post(4321, "改过的公告")) }
+    await("the message itself knows better") { has("置顶：改过的公告") }
+}
+
+internal fun ReadOnlyDialogsCheck.checkNamesLead(activity: Activity, store: ChatDraftStore) {
+    val key = ChatKey(DialogAccount(0, 101, 87), -9244)
+    fun TLRPC.Message.by(person: Long) { from_id = TLRPC.TL_peerUser().apply { user_id = person } }
+    fun TLRPC.Message.outOf(channel: Long, post: Int) {
+        fwd_from = TLRPC.TL_messageFwdHeader().apply { from_id = TLRPC.TL_peerChannel().apply { channel_id = channel }; channel_post = post }
+    }
+    val rows = listOf(
+        post(4) { by(7); outOf(8, post = 41) }.copy(sender = "甲", forwarded = "示例频道"),
+        post(3) { by(9); fwd_from = TLRPC.TL_messageFwdHeader().apply { from_name = "某人" } }.copy(sender = "乙", forwarded = "某人"),
+        post(2) { by(10); outOf(9244, post = 1) }.copy(sender = "丙", forwarded = "本群"),
+        post(1) { by(11) }.copy(sender = "丁")
+    )
+    val opened = Collections.synchronizedList(ArrayList<Pair<Long, Int>>())
+    show(activity) {
+        CachedChatBody(key, Result.success(rows), store, messageActions = ChatMessageActions(), onOpenPeer = { dialog, message -> opened += dialog to message }, onRefresh = {})
+    }
+    await("the names") { has("甲") && has("转发自 示例频道") && has("转发自 某人") && has("转发自 本群") }
+    tap("甲")
+    tap("转发自 示例频道")
+    check(opened.toList() == listOf(7L to 0, -8L to 41)) { "The names lead to $opened" }
+    check(nodes().first { it.text?.toString() == "转发自 某人" }.let { !it.isClickable }) { "Nobody knows who that is" }
+    tap("转发自 本群")
+    check(opened.size == 2) { "A message of this chat opens the chat again: $opened" }
+    check(nodes().first { it.text?.toString() == "甲" }.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) { "The name swallows a long press" }
+    await("held down, it selects the message") { has("已选 1 条消息") }
+    tap("乙")
+    await("while selecting, a tap selects") { has("已选 2 条消息") }
+    check(opened.size == 2) { "Selecting opened $opened" }
+    tap("退出多选")
+    await("selection closed") { !has("退出多选") }
+}
+
+internal fun checkStoredCounts(folder: File) {
+    val db = SQLiteDatabase(File(folder, "counts.db").absolutePath)
+    val key = ChatKey(DialogAccount(0, 101), -9245)
+    fun TLRPC.Message.inChannel() { date = id; message = "消息 $id"; peer_id = TLRPC.TL_peerChannel().apply { channel_id = 9245 } }
+    try {
+        MessagesStorage.createTables(db)
+        db.put(key.dialogId, TLRPC.TL_message().apply { id = 1; inChannel(); flags = TLRPC.MESSAGE_FLAG_HAS_VIEWS; views = 100; forwards = 2 })
+        db.put(key.dialogId, TLRPC.TL_message().apply { id = 2; inChannel() })
+        val statement = db.executeFast("UPDATE messages_v2 SET media = ?, forwards = ?, replies_data = ?")
+        try {
+            statement.bindInteger(1, 5000); statement.bindInteger(2, 7)
+            statement.bindTlObject(3, TLRPC.TL_messageReplies().apply { flags = 1; comments = true; replies = 12; channel_id = 8 })
+            statement.step()
+        } finally { statement.dispose() }
+        val rows = readCachedMessages(db, key).associateBy { it.id }
+        val post = rows.getValue(1)
+        check(post.views == 5000 && post.source?.forwards == 7 && post.hasComments && post.commentsCount == 12) { "Seen ${post.views} times, ${post.commentsCount} comments" }
+        check(rows.getValue(2).views == 0) { "The column means something else for a message without views" }
+    } finally { db.close() }
+}
+
+internal fun ReadOnlyDialogsCheck.checkLiveMessages(activity: Activity, store: ChatDraftStore) {
+    val votes = Collections.synchronizedList(ArrayList<Int>())
+    val views = Collections.synchronizedList(ArrayList<Int>())
+    val option = CachedPollOption("海边", byteArrayOf(1), 3, chosen = false, correct = false)
+    fun poll(closed: Boolean) = CachedMedia(MediaKind.Poll, "去哪里？", poll = CachedPoll("去哪里？", false, closed, false, false, 3, listOf(option)))
+    val rows = (60 downTo 1).map { id ->
+        when (id) {
+            60 -> post(id, media = poll(closed = false))
+            59 -> post(id, media = poll(closed = true))
+            58 -> post(id)
+            else -> post(id) { flags = TLRPC.MESSAGE_FLAG_HAS_VIEWS; this.views = 12_345 }
+        }
+    }
+    val actions = ChatMessageActions(pollVotes = { asked -> votes += asked.map { it.id } }, countViews = { seen -> views += seen.map { it.id } })
+    val position = LazyListState()
+    var underCall by mutableStateOf(true)
+    show(activity) {
+        CompositionLocalProvider(LocalChatInView provides !underCall) {
+            CachedChatBody(ChatKey(DialogAccount(0, 101, 88), -9246), Result.success(rows), store, position = position, messageActions = actions, onRefresh = {})
+        }
+    }
+    await("the newest messages") { has("去哪里？") }
+    SystemClock.sleep(3_500)
+    check(votes.isEmpty() && views.isEmpty()) { "Counted under a full-screen call" }
+    runOnMainSync { underCall = false }
+    await("asks how the votes stand") { 60 in votes }
+    val firstAsked = SystemClock.uptimeMillis()
+    runOnMainSync { position.requestScrollToItem(60 - 40) }
+    await("what is in view is seen") { 40 in views && nodes().any { it.text?.contains(" · 1.2万 浏览") == true } }
+    runOnMainSync { position.requestScrollToItem(60 - 20) }
+    await("and what comes into view") { 20 in views }
+    runOnMainSync { position.requestScrollToItem(60 - 40) }
+    SystemClock.sleep(3_500)
+    check(views.size == views.toSet().size) { "Counted twice: ${views.groupBy { it }.filter { it.value.size > 1 }.keys}" }
+    check(1 !in views && 58 !in views && 60 !in views && 59 !in votes && 58 !in votes) { "Asked too much: views $views, votes $votes" }
+    check(votes.size == 1 || SystemClock.uptimeMillis() - firstAsked > 25_000) { "Asked again at once: $votes" }
+}
+
+// ---- Headphones ----
+
+/** Only the system may say that the headphones are gone, so this keeps who would hear it. */
+private class HeadphoneContext(base: Context) : ContextWrapper(base) {
+    val listeners: MutableSet<BroadcastReceiver> = Collections.synchronizedSet(HashSet())
+    private fun keep(receiver: BroadcastReceiver?, filter: IntentFilter) {
+        if (receiver != null && filter.hasAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)) listeners += receiver
+    }
+    override fun getApplicationContext(): Context = this
+    override fun registerReceiver(receiver: BroadcastReceiver?, filter: IntentFilter): Intent? {
+        keep(receiver, filter)
+        return super.registerReceiver(receiver, filter)
+    }
+    override fun registerReceiver(receiver: BroadcastReceiver?, filter: IntentFilter, permission: String?, scheduler: Handler?): Intent? {
+        keep(receiver, filter)
+        return super.registerReceiver(receiver, filter, permission, scheduler)
+    }
+    override fun unregisterReceiver(receiver: BroadcastReceiver) {
+        listeners -= receiver
+        super.unregisterReceiver(receiver)
+    }
+}
+
+internal fun ReadOnlyDialogsCheck.checkHeadphonesOff(activity: Activity, clip: File) {
+    val film = CachedMessage(31, "", 1, false, true, source = TLRPC.TL_message().apply { id = 31 }, media = CachedMedia(MediaKind.Video, "视频", file = clip))
+    for ((label, player) in listOf<Pair<String, @Composable () -> Unit>>(
+        "播放视频" to { ExpressiveExoVideo(0, film, active = true, modifier = Modifier.width(380.dp)) },
+        "播放本机音频" to { LocalPlayback(clip) }
+    )) {
+        val context = HeadphoneContext(activity)
+        show(activity) { CompositionLocalProvider(LocalContext provides context) { player() } }
+        await("a player") { has(label) }
+        press(label)
+        await("it plays") { has("暂停播放") && context.listeners.isNotEmpty() }
+        SystemClock.sleep(500)
+        runOnMainSync { context.listeners.toList().forEach { it.onReceive(context, Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY)) } }
+        await("without the headphones it stops") { has("继续播放") && !has("暂停播放") }
+        press("继续播放")
+        await("and goes on when asked to") { has("暂停播放") && context.listeners.isNotEmpty() }
+        show(activity) { Text("会话") }
+        await("nobody listens once it is closed") { context.listeners.isEmpty() }
+    }
+}

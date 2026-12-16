@@ -18,6 +18,22 @@ import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
 import java.io.File
 
+/** A helper of the check's own must not hear of the files of the app any longer. On the main thread. */
+internal fun stopListening(sender: SendMessagesHelper, slot: Int) {
+    val center = NotificationCenter.getInstance(slot)
+    for (event in intArrayOf(NotificationCenter.fileUploaded, NotificationCenter.fileUploadProgressChanged,
+        NotificationCenter.fileUploadFailed, NotificationCenter.filePreparingStarted, NotificationCenter.fileNewChunkAvailable,
+        NotificationCenter.filePreparingFailed, NotificationCenter.httpFileDidFailedLoad, NotificationCenter.httpFileDidLoad,
+        NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed)) center.removeObserver(sender, event)
+}
+
+/** A GIF of two pictures, each of them a single pixel. */
+internal fun movingGif(file: File): File {
+    val picture = byteArrayOf(0x21, 0xF9.toByte(), 4, 0, 10, 0, 0, 0, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0)
+    file.writeBytes("GIF89a".toByteArray() + byteArrayOf(1, 0, 1, 0, 0x80.toByte(), 0, 0, 0, 0, 0, -1, -1, -1) + picture + picture + 0x3B)
+    return file
+}
+
 /** Real content streams and TL parameters; transport is a counter, never a network sender/loader. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
@@ -32,6 +48,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
     val video = File(inputDir, "video.mp4")
     val file = File(inputDir, "sample.txt").apply { writeText("文件内容") }
     val empty = File(inputDir, "empty.txt").apply { writeBytes(byteArrayOf()) }
+    val gif = movingGif(File(inputDir, "动图.gif"))
     val bitmap = Bitmap.createBitmap(320, 200, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff6750a4.toInt()) }
     image.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }; bitmap.recycle()
     context.assets.open("expressive-local-video.mp4").use { input -> video.outputStream().use { input.copyTo(it) } }
@@ -64,7 +81,8 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
             check(runCatching { importAttachment(fixtureContext, key, Uri.fromFile(file), MediaKind.Document) }.isFailure)
             check(runCatching { importAttachment(fixtureContext, key, uri(empty), MediaKind.Document) }.isFailure)
             check(runCatching { importAttachment(fixtureContext, key, uri(file), MediaKind.Photo) }.isFailure)
-            for ((f, kind) in listOf(image to MediaKind.Photo, video to MediaKind.Video, file to MediaKind.Document)) {
+            check(runCatching { importAttachment(fixtureContext, key, uri(image), MediaKind.Gif) }.isFailure)
+            for ((f, kind) in listOf(image to MediaKind.Photo, video to MediaKind.Video, gif to MediaKind.Gif, file to MediaKind.Document)) {
                 val imported = importAttachment(fixtureContext, key, uri(f), kind)
                 check(File(imported.path).readBytes().contentEquals(f.readBytes()))
                 validateAttachment(fixtureContext, key, imported)
@@ -78,6 +96,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
                 when (kind) {
                     MediaKind.Photo -> check(params.photo != null && params.photo.sizes.isNotEmpty() && params.document == null)
                     MediaKind.Video -> check(MessageObject.isVideoDocument(params.document) && params.document.attributes.any { it is TLRPC.TL_documentAttributeVideo && it.w > 0 && it.duration > 0 })
+                    MediaKind.Gif -> check(MessageObject.isGifDocument(params.document) && params.document.mime_type == "image/gif" && params.document.thumbs.isNotEmpty() && "forceDocument" !in params.params)
                     else -> check(params.document.mime_type == "text/plain" && params.document.size == file.length() && FileLoader.getDocumentFileName(params.document) == file.name)
                 }
                 check(runCatching { attachmentSendParams(fixtureContext, key, draft.copy(text = "x".repeat(1025)), null, null, "bad") }.isFailure)
@@ -141,13 +160,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
                 source.send_state = MessageObject.MESSAGE_SEND_STATE_SENDING
                 check(sender.retrySendMessage(row, true, 0))
                 check(source.grouped_id == 81L && source.params["final"] == "1" && source.params["groupId"] == "81")
-            } finally {
-                val center = NotificationCenter.getInstance(key.account.slot)
-                for (event in intArrayOf(NotificationCenter.fileUploaded, NotificationCenter.fileUploadProgressChanged,
-                    NotificationCenter.fileUploadFailed, NotificationCenter.filePreparingStarted, NotificationCenter.fileNewChunkAvailable,
-                    NotificationCenter.filePreparingFailed, NotificationCenter.httpFileDidFailedLoad, NotificationCenter.httpFileDidLoad,
-                    NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed)) center.removeObserver(sender, event)
-            }
+            } finally { stopListening(sender, key.account.slot) }
         }
         progress("download selection excludes protected/ephemeral/unavailable sources, largest full photo selected")
         val photo = TLRPC.TL_photo().apply { id = 1; dc_id = 2 }

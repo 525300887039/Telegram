@@ -14,7 +14,7 @@ import kotlin.math.abs
 
 /** Pictures as a device shows them: in a chat, in a link preview and on a page of the viewer. Parts of the "fixes" suite, fixtures only. */
 
-private fun picture(file: File, width: Int, height: Int, color: Int = Color.MAGENTA): File {
+internal fun picture(file: File, width: Int, height: Int, color: Int = Color.MAGENTA): File {
     val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
     file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     bitmap.recycle()

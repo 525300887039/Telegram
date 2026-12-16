@@ -94,7 +94,7 @@ internal fun ReadOnlyDialogsCheck.checkSearchStaysPut(activity: Activity, store:
 }
 
 /** Stores a message the way the app does. */
-private fun SQLiteDatabase.put(dialogId: Long, row: TLRPC.Message, thread: Long = 0) {
+internal fun SQLiteDatabase.put(dialogId: Long, row: TLRPC.Message, thread: Long = 0) {
     val statement = executeFast("INSERT INTO messages_v2(mid, uid, read_state, date, out, ttl, thread_reply_id, data) VALUES(?, ?, 0, ?, 0, 0, ?, ?)")
     try {
         statement.bindInteger(1, row.id); statement.bindLong(2, dialogId); statement.bindInteger(3, row.date); statement.bindLong(4, thread); statement.bindTlObject(5, row)

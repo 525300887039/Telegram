@@ -23,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -57,25 +58,17 @@ internal fun typingDelayBeforeNextSend(nowMs: Long, lastSentMs: Long, intervalMs
     return (intervalMs - (nowMs - lastSentMs)).coerceAtLeast(0L)
 }
 
-/** Newest delivered message: secret chats use negative local ids, cloud chats positive server ids. */
-internal fun List<CachedMessage>.newestReadable(secret: Boolean): CachedMessage? =
-    firstOrNull { if (secret) it.id < 0 && it.sendState == MessageObject.MESSAGE_SEND_STATE_SENT else it.id > 0 }
+/** How many rows before either end of the loaded messages the next page is loaded. */
+private const val PREFETCH_ROWS = 25
+private const val PAGE_RETRY_MS = 5_000L
 
-internal fun shouldAutoMarkDialogRead(
-    enabled: Boolean,
-    mediaActive: Boolean,
-    hasNewer: Boolean,
-    firstVisibleItemIndex: Int,
-    unreadCount: Int,
-    unreadMark: Boolean,
-    latestMessageId: Int,
-    lastAutoMarkedKey: String
-): Boolean {
-    if (!enabled || !mediaActive || hasNewer || latestMessageId == 0) return false
-    if (firstVisibleItemIndex > 1) return false
-    if (unreadCount <= 0 && !unreadMark) return false
-    val markKey = "$latestMessageId:$unreadCount:$unreadMark"
-    return markKey != lastAutoMarkedKey
+/** What the list last followed new messages from. */
+private class FollowState {
+    var newest: ChatDisplayItem? = null
+    var hadNewer = true
+    var running = false
+    /** Somebody just sent a message here. */
+    var sentHere = false
 }
 
 @Composable internal fun ColumnScope.CachedChat(
@@ -114,20 +107,23 @@ internal fun shouldAutoMarkDialogRead(
     key(target) {
         DisposableEffect(target) {
             nav.visibleChat = target
-            onDispose { if (nav.visibleChat == target) nav.visibleChat = null }
+            onDispose {
+                if (nav.visibleChat == target) nav.visibleChat = null
+                nav.leaveChat(target)
+                nativeFlushRead(target)
+            }
         }
-        val history = remember(target) { CachedHistory { query -> loadCachedMessages(target, query) } }
+        val cloudHistory = remember(target) {
+            CloudHistoryLoader({ permissionIdentityValid(target) }) { from, limit, page -> fetchNativeCloudHistory(target, from, limit, page) }
+        }
+        val history = remember(target) { nativeCachedHistory(target, cloudHistory) }
+        val position = remember(target) { LazyListState() }
         val scope = rememberCoroutineScope()
         val metadata = remember(target) { PermissionMetadata() }
         val initialPermReady = remember(target) { isPermissionMetadataCached(target, metadata) }
         val permissions = remember(target) {
             ChatPermissions({ permissionIdentityValid(target) }, initialReady = initialPermReady) {
                 loadPermissionMetadata(target, metadata)
-            }
-        }
-        val cloudHistory = remember(target) {
-            CloudHistoryLoader({ permissionIdentityValid(target) }) { offsetId, limit ->
-                fetchNativeCloudHistory(target, offsetId, limit)
             }
         }
         val messageActions = remember(target) { nativeChatMessageActions(target, context) }
@@ -168,27 +164,36 @@ internal fun shouldAutoMarkDialogRead(
             // P2-A1: downloads only re-resolve local media paths, never re-query SQLite.
             if (mediaRevision > 0 && history.initialized) history.remapMedia(account.slot)
         }
+        val livePrefs = rememberExpressivePreferences()
+        val secretChat = isSecretDialog(target.dialogId)
+        var opening by remember(target) { mutableStateOf(ChatOpening()) }
         LaunchedEffect(target, selection.initialAnchorId) {
-            val initialAnchor = if (selection.initialAnchorId > 0) selection.initialAnchorId
-            else runCatching { store.read(target).anchor }.getOrDefault(0)
-            if (selection.initialAnchorId > 0) ensureMessageCached(target, selection.initialAnchorId)
-            history.open(initialAnchor)
+            if (selection.initialAnchorId > 0) {
+                ensureMessageCached(target, selection.initialAnchorId)
+                history.open(selection.initialAnchorId)
+                return@LaunchedEffect
+            }
+            val anchor = runCatching { store.read(target).anchor }.getOrDefault(0)
+            // Turning the device puts the chat up again, but the reader never left it.
+            val state = if (nav.returnsTo(target)) ChatReadState() else loadChatReadState(target)
+            opening = history.openChat(state, anchor, livePrefs.autoMarkRead, secretChat)
         }
         LaunchedEffect(generation) {
             if (generation > 0 && history.initialized) {
                 history.refresh()
             }
         }
-        // Automatically pull one read-only cloud page when a real chat has sparse local cache.
-        LaunchedEffect(target, mediaActive) { if (mediaActive) cloudHistory.autoLoad(history, enough = 15) }
-        val (unreadCount, unreadMark) = remember(target, generation) { nativeDialogUnreadState(target) }
+        SyncHistoryEffect(target, history, position, mediaActive)
+        val readRevision = rememberNotificationRevision(account.slot, NotificationCenter.updateInterfaces) { id, args ->
+            isInterfaceUpdate(id, args, MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE)
+        }
+        val readState = remember(target, generation, readRevision) { nativeChatReadState(target) ?: ChatReadState() }
         // P1-1: pinned banner follows local pin storage (own pin/unpin and remote updates) with ChatFull fallback.
         val pinnedMessageId by produceState(readNativePinnedMessageId(target, metadata), target, generation, permissions.ready) {
             value = loadNativePinnedMessageId(target, metadata)
         }
         val stickerProvider = remember(target) { nativeStickerPanelProvider(target) }
         val scheduledProvider = remember(target) { nativeScheduledMessagesProvider(target) }
-        val livePrefs = rememberExpressivePreferences()
         val isBroadcastChannel = remember(target, generation) {
             if (selection.kind != PeerKind.Channel || selection.dialogId >= 0) false
             else {
@@ -197,10 +202,10 @@ internal fun shouldAutoMarkDialogRead(
             }
         }
         val seenContent = remember(target) { SeenContentReporter(target) }
-        fun markRead(automatic: Boolean) {
-            val newest = history.messages.newestReadable(isSecretDialog(target.dialogId))
-            nativeMarkDialogAsRead(target, newest?.id ?: 0, newest?.date ?: 0, automatic)
-            generation++
+        fun markReadUpTo(message: CachedMessage, latest: Boolean) {
+            val state = nativeChatReadState(target) ?: return
+            val read = state.readUpTo?.let { history.messages.unreadAfter(it, secretChat, message.id) } ?: 0
+            nativeMarkReadUpTo(target, message, latest, if (latest) 0 else (state.unread - read).coerceAtLeast(0))
         }
         CachedChatBody(
             target,
@@ -213,21 +218,28 @@ internal fun shouldAutoMarkDialogRead(
             onNewer = { scope.launch { history.newer() } },
             onRetry = { scope.launch { history.retry() } },
             onLatest = { scope.launch { history.open() } },
+            position = position,
             business = remember(target) { nativeChatBusiness(target, metadata, permissions) },
             cloudHistory = cloudHistory,
             onLoadCloudLatest = {
                 scope.launch {
-                    if (cloudHistory.load(0, 30)) history.refresh()
+                    if (cloudHistory.load(0, 100)) history.refresh()
                 }
             },
             onLoadCloudOlder = { offsetId ->
                 scope.launch {
-                    if (cloudHistory.load(offsetId, 30)) history.refresh()
+                    if (cloudHistory.load(offsetId, 100)) history.refresh()
                 }
             },
-            unreadCount = unreadCount,
-            unreadMark = unreadMark,
-            onMarkRead = { markRead(automatic = false) },
+            filling = history.filling,
+            unreadCount = readState.unread,
+            unreadMark = readState.marked,
+            readUpTo = readState.readUpTo,
+            opening = opening,
+            onMarkRead = {
+                nativeMarkDialogAsRead(target, history.messages.newestReadable(secretChat))
+                generation++
+            },
             messageActions = messageActions,
             pinnedMessageId = pinnedMessageId,
             autoOpenSearch = autoOpenSearch,
@@ -248,7 +260,7 @@ internal fun shouldAutoMarkDialogRead(
             onRegisterBackHandler = onRegisterBackHandler,
             confirmBeforeSend = livePrefs.confirmBeforeSend,
             autoMarkReadEnabled = livePrefs.autoMarkRead,
-            onAutoMarkAsRead = { markRead(automatic = true) },
+            onAutoMarkAsRead = ::markReadUpTo,
             onContentSeen = seenContent::report,
             onTypingActivity = { typing -> sendNativeTypingAction(target, cancel = !typing) },
             bottomBarMode = bottomBarMode,
@@ -291,8 +303,12 @@ internal fun shouldAutoMarkDialogRead(
     cloudHistory: CloudHistoryLoader? = null,
     onLoadCloudLatest: (() -> Unit)? = null,
     onLoadCloudOlder: ((Int) -> Unit)? = null,
+    /** What the server is being asked for to go on with the list. */
+    filling: HistoryPage? = null,
     unreadCount: Int = 0,
     unreadMark: Boolean = false,
+    readUpTo: Int? = null,
+    opening: ChatOpening = ChatOpening(),
     onMarkRead: (() -> Unit)? = null,
     messageActions: ChatMessageActions? = null,
     pinnedMessageId: Int = 0,
@@ -310,7 +326,8 @@ internal fun shouldAutoMarkDialogRead(
     onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
     confirmBeforeSend: Boolean = false,
     autoMarkReadEnabled: Boolean = false,
-    onAutoMarkAsRead: (() -> Unit)? = null,
+    /** The newest message that was seen, and whether it is the last one of the chat. */
+    onAutoMarkAsRead: ((CachedMessage, Boolean) -> Unit)? = null,
     /** Messages whose mention or reactions came into view, or that were opened in the viewer. */
     onContentSeen: ((messages: List<CachedMessage>, opened: Boolean) -> Unit)? = null,
     onTypingActivity: ((Boolean) -> Unit)? = null,
@@ -496,38 +513,71 @@ internal fun shouldAutoMarkDialogRead(
     var positionRestored by remember(target, initialAnchorId) { mutableStateOf(false) }
     var returningToLatest by remember(target, initialAnchorId) { mutableStateOf(false) }
     val positionSettled = positionRestored && !returningToLatest && pendingJumpId == null && result?.isSuccess == true
-    val positionReady = positionSettled && !loading
     val chatInView = hostActive && LocalChatInView.current && viewer == null
-    val mediaActiveForRead = chatInView && positionReady
     LaunchedEffect(target, scheduledProvider, hostActive, scheduledRefreshNonce) {
         if (scheduledProvider != null && hostActive) {
             runCatching { scheduledProvider.load() }.onSuccess { scheduledItems = it }
         }
     }
-    var lastAutoMarkedKey by remember(target) { mutableStateOf("") }
     val secretDialog = isSecretDialog(target.dialogId)
-    val latestVisibleId = messages.newestReadable(secretDialog)?.id ?: 0
+    // The newest message that was on the screen since the chat was opened. Everything before it counts as seen.
+    var seen by remember(target) { mutableStateOf<CachedMessage?>(null) }
+    NewestSeenEffect(displayItems, position, chatInView && positionSettled, secretDialog) { message ->
+        if (seen.let { it == null || isNewerMessage(message.id, it.id, secretDialog) }) seen = message
+    }
+    val newestId = messages.newestReadable(secretDialog)?.id
+    val seenLatest = !hasNewer && newestId != null && seen?.id == newestId
     val autoMarkCallback by rememberUpdatedState(onAutoMarkAsRead)
-    // shouldAutoMarkDialogRead rejects any index > 1, so only 0 / 1 / "scrolled away" is a key; keying on the raw
-    // index recomposed this whole body for every item scrolled past.
-    val autoMarkIndexKey by remember(position) { derivedStateOf { position.firstVisibleItemIndex.coerceAtMost(2) } }
-    LaunchedEffect(autoMarkReadEnabled, mediaActiveForRead, hasNewer, autoMarkIndexKey, unreadCount, unreadMark, latestVisibleId) {
-        if (autoMarkCallback == null) return@LaunchedEffect
-        if (shouldAutoMarkDialogRead(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestVisibleId, lastAutoMarkedKey)) {
-            delay(600)
-            if (shouldAutoMarkDialogRead(autoMarkReadEnabled, mediaActiveForRead, hasNewer, position.firstVisibleItemIndex, unreadCount, unreadMark, latestVisibleId, lastAutoMarkedKey)) {
-                val trigger = autoMarkCallback ?: return@LaunchedEffect
-                runCatching { trigger() }.onSuccess { lastAutoMarkedKey = "$latestVisibleId:$unreadCount:$unreadMark" }
-            }
+    var lastAutoMarkedKey by remember(target) { mutableStateOf("") }
+    LaunchedEffect(autoMarkReadEnabled, chatInView, seen?.id, seenLatest, unreadCount, unreadMark, readUpTo) {
+        val message = seen ?: return@LaunchedEffect
+        val markKey = "${message.id}:$seenLatest:$unreadCount:$unreadMark"
+        if (!autoMarkReadEnabled || !chatInView || markKey == lastAutoMarkedKey) return@LaunchedEffect
+        if (shouldMarkRead(ChatReadState(unreadCount, unreadMark, readUpTo), message.id, seenLatest, secretDialog)) {
+            // The count is ahead of the list when messages arrive. Where this one brings nothing new, they may be on the way.
+            if (readUpTo == null || !isNewerMessage(message.id, readUpTo, secretDialog)) delay(1_000)
+            runCatching { autoMarkCallback?.invoke(message, seenLatest) }.onSuccess { lastAutoMarkedKey = markKey }
         }
     }
     if (onContentSeen != null && autoMarkReadEnabled) {
-        // Not positionReady: reloading does not move the list, and a busy account reloads too often to wait it out.
         SeenContentEffect(displayItems, position, chatInView && positionSettled) { onContentSeen(it, false) }
+    }
+    // Messages count as waiting from the last one that was read, or from the end that the chat had when it was opened.
+    var endWhenOpened by remember(target) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(positionSettled, hasNewer, newestId) {
+        if (endWhenOpened == null && positionSettled && !hasNewer) endWhenOpened = newestId
+    }
+    val readMark = listOfNotNull(seen?.id, readUpTo, opening.unreadAfter ?: endWhenOpened)
+        .reduceOrNull { a, b -> if (isNewerMessage(b, a, secretDialog)) b else a }
+    val waiting = remember(messages, readMark, hasNewer, unreadCount) {
+        val loaded = if (readMark == null) 0 else messages.unreadAfter(readMark, secretDialog)
+        if (hasNewer) maxOf(loaded, unreadCount) else loaded
+    }
+    // The line in front of the new messages. Those that came while the app was away get one as well.
+    var dividerAfter by remember(target, opening) { mutableStateOf(opening.unreadAfter) }
+    var awayAfter by remember(target) { mutableStateOf<Int?>(null) }
+    val latestItems by rememberUpdatedState(displayItems)
+    LaunchedEffect(hostActive) {
+        if (!hostActive) {
+            if (seenLatest) awayAfter = seen?.id
+            return@LaunchedEffect
+        }
+        val read = awayAfter ?: return@LaunchedEffect
+        awayAfter = null
+        dividerAfter = read
+        delay(3_000) // By then the history was read again.
+        if (dividerAfter == read && firstUnreadRow(latestItems, read, secretDialog) < 0) dividerAfter = null
+    }
+    val dividerKey = remember(displayItems, dividerAfter, hasOlder) {
+        val row = dividerAfter?.let { firstUnreadRow(displayItems, it, secretDialog) } ?: -1
+        // Nobody knows yet whether the oldest row that is loaded is the first unread one.
+        if (row >= 0 && (row < displayItems.lastIndex || !hasOlder)) displayItems[row].key else null
     }
 
     // Scheduled messages and fast sends can leave the local history window before its next query.
     var handoff by remember(target) { mutableStateOf("") }
+    var sentHere by remember(target) { mutableIntStateOf(0) }
+    val follow = remember(target) { FollowState() }
     val center = business?.notifications
     DisposableEffect(target, center) {
         var observed = DraftHandoff(draft)
@@ -536,6 +586,11 @@ internal fun shouldAutoMarkDialogRead(
             if (event == NotificationCenter.messageReceivedByServer) {
                 if (args.getOrNull(3) == target.dialogId && args.getOrNull(6) == true) scheduledRefreshNonce++
                 return@NotificationCenterDelegate
+            }
+            if (event == NotificationCenter.didReceiveNewMessages && args.firstOrNull() == target.dialogId && args.getOrNull(2) != true &&
+                (args.getOrNull(1) as? List<*>).orEmpty().any { it is MessageObject && it.id < 0 && it.messageOwner?.out == true }) {
+                follow.sentHere = true
+                sentHere++
             }
             val token = draft.submission
             if (token.isEmpty()) return@NotificationCenterDelegate
@@ -577,19 +632,6 @@ internal fun shouldAutoMarkDialogRead(
         }.onFailure { actionError = it.message }
     }
 
-    // Paging toward the present is not a new message. Never interrupt a gesture or a requested jump.
-    var prevTopId by remember(target) { mutableIntStateOf(0) }
-    var previouslyHadNewer by remember(target) { mutableStateOf(hasNewer) }
-    LaunchedEffect(messages.firstOrNull()?.id, hasNewer) {
-        val top = messages.firstOrNull()
-        val follow = positionReady && !hasNewer && !previouslyHadNewer && !position.isScrollInProgress &&
-            prevTopId != 0 && top != null && top.id != prevTopId &&
-            (position.firstVisibleItemIndex <= 1 || (top.mine && position.firstVisibleItemIndex <= 2))
-        prevTopId = top?.id ?: 0
-        previouslyHadNewer = hasNewer
-        if (follow) position.animateScrollToItem(0)
-    }
-
     // A jump target that never shows up (deleted / inaccessible) must not stay pending forever.
     LaunchedEffect(pendingJumpId) {
         val waiting = pendingJumpId ?: return@LaunchedEffect
@@ -606,7 +648,7 @@ internal fun shouldAutoMarkDialogRead(
         val idx = displayItems.indexOfFirst { jumpId in it.allIds }
         if (idx >= 0) {
             try {
-                position.animateScrollToItem(idx + if (hasNewer) 1 else 0)
+                position.animateScrollToItem(idx)
             } catch (stopped: kotlinx.coroutines.CancellationException) {
                 if (!isActive) throw stopped // Still active: a finger took the list over, and the jump is done.
             }
@@ -690,10 +732,42 @@ internal fun shouldAutoMarkDialogRead(
         if (reducedMotion) position.scrollToItem(idx) else position.animateScrollToItem(idx)
     }
 
+    // The list goes on to new messages if its end was in view, but not past the first one that was not seen. Paging toward
+    // the present is not a new message, and a gesture or a requested jump is never interrupted. Whoever sends a message
+    // wants to see it, wherever the list is.
+    LaunchedEffect(displayItems, hasNewer, positionSettled) {
+        val before = follow.newest
+        val paged = follow.hadNewer
+        val newest = displayItems.firstOrNull()
+        follow.newest = newest
+        follow.hadNewer = hasNewer
+        if (before == null || newest == null || paged || hasNewer || !positionSettled) return@LaunchedEffect
+        if (newest.key == before.key && !follow.running) return@LaunchedEffect
+        val sent = follow.sentHere && newest.lead.mine
+        follow.sentHere = false
+        val window = position.layoutInfo
+        val end = window.visibleItemsInfo.firstOrNull { it.key == before.key }
+        val atEnd = follow.running || when {
+            end != null -> end.offset * 3 > window.viewportStartOffset - window.viewportEndOffset
+            displayItems.any { it.key == before.key } -> false
+            else -> position.firstVisibleItemIndex <= 1 // It was sent or deleted, and has another key or none.
+        }
+        if (!sent && (!atEnd || position.isScrollInProgress && !follow.running)) return@LaunchedEffect
+        val read = seen?.id ?: before.newestReadable(secretDialog)?.id
+        val unseen = if (newest.lead.mine || read == null) -1 else firstUnreadRow(displayItems, read, secretDialog)
+        follow.running = true
+        try {
+            if (unseen >= 0) position.showFromTop(unseen, animate = !reducedMotion) else scrollToIndex(0)
+        } catch (stopped: kotlinx.coroutines.CancellationException) {
+            if (!isActive) throw stopped // More came in, and the next run goes on from here. Otherwise a finger took over.
+        }
+        follow.running = false
+    }
+
     val selectedMessages = remember(messages, selectedIds) { messages.filter { it.id in selectedIds } }
     val multiSelectMode = selectedIds.isNotEmpty()
-    val showScrollToBottom by remember(position, hasNewer) {
-        derivedStateOf { position.firstVisibleItemIndex > 2 || hasNewer }
+    val showScrollToBottom by remember(position, hasNewer, waiting) {
+        derivedStateOf { hasNewer || position.firstVisibleItemIndex > 2 || waiting > 0 && position.canScrollBackward }
     }
     val searchMatches = remember(displayItems, searchOpen, searchQuery) {
         val needle = searchQuery.trim()
@@ -718,11 +792,16 @@ internal fun shouldAutoMarkDialogRead(
     // Only typing and stepping move the list. A reload, such as the one for a cloud result, must not pull it back to a match.
     LaunchedEffect(searchOpen, searchQuery) { searchMatches.firstOrNull()?.let { jumpToMessage(displayItems[it].lead.id) } }
     fun returnToLatest() {
-        if (loading || onLatest == null) return
+        if (onLatest == null) return
         pendingJumpId = null
         highlightMessageId = null
         returningToLatest = true
         onLatest()
+    }
+    LaunchedEffect(sentHere) {
+        if (sentHere == 0) return@LaunchedEffect
+        dividerAfter = null
+        if (hasNewer && positionRestored) returnToLatest()
     }
     LaunchedEffect(result, hasNewer, loading, returningToLatest, initialAnchorId) {
         if (loading || result?.isSuccess != true || displayItems.isEmpty()) return@LaunchedEffect
@@ -733,23 +812,27 @@ internal fun shouldAutoMarkDialogRead(
             positionRestored = true
         } else if (!positionRestored) {
             val explicit = initialAnchorId > 0 && displayItems.any { initialAnchorId in it.allIds }
-            val anchorId = if (explicit) initialAnchorId else draft.anchor
-            val index = displayItems.indexOfFirst { anchorId in it.allIds }
-            position.scrollToItem(index.coerceAtLeast(0) + if (hasNewer) 1 else 0, if (index < 0 || explicit) 0 else draft.offset)
+            val unread = if (explicit || !opening.atUnread) -1 else opening.unreadAfter?.let { firstUnreadRow(displayItems, it, secretDialog) } ?: -1
+            if (unread >= 0) position.showFromTop(unread)
+            else {
+                val anchorId = if (explicit) initialAnchorId else draft.anchor
+                val index = displayItems.indexOfFirst { anchorId in it.allIds }
+                position.scrollToItem(index.coerceAtLeast(0), if (index < 0 || explicit) 0 else draft.offset)
+            }
             if (explicit) highlightMessageId = initialAnchorId
             positionRestored = true
         }
     }
-    val floatingDateLabel by remember(position, displayItems, hasNewer) {
+    val floatingDateLabel by remember(position, displayItems) {
         derivedStateOf {
-            val offset = if (hasNewer) 1 else 0
             val topVisible = position.layoutInfo.visibleItemsInfo.lastOrNull { it.key is Int }
-            val idx = topVisible?.let { it.index - offset } ?: -1
-            displayItems.getOrNull(idx)?.lead?.date?.let(::formatChatDatePill).orEmpty()
+            displayItems.getOrNull(topVisible?.index ?: -1)?.lead?.date?.let(::formatChatDatePill).orEmpty()
         }
     }
-    LaunchedEffect(position, positionReady) {
-        if (positionReady) snapshotFlow {
+    LaunchedEffect(position, positionSettled, hasNewer, autoMarkReadEnabled) {
+        if (positionSettled) snapshotFlow {
+            // Whoever leaves at the end of the chat comes back to its end, not to the message that was the last one then.
+            if (autoMarkReadEnabled && !hasNewer && !position.canScrollBackward) return@snapshotFlow 0 to 0
             val visible = position.layoutInfo.visibleItemsInfo
             val first = visible.firstOrNull { it.index == position.firstVisibleItemIndex }
             val scrollOffset = position.firstVisibleItemScrollOffset
@@ -775,14 +858,27 @@ internal fun shouldAutoMarkDialogRead(
     }
     val requestOlder by rememberUpdatedState(onOlder)
     val requestNewer by rememberUpdatedState(onNewer)
-    LaunchedEffect(position, messages.size, hasOlder, hasNewer, positionReady) {
-        if (positionReady) snapshotFlow {
-            val visible = position.layoutInfo.visibleItemsInfo
-            // Trigger only at an edge the user reaches; buttons also support accessibility navigation.
-            (!position.isScrollInProgress && visible.any { it.key == "older" }) to
-                (!position.isScrollInProgress && visible.any { it.key == "newer" })
-        }.collect { (older, newer) ->
-            if (older && hasOlder) requestOlder() else if (newer && hasNewer) requestNewer()
+    // The next page is there before the reader is. What did not come, for want of a connection, is asked for again later.
+    val nearOlder by remember(position) {
+        derivedStateOf { position.layoutInfo.run { (visibleItemsInfo.lastOrNull()?.index ?: 0) + PREFETCH_ROWS >= totalItemsCount } }
+    }
+    val nearNewer by remember(position) { derivedStateOf { position.firstVisibleItemIndex < PREFETCH_ROWS } }
+    var olderAskedAt by remember(target) { mutableIntStateOf(-1) }
+    var newerAskedAt by remember(target) { mutableIntStateOf(-1) }
+    LaunchedEffect(nearOlder, nearNewer, hasOlder, hasNewer, messages.size, positionSettled, loading, filling, olderAskedAt, newerAskedAt) {
+        if (!positionSettled || loading || filling != null || messages.isEmpty()) return@LaunchedEffect
+        val newer = nearNewer && hasNewer
+        val older = nearOlder && hasOlder
+        if (newer && newerAskedAt != messages.size) {
+            newerAskedAt = messages.size
+            requestNewer()
+        } else if (older && olderAskedAt != messages.size) {
+            olderAskedAt = messages.size
+            requestOlder()
+        } else if (newer || older) {
+            delay(PAGE_RETRY_MS)
+            newerAskedAt = -1
+            olderAskedAt = -1
         }
     }
     viewer?.let {
@@ -971,7 +1067,6 @@ internal fun shouldAutoMarkDialogRead(
                                 .onSuccess { feedback = "已标记为已读"; actionError = null }
                                 .onFailure { actionError = it.message }
                         },
-                        enabled = !loading,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) {
                         Icon(ExpressiveIcons.DoneAll, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -984,7 +1079,6 @@ internal fun shouldAutoMarkDialogRead(
                 if (onLatest != null && hasNewer) {
                     TextButton(
                         onClick = ::returnToLatest,
-                        enabled = !loading,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) { Text("最新消息") }
                 }
@@ -1027,7 +1121,7 @@ internal fun shouldAutoMarkDialogRead(
                 if (onLoadCloudLatest != null) {
                     TextButton(
                         onClick = onLoadCloudLatest,
-                        enabled = !loading && cloudHistory?.loading != true,
+                        enabled = cloudHistory?.loading != true,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) {
                         Icon(ExpressiveIcons.Cloud, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -1037,7 +1131,6 @@ internal fun shouldAutoMarkDialogRead(
                 }
                 TextButton(
                     onClick = onRefresh,
-                    enabled = !loading,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 ) {
                     Icon(ExpressiveIcons.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -1185,7 +1278,6 @@ internal fun shouldAutoMarkDialogRead(
             }
         }
     }
-    if (result == null || loading) LinearProgressIndicator(Modifier.fillMaxWidth())
     if (result?.isFailure == true) {
         Surface(
             color = MaterialTheme.colorScheme.errorContainer,
@@ -1202,19 +1294,17 @@ internal fun shouldAutoMarkDialogRead(
     Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
         CompositionLocalProvider(LocalChatMediaActive provides (LocalChatMediaActive.current && viewer == null)) {
         Box(Modifier.fillMaxSize().expressiveChatBackground(MaterialTheme.colorScheme.surfaceContainer)) {
+        // The first frame would show the end of the chat, whatever the place is that the list is about to go to.
+        val placing = !positionRestored && !loading && result?.isSuccess == true && messages.isNotEmpty()
         LazyColumn(
-            Modifier.fillMaxSize(),
+            Modifier.fillMaxSize().graphicsLayer { alpha = if (placing) 0f else 1f },
             state = position,
             reverseLayout = true,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(0.dp)
         ) {
-            if (hasNewer) item("newer") {
-                Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
-                    FilledTonalButton(onClick = onNewer, enabled = !loading, shape = RoundedCornerShape(18.dp)) { Text("加载较新缓存") }
-                }
-            }
-            if (result?.isSuccess == true && messages.isEmpty()) item {
+            // No row for newer messages that are still to come: the list would hold on to that row instead of a message.
+            if (result?.isSuccess == true && messages.isEmpty() && filling == null) item {
                 Column(
                     Modifier.fillMaxWidth().padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -1229,7 +1319,7 @@ internal fun shouldAutoMarkDialogRead(
                     if (onLoadCloudLatest != null) {
                         FilledTonalButton(
                             onClick = onLoadCloudLatest,
-                            enabled = !loading && cloudHistory?.loading != true,
+                            enabled = cloudHistory?.loading != true,
                             shape = RoundedCornerShape(18.dp)
                         ) {
                             Icon(ExpressiveIcons.Cloud, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1270,8 +1360,9 @@ internal fun shouldAutoMarkDialogRead(
                 val olderMsg = displayItems.getOrNull(index + 1)?.lead
                 val newerMsg = displayItems.getOrNull(index - 1)?.lead
                 val showDateDivider = olderMsg == null || chatDayBucket(olderMsg.date) != chatDayBucket(message.date)
-                val groupedWithAbove = !item.oldestGap && !showDateDivider && sameBubbleGroup(olderMsg, message)
-                val groupedWithBelow = !message.service && sameBubbleGroup(newerMsg, message)
+                val startsUnread = item.key == dividerKey
+                val groupedWithAbove = !item.oldestGap && !showDateDivider && !startsUnread && sameBubbleGroup(olderMsg, message)
+                val groupedWithBelow = !message.service && displayItems.getOrNull(index - 1).let { it == null || it.key != dividerKey } && sameBubbleGroup(newerMsg, message)
                 val selectableIds = remember(item) { item.allIds.filter { it > 0 } }
                 val selectable = selectableIds.isNotEmpty() && !message.service && messageActions != null
                 val isSelected = selectableIds.isNotEmpty() && selectableIds.all { it in selectedIds }
@@ -1282,12 +1373,13 @@ internal fun shouldAutoMarkDialogRead(
                 if (showDateDivider) {
                     ChatDateDivider(formatChatDatePill(message.date))
                 }
-                if (item.oldestGap) {
+                if (startsUnread) UnreadDivider()
+                if (item.oldestGap && (index < displayItems.lastIndex || !hasOlder)) {
                     Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
                         if (onLoadCloudOlder != null && message.id > 0) {
                             FilledTonalButton(
                                 onClick = { onLoadCloudOlder(message.id) },
-                                enabled = !loading && cloudHistory?.loading != true,
+                                enabled = cloudHistory?.loading != true,
                                 shape = RoundedCornerShape(16.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                             ) {
@@ -1710,13 +1802,15 @@ internal fun shouldAutoMarkDialogRead(
             }
             if (messages.isNotEmpty()) item("older") {
                 val oldestPositiveId = messages.lastOrNull { it.id > 0 }?.id ?: 0
-                Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
-                    if (hasOlder) {
-                        FilledTonalButton(onClick = onOlder, enabled = !loading, shape = RoundedCornerShape(18.dp)) { Text("加载更早缓存") }
+                Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                    if (hasOlder && filling == HistoryPage.Older) {
+                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                    } else if (hasOlder) {
+                        FilledTonalButton(onClick = onOlder, shape = RoundedCornerShape(18.dp)) { Text("加载更早消息") }
                     } else if (onLoadCloudOlder != null && oldestPositiveId > 0 && cloudHistory?.exhausted != true) {
                         FilledTonalButton(
                             onClick = { onLoadCloudOlder(oldestPositiveId) },
-                            enabled = !loading && cloudHistory?.loading != true,
+                            enabled = cloudHistory?.loading != true,
                             shape = RoundedCornerShape(18.dp)
                         ) {
                             Icon(ExpressiveIcons.Cloud, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1741,12 +1835,17 @@ internal fun shouldAutoMarkDialogRead(
             label = floatingDateLabel,
             modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp)
         )
+        if (result == null || cloudHistory?.loading == true || messages.isEmpty() && filling != null) {
+            LinearProgressIndicator(Modifier.align(Alignment.TopCenter).fillMaxWidth())
+        } else if (filling == HistoryPage.Newer) {
+            LinearProgressIndicator(Modifier.align(Alignment.BottomCenter).fillMaxWidth())
+        }
         if (showScrollToBottom) {
             Box(Modifier.align(Alignment.BottomEnd).padding(14.dp)) {
                 BadgedBox(
                     badge = {
-                        if (unreadCount > 0) {
-                            Badge { Text(unreadCount.toString()) }
+                        if (waiting > 0) {
+                            Badge { Text(if (waiting > 999) "999+" else waiting.toString()) }
                         }
                     }
                 ) {
@@ -1755,7 +1854,12 @@ internal fun shouldAutoMarkDialogRead(
                             if (hasNewer && onLatest != null) {
                                 returnToLatest()
                             } else {
-                                scope.launch { scrollToIndex(0) }
+                                // New messages that came in further down are not skipped: the first tap goes to them.
+                                val unseen = readMark?.let { firstUnreadRow(displayItems, it, secretDialog) } ?: -1
+                                scope.launch {
+                                    if (unseen >= 0 && unseen < position.firstVisibleItemIndex - 1) position.showFromTop(unseen, animate = !reducedMotion)
+                                    else scrollToIndex(0)
+                                }
                             }
                         },
                         shape = CircleShape,

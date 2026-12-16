@@ -261,8 +261,8 @@ internal fun ExpressiveSettingsScreen(
                 )
                 HorizontalDivider()
                 SettingsSwitchRow(
-                    title = "滚到底部自动标为已读",
-                    subtitle = "浏览至最新消息底部时自动同步已读状态；看过的 @ 和回应也会清掉角标",
+                    title = "自动标为已读",
+                    subtitle = "在屏幕上看过的消息会同步为已读；看过的 @ 和回应也会清掉角标",
                     checked = state.autoMarkRead,
                     onCheckedChange = callbacks.onSetAutoMarkRead
                 )

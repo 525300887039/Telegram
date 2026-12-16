@@ -14,8 +14,14 @@ internal val CachedMessage.cursor get() = CacheCursor(date, id)
 internal data class CacheQuery(
     val before: CacheCursor? = null, val after: CacheCursor? = null,
     val inclusive: Boolean = false, val ascending: Boolean = false,
-    val limit: Int? = 100, val anchorId: Int = 0
+    val limit: Int? = 100, val anchorId: Int = 0,
+    /** Only messages that came after the one with this id, which need not be cached. */
+    val newerThan: Int? = null
 )
+
+/** Server ids rise with every message. The local ids of a secret chat fall. */
+internal fun isNewerMessage(id: Int, than: Int, secret: Boolean): Boolean = if (secret) id < than else id > than
+
 
 internal fun formatSpecialReplyPreview(
     header: TLRPC.MessageReplyHeader?,
@@ -122,6 +128,49 @@ private fun hasTableColumn(database: SQLiteDatabase, table: String, column: Stri
     return found
 }
 
+private fun SQLiteDatabase.hasRow(sql: String, args: List<Any>): Boolean {
+    val cursor = queryFinalized(sql, *args.toTypedArray())
+    try { return cursor.next() } finally { cursor.dispose() }
+}
+
+private fun SQLiteDatabase.change(sql: String, args: List<Any>) {
+    val state = executeFast(sql)
+    try {
+        state.requery()
+        args.forEachIndexed { index, value -> state.bindLong(index + 1, (value as Number).toLong()) }
+        state.step()
+    } finally { state.dispose() }
+}
+
+/**
+ * Whether messages of this chat can appear on the server without the database hearing of them. [recordMissingMessages]
+ * marks such a chat with a hole that has no end.
+ */
+internal fun missesUpdates(database: SQLiteDatabase, key: ChatKey): Boolean {
+    val spec = cachedMessagesSqlSpec(key)
+    return database.hasRow("SELECT 1 FROM ${spec.holesTable} WHERE ${spec.holesScope} AND end = ?", spec.holesArgs + Int.MAX_VALUE)
+}
+
+/**
+ * The native storage records the messages it lacks for the chats in the chat list and for known topics. For any other
+ * chat, such as a channel that was not joined or the comments of a post, the record starts here: all of it is missing,
+ * until an answer of the server closes the part that it covers. Storage queue only.
+ */
+internal fun recordMissingMessages(database: SQLiteDatabase, key: ChatKey) {
+    if (isSecretDialog(key.dialogId)) return
+    val spec = cachedMessagesSqlSpec(key)
+    val recorded = when {
+        key.isCommentThread -> false
+        key.topicId != 0L -> database.hasRow("SELECT 1 FROM topics WHERE did = ? AND topic_id = ?", listOf(key.dialogId, key.topicId))
+        else -> database.hasRow("SELECT 1 FROM dialogs WHERE did = ?", listOf(key.dialogId))
+    }
+    val open = missesUpdates(database, key)
+    val args = spec.holesArgs + Int.MAX_VALUE
+    // Once the chat was joined, the native storage started a record of its own.
+    if (recorded && open) database.change("DELETE FROM ${spec.holesTable} WHERE ${spec.holesScope} AND end = ?", args)
+    else if (!recorded && !open) database.change("REPLACE INTO ${spec.holesTable} VALUES(${spec.holesArgs.joinToString { "?" }}, 0, ?)", args)
+}
+
 /** All SQL is confined to the selected account's storage queue and dialog/topic. */
 internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: CacheQuery = CacheQuery()): List<CachedMessage> {
     require(isSupportedDialogId(key.dialogId))
@@ -147,6 +196,7 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
         args.add(cursor.date); args.add(cursor.date); args.add(cursor.id)
     }
     bound(before, "<"); bound(query.after, ">")
+    query.newerThan?.let { where.append(if (spec.encrypted) " AND mid < ?" else " AND mid > ?"); args.add(it) }
     val order = if (query.ascending) "ASC" else "DESC"
     val midOrder = if (spec.encrypted) (if (query.ascending) "DESC" else "ASC") else order
     val limit = if (query.limit != null) { args.add(query.limit); " LIMIT ?" } else ""
@@ -194,12 +244,18 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
     val holes = ArrayList<Pair<Int, Int>>()
     try { while (holesCursor.next()) holes.add(holesCursor.intValue(0) to holesCursor.intValue(1)) }
     finally { holesCursor.dispose() }
-    val ordered = sortCachedNewestFirst(messages, encrypted = spec.encrypted)
+    fun missingBetween(older: Int, newer: Int): Boolean =
+        holes.any { (start, end) -> maxOf(start.toLong(), older.toLong()) + 1 < minOf(end.toLong(), newer.toLong()) }
+    val ordered = sortCachedNewestFirst(messages, encrypted = spec.encrypted).filter { it.id > 0 }
+    // The oldest row is compared with the one that the next page starts with.
+    val next = ordered.lastOrNull()?.let { row ->
+        val older = database.queryFinalized("SELECT mid FROM $table WHERE $scope AND mid > 0 AND (date < ? OR (date = ? AND mid < ?)) ORDER BY date DESC, mid DESC LIMIT 1",
+            *spec.args.toTypedArray(), row.date, row.date, row.id)
+        try { if (older.next()) older.intValue(0) else null } finally { older.dispose() }
+    }
     val gaps = ordered.mapIndexedNotNull { index, row ->
-        val olderId = ordered.getOrNull(index + 1)?.id ?: if (query.ascending) query.after?.id else null
-        if (olderId != null && olderId > 0 && row.id > olderId && holes.any { (start, end) ->
-            maxOf(start.toLong(), olderId.toLong()) + 1 < minOf(end.toLong(), row.id.toLong())
-        }) row.id else null
+        val olderId = ordered.getOrNull(index + 1)?.id ?: next
+        row.id.takeIf { olderId != null && row.id > olderId && missingBetween(olderId, row.id) }
     }.toSet()
     // Look up each referenced message once. Never fall back to a different dialog or topic.
     val replies = HashMap<Int, String>()
@@ -254,8 +310,9 @@ internal suspend fun loadCachedMessages(key: ChatKey, query: CacheQuery = CacheQ
         if (!continuation.isActive) return@postRunnable
         val result = runCatching {
             check(key.account.isCurrent()) { "Account changed" }
+            recordMissingMessages(storage.database, key)
             val rows = readCachedMessages(storage.database, key, query).map { row -> row.copy(media = row.source?.let { cachedMedia(it, key.account.slot) }) }
-            val isAfterProbe = query.limit == 1 && query.after != null && query.before == null
+            val isAfterProbe = query.limit == 1 && query.anchorId == 0 && query.before == null
             val merged = if ((SharedConfig.antiDeleteEnabled || SharedConfig.repeatViewOnceEnabled) && !isAfterProbe) {
                 // P1-3: merge archived (deleted / view-once) messages on initial pages and refresh() windows too.
                 runCatching {
@@ -304,7 +361,7 @@ internal fun messageMatchesArchiveQueryBounds(msgDate: Int, msgId: Int, query: C
         val c = cursorCompareMessage(msgDate, msgId, after, encrypted)
         if (!(c > 0 || (query.inclusive && c == 0))) return false
     }
-    return true
+    return query.newerThan?.let { isNewerMessage(msgId, it, encrypted) } ?: true
 }
 
 /** Must run on the storage queue. */
@@ -323,8 +380,11 @@ private fun mergeArchivedMessages(key: ChatKey, query: CacheQuery, rows: List<Ca
     val archivedAll = archived.map { it.id }.toSet()
     val inserted = archive.mergeMessages(key.dialogId, loaded, ArrayList(archived))
     val existing = rows.map { row -> if (row.id in archivedAll) row.copy(antiDeleted = true) else row }
+    // A full page toward the present ends with its newest row: what lies beyond belongs to the next page.
+    val end = rows.lastOrNull()?.takeIf { query.ascending && rows.size == query.limit }?.cursor
     val extra = archived
         .filter { it.id in inserted && messageMatchesArchiveQueryBounds(it.date, it.id, query, secret) }
+        .filter { end == null || cursorCompareMessage(it.date, it.id, end, secret) < 0 }
         .map { msg ->
             cachedMessage(msg, msg.id, msg.date, msg.out, 0, ignored)
                 .copy(antiDeleted = true, media = cachedMedia(msg, key.account.slot))
@@ -334,41 +394,139 @@ private fun mergeArchivedMessages(key: ChatKey, query: CacheQuery, rows: List<Ca
     return if (query.ascending) sorted.asReversed() else sorted
 }
 
-/** Keyset pages; a saved anchor starts a bounded window even deep in the local history. */
-internal class CachedHistory(private val read: suspend (CacheQuery) -> List<CachedMessage>) {
+/** Which messages to ask the server for, as seen from one of them. [Latest] is the few newest ones of the chat. */
+internal enum class HistoryPage { Older, Newer, Around, Latest }
+
+/** Rows with the newest first: those up to the first one that has messages missing behind it. */
+private fun List<CachedMessage>.untilGap(): List<CachedMessage> =
+    indexOfFirst { it.olderGap }.let { gap -> if (gap < 0) this else take(gap + 1) }
+
+/** Rows with the oldest first: those before the first one that has messages missing in front of it, not counting [skip]. */
+private fun List<CachedMessage>.beforeGap(skip: Int = 0): List<CachedMessage> =
+    drop(skip).indexOfFirst { it.olderGap }.let { gap -> if (gap < 0) this else take(skip + gap) }
+
+/**
+ * Keyset pages; a saved anchor starts a bounded window even deep in the local history.
+ *
+ * With [fill] the window has no holes. It ends where messages are missing from the cache, and going on from there asks
+ * the server for them first; [fill] tells whether it answered. Without an answer the window goes on with whatever is
+ * cached beyond, and the row in between keeps its [CachedMessage.olderGap].
+ */
+internal class CachedHistory(
+    private val read: suspend (CacheQuery) -> List<CachedMessage>,
+    private val fill: (suspend (from: Int, page: HistoryPage) -> Boolean)? = null
+) {
     var messages by mutableStateOf(emptyList<CachedMessage>()); private set
     var initialized by mutableStateOf(false); private set
     var loading by mutableStateOf(false); private set
     var failure by mutableStateOf<Throwable?>(null); private set
     var hasOlder by mutableStateOf(false); private set
     var hasNewer by mutableStateOf(false); private set
+    /** What the server is being asked for. */
+    var filling by mutableStateOf<HistoryPage?>(null); private set
     private val mutex = Mutex()
     private var retryAction: (suspend () -> Unit)? = null
+    private var paging = false
+    private var openings = 0
+    /** The cache goes on behind the last row; otherwise only the server can tell whether the chat does. */
+    private var cachedOlder = false
+    private var startReached = false
     private suspend fun update(action: suspend () -> Unit) = mutex.withLock {
         loading = true; failure = null; retryAction = action
         try { action() } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { failure = error }
         finally { loading = false }
     }
-    suspend fun open(anchorId: Int = 0) = update {
+    private fun show(rows: List<CachedMessage>, older: Boolean, newer: Boolean) {
+        messages = rows; cachedOlder = older; hasNewer = newer
+        hasOlder = older || fill != null && !startReached
+    }
+    /** The mutex stays free meanwhile: a slow connection must not hold up what arrives. */
+    private suspend fun ask(from: Int, page: HistoryPage): Boolean {
+        val request = fill ?: return false
+        filling = page
+        return try { request(from, page) } finally { filling = null }
+    }
+    private suspend fun page(action: suspend () -> Unit) {
+        if (paging) return
+        paging = true
+        try { action() } finally { paging = false }
+    }
+    private suspend fun showFrom(anchorId: Int) {
         val rows = read(CacheQuery(anchorId = anchorId, limit = 101))
         val newer = rows.firstOrNull()?.let { read(CacheQuery(after = it.cursor, limit = 1)).isNotEmpty() } ?: false
-        messages = rows.take(100); hasOlder = rows.size > 100; hasNewer = newer; initialized = true
+        val shown = rows.take(100).let { if (fill == null) it else it.untilGap() }
+        show(shown, older = rows.size > shown.size, newer = newer)
+        initialized = true
     }
-    suspend fun older() {
-        if (loading || !hasOlder) return
+    suspend fun open(anchorId: Int = 0) {
+        openings++
+        update { showFrom(anchorId) }
+    }
+    /** Opens at the first message after [readUpTo], with a page of those before it. Without one it opens at the newest. */
+    suspend fun openAfter(readUpTo: Int) {
+        val opening = ++openings
+        if (fill != null) {
+            var missing = false
+            update { missing = read(CacheQuery(newerThan = readUpTo, ascending = true, limit = 1)).firstOrNull()?.olderGap != false }
+            if (missing) ask(readUpTo, HistoryPage.Around)
+            if (opening != openings) return
+        }
         update {
-            val rows = read(CacheQuery(before = messages.lastOrNull()?.cursor, limit = 101))
-            messages = (messages + rows.take(100)).distinctBy { it.id }
-            hasOlder = rows.size > 100
+            val rows = read(CacheQuery(newerThan = readUpTo, ascending = true, limit = 101))
+            val unread = rows.take(100).let { if (fill == null) it else it.beforeGap(skip = 1) }
+            val first = unread.firstOrNull() ?: return@update showFrom(0)
+            val before = read(CacheQuery(before = first.cursor, limit = 101))
+            val context = if (fill == null) before.take(100) else if (first.olderGap) emptyList() else before.take(100).untilGap()
+            show(unread.asReversed() + context, older = before.size > context.size, newer = rows.size > unread.size)
+            initialized = true
         }
     }
-    suspend fun newer() {
-        if (loading || !hasNewer) return
+    /**
+     * Asks for the newest messages of a chat that nobody reports them for. If others are missing in between, the window
+     * stays where it is, unless the reader [follows] the end of the chat. Returns whether the server answered.
+     */
+    suspend fun sync(follows: () -> Boolean): Boolean {
+        var answered = false
+        page {
+            answered = ask(0, if (messages.isEmpty()) HistoryPage.Older else HistoryPage.Latest)
+            if (!answered) return@page
+            val follow = !hasNewer && follows()
+            refresh()
+            if (follow && hasNewer) open()
+        }
+        return answered
+    }
+    suspend fun older() = page {
+        if (!hasOlder) return@page
+        val last = messages.lastOrNull()
+        val from = messages.lastOrNull { it.id > 0 }
+        val missing = fill != null && (!cachedOlder || from?.olderGap == true)
+        val answered = missing && ask(from?.id ?: 0, HistoryPage.Older)
         update {
-            val rows = read(CacheQuery(after = messages.firstOrNull()?.cursor, ascending = true, limit = 101))
-            messages = (rows.take(100).asReversed() + messages).distinctBy { it.id }
-            hasNewer = rows.size > 100
+            if (messages.lastOrNull()?.id != last?.id) return@update // Another window by now.
+            val rows = read(CacheQuery(before = last?.cursor, limit = 101))
+            val page = rows.take(100).let { if (fill == null || missing && !answered) it else it.untilGap() }
+            if (answered && rows.isEmpty()) startReached = true
+            val shown = if (answered) messages.map { if (it.id == from?.id) it.copy(olderGap = false) else it } else messages
+            show((shown + page).distinctBy { it.id }, older = rows.size > page.size, newer = hasNewer)
+        }
+    }
+    suspend fun newer() = page {
+        val first = messages.firstOrNull()
+        if (!hasNewer || first == null) return@page
+        var missing = false
+        if (fill != null) {
+            update { missing = read(CacheQuery(after = first.cursor, ascending = true, limit = 1)).firstOrNull()?.olderGap != false }
+            if (failure != null) return@page
+        }
+        val answered = missing && ask(messages.firstOrNull { it.id > 0 }?.id ?: 0, HistoryPage.Newer)
+        update {
+            if (messages.firstOrNull()?.id != first.id) return@update
+            val rows = read(CacheQuery(after = first.cursor, ascending = true, limit = 101))
+            val page = rows.take(100).let { if (fill == null || missing && !answered) it else it.beforeGap(skip = if (answered) 1 else 0) }
+                .mapIndexed { index, row -> if (answered && index == 0) row.copy(olderGap = false) else row }
+            show((page.asReversed() + messages).distinctBy { it.id }, older = cachedOlder, newer = rows.size > page.size)
         }
     }
     suspend fun refresh() {
@@ -376,12 +534,18 @@ internal class CachedHistory(private val read: suspend (CacheQuery) -> List<Cach
         update {
             // Re-read the loaded interval so edits/deletions are reconciled, including older pages.
             // ponytail: keep the user-loaded interval in memory; use an evicting window if profiling requires it.
-            var rows = read(CacheQuery(before = if (hasNewer) messages.first().cursor else null,
+            val first = messages.first()
+            var rows = read(CacheQuery(before = if (hasNewer) first.cursor else null,
                 after = messages.last().cursor, inclusive = true, limit = null))
-            if (rows.isEmpty()) rows = read(CacheQuery()).take(100)
-            val older = rows.lastOrNull()?.let { read(CacheQuery(before = it.cursor, limit = 1)).isNotEmpty() } ?: false
-            val newer = rows.firstOrNull()?.let { read(CacheQuery(after = it.cursor, limit = 1)).isNotEmpty() } ?: false
-            messages = rows; hasOlder = older; hasNewer = newer
+            if (fill != null && !hasNewer) {
+                // What came since then belongs to the window only if nothing is missing in between.
+                val known = rows.indexOfFirst { it.id == first.id || it.date < first.date }.let { if (it < 0) rows.size else it }
+                rows = rows.drop(rows.take(known).indexOfLast { it.olderGap } + 1)
+            }
+            if (rows.isEmpty()) { showFrom(0); return@update }
+            val older = read(CacheQuery(before = rows.last().cursor, limit = 1)).isNotEmpty()
+            val newer = read(CacheQuery(after = rows.first().cursor, limit = 1)).isNotEmpty()
+            show(rows, older, newer)
         }
     }
     suspend fun retry() { retryAction?.let { if (!loading) update(it) } }

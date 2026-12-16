@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLObject
@@ -25,13 +26,12 @@ internal data class CloudFetchPage(val fetchedCount: Int, val reachedEnd: Boolea
  */
 internal class CloudHistoryLoader(
     private val current: () -> Boolean,
-    private val fetch: suspend (offsetId: Int, limit: Int) -> CloudFetchPage
+    private val fetch: suspend (offsetId: Int, limit: Int, page: HistoryPage) -> CloudFetchPage
 ) {
     var loading by mutableStateOf(false); private set
     var error by mutableStateOf<String?>(null); private set
     var exhausted by mutableStateOf(false); private set
     var lastLoadedCount by mutableStateOf(0); private set
-    private var autoLoaded = false
     private var closed = false
     private var lastRequest: Pair<Int, Int>? = null
 
@@ -41,7 +41,7 @@ internal class CloudHistoryLoader(
         error = null
         lastRequest = offsetId to limit
         return try {
-            val page = withTimeout(timeoutMillis) { fetch(offsetId, limit) }
+            val page = withTimeout(timeoutMillis) { fetch(offsetId, limit, HistoryPage.Older) }
             currentCoroutineContext().ensureActive()
             if (!closed && current()) {
                 lastLoadedCount = page.fetchedCount
@@ -64,17 +64,24 @@ internal class CloudHistoryLoader(
     }
 
     /**
-     * Pulls the newest page once when hardly anything of the chat is cached. Reloads of [history] do not interrupt it,
-     * and only a try that ran to its end counts: one that was cancelled with the screen starts over on the way back.
+     * Gets what [CachedHistory] lacks next to message [from], or the newest messages for 0. Nobody asked for this by
+     * hand, so a failure is only reported to the caller: the messages that are cached stay on the screen either way.
      */
-    suspend fun autoLoad(history: CachedHistory, enough: Int) {
-        if (autoLoaded) return
-        snapshotFlow {
-            history.initialized && !history.loading && !loading && !history.hasOlder && history.messages.size < enough
-        }.first { it }
-        if (closed || !current()) return
-        if (load()) history.refresh()
-        autoLoaded = true
+    suspend fun fill(from: Int, page: HistoryPage): Boolean {
+        if (closed || !current()) return false
+        return try {
+            // Opening a chat waits for the page around the first unread message, scrolling does not wait for the others.
+            val result = withTimeout(if (page == HistoryPage.Around) 4_000 else 20_000) { fetch(from, if (page == HistoryPage.Latest) 20 else 100, page) }
+            if (page == HistoryPage.Older && result.reachedEnd) exhausted = true
+            !closed && current()
+        } catch (timeout: TimeoutCancellationException) {
+            false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            FileLog.e(failure)
+            false
+        }
     }
 
     suspend fun retry(timeoutMillis: Long = 20_000): Boolean {
@@ -96,11 +103,18 @@ internal suspend fun ensureMessageCached(key: ChatKey, msgId: Int): Boolean {
     suspend fun cached() = loadCachedMessage(key, msgId) != null
     if (cached()) return true
     if (!permissionIdentityValid(key)) return false
-    runCatching { fetchNativeCloudHistory(key, msgId + 1, 30, addOffset = -15) }
+    runCatching { fetchNativeCloudHistory(key, msgId, 40, HistoryPage.Around) }
     return runCatching { cached() }.getOrDefault(false)
 }
 
-internal suspend fun fetchNativeCloudHistory(key: ChatKey, offsetId: Int = 0, limit: Int = 30, addOffset: Int = 0): CloudFetchPage {
+/** How many of the messages [HistoryPage.Around] one come from before it, or are the message itself. */
+private const val AROUND_OLDER = 20
+
+/**
+ * Gets [limit] messages into the database: those older or newer than message [from], or those around it. Without a
+ * message it gets the newest ones.
+ */
+internal suspend fun fetchNativeCloudHistory(key: ChatKey, from: Int = 0, limit: Int = 30, page: HistoryPage = HistoryPage.Older): CloudFetchPage {
     require(limit in 1..100)
     // P2-B6: secret chat history only exists on the devices; there is no cloud copy to fetch.
     if (isSecretDialog(key.dialogId)) return CloudFetchPage(0, true)
@@ -110,6 +124,21 @@ internal suspend fun fetchNativeCloudHistory(key: ChatKey, offsetId: Int = 0, li
     val peer = controller.getInputPeer(key.dialogId)
     if (peer == null || peer is TLRPC.TL_inputPeerEmpty) {
         error("会话地址尚未就绪，请返回列表后重试。")
+    }
+    if (ConnectionsManager.getInstance(key.account.slot).connectionState == ConnectionsManager.ConnectionStateWaitingForNetwork) {
+        error("当前没有网络，请联网后重试。")
+    }
+    // The server counts from the first message below offset_id. A negative offset moves the page toward the present.
+    val newest = page == HistoryPage.Latest || page == HistoryPage.Older && from <= 0
+    val offsetId = when {
+        newest -> 0
+        page == HistoryPage.Older -> from
+        else -> from.coerceIn(0, Int.MAX_VALUE - 1) + 1
+    }
+    val addOffset = when (page) {
+        HistoryPage.Newer -> -limit
+        HistoryPage.Around -> -(limit - AROUND_OLDER).coerceAtLeast(limit / 2)
+        else -> 0
     }
     val request: TLObject = if (key.topicId != 0L) {
         TLRPC.TL_messages_getReplies().apply {
@@ -153,65 +182,74 @@ internal suspend fun fetchNativeCloudHistory(key: ChatKey, offsetId: Int = 0, li
     checkCurrent()
     controller.putUsers(response.users, false)
     controller.putChats(ArrayList(response.chats.filter { it !is TLRPC.TL_community }), false)
-    val storage = MessagesStorage.getInstance(key.account.slot)
-    val around = addOffset != 0 && offsetId > 0
-    val maxId = if (around) offsetId - 1 else if (offsetId > 0) offsetId else Integer.MAX_VALUE
-    storage.putMessages(response, key.dialogId, if (around) MessagesController.LOAD_AROUND_MESSAGE else MessagesController.LOAD_BACKWARD, maxId, false, CHAT_MODE_DEFAULT, key.topicId)
-    // Wait on storageQueue barrier so SQLite writes finish before CachedHistory refreshes.
-    suspendCancellableCoroutine<Unit> { continuation ->
-        storage.storageQueue.postRunnable {
-            AndroidUtilities.runOnUIThread {
-                if (continuation.isActive) continuation.resume(Unit)
-            }
-        }
-    }
+    storeHistoryPage(key, response, from, page)
     currentCoroutineContext().ensureActive()
     checkCurrent()
     val fetched = response.messages.size
-    val reachedEnd = !around && (fetched < limit || response is TLRPC.TL_messages_messages)
+    val reachedEnd = page == HistoryPage.Older && (fetched < limit || response is TLRPC.TL_messages_messages)
     return CloudFetchPage(fetched, reachedEnd)
 }
 
-internal fun nativeDialogUnreadState(key: ChatKey): Pair<Int, Boolean> {
-    if (!key.account.isCurrent()) return 0 to false
-    val controller = MessagesController.getInstance(key.account.slot)
-    if (key.topicId != 0L && key.dialogId < 0) {
-        val topic = controller.topicsController.findTopic(-key.dialogId, key.topicId)
-        return (topic?.unread_count ?: 0) to false
+/** Puts an answer of the server into the database, with a record of the stretch of the history that it completes. */
+internal suspend fun storeHistoryPage(key: ChatKey, response: TLRPC.messages_Messages, from: Int, page: HistoryPage) = suspendCancellableCoroutine<Unit> { continuation ->
+    val storage = MessagesStorage.getInstance(key.account.slot)
+    val newest = page == HistoryPage.Latest || page == HistoryPage.Older && from <= 0
+    storage.storageQueue.postRunnable {
+        runCatching { markUnread(storage.database, key, response.messages) }.onFailure { FileLog.e(it) }
+        val type = when {
+            // This chat may grow without the database hearing of it, so what comes after the answer stays unknown.
+            newest && runCatching { missesUpdates(storage.database, key) }.getOrDefault(false) -> MessagesController.LOAD_AROUND_MESSAGE
+            newest || page == HistoryPage.Older -> MessagesController.LOAD_BACKWARD
+            page == HistoryPage.Newer -> MessagesController.LOAD_FORWARD
+            else -> MessagesController.LOAD_AROUND_MESSAGE
+        }
+        storage.putMessages(response, key.dialogId, type, if (newest) Int.MAX_VALUE else from, false, CHAT_MODE_DEFAULT, key.topicId)
+        // putMessages queued its own work: wait for it before anybody reads the cache.
+        storage.storageQueue.postRunnable { AndroidUtilities.runOnUIThread { if (continuation.isActive) continuation.resume(Unit) } }
     }
-    val dialog = controller.dialogs_dict.get(key.dialogId) ?: return 0 to false
-    return dialog.unread_count to dialog.unread_mark
 }
 
-internal fun nativeMarkDialogAsRead(key: ChatKey, newestMessageId: Int, newestDate: Int, automatic: Boolean = false) {
-    check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
-    check(UserConfig.selectedAccount == key.account.slot) { "请先在 Telegram 主界面切换到此账号，再标记已读。" }
-    val controller = MessagesController.getInstance(key.account.slot)
-    val dialog = controller.dialogs_dict.get(key.dialogId)
-    if (automatic) check(newestMessageId != 0)
-    val maxDate = if (automatic) newestDate else maxOf(newestDate, dialog?.last_message_date ?: 0)
-    if (isSecretDialog(key.dialogId)) {
-        val dlgTopNeg = dialog?.top_message?.takeIf { !automatic && it < 0 } ?: 0
-        val argNeg = newestMessageId.takeIf { it < 0 } ?: 0
-        val maxNegativeId = when {
-            dlgTopNeg < 0 && argNeg < 0 -> minOf(dlgTopNeg, argNeg)
-            argNeg < 0 -> argNeg
-            dlgTopNeg < 0 -> dlgTopNeg
-            else -> 0
+/**
+ * The server does not say which messages of a history are unread, and the unread counts are kept by these flags. Nothing
+ * counts as unread in a chat that is not in the chat list: it would be taken off the count once the chat was joined.
+ * Storage queue only.
+ */
+private fun markUnread(database: SQLiteDatabase, key: ChatKey, messages: List<TLRPC.Message>) {
+    val topic = key.topicId != 0L && !key.isCommentThread
+    val cursor = if (topic) database.queryFinalized("SELECT max_read_id, read_outbox FROM topics WHERE did = ? AND topic_id = ?", key.dialogId, key.topicId)
+    else database.queryFinalized("SELECT inbox_max, outbox_max FROM dialogs WHERE did = ?", key.dialogId)
+    val (inbox, outbox) = try { if (cursor.next()) cursor.intValue(0) to cursor.intValue(1) else Int.MAX_VALUE to Int.MAX_VALUE } finally { cursor.dispose() }
+    for (message in messages) {
+        message.unread = (if (message.out) outbox else inbox) < message.id &&
+            message.action !is TLRPC.TL_messageActionChatMigrateTo && message.action !is TLRPC.TL_messageActionChannelCreate
+    }
+}
+
+/** The cached messages of [key], which [loader] completes. The server has no copy of a secret chat. */
+internal fun nativeCachedHistory(key: ChatKey, loader: CloudHistoryLoader): CachedHistory =
+    if (isSecretDialog(key.dialogId)) CachedHistory({ loadCachedMessages(key, it) })
+    else CachedHistory({ loadCachedMessages(key, it) }, { from, page -> loader.fill(from, page) })
+
+private const val SYNC_INTERVAL_MS = 60_000L
+private const val SYNC_RETRY_MS = 5_000L
+
+/**
+ * Gets the newest messages where nothing else brings them: once for a chat that is not in the chat list or has nothing
+ * cached, and again and again while a channel or group is open that was not joined.
+ */
+@Composable
+internal fun SyncHistoryEffect(key: ChatKey, history: CachedHistory, position: androidx.compose.foundation.lazy.LazyListState, active: Boolean) {
+    LaunchedEffect(history, active) {
+        if (!active || isSecretDialog(key.dialogId)) return@LaunchedEffect
+        snapshotFlow { history.initialized }.first { it }
+        if (history.messages.isNotEmpty() && !readStorage(key, false) { missesUpdates(it, key) }) return@LaunchedEffect
+        while (true) {
+            val answered = history.sync { position.firstVisibleItemIndex == 0 }
+            val chat = MessagesController.getInstance(key.account.slot).getChat(-key.dialogId)
+            if (answered && (chat == null || !ChatObject.isNotInChat(chat))) break
+            delay(if (answered) SYNC_INTERVAL_MS else SYNC_RETRY_MS)
         }
-        check(maxNegativeId < 0 || maxDate > 0) { "尚无可标记已读的消息。" }
-        controller.markDialogAsRead(key.dialogId, 0, maxNegativeId, maxDate, false, 0L, 0, true, 0)
-        return
     }
-    val topic = if (key.topicId != 0L && key.dialogId < 0) controller.topicsController.findTopic(-key.dialogId, key.topicId) else null
-    val topId = when {
-        automatic -> newestMessageId
-        key.topicId != 0L -> maxOf(newestMessageId, topic?.top_message ?: 0)
-        else -> maxOf(newestMessageId, dialog?.top_message ?: 0)
-    }
-    check(topId > 0) { "尚无可标记已读的消息。" }
-    controller.markDialogAsRead(key.dialogId, topId, topId, maxDate, false, key.topicId, 0, true, 0)
-    if (!automatic) clearMentionAndReactionBadges(key.account.slot, key.dialogId, key.topicId)
 }
 
 @Composable

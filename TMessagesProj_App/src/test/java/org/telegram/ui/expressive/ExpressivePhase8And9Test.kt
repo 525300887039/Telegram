@@ -325,21 +325,7 @@ class ExpressivePhase8And9Test {
     }
 
     @Test
-    fun autoMarkReadAndScheduleOptions_validateAllEdgeCases() {
-        assertTrue(shouldAutoMarkDialogRead(true, true, false, 0, 5, false, 100, ""))
-        assertFalse(shouldAutoMarkDialogRead(true, true, false, 0, 5, false, 0, ""))
-        assertTrue(shouldAutoMarkDialogRead(true, true, false, 0, 5, false, -21, ""))
-        val pending = CachedMessage(-30, "pending", 123, true, true, sendState = 1)
-        val delivered = pending.copy(id = -29, sendState = 0)
-        assertEquals(delivered, listOf(pending, delivered).newestReadable(secret = true))
-        assertFalse(shouldAutoMarkDialogRead(false, true, false, 0, 5, false, 100, ""))
-        assertFalse(shouldAutoMarkDialogRead(true, false, false, 0, 5, false, 100, ""))
-        assertFalse(shouldAutoMarkDialogRead(true, true, true, 0, 5, false, 100, ""))
-        assertFalse(shouldAutoMarkDialogRead(true, true, false, 2, 5, false, 100, ""))
-        assertFalse(shouldAutoMarkDialogRead(true, true, false, 0, 0, false, 100, ""))
-        assertTrue(shouldAutoMarkDialogRead(true, true, false, 0, 0, true, 100, ""))
-        assertFalse(shouldAutoMarkDialogRead(true, true, false, 0, 5, false, 100, "100:5:false"))
-
+    fun scheduleOptions_validateAllEdgeCases() {
         val utc = TimeZone.getTimeZone("UTC")
         val cal = Calendar.getInstance(utc).apply {
             set(2026, Calendar.MAY, 10, 20, 58, 0)

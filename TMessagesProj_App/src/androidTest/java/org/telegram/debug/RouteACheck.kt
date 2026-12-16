@@ -37,7 +37,7 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
             var current = true
             var calls = 0
             var fail = true
-            val loader = CloudHistoryLoader({ current }) { offset, _ ->
+            val loader = CloudHistoryLoader({ current }) { offset, _, _ ->
                 calls++
                 if (fail) error("isolated cloud error")
                 CloudFetchPage(if (offset == 0) 30 else 5, reachedEnd = offset > 0)
@@ -52,30 +52,30 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
 
             // Stale identity must not mutate state
             val waiting = CompletableDeferred<CloudFetchPage>()
-            val stale = CloudHistoryLoader({ current }) { _, _ -> waiting.await() }
+            val stale = CloudHistoryLoader({ current }) { _, _, _ -> waiting.await() }
             val job = launch { stale.load(0, 30) }
             yield(); current = false; waiting.complete(CloudFetchPage(10, true)); job.join()
             check(!stale.exhausted && stale.lastLoadedCount == 0 && stale.error == null)
 
             // Disposal prevents future loads and stale completion
             current = true
-            val closed = CloudHistoryLoader({ current }) { _, _ -> delay(20); CloudFetchPage(10, true) }
+            val closed = CloudHistoryLoader({ current }) { _, _, _ -> delay(20); CloudFetchPage(10, true) }
             val closedJob = launch { closed.load(0, 30) }; yield(); closed.close(); closedJob.join()
             check(!closed.exhausted); check(!closed.load(0, 30))
 
             // Timeout
-            val timeout = CloudHistoryLoader({ true }) { _, _ -> delay(1000); CloudFetchPage(1, false) }
+            val timeout = CloudHistoryLoader({ true }) { _, _, _ -> delay(1000); CloudFetchPage(1, false) }
             check(!timeout.load(0, 30, timeoutMillis = 5))
             check(timeout.error?.contains("超时") == true)
 
             // Cancellation
-            val pending = CloudHistoryLoader({ true }) { _, _ -> delay(1000); CloudFetchPage(1, false) }
+            val pending = CloudHistoryLoader({ true }) { _, _, _ -> delay(1000); CloudFetchPage(1, false) }
             val cancelled = launch { pending.load(0, 30) }; yield(); cancelled.cancelAndJoin()
             check(!pending.loading && pending.error == null)
 
             // Concurrent deduplication
             var parallelCalls = 0
-            val once = CloudHistoryLoader({ true }) { _, _ -> parallelCalls++; delay(20); CloudFetchPage(3, false) }
+            val once = CloudHistoryLoader({ true }) { _, _, _ -> parallelCalls++; delay(20); CloudFetchPage(3, false) }
             val first = launch { once.load(0, 30) }; yield(); check(!once.load(0, 30)); first.join()
             check(parallelCalls == 1)
 
@@ -144,7 +144,7 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
     var deletedSpec: Pair<Int, Boolean>? = null
     var forwardedTo: Pair<Int, Long>? = null
     val reactedOps = mutableListOf<Pair<Int, String>>()
-    val cloudLoader = CloudHistoryLoader({ true }) { offset, _ ->
+    val cloudLoader = CloudHistoryLoader({ true }) { offset, _, _ ->
         cloudOffsets.add(offset)
         if (failCloud) { failCloud = false; error("模拟云端网络异常") }
         when (offset) {

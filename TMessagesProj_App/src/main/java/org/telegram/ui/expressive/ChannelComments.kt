@@ -1,6 +1,7 @@
 package org.telegram.ui.expressive
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -156,14 +157,13 @@ internal fun ColumnScope.ChannelCommentsScreen(
     val target = ChatKey(destination.selection.account, resolved.discussionDialogId, resolved.rootMessageId.toLong(), isCommentThread = true)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val history = remember(target) { CachedHistory { query -> loadCachedMessages(target, query) } }
+    val cloudHistory = remember(target) {
+        CloudHistoryLoader({ permissionIdentityValid(target) }) { from, limit, page -> fetchNativeCloudHistory(target, from, limit, page) }
+    }
+    val history = remember(target) { nativeCachedHistory(target, cloudHistory) }
+    val position = remember(target) { LazyListState() }
     val metadata = remember(target) { PermissionMetadata() }
     val permissions = remember(target) { ChatPermissions({ permissionIdentityValid(target) }) { loadPermissionMetadata(target, metadata) } }
-    val cloudHistory = remember(target) {
-        CloudHistoryLoader({ permissionIdentityValid(target) }) { offsetId, limit ->
-            fetchNativeCloudHistory(target, offsetId, limit)
-        }
-    }
     var mediaRevision by remember(target) { mutableIntStateOf(0) }
     var generation by rememberChatNotificationGeneration(target.account, target.dialogId) { mediaRevision++ }
     val active = remember(generation, destination.selection.account) { destination.selection.account.isCurrent() }
@@ -185,7 +185,7 @@ internal fun ColumnScope.ChannelCommentsScreen(
     LaunchedEffect(mediaRevision) {
         if (mediaRevision > 0 && history.initialized) history.remapMedia(target.account.slot)
     }
-    LaunchedEffect(target, mediaActive) { if (mediaActive) cloudHistory.autoLoad(history, enough = 10) }
+    SyncHistoryEffect(target, history, position, mediaActive)
     PermissionStatus(permissions)
     CloudHistoryStatus(cloudHistory) {
         scope.launch { if (cloudHistory.retry()) history.refresh() }
@@ -203,10 +203,12 @@ internal fun ColumnScope.ChannelCommentsScreen(
         onNewer = { scope.launch { history.newer() } },
         onRetry = { scope.launch { history.retry() } },
         onLatest = { scope.launch { history.open() } },
+        position = position,
         business = remember(target) { nativeChatBusiness(target, metadata, permissions) },
         cloudHistory = cloudHistory,
-        onLoadCloudLatest = { scope.launch { if (cloudHistory.load(0, 30)) history.refresh() } },
-        onLoadCloudOlder = { offsetId -> scope.launch { if (cloudHistory.load(offsetId, 30)) history.refresh() } },
+        onLoadCloudLatest = { scope.launch { if (cloudHistory.load(0, 100)) history.refresh() } },
+        onLoadCloudOlder = { offsetId -> scope.launch { if (cloudHistory.load(offsetId, 100)) history.refresh() } },
+        filling = history.filling,
         messageActions = remember(target) { nativeChatMessageActions(target, context) },
         onOpenUsername = onOpenUsername,
         onOpenUrl = onOpenUrl,

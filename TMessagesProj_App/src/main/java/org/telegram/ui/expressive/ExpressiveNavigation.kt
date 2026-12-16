@@ -76,6 +76,12 @@ internal sealed interface ExpressiveDestination {
 internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
     var homeTab by mutableStateOf(initialTab)
     var visibleChat by mutableStateOf<ChatKey?>(null)
+    private var leftChat: Pair<ChatKey, Long>? = null
+
+    fun leaveChat(key: ChatKey) { leftChat = key to android.os.SystemClock.elapsedRealtime() }
+
+    /** Whether this chat was on the screen a moment ago: another window size takes it down and puts it up again. */
+    fun returnsTo(key: ChatKey): Boolean = leftChat?.let { it.first == key && android.os.SystemClock.elapsedRealtime() - it.second < 2_000L } == true
 
     fun topicFor(selection: ChatSelection): Long = visibleChat?.takeIf {
         it.account == selection.account && it.dialogId == selection.dialogId

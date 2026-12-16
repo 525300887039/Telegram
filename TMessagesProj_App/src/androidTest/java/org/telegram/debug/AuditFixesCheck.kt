@@ -75,6 +75,10 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("new login: the card stays until it is answered, also over a restart and a failed answer") { checkUnconfirmedLogin(activity) }
         part("pictures: a tap opens them, a long press selects the message") { checkPicturesOpen(activity, folder, ChatDraftStore(prefs)) }
         part("search in a chat: ready to type, and the list stays at the result that was chosen") { checkSearchStaysPut(activity, ChatDraftStore(prefs)) }
+        part("opening a chat: at the first new message, and only what was in view is read") { checkChatOpening(activity, ChatDraftStore(prefs)) }
+        part("new messages: the list follows them as far as they were seen") { checkFollowing(activity, ChatDraftStore(prefs)) }
+        part("history: no message is left out on the way to the first or the last one") { checkHistoryPages(activity, ChatDraftStore(prefs)) }
+        part("history: the database knows which messages are missing") { checkHistoryRecord() }
         part("comments: only a real reply shows a quote") { checkThreadHeaders(folder) }
         part("cached messages: names after a restart") { checkSenderNames() }
         part("chat list: a chat that moves up is in view at the top") { checkChatListTop(activity) }

@@ -816,15 +816,8 @@ private class FollowState {
         if (positionSettled) snapshotFlow {
             // Whoever leaves at the end of the chat comes back to its end, not to the message that was the last one then.
             if (autoMarkReadEnabled && !hasNewer && !position.canScrollBackward) return@snapshotFlow 0 to 0
-            val visible = position.layoutInfo.visibleItemsInfo
-            val first = visible.firstOrNull { it.index == position.firstVisibleItemIndex }
-            val scrollOffset = position.firstVisibleItemScrollOffset
-            if (first != null && first.size > 0 && scrollOffset > first.size / 2) {
-                visible.firstOrNull { it.index == position.firstVisibleItemIndex + 1 }?.let { it.key to 0 }
-                    ?: (first.key to scrollOffset)
-            } else {
-                first?.key to scrollOffset
-            }
+            // The message at the lower edge is the place, however little of it is in view: the end of the one above it can be a screen away.
+            position.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position.firstVisibleItemIndex }?.key to position.firstVisibleItemScrollOffset
         }.collectLatest { (id, offset) ->
             // P2-A2: scroll position is persisted at most once per 300ms of stillness, not every frame.
             delay(300)

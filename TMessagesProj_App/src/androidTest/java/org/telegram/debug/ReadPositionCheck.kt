@@ -156,6 +156,23 @@ internal fun ReadOnlyDialogsCheck.checkChatOpening(activity: Activity, store: Ch
     await("those in view are read") { onMain { again.state.unread < 5 } }
     runOnMainSync { again.position.requestScrollToItem(0) }
     await("all are read, and the place is the end now") { onMain { again.state.unread == 0 } && store.read(chat.key).anchor == 0 }
+
+    // Of a long message, hardly anything may be in view.
+    val long = FixtureChat(chatKey(101), 1..300)
+    show(activity, long, store)
+    await("the end of another chat") { onMain { 300 in long.inView() } }
+    runOnMainSync { long.position.requestScrollToItem(60) }
+    settle()
+    val hidden = onMain { long.position.layoutInfo.visibleItemsInfo.first().size } * 3 / 4
+    runOnMainSync { long.position.requestScrollToItem(60, hidden) }
+    await("its place is the message that is mostly hidden") { store.read(long.key).let { it.anchor == 240 && it.offset == hidden } }
+    fun FixtureChat.rows() = onMain { position.layoutInfo.visibleItemsInfo.map { it.key to it.offset } }
+    val rows = long.rows()
+    show(activity) {}
+    settle()
+    val back = FixtureChat(long.key, 1..300)
+    show(activity, back, store)
+    await("everything is where it was") { back.rows() == rows }
 }
 
 internal fun ReadOnlyDialogsCheck.checkFollowing(activity: Activity, store: ChatDraftStore) {

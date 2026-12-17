@@ -585,14 +585,24 @@ internal suspend fun importExpressiveInvite(
     check(account.isCurrent()) { "当前账号状态已切换，请重试。" }
     val req = TLRPC.TL_messages_importChatInvite().apply { this.hash = hash.trim() }
     val res = sendExpressiveRpc(account.slot, req)
-    val updates = when (res) {
-        is TLRPC.TL_chatInviteJoinResultOk -> res.updates
-        is TLRPC.Updates -> res
-        else -> null
-    }
-    val chat = updates?.chats?.firstOrNull() ?: return null
-    MessagesController.getInstance(account.slot).putChat(chat, false)
+    if (res is TLRPC.TL_chatInviteJoinResultWebView) error("需要先在机器人的小程序里完成验证，暂时不能在这里加入。")
+    val chat = takeJoinedChat(account.slot, (res as? TLRPC.TL_chatInviteJoinResultOk)?.updates ?: res as? TLRPC.Updates) ?: return null
     return buildSelectionFromPeer(account, -chat.id, chat, chat.title.orEmpty().ifBlank { "会话 ${chat.id}" })
+}
+
+/** Takes the chat that [updates] say was joined into the list of chats. Null if they name none. */
+internal fun takeJoinedChat(slot: Int, updates: TLRPC.Updates?): TLRPC.Chat? {
+    val chat = updates?.chats?.firstOrNull() ?: return null
+    val controller = MessagesController.getInstance(slot)
+    chat.left = false
+    chat.kicked = false
+    controller.putUsers(updates.users, false)
+    controller.putChats(updates.chats, false)
+    // They bring the row of the list: with the message that says who joined, or for a channel with what it has posted.
+    controller.processUpdates(updates, false)
+    controller.loadFullChat(chat.id, 0, true)
+    NotificationCenter.getInstance(slot).postNotificationName(NotificationCenter.dialogsNeedReload)
+    return chat
 }
 
 internal fun parseExpressiveProxyUri(uri: Uri): SharedConfig.ProxyInfo? {

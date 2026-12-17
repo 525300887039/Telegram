@@ -67,6 +67,7 @@ internal class StickerPanelProvider(
     val accountSlot: Int = -1,
     val canSendStickers: () -> Boolean = { false },
     val recentEmojis: () -> List<String> = { DEFAULT_RECENT_EMOJIS },
+    val emojiPicked: (String) -> Unit = {},
     val stickers: () -> List<StickerChoice> = { emptyList() },
     val stickerPacks: () -> List<StickerPackChoice> = { emptyList() },
     /** Second argument: draft reply id (0 = none). */
@@ -141,6 +142,31 @@ private fun scalePanelBitmap(src: android.graphics.Bitmap, maxPx: Int): android.
 internal val DEFAULT_RECENT_EMOJIS = listOf(
     "👍", "❤️", "😂", "🔥", "🎉", "👏", "😊", "🙏", "😍", "🤔", "😭", "👌"
 )
+
+/**
+ * The emoji that were picked last, the latest first. The core keeps them, in the order of a number: here that is the turn in which one was
+ * picked, since a count would put whatever is new at the very end. Main thread only.
+ */
+internal object RecentEmoji {
+    fun list(): List<String> {
+        Emoji.loadRecentEmoji()
+        return Emoji.recentEmoji.filter { it.isNotBlank() }.map(::inColour).distinct().ifEmpty { DEFAULT_RECENT_EMOJIS }
+    }
+
+    fun picked(emoji: String) {
+        Emoji.loadRecentEmoji()
+        val turns = Emoji.emojiUseHistory
+        val turn = (turns.values.maxOrNull() ?: 0) + 1
+        turns.keys.removeAll { inColour(it) == inColour(emoji) }
+        turns[emoji] = turn
+        Emoji.sortEmoji()
+        turns.keys.retainAll(Emoji.recentEmoji.toSet())
+        Emoji.saveRecentEmoji()
+    }
+
+    /** The core writes some, such as the heart, without the mark that tells them from a plain character. */
+    private fun inColour(emoji: String): String = if ('\uFE0F' in emoji) emoji else Emoji.fixEmoji(emoji)
+}
 
 private val EMOJI_CATEGORIES: List<Pair<String, List<String>>> = listOf(
     "常用" to listOf("😀", "😁", "😂", "🤣", "😊", "😍", "😘", "🤔", "😎", "🥳", "😭", "😮", "👍", "👎", "👏", "🙏", "🔥", "❤️", "✨", "🎉", "💯", "✅", "⚡", "🌟"),
@@ -312,10 +338,8 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                 chat != null && ChatObject.canSendStickers(chat)
             }
         },
-        recentEmojis = {
-            val loaded = runCatching { Emoji.recentEmoji.filter { it.isNotBlank() }.take(24) }.getOrDefault(emptyList())
-            if (loaded.isNotEmpty()) loaded else DEFAULT_RECENT_EMOJIS
-        },
+        recentEmojis = RecentEmoji::list,
+        emojiPicked = RecentEmoji::picked,
         stickers = {
             if (!key.account.isCurrent()) emptyList()
             else {
@@ -558,7 +582,8 @@ internal fun ChatEmojiStickerPanel(
         }
     }
 
-    val recent = remember(provider, mediaRevision) { provider.recentEmojis() }
+    // Read when their page is opened, not while it is on the screen: there, an emoji that is about to be tapped again stays in its place.
+    val recent = remember(provider, tab, categoryIndex) { if (tab == 0 && categoryIndex == 0) provider.recentEmojis() else emptyList() }
     val packs = remember(provider, tab, mediaRevision) {
         if (tab == 1) provider.stickerPacks() else emptyList()
     }
@@ -689,7 +714,7 @@ internal fun ChatEmojiStickerPanel(
                             Modifier
                                 .size(44.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .clickable { onInsertEmoji(emoji) },
+                                .clickable { onInsertEmoji(emoji); provider.emojiPicked(emoji) },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(emoji, style = MaterialTheme.typography.titleLarge)

@@ -57,7 +57,7 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
     var mounted = true
     try {
         for (table in listOf("messages_v2", "messages_topics")) {
-            db.executeFast("CREATE TABLE $table(mid INTEGER, uid INTEGER, topic_id INTEGER, date INTEGER, out INTEGER, ttl INTEGER, data BLOB, send_state INTEGER DEFAULT 0, PRIMARY KEY(mid, uid, topic_id))").stepThis().dispose()
+            db.executeFast("CREATE TABLE $table(mid INTEGER, uid INTEGER, topic_id INTEGER, date INTEGER, out INTEGER, ttl INTEGER, data BLOB, send_state INTEGER DEFAULT 0, reply_to_message_id INTEGER, replydata BLOB, PRIMARY KEY(mid, uid, topic_id))").stepThis().dispose()
             db.executeFast("CREATE INDEX ${table}_date ON $table(uid, topic_id, date, mid)").stepThis().dispose()
         }
         db.executeFast("CREATE TABLE randoms_v2(random_id INTEGER, mid INTEGER, uid INTEGER)").stepThis().dispose()
@@ -146,8 +146,23 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
             withContext(Dispatchers.Main) { rows.map { enrichCachedMessage(it, key.account.slot) } }
         }
         progress("keyset ordering, ties, cross-dialog/topic replies and protected previews")
-        check(readCachedMessages(db, key.copy(topicId = 10)).single().replyPreview.contains("不在本机缓存"))
-        check(readCachedMessages(db, key).first { it.id == 230 }.replyPreview.contains("跨会话"))
+        check(readCachedMessages(db, key.copy(topicId = 10)).single().let { it.replyPreview == "History 5" && !it.replyMissing }) { "The original is in the chat, only not in this topic" }
+        fun elsewhere() = readCachedMessages(db, key).first { it.id == 230 }
+        check(elsewhere().let { it.replyPreview == "原消息未加载" && it.replyMissing && it.replyToDialogId == -88L }) { "This chat has a message with the same number: ${elsewhere().replyPreview}" }
+        val fetched = db.executeFast("UPDATE messages_v2 SET reply_to_message_id = ?, replydata = ? WHERE uid = -77 AND mid = 230")
+        fun fetch(original: TLRPC.Message, id: Int = original.id) {
+            fetched.requery(); fetched.bindInteger(1, id); fetched.bindTlObject(2, original); fetched.step()
+        }
+        fetch(message(5, "原来的话"))
+        check(elsewhere().let { it.replyPreview == "原来的话" && !it.replyMissing }) { "The copy from the server: ${elsewhere().replyPreview}" }
+        check(enrichCachedMessage(elsewhere(), key.account.slot).replyPreview == "其他会话：原来的话") { "It does not say that this is from elsewhere" }
+        fetch(message(6, "别的话"))
+        check(elsewhere().replyMissing) { "The copy is of another message" }
+        fetch(TLRPC.TL_messageEmpty().apply { id = 5 })
+        check(elsewhere().let { it.replyPreview == "原消息已删除" && !it.replyMissing }) { "Deleted: ${elsewhere().replyPreview}" }
+        fetched.dispose()
+        put(message(5, "那边的话"), dialog = -88)
+        check(elsewhere().let { it.replyPreview == "那边的话" && !it.replyMissing }) { "The other chat is on this device: ${elsewhere().replyPreview}" }
         put(message(5), ttl = 30)
         check(readCachedMessages(db, key).first().replyPreview == "History 5")
         put(message(5))
@@ -191,7 +206,7 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
             history.refresh()
             check(history.messages.first().id == 236 && history.messages.none { it.id == 200 || it.id == 5 })
             check(history.messages.first { it.id == 150 }.text == "Edited older page")
-            check(history.messages.first { it.id == 235 }.replyPreview.contains("不在本机缓存"))
+            check(history.messages.first { it.id == 235 }.let { it.replyPreview == "原消息未加载" && it.replyMissing })
             history.open(30)
             check(history.messages.first().id == 30 && history.hasNewer && !history.hasOlder)
             history.newer(); history.newer(); history.newer()

@@ -110,7 +110,7 @@ private const val TO_THE_END = "滚动到底部"
 private fun chatKey(id: Int) = ChatKey(DialogAccount(0, 101, 90), -9230L - id)
 
 private fun ReadOnlyDialogsCheck.show(activity: Activity, chat: FixtureChat, store: ChatDraftStore) = show(activity) { with(chat) { Screen(store) } }
-private fun <T> ReadOnlyDialogsCheck.onMain(read: () -> T): T {
+internal fun <T> ReadOnlyDialogsCheck.onMain(read: () -> T): T {
     var value: T? = null
     runOnMainSync { value = read() }
     @Suppress("UNCHECKED_CAST") return value as T

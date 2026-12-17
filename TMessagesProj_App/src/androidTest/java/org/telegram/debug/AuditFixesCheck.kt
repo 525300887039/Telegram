@@ -113,6 +113,12 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("names over a message: lead to whoever it is") { checkNamesLead(activity, ChatDraftStore(prefs)) }
         part("views and votes: of what is in view, and from the database") { checkStoredCounts(folder); checkLiveMessages(activity, ChatDraftStore(prefs)) }
         part("headphones: without them it stops") { checkHeadphonesOff(activity, clip(folder, "noisy.mp4")) }
+        part("replies: what they answer is asked for once, kept, and leads to its chat") { checkReplyOriginals(); checkReplyBar(activity, ChatDraftStore(prefs)) }
+        part("coming back to a chat: where it was left, not where a link led") { checkComingBack(activity, ChatDraftStore(prefs)) }
+        part("places and contacts: lead to a map, a profile and the phone") { checkSharedCards(activity, ChatDraftStore(prefs)) }
+        part("emoji: the last ones are the first") { checkRecentEmoji(activity) }
+        part("joined by a link: the group is in the list at once") { checkJoinedChat() }
+        part("cleared cache: files are looked for again without a restart") { checkClearedCache() }
     } finally {
         prefs.edit().clear().commit()
         folder.deleteRecursively()

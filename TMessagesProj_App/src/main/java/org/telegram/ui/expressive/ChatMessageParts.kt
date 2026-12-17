@@ -1,6 +1,7 @@
 package org.telegram.ui.expressive
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -11,9 +12,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import org.telegram.messenger.DialogObject
@@ -57,6 +60,10 @@ internal val CachedMessage.origin: PeerLink?
         return if (peer != 0L) PeerLink(peer, if (peer < 0) header.channel_post else 0) else null
     }
 
+/** The message that this one, from the chat [dialogId], replies to. It can be in another chat. */
+internal fun CachedMessage.replied(dialogId: Long): PeerLink? =
+    if (replyToMsgId > 0) PeerLink(if (replyToDialogId != 0L) replyToDialogId else dialogId, replyToMsgId) else null
+
 /** The name of someone, over a message. A tap leads there; held down, it is a part of the message like any other. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -68,6 +75,26 @@ internal fun PeerName(text: String, onOpen: (() -> Unit)?, onLongPress: (() -> U
         style = MaterialTheme.typography.labelMedium,
         fontWeight = FontWeight.SemiBold
     )
+}
+
+/** What a message replies to. A tap leads there. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun ReplyBar(text: String, onOpen: (() -> Unit)?, onLongPress: (() -> Unit)?) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().then(
+            if (onOpen == null) Modifier
+            else Modifier.combinedClickable(onClickLabel = "跳转到原消息", onLongClick = onLongPress, onClick = onOpen)
+        )
+    ) {
+        Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.width(3.dp).height(24.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.primary))
+            Spacer(Modifier.width(8.dp))
+            Text("回复：$text", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
 }
 
 /** What stands below the content of a message: its reactions, when it was sent and read, and what can be done with it. */

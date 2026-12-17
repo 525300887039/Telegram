@@ -44,7 +44,8 @@ internal fun formatSpecialReplyPreview(
     if (quote != null) return (prefix + quote).take(180)
     if (header?.reply_to_scheduled == true) return "定时消息 #$replyId"
     if (cachedPreview != null) return (prefix + cachedPreview.ifBlank { "媒体消息" }).take(180)
-    return if (header?.reply_to_ephemeral == true) "限时消息 #$replyId" else "原消息不在本机缓存 #$replyId"
+    if (header?.reply_to_ephemeral == true) return "限时消息 #$replyId"
+    return describeMediaFallback(header?.reply_media).ifBlank { "原消息未加载" }
 }
 
 /**
@@ -191,6 +192,27 @@ internal fun cachedPreview(database: SQLiteDatabase, spec: CachedMessagesSqlSpec
     } finally { cursor.dispose() }
 }
 
+/** What the message says that is [replied] to, if this device has it. Storage queue only. */
+private fun repliedPreview(database: SQLiteDatabase, key: ChatKey, spec: CachedMessagesSqlSpec, replied: PeerLink, ignoredRestrictions: Set<String>): String? {
+    // One from another topic is only among all the messages of the chat.
+    val places = listOfNotNull(spec.takeIf { replied.dialogId == key.dialogId }, cachedMessagesSqlSpec(ChatKey(key.account, replied.dialogId)))
+    return places.distinct().firstNotNullOfOrNull { cachedPreview(database, it, replied.messageId, ignoredRestrictions) }
+}
+
+/**
+ * What the message [replyId] says by the copy that came from the server: see [nativeLoadReplies]. It is kept with the reply [id]. Among
+ * the messages of the chat it would stand without those around it. Storage queue only.
+ */
+private fun fetchedPreview(database: SQLiteDatabase, spec: CachedMessagesSqlSpec, id: Int, replyId: Int, ignoredRestrictions: Set<String>): String? {
+    if (!hasTableColumn(database, spec.table, "replydata")) return null
+    val cursor = database.queryFinalized("SELECT replydata FROM ${spec.table} WHERE ${spec.scope} AND mid = ? AND reply_to_message_id = ?",
+        *(spec.args + id + replyId).toTypedArray())
+    try {
+        val source = (if (cursor.next()) cursor.message(0) else null) ?: return null
+        return if (source is TLRPC.TL_messageEmpty) "原消息已删除" else cachedMessage(source, replyId, source.date, source.out, 0, ignoredRestrictions).preview
+    } finally { cursor.dispose() }
+}
+
 /** All SQL is confined to the selected account's storage queue and dialog/topic. */
 internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: CacheQuery = CacheQuery()): List<CachedMessage> {
     require(isSupportedDialogId(key.dialogId))
@@ -287,24 +309,21 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
         val olderId = ordered.getOrNull(index + 1)?.id ?: next
         row.id.takeIf { olderId != null && row.id > olderId && missingBetween(olderId, row.id) }
     }.toSet()
-    // Look up each referenced message once. Never fall back to a different dialog or topic.
-    val replies = HashMap<Int, String>()
+    // Look up each referenced message once.
+    val originals = HashMap<PeerLink, String>()
     return messages.map { original ->
         val row = original.copy(olderGap = original.id in gaps)
         val header = row.source?.reply_to
-        val replyId = header?.reply_to_msg_id ?: 0
-        if (header == null || replyId == 0 || isThreadRootOnly(header, key)) row else {
-            val peer = DialogObject.getPeerDialogId(header.reply_to_peer_id)
-            val preview = if (peer != 0L && peer != key.dialogId) {
-                "跨会话引用 #$replyId"
-            } else if (header.reply_to_scheduled || !header.quote_text.isNullOrBlank()) {
-                formatSpecialReplyPreview(header, replyId, null)
-            } else {
-                val cachedText = replies.getOrPut(replyId) { cachedPreview(database, spec, replyId, ignoredRestrictions).orEmpty() }.takeIf { it.isNotEmpty() }
-                formatSpecialReplyPreview(header, replyId, cachedText)
-            }
-            row.copy(replyPreview = preview)
-        }
+        val replied = row.replied(key.dialogId)
+        if (header == null || replied == null || isThreadRootOnly(header, key)) return@map row
+        val quoted = header.reply_to_scheduled || !header.quote_text.isNullOrBlank()
+        val text = if (quoted) null else
+            originals.getOrPut(replied) { repliedPreview(database, key, spec, replied, ignoredRestrictions).orEmpty() }.ifEmpty { null }
+                ?: fetchedPreview(database, spec, row.id, replied.messageId, ignoredRestrictions)
+        row.copy(
+            replyPreview = formatSpecialReplyPreview(header, replied.messageId, text),
+            replyMissing = text == null && !quoted && !header.reply_to_ephemeral
+        )
     }
 }
 
@@ -342,7 +361,14 @@ internal suspend fun loadCachedMessages(key: ChatKey, query: CacheQuery = CacheQ
 private fun loadCachedPeers(slot: Int, rows: List<CachedMessage>) {
     val users = ArrayList<Long>()
     val chats = ArrayList<Long>()
-    rows.forEach { row -> row.source?.let { MessagesStorage.addUsersAndChatsFromMessage(it, users, chats, null) } }
+    rows.forEach { row ->
+        val source = row.source ?: return@forEach
+        MessagesStorage.addUsersAndChatsFromMessage(source, users, chats, null)
+        listOfNotNull(source.reply_to?.reply_to_peer_id, source.reply_to?.reply_from?.from_id).forEach { peer ->
+            val id = DialogObject.getPeerDialogId(peer)
+            if (id > 0) users.add(id) else chats.add(-id)
+        }
+    }
     loadStoredPeers(slot, users, chats)
 }
 

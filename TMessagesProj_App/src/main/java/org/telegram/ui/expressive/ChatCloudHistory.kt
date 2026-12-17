@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.first
 import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
+import org.telegram.tgnet.NativeByteBuffer
 import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 import kotlin.coroutines.resume
@@ -196,6 +197,7 @@ internal suspend fun storeHistoryPage(key: ChatKey, response: TLRPC.messages_Mes
     val newest = page == HistoryPage.Latest || page == HistoryPage.Older && from <= 0
     storage.storageQueue.postRunnable {
         runCatching { markUnread(storage.database, key, response.messages) }.onFailure { FileLog.e(it) }
+        val originals = runCatching { fetchedOriginals(storage.database, key.dialogId, response.messages) }.onFailure { FileLog.e(it) }.getOrDefault(emptyList())
         val type = when {
             // This chat may grow without the database hearing of it, so what comes after the answer stays unknown.
             newest && runCatching { missesUpdates(storage.database, key) }.getOrDefault(false) -> MessagesController.LOAD_AROUND_MESSAGE
@@ -205,8 +207,43 @@ internal suspend fun storeHistoryPage(key: ChatKey, response: TLRPC.messages_Mes
         }
         storage.putMessages(response, key.dialogId, type, if (newest) Int.MAX_VALUE else from, false, CHAT_MODE_DEFAULT, key.topicId)
         // putMessages queued its own work: wait for it before anybody reads the cache.
-        storage.storageQueue.postRunnable { AndroidUtilities.runOnUIThread { if (continuation.isActive) continuation.resume(Unit) } }
+        storage.storageQueue.postRunnable {
+            runCatching { restoreOriginals(storage.database, key.dialogId, originals) }.onFailure { FileLog.e(it) }
+            AndroidUtilities.runOnUIThread { if (continuation.isActive) continuation.resume(Unit) }
+        }
     }
+}
+
+/** The message with [originalId], to which the message [id] replies, as [nativeLoadReplies] got it. */
+private class FetchedOriginal(val id: Int, val originalId: Int, val data: NativeByteBuffer)
+
+/** What [messages] reply to, as far as it was asked for. An answer of the server does not have it, and replaces their rows in the database. */
+private fun fetchedOriginals(database: SQLiteDatabase, dialogId: Long, messages: List<TLRPC.Message>): List<FetchedOriginal> {
+    val replies = messages.filter { it.reply_to != null }.joinToString(",") { it.id.toString() }
+    if (replies.isEmpty()) return emptyList()
+    val cursor = database.queryFinalized("SELECT mid, reply_to_message_id, replydata FROM messages_v2 WHERE uid = ? AND mid IN($replies) AND replydata IS NOT NULL", dialogId)
+    return try {
+        buildList { while (cursor.next()) cursor.byteBufferValue(2)?.let { add(FetchedOriginal(cursor.intValue(0), cursor.intValue(1), it)) } }
+    } finally { cursor.dispose() }
+}
+
+private fun restoreOriginals(database: SQLiteDatabase, dialogId: Long, originals: List<FetchedOriginal>) {
+    if (originals.isEmpty()) return
+    try {
+        for (table in listOf("messages_v2", "messages_topics")) {
+            val state = database.executeFast("UPDATE $table SET replydata = ?, reply_to_message_id = ? WHERE mid = ? AND uid = ?")
+            try {
+                for (original in originals) {
+                    state.requery()
+                    state.bindByteBuffer(1, original.data)
+                    state.bindInteger(2, original.originalId)
+                    state.bindInteger(3, original.id)
+                    state.bindLong(4, dialogId)
+                    state.step()
+                }
+            } finally { state.dispose() }
+        }
+    } finally { originals.forEach { it.data.reuse() } }
 }
 
 /**

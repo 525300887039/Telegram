@@ -2,7 +2,6 @@ package org.telegram.ui.expressive
 
 import android.os.Build
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
@@ -172,6 +171,10 @@ internal data class CachedMessage(val id: Int, val text: String, val date: Int, 
     val service: Boolean = false, val media: CachedMedia? = null, val olderGap: Boolean = false, val sendState: Int = 0,
     val reactions: List<MessageReactionChip> = emptyList(),
     val replyToMsgId: Int = 0,
+    /** The chat of the message that this one replies to, where Telegram names it. */
+    val replyToDialogId: Long = 0L,
+    /** This device does not have the message that this one replies to. */
+    val replyMissing: Boolean = false,
     val antiDeleted: Boolean = false,
     val hasComments: Boolean = false,
     val commentsCount: Int = 0,
@@ -521,6 +524,7 @@ internal fun cachedMessage(
         sendState = message.send_state,
         reactions = if (!service) extractReactions(message) else emptyList(),
         replyToMsgId = message.reply_to?.reply_to_msg_id ?: 0,
+        replyToDialogId = DialogObject.getPeerDialogId(message.reply_to?.reply_to_peer_id),
         hasComments = hasComments,
         commentsCount = if (hasComments) replies!!.replies else 0,
         commentsChannelId = if (hasComments) -replies!!.channel_id else 0L,
@@ -560,14 +564,22 @@ internal fun serviceMessageText(account: Int, source: TLRPC.Message, prepared: M
 
 internal fun enrichCachedMessage(row: CachedMessage, account: Int): CachedMessage {
     val controller = MessagesController.getInstance(account)
-    fun name(id: Long): String = DialogObject.getDialogTitle(if (id > 0) controller.getUser(id) else controller.getChat(-id))
-        .ifBlank { if (id > 0) "用户 $id" else if (id < 0) "会话 ${-id}" else "未加载姓名" }
+    fun title(id: Long): String = DialogObject.getDialogTitle(if (id > 0) controller.getUser(id) else controller.getChat(-id))
+    fun name(id: Long): String = title(id).ifBlank { if (id > 0) "用户 $id" else if (id < 0) "会话 ${-id}" else "未加载姓名" }
     val source = row.source
     val forwarded = source?.fwd_from?.let { header ->
         header.from_name?.takeIf { it.isNotBlank() } ?: name(DialogObject.getPeerDialogId(header.from_id))
     }.orEmpty()
     val text = if (row.service && source != null) serviceMessageText(account, source) else row.text
-    return row.copy(text = text, sender = if (row.mine) "我" else name(row.senderId), forwarded = forwarded)
+    // What is from another chat says who it is from.
+    val elsewhere = row.replyToDialogId != 0L && row.replyToDialogId != source?.dialog_id && row.replyPreview.isNotEmpty()
+    val replyPreview = if (!elsewhere) row.replyPreview else {
+        val from = source?.reply_to?.reply_from
+        val author = from?.from_name?.takeIf { it.isNotBlank() }
+            ?: listOf(DialogObject.getPeerDialogId(from?.from_id), row.replyToDialogId).map(::title).firstOrNull { it.isNotBlank() } ?: "其他会话"
+        "$author：${row.replyPreview}"
+    }
+    return row.copy(text = text, sender = if (row.mine) "我" else name(row.senderId), forwarded = forwarded, replyPreview = replyPreview)
 }
 
 /** Resolve the selected account's path database explicitly: getPathToAttach uses selectedAccount internally. */
@@ -908,7 +920,8 @@ internal fun cachedRichText(
     message: CachedMessage,
     onOpenMedia: (() -> Unit)? = null,
     audioEnabled: Boolean = true,
-    onClickReply: ((Int) -> Unit)? = null,
+    /** Goes to the message that this one replies to. */
+    onOpenReply: (() -> Unit)? = null,
     /** Goes to where a forwarded message comes from. */
     onOpenOrigin: (() -> Unit)? = null,
     onEntityClick: ((MessageEntityClick) -> Unit)? = null,
@@ -919,23 +932,7 @@ internal fun cachedRichText(
     transfer: (@Composable () -> Unit)? = null
 ) {
     if (message.forwarded.isNotBlank()) PeerName("转发自 ${message.forwarded}", onOpenOrigin, onLongPressMedia)
-    if (message.replyPreview.isNotBlank()) {
-        Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth().then(
-                if (message.replyToMsgId > 0 && onClickReply != null) {
-                    Modifier.clickable(onClickLabel = "跳转到原消息") { onClickReply(message.replyToMsgId) }
-                } else Modifier
-            )
-        ) {
-            Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.width(3.dp).height(24.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.primary))
-                Spacer(Modifier.width(8.dp))
-                Text("回复：${message.replyPreview}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-        }
-    }
+    if (message.replyPreview.isNotBlank()) ReplyBar(message.replyPreview, onOpenReply, onLongPressMedia)
     // A link preview stands below the text and other media above it, unless the sender turned that around.
     val textFirst = (message.media?.kind == MediaKind.WebPage) != (message.source?.invert_media == true)
     if (textFirst) CachedMessageText(message, onEntityClick)

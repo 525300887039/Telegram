@@ -10,6 +10,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+import org.telegram.messenger.MediaDataController
 import org.telegram.messenger.MessageObject
 import org.telegram.messenger.MessagesController
 import org.telegram.tgnet.TLRPC
@@ -24,12 +25,13 @@ private const val LOOK_AGAIN_MS = 1_500L
 private const val POLL_VOTES_MS = 30_000L
 private const val ANSWER_TIMEOUT_MS = 15_000L
 
-/** Keeps the messages in view up to date. */
+/** Keeps the messages in view up to date, and finds what the loaded ones reply to. */
 @Composable
 internal fun LiveMessagesEffect(items: List<ChatDisplayItem>, position: LazyListState, active: Boolean, actions: ChatMessageActions?) {
     AskAboutViewEffect(items, position, active, REACTION_POLL_MS, { !it.mine }, actions?.pollReactions)
     AskAboutViewEffect(items, position, active, POLL_VOTES_MS, { it.media?.poll?.closed == false }, actions?.pollVotes)
     AskAboutViewEffect(items, position, active, Long.MAX_VALUE, CachedMessage::hasCounts, actions?.countViews) // Each counts once.
+    MissingRepliesEffect(items, position, active, actions?.loadReplies)
 }
 
 /** Hands the [wanted] messages in view to [ask], and those that stay there again after [interval] milliseconds. */
@@ -52,6 +54,35 @@ private fun AskAboutViewEffect(
             due.forEach { asked[it.id] = now }
             ask(due)
         }
+    }
+}
+
+// ---- Replies ----
+
+/** As many messages as the server is asked for at once. */
+private const val REPLIES_AT_ONCE = 100
+
+/** Hands over the messages whose reply leads to one that this device does not have. */
+@Composable
+private fun MissingRepliesEffect(items: List<ChatDisplayItem>, position: LazyListState, active: Boolean, load: ((List<CachedMessage>) -> Unit)?) {
+    val missing = remember(items) { items.flatMap { it.messages }.filter { it.replyMissing } }
+    val asked = remember(position) { HashSet<Int>() }
+    LaunchedEffect(missing, active, load) {
+        if (!active || load == null) return@LaunchedEffect
+        asked.retainAll(missing.mapTo(HashSet()) { it.id }) // What was found and is lost again is asked for again.
+        missing.filter { asked.add(it.id) }.takeIf { it.isNotEmpty() }?.let(load)
+    }
+}
+
+/**
+ * Asks the server for what [messages] reply to. The answer is kept with them in the database, and the chat hears of it as
+ * [org.telegram.messenger.NotificationCenter.replyMessagesDidLoad].
+ */
+internal fun nativeLoadReplies(key: ChatKey, messages: List<CachedMessage>) {
+    if (isSecretDialog(key.dialogId) || !permissionIdentityValid(key)) return
+    messages.chunked(REPLIES_AT_ONCE).forEach { part ->
+        val replies = part.mapNotNullTo(ArrayList()) { message -> message.source?.let { MessageObject(key.account.slot, it, false, false) } }
+        MediaDataController.getInstance(key.account.slot).loadReplyMessagesForMessages(replies, key.dialogId, CHAT_MODE_DEFAULT, 0, null, 0, null)
     }
 }
 

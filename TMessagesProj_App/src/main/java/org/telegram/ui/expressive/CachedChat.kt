@@ -1524,6 +1524,7 @@ private class FollowState {
                                 }
                                 if (item is ChatDisplayItem.Album) {
                                     if (message.forwarded.isNotBlank()) PeerName("转发自 ${message.forwarded}", follow(message.origin), onHold)
+                                    if (message.replyPreview.isNotBlank()) ReplyBar(message.replyPreview, follow(message.replied(target.dialogId)), onHold)
                                     CachedAlbumGrid(
                                         items = item.items,
                                         onOpenItem = { openedId -> if (multiSelectMode && selectable) toggleSelection() else viewer = openedId },
@@ -1553,7 +1554,7 @@ private class FollowState {
                                         },
                                         onLongPressMedia = onHold,
                                         audioEnabled = viewer == null,
-                                        onClickReply = ::jumpToMessage,
+                                        onOpenReply = follow(message.replied(target.dialogId)),
                                         onOpenOrigin = follow(message.origin),
                                         onEntityClick = entityClickHandler,
                                         onVotePoll = messageActions?.votePoll?.let { vote ->

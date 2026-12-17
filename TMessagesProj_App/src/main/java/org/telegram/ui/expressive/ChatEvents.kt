@@ -62,6 +62,7 @@ internal fun classifyChatEvent(id: Int, args: Array<out Any?>, dialogId: Long): 
         NotificationCenter.didReceiveNewMessages,
         NotificationCenter.replaceMessagesObjects,
         NotificationCenter.didUpdateReactions,
+        NotificationCenter.replyMessagesDidLoad,
         NotificationCenter.pinnedInfoDidLoad,
         NotificationCenter.didLoadPinnedMessages -> reloadIf((args.getOrNull(0) as? Long) == dialogId)
         NotificationCenter.threadMessagesRead -> reloadIf((args.getOrNull(0) as? Long) == dialogId)
@@ -126,8 +127,8 @@ internal val CHAT_OBSERVED_EVENTS: IntArray get() = intArrayOf(
     NotificationCenter.blockedUsersDidLoad, NotificationCenter.channelRightsUpdated,
     NotificationCenter.contentSettingsLoaded,
     NotificationCenter.encryptedChatUpdated,
-    // The preview of a link is looked up only after the message is here.
-    NotificationCenter.didReceivedWebpages,
+    // The preview of a link, and what a message replies to, are looked up only after the message is here.
+    NotificationCenter.didReceivedWebpages, NotificationCenter.replyMessagesDidLoad,
     // P1-1: read receipts, reactions, polls, pins and view counts.
     NotificationCenter.messagesRead, NotificationCenter.threadMessagesRead, NotificationCenter.messagesReadContent,
     NotificationCenter.didUpdateReactions, NotificationCenter.didUpdateMessagesViews,

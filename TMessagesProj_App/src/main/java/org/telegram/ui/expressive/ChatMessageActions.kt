@@ -93,6 +93,8 @@ internal class ChatMessageActions(
     val pollVotes: (suspend (List<CachedMessage>) -> Unit)? = null,
     /** Counts these messages as seen, and asks how often they were. */
     val countViews: (suspend (List<CachedMessage>) -> Unit)? = null,
+    /** Asks for what these messages reply to. */
+    val loadReplies: ((List<CachedMessage>) -> Unit)? = null,
     /** Who reacted, page by page: the second value is the offset of the page. */
     val reactionUsers: (suspend (CachedMessage, String?) -> ReactionUsers)? = null,
     val deleteBatch: suspend (List<CachedMessage>, Boolean) -> Unit = { list, forAll ->
@@ -557,6 +559,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         pollReactions = { messages -> nativePollReactions(key, messages) },
         pollVotes = { messages -> nativePollVotes(key, messages) },
         countViews = { messages -> nativeCountViews(key, messages) },
+        loadReplies = { messages -> nativeLoadReplies(key, messages) },
         reactionUsers = { message, offset ->
             checkActiveAccount()
             nativeReactionUsers(key, message, offset)

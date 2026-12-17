@@ -75,6 +75,7 @@ private class FollowState {
     selection: ChatSelection,
     store: ChatDraftStore,
     nav: ExpressiveNavState,
+    visit: ChatVisit,
     autoOpenSearch: Boolean = false,
     draftReloadNonce: Int = 0,
     onOpenReactionRank: ((List<CachedMessage>) -> Unit)? = null,
@@ -170,16 +171,19 @@ private class FollowState {
         val livePrefs = rememberExpressivePreferences()
         val secretChat = isSecretDialog(target.dialogId)
         var opening by remember(target) { mutableStateOf(ChatOpening()) }
-        LaunchedEffect(target, selection.initialAnchorId) {
-            if (selection.initialAnchorId > 0) {
-                ensureMessageCached(target, selection.initialAnchorId)
-                history.open(selection.initialAnchorId)
-                return@LaunchedEffect
+        val arriving = remember(target) { !visit.arrived }
+        val initialAnchorId = if (arriving) selection.initialAnchorId else 0
+        LaunchedEffect(target, initialAnchorId) {
+            if (initialAnchorId > 0) {
+                ensureMessageCached(target, initialAnchorId)
+                history.open(initialAnchorId)
+            } else {
+                val anchor = runCatching { store.read(target).anchor }.getOrDefault(0)
+                // Turning the device puts the chat up again, but the reader never left it.
+                val state = if (nav.returnsTo(target)) ChatReadState() else loadChatReadState(target)
+                opening = history.openChat(state, anchor, livePrefs.autoMarkRead, secretChat)
             }
-            val anchor = runCatching { store.read(target).anchor }.getOrDefault(0)
-            // Turning the device puts the chat up again, but the reader never left it.
-            val state = if (nav.returnsTo(target)) ChatReadState() else loadChatReadState(target)
-            opening = history.openChat(state, anchor, livePrefs.autoMarkRead, secretChat)
+            visit.arrived = true
         }
         LaunchedEffect(generation) {
             if (generation > 0 && history.initialized) {
@@ -243,7 +247,7 @@ private class FollowState {
             messageActions = messageActions,
             pinnedMessageId = pinned?.id ?: 0,
             pinnedText = pinned?.text,
-            autoOpenSearch = autoOpenSearch,
+            autoOpenSearch = arriving && autoOpenSearch,
             draftReloadNonce = draftReloadNonce,
             onEnsureJumpTarget = { msgId -> ensureMessageCached(target, msgId) },
             onJumpToMessage = { msgId ->
@@ -251,7 +255,7 @@ private class FollowState {
                     history.open(msgId)
                 }
             },
-            initialAnchorId = selection.initialAnchorId,
+            initialAnchorId = initialAnchorId,
             onOpenUsername = onOpenUsername,
             onOpenUrl = onOpenUrl,
             stickerProvider = stickerProvider,

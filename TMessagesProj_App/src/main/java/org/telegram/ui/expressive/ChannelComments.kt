@@ -173,10 +173,12 @@ internal fun ColumnScope.ChannelCommentsScreen(
     LaunchedEffect(target, mediaActive) { if (mediaActive && !permissions.ready) permissions.load() }
     DisposableEffect(permissions) { onDispose { permissions.close() } }
     DisposableEffect(cloudHistory) { onDispose { cloudHistory.close() } }
-    val commentAnchorId = destination.commentId
+    val returning = remember(target, destination) { destination.visit.arrived }
+    val commentAnchorId = if (returning) 0 else destination.commentId
     LaunchedEffect(target, commentAnchorId) {
         if (commentAnchorId > 0) ensureMessageCached(target, commentAnchorId)
-        history.open(commentAnchorId)
+        history.open(if (returning) runCatching { store.read(target).anchor }.getOrDefault(0) else commentAnchorId)
+        destination.visit.arrived = true
     }
     LaunchedEffect(generation) {
         if (generation > 0) {

@@ -42,12 +42,16 @@ internal enum class SettingsSubSection(val key: String, val title: String) {
     }
 }
 
+/** One visit to a chat. The message or the search that it begins with is for the arrival: whoever comes back finds the chat as they left it. */
+internal class ChatVisit { var arrived = false }
+
 internal sealed interface ExpressiveDestination {
     data object Home : ExpressiveDestination
     data class Chat(
         val selection: ChatSelection,
         val initialAnchorId: Int = 0,
-        val autoOpenSearch: Boolean = false
+        val autoOpenSearch: Boolean = false,
+        val visit: ChatVisit = ChatVisit()
     ) : ExpressiveDestination
     data class Profile(val selection: ChatSelection) : ExpressiveDestination
     data class GroupManagement(
@@ -59,7 +63,8 @@ internal sealed interface ExpressiveDestination {
         val channelMessageId: Int,
         val discussionDialogId: Long,
         val postPreview: String = "",
-        val commentId: Int = 0
+        val commentId: Int = 0,
+        val visit: ChatVisit = ChatVisit()
     ) : ExpressiveDestination
     data class CreateGroup(val account: DialogAccount) : ExpressiveDestination
     data class CreateChannel(val account: DialogAccount) : ExpressiveDestination
@@ -105,22 +110,17 @@ internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
     }
 
     fun openChat(selection: ChatSelection, initialAnchorId: Int = 0, autoOpenSearch: Boolean = false) {
+        val next = ExpressiveDestination.Chat(selection.copy(initialAnchorId = initialAnchorId), initialAnchorId, autoOpenSearch)
         val top = current
         if (top is ExpressiveDestination.Chat && top.selection.dialogId == selection.dialogId && top.selection.account == selection.account) {
-            backStack[backStack.lastIndex] = ExpressiveDestination.Chat(
-                selection.copy(initialAnchorId = initialAnchorId),
-                initialAnchorId = initialAnchorId,
-                autoOpenSearch = autoOpenSearch
-            )
-            return
-        }
-        push(
-            ExpressiveDestination.Chat(
-                selection.copy(initialAnchorId = initialAnchorId),
-                initialAnchorId = initialAnchorId,
-                autoOpenSearch = autoOpenSearch
-            )
-        )
+            visitAgain(backStack.lastIndex, next)
+        } else push(next)
+    }
+
+    /** The chat at [index] stays as it is, unless the visit leads to a message or the search in it. */
+    private fun visitAgain(index: Int, next: ExpressiveDestination.Chat) {
+        val known = (backStack[index] as? ExpressiveDestination.Chat)?.selection?.copy(initialAnchorId = 0)
+        if (next.initialAnchorId != 0 || next.autoOpenSearch || next.selection != known) backStack[index] = next
     }
 
     fun pop(): Boolean {
@@ -145,11 +145,7 @@ internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
             while (backStack.lastIndex > chatIndex) {
                 backStack.removeAt(backStack.lastIndex)
             }
-            backStack[chatIndex] = ExpressiveDestination.Chat(
-                selection.copy(initialAnchorId = initialAnchorId),
-                initialAnchorId = initialAnchorId,
-                autoOpenSearch = autoOpenSearch
-            )
+            visitAgain(chatIndex, ExpressiveDestination.Chat(selection.copy(initialAnchorId = initialAnchorId), initialAnchorId, autoOpenSearch))
         } else {
             openChat(selection, initialAnchorId, autoOpenSearch)
         }

@@ -967,11 +967,12 @@ internal fun ExpressiveRootScreen(
                             when (destination) {
                                 is ExpressiveDestination.Chat -> {
                                     val reading = destination.selection
-                                    var draftReloadNonce by remember(reading, destination.initialAnchorId) { mutableIntStateOf(0) }
-                                    key(reading, destination.initialAnchorId) {
+                                    var draftReloadNonce by remember(destination) { mutableIntStateOf(0) }
+                                    key(destination) {
                                         CachedChat(
                                             selection = reading.copy(initialAnchorId = destination.initialAnchorId),
                                             nav = nav,
+                                            visit = destination.visit,
                                             store = chatDrafts,
                                             autoOpenSearch = destination.autoOpenSearch,
                                             draftReloadNonce = draftReloadNonce,

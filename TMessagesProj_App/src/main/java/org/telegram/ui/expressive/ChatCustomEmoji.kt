@@ -90,6 +90,9 @@ internal class CustomEmojiDocuments private constructor(private val account: Dia
 
         fun of(account: DialogAccount): CustomEmojiDocuments = accounts.getOrPut(account.key) { CustomEmojiDocuments(account) }
 
+        /** For when the cache was cleared, and the pictures with it. */
+        fun forgetPictures() = accounts.values.forEach { it.pictureFiles.clear() }
+
         fun store(slot: Int, found: List<TLRPC.Document>) {
             val storage = MessagesStorage.getInstance(slot)
             storage.storageQueue.postRunnable {

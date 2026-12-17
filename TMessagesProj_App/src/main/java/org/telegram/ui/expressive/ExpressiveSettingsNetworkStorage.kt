@@ -25,6 +25,8 @@ import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 internal fun applyActiveProxyPrefs(info: SharedConfig.ProxyInfo?, enabled: Boolean, callsEnabled: Boolean) {
     val prefs = MessagesController.getGlobalMainSettings()
@@ -475,7 +477,7 @@ private fun ExpressiveProxyEditorDialog(
     )
 }
 
-private enum class CacheBucket(val title: String) {
+internal enum class CacheBucket(val title: String) {
     Photos("图片"),
     Videos("视频"),
     Documents("文档与文件"),
@@ -571,6 +573,36 @@ private fun clearSelectedCacheBuckets(selected: Set<CacheBucket>) {
     if (CacheBucket.Other in selected) {
         clearDirFiles(cacheRoot, excludedChildName = "acache")
         clearDirFiles(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_STORIES))
+    }
+}
+
+/** Stops what is coming in, so that nothing goes on in a file that is about to be deleted. */
+private fun stopLoading(loader: FileLoader) {
+    val stopped = CountDownLatch(1)
+    // On the queue of the loader: whatever was asked for before has begun by then, and can be stopped.
+    loader.fileLoaderQueue.postRunnable {
+        loader.cancelLoadAllFiles()
+        loader.fileLoaderQueue.postRunnable { stopped.countDown() }
+    }
+    stopped.await(3, TimeUnit.SECONDS)
+}
+
+/** Deletes the files of [selected]. Nothing keeps counting on them, so each is loaded again when it comes into view. Main thread only. */
+internal suspend fun clearCache(selected: Set<CacheBucket>) {
+    val slots = (0 until UserConfig.MAX_ACCOUNT_COUNT).filter { UserConfig.getInstance(it).isClientActivated }
+    withContext(Dispatchers.IO) {
+        // Unfinished downloads are among the other files.
+        if (CacheBucket.Other in selected) slots.forEach { stopLoading(FileLoader.getInstance(it)) }
+        clearSelectedCacheBuckets(selected)
+    }
+    ImageLoader.getInstance().clearMemory()
+    ExpressiveBitmapCache.evictAll()
+    CustomEmojiDocuments.forgetPictures()
+    ChatAutoDownloadCoordinator.clear()
+    slots.forEach { slot ->
+        FileLoader.getInstance(slot).fileDatabase.clearMissing()
+        // What is on the screen beside the settings looks for its files again.
+        NotificationCenter.getInstance(slot).postNotificationName(NotificationCenter.dialogsNeedReload)
     }
 }
 
@@ -787,17 +819,7 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
                     clearing = true
                     statusMessage = null
                     scope.launch {
-                        withContext(Dispatchers.IO) {
-                            clearSelectedCacheBuckets(targets)
-                        }
-                        ImageLoader.getInstance().clearMemory()
-                        ExpressiveBitmapCache.evictAll()
-                        // P2-A4: drop the native path database so FileLoader re-resolves deleted files.
-                        for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) {
-                            if (UserConfig.getInstance(a).isClientActivated) {
-                                runCatching { FileLoader.getInstance(a).fileDatabase.clear() }
-                            }
-                        }
+                        clearCache(targets)
                         sizes = withContext(Dispatchers.IO) { scanCacheBuckets() }
                         clearing = false
                         statusMessage = "缓存清理完成"

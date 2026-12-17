@@ -442,6 +442,58 @@ public class FilePathDatabase {
         });
     }
 
+    /** Forgets the files that are gone, and only those: the others would be loaded once more. */
+    public void clearMissing() {
+        cache.clear();
+        dirListingCache.clear();
+        postRunnable(() -> {
+            ensureDatabaseCreated();
+            if (database == null) {
+                return;
+            }
+            try {
+                deleteMissing("paths");
+                deleteMissing("paths_by_dialog_id");
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+            cache.clear();
+        });
+    }
+
+    private void deleteMissing(String table) throws SQLiteException {
+        ArrayList<String> missing = new ArrayList<>();
+        SQLiteCursor cursor = database.queryFinalized("SELECT DISTINCT path FROM " + table);
+        try {
+            while (cursor.next()) {
+                String path = cursor.stringValue(0);
+                if (path != null && !new File(path).exists()) {
+                    missing.add(path);
+                }
+            }
+        } finally {
+            cursor.dispose();
+        }
+        if (missing.isEmpty()) {
+            return;
+        }
+        database.beginTransaction();
+        SQLitePreparedStatement state = null;
+        try {
+            state = database.executeFast("DELETE FROM " + table + " WHERE path = ?");
+            for (int i = 0; i < missing.size(); i++) {
+                state.requery();
+                state.bindString(1, missing.get(i));
+                state.step();
+            }
+        } finally {
+            if (state != null) {
+                state.dispose();
+            }
+            database.commitTransaction();
+        }
+    }
+
     public boolean hasAnotherRefOnFile(String path) {
         CountDownLatch syncLatch = new CountDownLatch(1);
         boolean[] res = new boolean[]{false};

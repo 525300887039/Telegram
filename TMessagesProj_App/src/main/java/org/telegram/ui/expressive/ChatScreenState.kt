@@ -24,6 +24,7 @@ internal class ChatScreenState {
     var pendingJumpId by mutableStateOf<Int?>(null)
     var pinnedListOpen by mutableStateOf(false)
     var stickerSetInput by mutableStateOf<TLRPC.InputStickerSet?>(null)
+    var contactCard by mutableStateOf<SharedContact?>(null)
     var secretInfoOpen by mutableStateOf(false)
 
     var selectedIds by mutableStateOf<Set<Int>>(emptySet())

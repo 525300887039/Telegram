@@ -4,6 +4,7 @@ import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -690,7 +691,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 pictureFile = pictureFile
             )
         }
-        is TLRPC.TL_messageMediaContact -> CachedMedia(MediaKind.Contact, listOfNotNull(media.first_name, media.last_name).joinToString(" "), media.phone_number.orEmpty())
+        is TLRPC.TL_messageMediaContact -> sharedContact(media)!!.let { CachedMedia(MediaKind.Contact, it.name.ifBlank { "联系人" }, it.phone) }
         is TLRPC.TL_messageMediaGeoLive ->
             CachedMedia(MediaKind.Location, media.title?.takeIf { it.isNotBlank() } ?: "实时位置", media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
         is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaVenue ->
@@ -1041,17 +1042,23 @@ internal fun shouldUseNativeAudioPlayer(
         }
         return
     }
-    val openViewer = onOpen?.takeIf { media.kind in listOf(MediaKind.Photo, MediaKind.Document, MediaKind.Video, MediaKind.Voice, MediaKind.Audio) }
+    val shared = media.kind == MediaKind.Location || media.kind == MediaKind.Contact
+    val openViewer = onOpen?.takeIf { shared || media.kind in listOf(MediaKind.Photo, MediaKind.Document, MediaKind.Video, MediaKind.Voice, MediaKind.Audio) }
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth().then(
+            if (shared && openViewer != null) Modifier.clip(RoundedCornerShape(16.dp)).combinedClickable(onLongClick = onLongPress, onClick = openViewer)
+            else Modifier
+        )
     ) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val icon = when (media.kind) {
                     MediaKind.Photo -> ExpressiveIcons.Image
                     MediaKind.Video -> ExpressiveIcons.Video
+                    MediaKind.Location -> ExpressiveIcons.Place
+                    MediaKind.Contact -> ExpressiveIcons.Contacts
                     else -> ExpressiveIcons.File
                 }
                 val cover = if ((media.kind == MediaKind.Document || media.kind == MediaKind.Audio) && !media.isPicture && media.secretTtlSeconds == 0 && !media.spoiler) {
@@ -1199,7 +1206,14 @@ internal fun shouldUseNativeAudioPlayer(
                 }
                 if (openViewer != null) {
                     TextButton(onClick = openViewer, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                        Text(if (media.secretTtlSeconds > 0) "查看限时媒体" else "打开本机媒体")
+                        Text(
+                            when {
+                                media.kind == MediaKind.Location -> "打开地图"
+                                media.kind == MediaKind.Contact -> "查看联系人"
+                                media.secretTtlSeconds > 0 -> "查看限时媒体"
+                                else -> "打开本机媒体"
+                            }
+                        )
                     }
                 }
             }

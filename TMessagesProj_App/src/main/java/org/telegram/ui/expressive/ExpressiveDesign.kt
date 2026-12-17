@@ -615,6 +615,20 @@ internal object ExpressiveIcons {
             })
         }
     }
+    val Place: ImageVector by lazy {
+        stroke("Place") {
+            linePath(
+                {
+                    moveTo(12f, 20.5f)
+                    curveTo(8f, 16f, 5.5f, 13f, 5.5f, 9.8f)
+                    curveTo(5.5f, 6.2f, 8.4f, 3.5f, 12f, 3.5f)
+                    curveTo(15.6f, 3.5f, 18.5f, 6.2f, 18.5f, 9.8f)
+                    curveTo(18.5f, 13f, 16f, 16f, 12f, 20.5f); close()
+                },
+                { moveTo(12f, 7.4f); arcTo(2.3f, 2.3f, 0f, true, true, 11.99f, 7.4f); close() }
+            )
+        }
+    }
     val Shield: ImageVector by lazy {
         stroke("Shield") {
             linePath({

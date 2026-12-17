@@ -987,6 +987,9 @@ private class FollowState {
             inputOverride = input
         )
     }
+    screen.contactCard?.let { contact ->
+        SharedContactDialog(contact, onOpenPeer?.let { open -> { id -> open(id, 0) } }, onFeedback = { screen.feedback = it }, onDismiss = { screen.contactCard = null })
+    }
     if (messageActions != null) {
         val mediaCaptionLimit = serverCaptionLimit(target.account.slot)
         val actionRow = screen.actionTarget?.let { chosen -> displayItems.firstOrNull { chosen.id in it.allIds }?.messages ?: listOf(chosen) }.orEmpty()
@@ -1540,6 +1543,7 @@ private class FollowState {
                                             when {
                                                 multiSelectMode && selectable -> toggleSelection()
                                                 set != null -> screen.stickerSetInput = set
+                                                screen.openShared(composeContext, message) -> Unit
                                                 else -> viewer = message.id
                                             }
                                         },

@@ -1,0 +1,370 @@
+package org.telegram.debug
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import kotlinx.coroutines.runBlocking
+import org.telegram.SQLite.SQLiteDatabase
+import org.telegram.messenger.DialogObject
+import org.telegram.tgnet.NativeByteBuffer
+import org.telegram.tgnet.TLRPC
+import org.telegram.messenger.UserConfig
+import org.telegram.ui.expressive.*
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+
+/** Signed-out fixtures. No account or service is asked to deliver anything. */
+internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
+    fun progress(text: String) = sendStatus(0, Bundle().apply { putString("stream", "Reliability: $text\n") })
+    val prefs = targetContext.getSharedPreferences("expressive-reliability-check", Context.MODE_PRIVATE)
+    val folder = File(targetContext.filesDir, "cache/reliability-check").apply { mkdirs() }
+    val store = ChatDraftStore(prefs, folder)
+    val account = DialogAccount(0, 0, UserConfig.getInstance(0).loginTime)
+    val key = ChatKey(account, -9411, 12)
+    val other = key.copy(topicId = 13)
+    val secret = ChatKey(account, DialogObject.makeEncryptedDialogId(9412))
+    val rows = listOf(CachedMessage(7, "本机记录", 1_700_000_000, false, true))
+    val file = File(folder, "draft.txt").apply { writeText("附件") }
+    val attachment = DraftAttachment(file.path, file.name, "text/plain", MediaKind.Document, file.length())
+    val original = LocalChatDraft("原稿", replyId = 7, quoteReplyId = 7, quoteStart = 1, quoteEnd = 2,
+        attachment = attachment, entitySpans = listOf(ComposerEntitySpan(0, 2, ComposerFormatStyle.Bold)))
+    val pending = original.copy(submission = "token", nextText = "下一条")
+    val voice = VoiceRecording(File(folder, "recording.ogg").apply { writeText("未发录音") }, "audio/ogg", null, 2)
+    prefs.edit().clear().commit()
+    try {
+        progress("prune stale copies without touching a pending draft, next text or recording")
+        val now = System.currentTimeMillis()
+        store.write(key, pending)
+        store.keepRecording(key, voice)
+        prefs.edit().putString("${key.storageKey}:sent:old", prefs.getString(key.storageKey, null)).commit()
+        store.pruneUnreferencedAttachments(now + COPY_LIFETIME_MS, 0)
+        check(store.read(key) == pending && store.keptRecording(key)?.file == voice.file && file.isFile)
+        check(store.submittedCopies(key).isEmpty())
+        check(store.endSubmission(key, "token", failed = false))
+        check(store.read(key).text == "下一条" && store.submittedCopies(key).isEmpty())
+        for (target in listOf(secret, other, key)) {
+            store.write(target, pending.copy(noHistory = target == other))
+            check(store.nextDraft(target, "token", now).text == "下一条")
+            check(store.submittedCopies(target, now).isEmpty() == (target != key))
+        }
+        val copy = checkNotNull(prefs.getString("${key.storageKey}:sent:token", null))
+        check("原稿" in copy && "draft.txt" in copy && "下一条" !in copy && "path" !in copy && "quote" !in copy)
+        store.write(key, pending)
+        check(store.submittedCopies(key, now + COPY_LIFETIME_MS).isEmpty())
+        store.write(other, pending)
+        store.nextDraft(other, "token")
+        store.clearSubmittedCopies(key)
+        check(store.submittedCopies(other).isNotEmpty())
+        store.clearSubmittedCopies(key, allTopics = true)
+        check(store.submittedCopies(other).isEmpty() && store.read(key) == pending && store.keptRecording(key) != null)
+        progress("durable message rows, remapped ids and queued upload ownership")
+        checkSubmissionRows(folder, key, store)
+        progress("mixed batch receipts, interruption before the queue and next composer text")
+        checkDraftRecovery(key, store, attachment)
+        progress("two shared files with a bad second item cannot turn into a text message")
+        fun uri(name: String) = Uri.Builder().scheme("content").authority(targetContext.packageName + ".provider")
+            .appendPath("cache").appendPath(folder.name).appendPath(name).build()
+        val empty = File(folder, "empty.txt").apply { createNewFile() }
+        val missing = checkNotNull(extractPendingShare(Intent(Intent.ACTION_SEND).apply {
+            type = "image/png"; putExtra(Intent.EXTRA_TEXT, "只有说明")
+        }))
+        check(missing.attachmentIssue != null)
+        val payload = checkNotNull(extractPendingShare(Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "text/plain"; putExtra(Intent.EXTRA_TEXT, "说明")
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, arrayListOf(uri(file.name), uri(empty.name)))
+        }))
+        check(payload.uris.size == 2)
+        val session = ShareSession(payload, account)
+        session.targets += ChatSelection(account, -9411, "示例", initialTopicId = 12)
+        runBlocking {
+            val failed = runCatching { stageShareUris(targetContext, payload, account.slot) }.exceptionOrNull()
+            check(failed?.message.orEmpty().contains(empty.name)) { "Bad item not named: $failed" }
+            session.fileError = failed?.message
+            session.preparing = false
+            session.caption = "改了说明"
+            check(!session.send({ error("Unexpected validation") }, { error("Unexpected dispatch") }))
+            empty.writeText("已恢复")
+            session.prepareAgain()
+            session.staged = stageShareUris(targetContext, payload, account.slot)
+            session.preparing = false
+            check(session.canSubmit)
+            session.staged.forEach { File(it.path).delete() }
+        }
+        progress("secret search has only a local match even when a jump callback is installed")
+        store.write(secret, LocalChatDraft())
+        show(activity) {
+            CachedChatBody(secret, Result.success(rows), store, autoOpenSearch = true,
+                messageActions = ChatMessageActions(), onJumpToMessage = { error("Unexpected lookup") }, onRefresh = {})
+        }
+        await("local search") { hasDescription("关闭搜索") }
+        search("本机")
+        await("local results") { has("私密聊天仅搜索已加载的本机消息") && nodes().any { it.text?.startsWith("命中") == true } }
+        check(!has("云端搜索"))
+        progress("same-chat and cross-topic inline replacements require a fresh decision")
+        store.write(key, original)
+        store.write(other, original)
+        fun query(destination: ForwardTarget?, confirm: Boolean, change: Boolean = false) {
+            var open by mutableStateOf(true)
+            val request = InlineQueryRequest(destination, "@示例 查询")
+            show(activity) {
+                if (open) InlineQueryReplacement(request, key, store, null,
+                    onApplyHere = { store.write(key, it) }, onOpen = { check(it.initialTopicId == other.topicId) }, onClose = { open = false })
+                else Text("操作结束")
+            }
+            await("inline replacement question") { has("替换已有草稿？") }
+            if (change) store.write(other, original.copy(text = "后来写的"))
+            tap(if (confirm) "替换草稿" else "保留原稿")
+            await("inline replacement finished") { has("操作结束") }
+        }
+        query(null, false)
+        check(store.read(key) == original)
+        val dest = ForwardTarget(other.dialogId, "另一话题", topicId = other.topicId)
+        query(dest, false)
+        check(store.read(other) == original)
+        query(dest, true, change = true)
+        check(store.read(other).text == "后来写的")
+        query(dest, true)
+        check(store.read(other) == LocalChatDraft("@示例 查询") && store.read(key) == original)
+        query(null, true)
+        check(store.read(key) == LocalChatDraft("@示例 查询"))
+        progress("an old camera result requires a decision even if the original text comes back")
+        var cameraDraft by mutableStateOf(LocalChatDraft("新草稿"))
+        store.write(key, cameraDraft)
+        val taken = LocalChatDraft("拍摄前")
+        var consumed by mutableStateOf(false)
+        val capture = RecoveredCameraCapture(uri(file.name), false, key.cameraTarget, taken) { consumed = true }
+        fun mountCamera() = show(activity) {
+            CompositionLocalProvider(LocalRecoveredCameraCaptures provides if (consumed) emptyList() else listOf(capture)) {
+                rememberAttachmentPickerController(key, cameraDraft, store) { error("Stale result replayed") }
+            }
+        }
+        mountCamera()
+        await("stale capture blocked") { has("将拍摄内容加入当前草稿？") }
+        tap("稍后处理")
+        show(activity) { Text("返回") }
+        settle()
+        store.write(key, taken)
+        cameraDraft = taken
+        mountCamera()
+        await("stale capture still blocked") { has("丢弃拍摄内容") }
+        tap("丢弃拍摄内容")
+        await("discard result") { consumed }
+        check(store.read(key) == taken)
+        progress("voice replacement cancellation and stale confirmation preserve the recording")
+        store.write(key, original)
+        runOnMainSync {
+            val recorder = VoiceRecorderController(activity, key, store)
+            recorder.onVoiceReady = { store.write(key, store.read(key).withAttachments(listOf(it))) }
+            recorder.enter()
+            recorder.attachRecorded()
+            check(recorder.replace == original)
+            recorder.confirmReplacement(false)
+            check(store.read(key) == original && store.keptRecording(key) != null)
+            recorder.attachRecorded()
+            store.write(key, original.copy(text = "已变化"))
+            recorder.confirmReplacement(true)
+            check(store.read(key).text == "已变化" && store.keptRecording(key) != null)
+            recorder.attachRecorded()
+            recorder.confirmReplacement(true)
+            check(store.read(key).primaryAttachment?.kind == MediaKind.Voice && store.keptRecording(key) == null)
+        }
+        progress("poll review cancellation leaves both question and options intact")
+        show(activity) {
+            CreatePollDialog(key.copy(isCommentThread = true), 7, { "账号 1 · 发言身份 编辑 · 帖子 #16" },
+                { error("Unexpected poll") }, { error("Unexpected close") })
+        }
+        fun fields() = nodes().filter { it.className == "android.widget.EditText" }
+        await("poll inputs") { fields().size >= 3 }
+        listOf("周末活动", "跑步", "游泳").forEachIndexed { index, text ->
+            check(fields()[index].performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }))
+            settle()
+        }
+        tap(Ex.send)
+        await("poll destination and post") { has("确认发送投票") && nodes().any { it.text?.contains("帖子 #16") == true } }
+        tap(Ex.cancel)
+        await("poll restored") { fields().map { it.text.toString() }.containsAll(listOf("周末活动", "跑步", "游泳")) }
+        progress("comment button and Ctrl+Enter both require review and preserve a cancelled draft")
+        val thread = key.copy(dialogId = -9414, isCommentThread = true)
+        val calls = AtomicInteger()
+        val sender = ChatBusiness({ NativeDraft() }, { null }, { _, _, _ -> calls.incrementAndGet() }, {},
+            destination = { "账号 1 · 发言身份 编辑 · 帖子 #16" })
+        store.write(thread, LocalChatDraft("新评论"))
+        show(activity) {
+            CachedChatBody(thread, Result.success(rows), store, business = sender, confirmBeforeSend = true, onRefresh = {})
+        }
+        await("comment editor") { hasDescription("发送") }
+        tapDescription("发送")
+        await("comment review") { has("确认发布评论") && has(sender.destination()) }
+        tap("取消")
+        check(calls.get() == 0 && store.read(thread).text == "新评论")
+        val field = nodes().first { it.className == "android.widget.EditText" }
+        check(field.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        settle()
+        val time = SystemClock.uptimeMillis()
+        for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            sendKeySync(KeyEvent(time, time, action, KeyEvent.KEYCODE_ENTER, 0, KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON))
+        }
+        await("keyboard review") { has("确认发布评论") && has("确认发送") }
+        check(calls.get() == 0)
+        tap("确认发送")
+        await("exactly one comment submission") { calls.get() == 1 && store.read(thread).submission.isNotEmpty() }
+    } finally {
+        show(activity) { Text("核对完成") }
+        settle()
+        prefs.edit().clear().commit()
+        folder.deleteRecursively()
+    }
+}
+
+private fun checkDraftRecovery(key: ChatKey, store: ChatDraftStore, file: DraftAttachment) {
+    val first = file.copy(name = "A.gif", kind = MediaKind.Gif)
+    val second = file.copy(name = "B.png", kind = MediaKind.Photo)
+    val original = LocalChatDraft("相册说明", replyId = 7, entitySpans = listOf(ComposerEntitySpan(0, 2, ComposerFormatStyle.Bold)))
+        .withAttachments(listOf(first, second))
+    fun begin(token: String) = store.beginSubmission(key, original.copy(submission = token, nextText = "下一条"))
+    fun row(token: String, index: Int) = TLRPC.TL_message().apply {
+        id = -44 - index
+        dialog_id = key.dialogId
+        random_id = 44L + index
+        out = true
+        params = hashMapOf("expressive_submission" to token, "expressive_album_index" to index.toString())
+    }
+    begin("before")
+    store.restoreUnsubmitted(key, "before")
+    check(store.read(key) == original.copy(text = "相册说明\n下一条"))
+    for (ack in listOf(false, true)) {
+        val token = "partial-$ack"
+        begin(token)
+        val a = row(token, 0)
+        check(store.checkpoint(key, token, listOf(a)))
+        store.recordReceipt(key, token, arrayOf(-44, 31, a, key.dialogId - 1, 0L, 0, false))
+        check(store.dispatchEntries(key, token).first().serverId == 0)
+        if (ack) store.recordReceipt(key, token, arrayOf(-44, 31, a, key.dialogId, 0L, 0, false))
+        check(runCatching { store.restoreUnsubmitted(key, token) }.isFailure)
+        check(!store.endSubmission(key, token, failed = true))
+        val remaining = store.nextDraft(key, token)
+        check(remaining == LocalChatDraft("下一条", attachment = second) && store.read(key) == remaining) { "Only B and the next text should survive" }
+    }
+    begin("entire")
+    check(store.checkpoint(key, "entire", listOf(row("entire", 0), row("entire", 1))))
+    check(store.nextDraft(key, "entire") == LocalChatDraft("下一条"))
+    begin("invalid")
+    check(!store.checkpoint(key, "invalid", listOf(row("invalid", 0), row("other", 1))))
+    check(store.dispatchEntries(key, "invalid").none { it.localId != 0 })
+    store.restoreUnsubmitted(key, "invalid")
+}
+
+private fun checkSubmissionRows(folder: File, key: ChatKey, store: ChatDraftStore) {
+    val dbFile = File.createTempFile("handoff", ".db", folder.parentFile)
+    val db = SQLiteDatabase(dbFile.absolutePath)
+    val paths = listOf("queued.ogg", "scheduled.ogg", "retry.ogg", "unused.ogg").map { File(folder, it).apply { writeText("voice") } }
+    try {
+        db.executeFast("CREATE TABLE randoms_v2(random_id INTEGER, mid INTEGER, uid INTEGER, PRIMARY KEY(random_id, mid, uid))").stepThis().dispose()
+        for (table in listOf("messages_v2", "scheduled_messages_v2")) {
+            db.executeFast("CREATE TABLE $table(mid INTEGER, uid INTEGER, send_state INTEGER, data BLOB, PRIMARY KEY(mid, uid))").stepThis().dispose()
+        }
+        fun put(id: Int, index: Int, state: Int, scheduled: Boolean = false) {
+            val table = if (scheduled) "scheduled_messages_v2" else "messages_v2"
+            val row = TLRPC.TL_message().apply {
+                this.id = id
+                date = 1700000001
+                message = "test"
+                out = true
+                peer_id = TLRPC.TL_peerChannel().apply { channel_id = -key.dialogId }
+                send_state = state
+                random_id = if (id == 31) 5678L else id.toLong()
+                attachPath = paths[index].path
+                params = if (id == 31) hashMapOf("other" to "server") else hashMapOf("expressive_submission" to "one", "expressive_album_index" to index.toString())
+            }
+            val data = NativeByteBuffer(row.objectSize)
+            val stmt = db.executeFast("REPLACE INTO $table VALUES(?, ?, ?, ?)")
+            try {
+                row.serializeToStream(data)
+                stmt.bindInteger(1, id)
+                stmt.bindLong(2, key.dialogId)
+                stmt.bindInteger(3, state)
+                stmt.bindByteBuffer(4, data)
+                stmt.step()
+                db.executeFast("REPLACE INTO randoms_v2 VALUES(?, ?, ?)").apply {
+                    bindLong(1, row.random_id); bindInteger(2, id); bindLong(3, key.dialogId); step()
+                }.dispose()
+            } finally { stmt.dispose(); data.reuse() }
+        }
+        fun stored(id: Int, index: Int, token: String = "one", serverId: Int = 0) =
+            hasStoredSubmission(db, key, token, id, index, 5678L, serverId)
+        check(!stored(-1, 0))
+        put(-1, 0, 1)
+        check(stored(-1, 0) && !stored(-1, 1) && !stored(-1, 0, "other") && !stored(-2, 1))
+        put(-2, 1, 1, scheduled = true)
+        put(-3, 2, 2)
+        check(stored(-2, 1) && !stored(-3, 2))
+        put(31, 3, 0)
+        check(stored(-4, 3) && stored(-4, 3, serverId = 31))
+        // Ordinary album responses replace the blob but can leave the random mapping at the negative id.
+        db.executeFast("UPDATE randoms_v2 SET mid = -44 WHERE mid = 31").stepThis().dispose()
+        check(!stored(-44, 3) && !stored(-45, 3, serverId = 31))
+        check(stored(-44, 3, serverId = 31)) { "The matching ordinary receipt lost its local random mapping" }
+        check(!hasStoredSubmission(db, key, "one", -44, 3, 1234L, 31))
+        val partial = DraftAttachment(paths[0].path, paths[0].name, "audio/ogg", MediaKind.Voice, paths[0].length())
+        val pending = LocalChatDraft("部分相册", submission = "partial", attachment = partial)
+        store.beginSubmission(key, pending)
+        val queuedRow = TLRPC.TL_message().apply { id = -44; random_id = 44; out = true; dialog_id = key.dialogId; params = hashMapOf("expressive_submission" to "partial", "expressive_album_index" to "0") }
+        check(store.checkpoint(key, "partial", listOf(queuedRow)))
+        check(!store.endSubmission(key, "partial", failed = true) && store.read(key).submission == "partial")
+        check(runCatching { store.restoreUnsubmitted(key, "partial") }.isFailure)
+        store.nextDraft(key, "partial")
+        check(store.read(key).submission.isEmpty())
+        val secret = ChatKey(key.account, DialogObject.makeEncryptedDialogId(9412))
+        val text = TLRPC.TL_message_secret().apply {
+            id = -51
+            dialog_id = secret.dialogId
+            random_id = 785L
+            out = true
+            send_state = 1
+            from_id = TLRPC.TL_peerUser().apply { user_id = 4 }
+            peer_id = TLRPC.TL_peerUser().apply { user_id = 5 }
+            media = TLRPC.TL_messageMediaEmpty()
+            message = "密聊纯文字"
+            attachPath = ""
+            params = hashMapOf("expressive_submission" to "secret")
+        }
+        fun putSecret() {
+            val blob = NativeByteBuffer(text.objectSize)
+            val stmt = db.executeFast("REPLACE INTO messages_v2 VALUES(-51, ?, ?, ?)")
+            try {
+                text.serializeToStream(blob)
+                stmt.bindLong(1, secret.dialogId)
+                stmt.bindInteger(2, text.send_state)
+                stmt.bindByteBuffer(3, blob)
+                stmt.step()
+            } finally { stmt.dispose(); blob.reuse() }
+        }
+        putSecret()
+        check(hasStoredSubmission(db, secret, "secret", -51, null, 785L, 0))
+        check(!hasStoredSubmission(db, secret, "other", -51, null, 785L, 0))
+        db.executeFast("INSERT INTO randoms_v2 VALUES(785, -51, ${secret.dialogId})").stepThis().dispose()
+        val secretDraft = LocalChatDraft(text.message, submission = "secret", noHistory = true)
+        store.beginSubmission(secret, secretDraft)
+        check(store.checkpoint(secret, "secret", listOf(text)))
+        text.send_state = 0
+        putSecret()
+        store.recordReceipt(secret, "secret", arrayOf(-51, -51, text, secret.dialogId, 0L, 0, false))
+        check(store.dispatchEntries(secret, "secret").single().serverId == -51)
+        check(hasStoredSubmission(db, secret, "secret", -51, -1, 785L, -51))
+        check(!hasStoredSubmission(db, secret, "secret", -51, -1, 786L, -51))
+        check(store.endSubmission(secret, "secret", failed = false))
+        val uploads = queuedAttachmentPaths(db, key.account.userId)
+        check(uploads == paths.take(3).map { it.path }.toSet())
+        store.pruneUnreferencedAttachments(System.currentTimeMillis() + COPY_LIFETIME_MS, nativePaths = uploads + File(folder, "draft.txt").absolutePath)
+        check(paths.take(3).all { it.isFile } && !paths.last().exists())
+    } finally { db.close(); dbFile.delete() }
+}

@@ -4,6 +4,9 @@ import android.graphics.PointF;
 
 import org.telegram.messenger.SendMessagesHelper.SendingMediaInfo;
 
+import org.telegram.tgnet.TLObject;
+import org.telegram.tgnet.TLRPC;
+
 import java.util.HashMap;
 
 /**
@@ -13,6 +16,39 @@ import java.util.HashMap;
 final class SendMessagesHelperCompat {
 
     private SendMessagesHelperCompat() {
+    }
+
+    static void applyConfirmedSender(TLObject request, TLRPC.InputPeer sender) {
+        if (sender == null) return;
+        if (request instanceof TLRPC.TL_messages_sendMessage) {
+            TLRPC.TL_messages_sendMessage text = (TLRPC.TL_messages_sendMessage) request;
+            text.send_as = sender;
+            text.flags |= TLObject.FLAG_13;
+        } else if (request instanceof TLRPC.TL_messages_sendMedia) {
+            TLRPC.TL_messages_sendMedia media = (TLRPC.TL_messages_sendMedia) request;
+            media.send_as = sender;
+            media.flags |= TLObject.FLAG_13;
+        } else if (request instanceof TLRPC.TL_messages_sendMultiMedia) {
+            TLRPC.TL_messages_sendMultiMedia album = (TLRPC.TL_messages_sendMultiMedia) request;
+            album.send_as = sender;
+            album.flags |= TLObject.FLAG_13;
+        } else if (request instanceof TLRPC.TL_messages_sendInlineBotResult) {
+            TLRPC.TL_messages_sendInlineBotResult inline = (TLRPC.TL_messages_sendInlineBotResult) request;
+            inline.send_as = sender;
+            inline.flags |= TLObject.FLAG_13;
+        }
+    }
+
+    static boolean acceptsPrice(SendMessageChatArguments arguments, long price, long approved, boolean grouped, boolean ephemeral) {
+        if (arguments.rejectPaidMessages) return price == 0 && approved == 0;
+        return grouped || ephemeral || price == approved;
+    }
+
+    static long senderForRequest(SendMessageChatArguments arguments, boolean retry, HashMap<String, String> params) {
+        if (retry && params != null && params.containsKey("expressive_sender")) {
+            return Long.parseLong(params.get("expressive_sender"));
+        }
+        return arguments.confirmedSenderId;
     }
 
     static HashMap<String, String> expressiveDocParams(SendingMediaInfo info) {

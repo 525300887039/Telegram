@@ -4,7 +4,7 @@
     <string name="AdFreeTitle">免广告</string>
     <string name="AdFreeInfo">隐藏 Telegram 官方赞助消息、视频广告和搜索推广。</string>
     <string name="NotificationReplyKeptTitle">回复没有发送</string>
-    <string name="NotificationReplyKept">应用已锁定。文字已放进该聊天的输入框，解锁后可以发送。</string>
+    <string name="NotificationReplyKept">应用已锁定。回复已单独保存在本机，解锁后可在对应聊天中查看。</string>
     <string name="DownloadSpeedBoostTitle">下载加速</string>
     <string name="DownloadSpeedBoostModeOff">关闭</string>
     <string name="DownloadSpeedBoostModeAverage">加速</string>

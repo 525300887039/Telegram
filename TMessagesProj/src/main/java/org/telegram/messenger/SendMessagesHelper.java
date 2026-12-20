@@ -4111,9 +4111,51 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         });
     }
 
+    /** The whole selection has been prepared. Stop at the first refused member, including mid-album. */
+    public boolean sendPreparedMessages(List<SendMessageParams> prepared) {
+        for (SendMessageParams item : prepared) {
+            sendMessage(item);
+            if (item.rejected) return false;
+        }
+        return true;
+    }
+
+    private void rejectPreparedMessage(SendMessageParams item) {
+        item.rejected = true;
+        if (item.params == null || !item.params.containsKey("expressive_submission")) return;
+        String groupId = item.params.get("groupId");
+        if (groupId == null) return;
+        ArrayList<DelayedMessage> waiting = delayedMessages.get("group_" + groupId);
+        if (waiting == null || waiting.isEmpty()) return;
+        DelayedMessage group = waiting.get(0);
+        if (group.peer != item.peer || group.messages.isEmpty() || group.messages.get(0).params == null ||
+                !item.params.get("expressive_submission").equals(group.messages.get(0).params.get("expressive_submission"))) return;
+        // An unfinished group also occurs under the individual upload paths. Late callbacks must not revive it.
+        for (String path : new ArrayList<>(delayedMessages.keySet())) {
+            ArrayList<DelayedMessage> entries = delayedMessages.get(path);
+            if (!entries.removeAll(java.util.Collections.singleton(group)) || !entries.isEmpty()) continue;
+            delayedMessages.remove(path);
+            if (!path.startsWith("group_")) getFileLoader().cancelFileUpload(path, group.encryptedChat != null);
+        }
+        for (MessageObject row : group.messageObjects) removeFromSendingMessages(row.getId(), row.scheduled);
+        group.markAsError();
+    }
+
     public void sendMessage(SendMessageParams sendMessageParams) {
         final SendMessageChatArguments sendMessageChatArguments = sendMessageParams.sendMessageChatArguments != null ?
                 sendMessageParams.sendMessageChatArguments : SendMessageChatArguments.EMPTY;
+        if (sendMessageChatArguments.confirmedLogin != null) {
+            UserConfig account = getUserConfig();
+            if (currentAccount != UserConfig.selectedAccount || ExpressiveEntryIntent.isAppLocked() ||
+                    !sendMessageChatArguments.confirmedLogin.equals(currentAccount + ":" + account.getClientUserId() + ":" + account.loginTime)) {
+                rejectPreparedMessage(sendMessageParams);
+                return;
+            }
+        }
+        if (sendMessageChatArguments.stillCurrent != null && !sendMessageChatArguments.stillCurrent.run()) {
+            rejectPreparedMessage(sendMessageParams);
+            return;
+        }
         String message = sendMessageParams.message;
         String caption = sendMessageParams.caption;
         TLRPC.MessageMedia location = sendMessageParams.location;
@@ -4136,7 +4178,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         ArrayList<TLRPC.MessageEntity> entities = sendMessageParams.entities;
         TLRPC.ReplyMarkup replyMarkup = sendMessageParams.replyMarkup;
         HashMap<String, String> params = sendMessageParams.params;
-        final boolean clearDraft = retryMessageObject == null && (params == null || !params.containsKey("expressive_keep_draft"));
+        final boolean clearDraft = sendMessageParams.shouldClearDraft();
         boolean notify = sendMessageParams.notify;
         int scheduleDate = sendMessageParams.scheduleDate;
         int scheduleRepeatPeriod = sendMessageParams.scheduleRepeatPeriod;
@@ -4165,13 +4207,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             user = null;
         }
 
-        if (user != null && user.phone == null) {
-            return;
-        }
-        if (peer == 0) {
-            return;
-        }
-        if (richMessage != null && DialogObject.isEncryptedDialog(peer)) {
+        if ((user != null && user.phone == null) || peer == 0 || (richMessage != null && DialogObject.isEncryptedDialog(peer))) {
+            rejectPreparedMessage(sendMessageParams);
             return;
         }
         if (message == null && caption == null && richMessage == null) {
@@ -4199,7 +4236,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         }
 
         final long payStars = ephemeralReceiverBotId != 0 ? 0 : _payStars;
-        if (payStars != sendMessageParams.payStars && !isGroup && ephemeralReceiverBotId == 0) {
+        if (!acceptsPrice(sendMessageChatArguments, payStars, sendMessageParams.payStars, isGroup, ephemeralReceiverBotId != 0) ||
+                (params != null && params.containsKey("expressive_submission") && payStars > 0)) {
+            rejectPreparedMessage(sendMessageParams);
             ExpressiveHostBridge.showToast(LocaleController.getString(R.string.ErrorOccurred));
             return;
         }
@@ -4224,10 +4263,29 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         long linkedToGroup = 0;
         TLRPC.EncryptedChat encryptedChat = null;
         TLRPC.InputPeer sendToPeer = !DialogObject.isEncryptedDialog(peer) ? getMessagesController().getInputPeer(peer) : null;
+        final long confirmedId;
+        try {
+            confirmedId = senderForRequest(sendMessageChatArguments, retryMessageObject != null, params);
+        } catch (NumberFormatException malformed) {
+            rejectPreparedMessage(sendMessageParams);
+            return;
+        }
+        if (confirmedId != 0) {
+            if (params == null) params = new HashMap<>();
+            params.put("expressive_sender", Long.toString(confirmedId));
+        }
+        final TLRPC.InputPeer confirmedSender = confirmedId == 0 ? null : getMessagesController().getInputPeer(confirmedId);
+        if (confirmedId != 0 && (!(sendToPeer instanceof TLRPC.TL_inputPeerChannel || sendToPeer instanceof TLRPC.TL_inputPeerChannelFromMessage) ||
+                !(confirmedSender instanceof TLRPC.TL_inputPeerSelf || confirmedSender instanceof TLRPC.TL_inputPeerChannel ||
+                  confirmedSender instanceof TLRPC.TL_inputPeerChannelFromMessage))) {
+            rejectPreparedMessage(sendMessageParams);
+            return;
+        }
         long myId = getUserConfig().getClientUserId();
         if (DialogObject.isEncryptedDialog(peer)) {
             encryptedChat = getMessagesController().getEncryptedChat(DialogObject.getEncryptedChatId(peer));
             if (encryptedChat == null) {
+                rejectPreparedMessage(sendMessageParams);
                 if (retryMessageObject != null) {
                     getMessagesStorage().markMessageAsSendError(retryMessageObject.messageOwner, retryMessageObject.scheduled ? 1 : 0);
                     retryMessageObject.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
@@ -4245,7 +4303,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             if (isChannel && chat.has_link && chatFull != null) {
                 linkedToGroup = chatFull.linked_chat_id;
             }
-            fromPeer = getMessagesController().getPeer(ChatObject.getSendAsPeerId(chat, chatFull, true));
+            fromPeer = getMessagesController().getPeer(confirmedId != 0 ? confirmedId : ChatObject.getSendAsPeerId(chat, chatFull, true));
         }
 
         if (BuildConfig.DEBUG_VERSION) {
@@ -4649,7 +4707,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 newMsg.local_id = newMsg.id = getUserConfig().getNewMessageId();
                 newMsg.out = true;
                 TLRPC.Chat chat = sendToPeer != null ? getMessagesController().getChat(sendToPeer.channel_id) : null;
-                if (isChannel && sendToPeer != null && (chat == null || !chat.signatures)) {
+                if (confirmedId != 0) {
+                    newMsg.from_id = getMessagesController().getPeer(confirmedId);
+                    newMsg.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
+                } else if (isChannel && sendToPeer != null && (chat == null || !chat.signatures)) {
                     newMsg.from_id = new TLRPC.TL_peerChannel();
                     newMsg.from_id.channel_id = sendToPeer.channel_id;
                 } else if (fromPeer != null) {
@@ -4808,6 +4869,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 if (DialogObject.isUserDialog(peer)) {
                     TLRPC.User sendToUser = getMessagesController().getUser(peer);
                     if (sendToUser == null) {
+                        rejectPreparedMessage(sendMessageParams);
                         processSentMessage(newMsg.id);
                         return;
                     }
@@ -5003,6 +5065,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 } else {
                     mode = 0;
                 }
+                if (sendMessageParams.beforeEnqueue != null && !sendMessageParams.beforeEnqueue.run(arr)) {
+                    rejectPreparedMessage(sendMessageParams);
+                    return;
+                }
                 MessagesStorage.getInstance(currentAccount).putMessages(arr, false, true, false, 0, mode, threadMessageId);
                 MessagesController.getInstance(currentAccount).updateInterfaceWithMessages(peer, objArr, mode);
                 if (scheduleDate == 0) {
@@ -5024,6 +5090,15 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 delayedMessage.photoSize = null;
                 delayedMessage.videoEditedInfo = null;
                 delayedMessage.httpLocation = null;
+                // Until the final member arrives the group exists only in memory. Never journal a prefix.
+                if (isFinalGroupMedia && sendMessageParams.beforeEnqueue != null) {
+                    ArrayList<TLRPC.Message> group = new ArrayList<>(delayedMessage.messages);
+                    group.add(newMsg);
+                    if (!sendMessageParams.beforeEnqueue.run(group)) {
+                        rejectPreparedMessage(sendMessageParams);
+                        return;
+                    }
+                }
                 if (isFinalGroupMedia) {
                     delayedMessage.finalGroupMessage = newMsg.id;
                 }
@@ -5067,9 +5142,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         if (updateStickersOrder && SharedConfig.updateStickersOrderOnSend) {
                             reqSend.update_stickersets_order = true;
                         }
-                        if (newMsg.from_id != null) {
-                            reqSend.send_as = getMessagesController().getInputPeer(newMsg.from_id);
-                        }
+                        if (confirmedSender != null) applyConfirmedSender(reqSend, confirmedSender);
+                        else if (newMsg.from_id != null) reqSend.send_as = getMessagesController().getInputPeer(newMsg.from_id);
                         if (entities != null && !entities.isEmpty()) {
                             reqSend.entities = entities;
                             reqSend.flags |= 8;
@@ -5128,9 +5202,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         if (updateStickersOrder && SharedConfig.updateStickersOrderOnSend) {
                             reqSend.update_stickersets_order = true;
                         }
-                        if (newMsg.from_id != null) {
-                            reqSend.send_as = getMessagesController().getInputPeer(newMsg.from_id);
-                        }
+                        if (confirmedSender != null) applyConfirmedSender(reqSend, confirmedSender);
+                        else if (newMsg.from_id != null) reqSend.send_as = getMessagesController().getInputPeer(newMsg.from_id);
                         if (!searchLinks) {
                             reqSend.no_webpage = true;
                         }
@@ -5218,9 +5291,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                     reqSend.flags |= 131072;
                     reqSend.quick_reply_shortcut = newMsg.quick_reply_shortcut;
                 }
-                if (newMsg.from_id != null) {
-                    reqSend.send_as = getMessagesController().getInputPeer(newMsg.from_id);
-                }
+                if (confirmedSender != null) applyConfirmedSender(reqSend, confirmedSender);
+                else if (newMsg.from_id != null) reqSend.send_as = getMessagesController().getInputPeer(newMsg.from_id);
                 if (scheduleDate != 0) {
                     reqSend.schedule_date = scheduleDate;
                     reqSend.flags |= 1024;
@@ -5504,6 +5576,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             inputMediaStakeDice.client_seed = Utilities.random.generateSeed(32);
                             final TLRPC.EmojiGameInfo info = getMessagesController().stakeDiceInfo;
                             if (!(info instanceof TLRPC.TL_emojiGameDiceInfo)) {
+                                rejectPreparedMessage(sendMessageParams);
                                 return;
                             }
                             inputMediaStakeDice.game_hash = ((TLRPC.TL_emojiGameDiceInfo) info).game_hash;
@@ -5588,6 +5661,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             delayedMessage.sendRequest = request;
                         } else {
                             TLRPC.TL_messages_sendMultiMedia req = new TLRPC.TL_messages_sendMultiMedia();
+                            applyConfirmedSender(req, confirmedSender);
                             req.peer = sendToPeer;
                             req.silent = newMsg.silent;
 
@@ -5678,9 +5752,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             request.allow_paid_stars = payStars;
                         }
                         request.random_id = newMsg.random_id;
-                        if (newMsg.from_id != null) {
-                            request.send_as = getMessagesController().getInputPeer(newMsg.from_id);
-                        }
+                        if (confirmedSender != null) applyConfirmedSender(request, confirmedSender);
+                        else if (newMsg.from_id != null) request.send_as = getMessagesController().getInputPeer(newMsg.from_id);
                         request.media = inputMedia;
                         request.message = caption;
                         if (entities != null && !entities.isEmpty()) {
@@ -6107,9 +6180,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                     reqSend.quick_reply_shortcut = newMsg.quick_reply_shortcut;
                 }
 
-                if (newMsg.from_id != null) {
-                    reqSend.send_as = getMessagesController().getInputPeer(newMsg.from_id);
-                }
+                if (confirmedSender != null) applyConfirmedSender(reqSend, confirmedSender);
+                else if (newMsg.from_id != null) reqSend.send_as = getMessagesController().getInputPeer(newMsg.from_id);
                 reqSend.hide_via = !params.containsKey("bot");
                 if (replyToStoryItem != null) {
                     reqSend.reply_to = createReplyInput(replyToStoryItem);
@@ -6138,6 +6210,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             }
         } catch (Exception e) {
             FileLog.e(e);
+            rejectPreparedMessage(sendMessageParams);
+            if (newMsg == null) return;
             getMessagesStorage().markMessageAsSendError(newMsg, scheduleDate != 0 ? 1 : 0);
             if (newMsgObj != null) {
                 newMsgObj.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
@@ -11650,6 +11724,19 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public static class SendMessageParams {
+        // Only the composer can opt in, immediately after comparing its draft with the native snapshot.
+        // Never persist this permission in message.params, where a retry or a copy would inherit it.
+        public boolean consumeMatchingDraft;
+        private boolean rejected;
+        /** Persist the ids of an entire dispatch unit before queueing any member. Never serialized. */
+        public Utilities.CallbackReturn<List<TLRPC.Message>, Boolean> beforeEnqueue;
+
+        public boolean shouldClearDraft() {
+            return consumeMatchingDraft && retryMessageObject == null && params != null &&
+                    !params.containsKey("expressive_keep_draft") && params.get("expressive_submission") != null &&
+                    !params.get("expressive_submission").isEmpty();
+        }
+
         public String message;
         public String caption;
         public TLRPC.MessageMedia location;

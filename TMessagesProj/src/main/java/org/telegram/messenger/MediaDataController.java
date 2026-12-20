@@ -4789,6 +4789,8 @@ public class MediaDataController extends BaseController {
                 }
             }
         }
+        final String shortcutOwner = currentAccount + ":" + getUserConfig().getClientUserId() + ":" + getUserConfig().loginTime;
+        final String shortcutPrefix = "did4_" + shortcutOwner + "_";
         boolean recreateShortcuts = Build.VERSION.SDK_INT >= 30;
         Utilities.globalQueue.postRunnable(() -> {
             try {
@@ -4809,7 +4811,7 @@ public class MediaDataController extends BaseController {
                         newShortcutsIds.add("compose");
                         for (int a = 0; a < hintsFinal.size(); a++) {
                             TLRPC.TL_topPeer hint = hintsFinal.get(a);
-                            newShortcutsIds.add("did3_" + MessageObject.getPeerId(hint.peer));
+                            newShortcutsIds.add(shortcutPrefix + MessageObject.getPeerId(hint.peer));
                         }
                         for (int a = 0; a < currentShortcuts.size(); a++) {
                             String id = currentShortcuts.get(a).getId();
@@ -4891,6 +4893,7 @@ public class MediaDataController extends BaseController {
                     shortcutIntent.setAction("com.tmessages.openchat" + peerId);
                     shortcutIntent.putExtra("dialogId", peerId);
                     shortcutIntent.putExtra("hash", SharedConfig.directShareHash);
+                    shortcutIntent.putExtra("expressiveAccountKey", shortcutOwner);
                     shortcutIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
 
                     Bitmap bitmap = null;
@@ -4926,7 +4929,7 @@ public class MediaDataController extends BaseController {
                         }
                     }
 
-                    String id = "did3_" + peerId;
+                    String id = shortcutPrefix + peerId;
                     if (TextUtils.isEmpty(name)) {
                         name = " ";
                     }
@@ -7910,7 +7913,8 @@ public class MediaDataController extends BaseController {
                 }
                 req.message = draftMessage.message;
                 req.no_webpage = draftMessage.no_webpage;
-                req.reply_to = draftMessage.reply_to;
+                req.reply_to = ChatObject.isForum(chat) && !ChatObject.isMonoForum(chat) && threadId > 0
+                        ? forumDraftReply((int) threadId, draftMessage.reply_to) : draftMessage.reply_to;
                 req.suggested_post = draftMessage.suggested_post;
                 req.entities = draftMessage.entities;
                 if (draftMessage.rich_message != null) {
@@ -7928,6 +7932,19 @@ public class MediaDataController extends BaseController {
             getMessagesController().sortDialogs(null);
             getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);
         }
+    }
+
+    /** Address topic-only drafts and clears without inventing a local reply in the composer. */
+    static TLRPC.InputReplyTo forumDraftReply(int topicId, TLRPC.InputReplyTo reply) {
+        if (reply == null) {
+            reply = new TLRPC.TL_inputReplyToMessage();
+            reply.reply_to_msg_id = topicId;
+        }
+        if (reply instanceof TLRPC.TL_inputReplyToMessage) {
+            reply.top_msg_id = topicId;
+            reply.flags |= TLObject.FLAG_0;
+        }
+        return reply;
     }
 
     private static boolean suggestedPostEquals(TLRPC.SuggestedPost a, TLRPC.SuggestedPost b) {

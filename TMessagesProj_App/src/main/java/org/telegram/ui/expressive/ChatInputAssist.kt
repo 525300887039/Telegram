@@ -397,7 +397,7 @@ internal fun inlineBotQueryDelayMs(localIsBot: Boolean?): Long? = when (localIsB
 }
 
 internal fun localInlineBotState(key: ChatKey, botUsername: String): Boolean? {
-    if (!key.account.isCurrent()) return false
+    if (isSecretDialog(key.dialogId) || !key.account.isCurrent()) return false
     val user = runCatching { MessagesController.getInstance(key.account.slot).getUser(botUsername) }.getOrNull() ?: return null
     return user.bot
 }
@@ -420,7 +420,7 @@ internal suspend fun loadInlineBotResults(
     botUsername: String,
     query: String
 ): List<InlineAssistResultItem> {
-    if (!permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) return emptyList()
+    if (isSecretDialog(key.dialogId) || !permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) return emptyList()
     val controller = MessagesController.getInstance(key.account.slot)
     var botUser = controller.getUser(botUsername)
     if (botUser == null) {
@@ -456,11 +456,16 @@ internal suspend fun loadInlineBotResults(
     }
 }
 
+internal fun LocalChatDraft.mayClearInlineQuery(original: LocalChatDraft, cursor: Int): Boolean =
+    cursor == text.length && sameContent(original) && !hasAttachments && replyId == 0 && entitySpans.isEmpty() &&
+        submission.isEmpty() && nextText.isEmpty() && parseInputAssistTrigger(text, cursor) is InputAssistTrigger.InlineBot
+
 internal suspend fun sendInlineAssistResult(
     key: ChatKey,
     item: InlineAssistResultItem,
     replyToId: Int
 ) {
+    check(!isSecretDialog(key.dialogId)) { "私密聊天不支持在线行内查询。" }
     check(permissionIdentityValid(key) && UserConfig.selectedAccount == key.account.slot) {
         "当前账号已切换或锁定，请重新打开会话。"
     }
@@ -471,6 +476,10 @@ internal suspend fun sendInlineAssistResult(
         random_id = Utilities.random.nextLong()
         query_id = item.queryId
         id = item.id
+        key.outgoingIdentity()?.let { sender ->
+            send_as = sender
+            flags = flags or 8192
+        }
         buildAssistReplyTo(replyToId, key.topicId, key.isCommentThread)?.let {
             flags = flags or 1
             reply_to = it
@@ -490,16 +499,47 @@ internal fun ChatInputAssistStrip(
     replyToId: Int,
     onApplyMention: (MentionCandidate, InputAssistTrigger.Mention) -> Unit,
     onApplyCommand: (BotCommandCandidate, InputAssistTrigger.BotCommand) -> Unit,
+    confirmTarget: (() -> String)?,
     onInlineSent: () -> Unit,
     onError: (String) -> Unit
 ) {
+    if (isSecretDialog(key.dialogId)) return
     val trigger = remember(text, cursor) { parseInputAssistTrigger(text, cursor) } ?: return
     val scope = rememberCoroutineScope()
     var mentions by remember { mutableStateOf<List<MentionCandidate>>(emptyList()) }
     var commands by remember { mutableStateOf<List<BotCommandCandidate>>(emptyList()) }
-    var inlineResults by remember { mutableStateOf<List<InlineAssistResultItem>>(emptyList()) }
+    var inlineResults by remember(key, trigger) { mutableStateOf<List<InlineAssistResultItem>>(emptyList()) }
     var inlineBusy by remember { mutableStateOf(false) }
     var inlineSending by remember { mutableStateOf(false) }
+    var review by remember(key, trigger, replyToId) { mutableStateOf<Pair<InlineAssistResultItem, String>?>(null) }
+    fun submitInline(item: InlineAssistResultItem) {
+        if (inlineSending) return
+        inlineSending = true
+        scope.launch {
+            try {
+                sendInlineAssistResult(key, item, replyToId)
+                onInlineSent()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                onError(failure.message ?: "发送行内结果失败")
+            } finally {
+                inlineSending = false
+            }
+        }
+    }
+    review?.let { (item, destination) ->
+        AlertDialog(
+            onDismissRequest = { review = null },
+            title = { Text("确认发送行内结果") },
+            text = { Text("$destination\n${item.title}") },
+            confirmButton = { TextButton(onClick = {
+                review = null
+                if (destination == confirmTarget?.invoke()) submitInline(item) else onError("发言身份已变化，请重新核对。")
+            }) { Text("确认发送") } },
+            dismissButton = { TextButton(onClick = { review = null }) { Text(Ex.cancel) } }
+        )
+    }
 
     LaunchedEffect(trigger, key) {
         mentions = emptyList()
@@ -592,19 +632,8 @@ internal fun ChatInputAssistStrip(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.surface,
                             modifier = Modifier.widthIn(min = 120.dp, max = 220.dp).clickable(enabled = !inlineSending) {
-                                inlineSending = true
-                                scope.launch {
-                                    try {
-                                        sendInlineAssistResult(key, res, replyToId)
-                                        onInlineSent()
-                                    } catch (c: CancellationException) {
-                                        throw c
-                                    } catch (err: Exception) {
-                                        onError(err.message ?: "发送行内结果失败")
-                                    } finally {
-                                        inlineSending = false
-                                    }
-                                }
+                                val destination = confirmTarget?.invoke()
+                                if (destination == null) submitInline(res) else review = res to destination
                             }
                         ) {
                             Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {

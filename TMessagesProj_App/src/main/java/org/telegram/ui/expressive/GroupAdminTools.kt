@@ -386,6 +386,7 @@ internal fun GroupSettingsPanel(selection: ChatSelection, onDeleted: () -> Unit,
                             if (isChannel) adminRpc(slot, TLRPC.TL_channels_deleteChannel().apply { channel = controller.getInputChannel(chatId) })
                             else sendExpressiveRpc(slot, TLRPC.TL_messages_deleteChat().apply { chat_id = chatId })
                             controller.deleteDialog(selection.dialogId, 0)
+                            clearDialogCopies(selection.account, selection.dialogId)
                             deleteConfirm = false
                             onDeleted()
                         } catch (c: CancellationException) { throw c }
@@ -900,7 +901,9 @@ internal fun CreateTopicDialog(selection: ChatSelection, onDone: (String) -> Uni
 // ---------------------------------------------------------------------------------------------
 
 @Composable
-internal fun CreatePollDialog(key: ChatKey, replyToId: Int, onSent: (String) -> Unit, onDismiss: () -> Unit) {
+internal fun CreatePollDialog(
+    key: ChatKey, replyToId: Int, confirmTarget: (() -> String)?, onSent: (String) -> Unit, onDismiss: () -> Unit
+) {
     val slot = key.account.slot
     val controller = MessagesController.getInstance(slot)
     val scope = rememberCoroutineScope()
@@ -914,6 +917,43 @@ internal fun CreatePollDialog(key: ChatKey, replyToId: Int, onSent: (String) -> 
     var busy by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf<String?>(null) }
     val isBroadcast = remember { key.dialogId < 0 && controller.getChat(-key.dialogId)?.let { ChatObject.isChannelAndNotMegaGroup(it) } == true }
+    var review by remember(key, replyToId) { mutableStateOf<Pair<PollDraftInput, String>?>(null) }
+    fun submit(draft: PollDraftInput, destination: String?) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                check(destination == confirmTarget?.invoke()) { "发言身份已变化，请重新核对。" }
+                nativeSendRestriction(key, MediaKind.Poll)?.let { error(it) }
+                val sender = key.outgoingIdentity()
+                val peer = controller.getInputPeer(key.dialogId) ?: error("会话地址尚未加载。")
+                adminRpc(slot, TLRPC.TL_messages_sendMedia().apply {
+                    this.peer = peer
+                    if (sender != null) { send_as = sender; flags = flags or TLObject.FLAG_13 }
+                    media = buildInputMediaPoll(draft)
+                    message = ""
+                    random_id = Utilities.random.nextLong()
+                    buildAssistReplyTo(replyToId, key.topicId, key.isCommentThread)?.let {
+                        reply_to = it
+                        flags = flags or 1
+                    }
+                })
+                onSent(if (quiz) "已发起测验" else "已发起投票")
+            } catch (c: CancellationException) { throw c }
+            catch (e: Exception) { err = formatExpressiveRpcError(e, "发送投票失败") }
+            finally { busy = false }
+        }
+    }
+    review?.let { (draft, destination) ->
+        AlertDialog(
+            onDismissRequest = { review = null },
+            title = { Text("确认发送投票") },
+            text = { Text("$destination\n"+draft.question, Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton(onClick = { review = null; submit(draft, destination) }) { Text("确认发送") } },
+            dismissButton = { TextButton(onClick = { review = null }) { Text(Ex.cancel) } }
+        )
+        return
+    }
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(if (quiz) "发起测验" else "发起投票") },
@@ -946,25 +986,8 @@ internal fun CreatePollDialog(key: ChatKey, replyToId: Int, onSent: (String) -> 
             TextButton(enabled = !busy, onClick = {
                 val draft = PollDraftInput(question, options.toList(), anonymous || isBroadcast, multiple, quiz, correct, solution)
                 validatePollDraft(draft)?.let { err = it; return@TextButton }
-                busy = true
-                scope.launch {
-                    try {
-                        val peer = controller.getInputPeer(key.dialogId) ?: error("会话地址尚未加载。")
-                        adminRpc(slot, TLRPC.TL_messages_sendMedia().apply {
-                            this.peer = peer
-                            media = buildInputMediaPoll(draft)
-                            message = ""
-                            random_id = Utilities.random.nextLong()
-                            buildAssistReplyTo(replyToId, key.topicId, key.isCommentThread)?.let {
-                                reply_to = it
-                                flags = flags or 1
-                            }
-                        })
-                        onSent(if (quiz) "已发起测验" else "已发起投票")
-                    } catch (c: CancellationException) { throw c }
-                    catch (e: Exception) { err = formatExpressiveRpcError(e, "发送投票失败") }
-                    finally { busy = false }
-                }
+                val destination = confirmTarget?.invoke()
+                if (destination == null) submit(draft, null) else review = draft to destination
             }) { Text(Ex.send) }
         },
         dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(Ex.cancel) } }

@@ -61,6 +61,7 @@ internal class ChatScreenState {
     var botCallbackAlert by mutableStateOf<String?>(null)
     var urlAuthPrompt by mutableStateOf<Pair<Int, UrlAuthOutcome.Ask>?>(null)
     var switchInlinePick by mutableStateOf<String?>(null)
+    var inlineQuery by mutableStateOf<InlineQueryRequest?>(null)
 
     /** The bar that stands in for the composer, to join a channel or start a bot. */
     var specialBarBusy by mutableStateOf(false)

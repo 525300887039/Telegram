@@ -132,20 +132,42 @@ internal fun ReadOnlyDialogsCheck.checkPicturesGoOut() {
             val before = sender.sent.size
             val refused = runCatching { send(inSlow, photo(inSlow, "i.png", 600, 400), gif(inSlow, "j.gif")) }.exceptionOrNull()
             check(refused is NotSubmitted && refused.message.orEmpty().startsWith("慢速模式下一次只能发送一条消息") && sender.sent.size == before) { "In slow mode: $refused" }
-            send(inSlow, photo(inSlow, "k.png", 600, 400), photo(inSlow, "l.png", 600, 400)) // An album counts as one.
+            runOnMainSync {
+                controller.getChatFull(slow.id).default_send_as = TLRPC.TL_peerChannel().apply { channel_id = strict.id }
+            }
+            val confirmed = send(inSlow, photo(inSlow, "k.png", 600, 400), photo(inSlow, "l.png", 600, 400))
+            check(confirmed.all { it.sendMessageChatArguments.confirmedSenderId == -strict.id &&
+                it.sendMessageChatArguments.confirmedLogin == account.key })
 
             fun share(text: String, count: Int, vararg files: StagedShareFile): List<Outgoing> {
                 val first = sender.sent.size
-                runOnMainSync { dispatchShareToTarget(0, friend.id, text, files.toList()) }
+                val plan = runBlocking(Dispatchers.Main) { prepareShareMessages(app, here, text, files.toList(), metadata) { true } }
+                runOnMainSync { (plan.media + listOfNotNull(plan.plain)).forEach { sender.sendMessage(it) } }
                 return sentSince(first, count)
             }
             fun staged(file: File, mime: String, kind: MediaKind, quality: PhotoQuality = PhotoQuality.Standard) = StagedShareFile(file.absolutePath, file.name, mime, kind, file.length(), quality)
             val shared = share("看这个", 3, staged(File(staging, "note.txt").apply { writeText("文件内容") }, "text/plain", MediaKind.Document),
                 staged(movingGif(File(staging, "m.gif")), "image/gif", MediaKind.Gif), staged(picture(File(staging, "n.png"), 1080, 6000), "image/png", MediaKind.Photo, PhotoQuality.Sharp))
-            check(shared[0].longestSide == 2560 && MessageObject.isGifDocument(shared[1].document) && shared[2].document?.mime_type == "text/plain") { "Shared: ${shared.map { it.document?.mime_type ?: "photo ${it.longestSide}" }}" }
+            check(shared[2].longestSide == 2560 && MessageObject.isGifDocument(shared[1].document) && shared[0].document?.mime_type == "text/plain") { "Shared: ${shared.map { it.document?.mime_type ?: "photo ${it.longestSide}" }}" }
             check(shared.map { it.caption.orEmpty() } == listOf("看这个", "", "")) { "Texts: ${shared.map { it.caption }}" }
-            val long = share("字".repeat(1100), 2, staged(picture(File(staging, "o.png"), 600, 400), "image/png", MediaKind.Photo))
-            check(long.map { it.message.orEmpty().length }.sorted() == listOf(0, 1100) && long.all { it.caption.isNullOrEmpty() }) { "A text that is too long for a caption has to go by itself" }
+            check(shared.all { !it.shouldClearDraft() && it.sendMessageChatArguments.rejectPaidMessages &&
+                it.params["expressive_submission"] == shared.first().params["expressive_submission"] })
+            check(shared.map { it.params["expressive_album_index"] } == listOf("0", "1", "2"))
+            val document = checkNotNull(shared.first().path)
+            check(File(document).delete() && File(staging, "note.txt").isFile)
+            val again = share("另一目标", 1, staged(File(staging, "note.txt"), "text/plain", MediaKind.Document)).single()
+            check(again.path != document && File(again.path).readText() == "文件内容")
+            val original = staged(picture(File(staging, "long.png"), 1080, 8000), "image/png", MediaKind.Photo, PhotoQuality.Original)
+            val sharp = runBlocking(Dispatchers.Main) { prepareShareMessages(app, inStrict, "", listOf(original), metadata) { true } }
+            check(sharp.media.single().longestSide == 2560 && sharp.media.single().document == null)
+            val audio = staged(File(staging, "song.mp3").apply { writeText("audio") }, "audio/mpeg", MediaKind.Document)
+            val asFile = share("", 1, audio).single()
+            check(asFile.params["forceDocument"] == "1" && asFile.document.attributes.none { it is TLRPC.TL_documentAttributeAudio })
+            check(runCatching {
+                runBlocking(Dispatchers.Main) { prepareShareMessages(app, inStrict, "", listOf(audio), metadata) { true } }
+            }.isFailure)
+            val plain = share("字".repeat(1100), 1).single()
+            check(plain.message.length == 1100 && !plain.shouldClearDraft())
         }
     } finally {
         listOf(here, inSlow, inStrict).forEach { attachmentDirectory(app, it).deleteRecursively() }

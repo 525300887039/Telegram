@@ -27,7 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
@@ -38,7 +38,6 @@ import java.util.Calendar
 import java.util.Date
 import java.util.TimeZone
 import java.util.UUID
-import kotlin.coroutines.resume
 
 /** Shared cursor between the composer field and external inserters (emoji panel, input assist). */
 internal class ComposerCursorState {
@@ -123,7 +122,8 @@ internal data class SendOptions(
     /** P1-2: outgoing link previews are on unless the user disables them for this send. */
     val linkPreview: Boolean = true,
     /** For text that did not come from the composer: the cloud draft is neither compared nor consumed. */
-    val keepDraft: Boolean = false
+    val keepDraft: Boolean = false,
+    val beforeEnqueue: ((List<TLRPC.Message>) -> Boolean)? = null
 ) {
     /** Whether the cloud draft outlives this message. Only the plain text of that very draft uses it up. */
     fun leavesDraft(cloud: NativeDraft, draft: LocalChatDraft): Boolean =
@@ -170,6 +170,10 @@ internal fun computeScheduleEpochSeconds(
     }
 }
 
+internal fun ChatKey.requireSupportedSchedule(options: SendOptions) {
+    if (options.scheduleDate != 0 && isSecretDialog(dialogId)) throw NotSubmitted("私密聊天不支持定时发送，请改为立即发送。")
+}
+
 internal fun validateScheduleDate(scheduleDate: Int, nowSeconds: Int): String? {
     if (scheduleDate == 0) return null
     val minAllowed = nowSeconds.toLong() + 60L
@@ -198,7 +202,9 @@ internal class ChatBusiness(
     val unblockPeer: ((() -> Unit) -> Unit)? = null,
     val slowmodeRemaining: (() -> Int)? = null,
     val sendWithOptions: (suspend (LocalChatDraft, String, NativeDraft, SendOptions) -> Unit)? = null,
-    val notifications: NotificationCenter? = null
+    val notifications: NotificationCenter? = null,
+    val mayKeepCopy: () -> Boolean = { true },
+    val verifyHandoff: suspend (ChatKey, DraftHandoff) -> Boolean = { key, proof -> proof.persisted(key) }
 ) {
     // Only an edit based on the same plain cloud draft may replace it. Opening a chat is not an edit.
     private var editBase: NativeDraft? = null
@@ -241,7 +247,8 @@ internal class ChatBusiness(
      * was changed or sent on another device since the two were the same. Null leaves the composer alone.
      */
     fun newerDraft(local: LocalChatDraft): LocalChatDraft? {
-        if (syncNativeDraft == null || editBase != null || local.submission.isNotEmpty() || local.hasAttachments) return null
+        if (syncNativeDraft == null || editBase != null || local.submission.isNotEmpty() || local.hasAttachments ||
+            local.entitySpans.isNotEmpty() || local.quoteReplyId != 0) return null
         if (!local.synced && (local.text.isNotBlank() || local.replyId != 0)) return null
         val cloud = runCatching { readDraft() }.getOrNull() ?: return null
         if (!cloud.simple || cloud.matches(local)) return null
@@ -344,24 +351,32 @@ internal fun buildCommentThreadRootPlaceholder(dialogId: Long, rootId: Int, peer
         message = ""
     }
 
-/** What goes out at once: albums, and between them the messages that cannot be part of one. */
-private class PreparedParts(
-    val parts: List<PreparedPart>,
-    val reply: MessageObject?,
-    val top: MessageObject?,
-    val quote: org.telegram.messenger.ReplyQuote?
-)
+/** The identity and login checked before any suspension also travel through native media preparation. */
+internal fun ChatKey.outgoingArguments(current: (() -> Boolean)? = null): SendMessageChatArguments {
+    check(permissionIdentityValid(this) && UserConfig.selectedAccount == account.slot) { "账号或锁定状态已变化。" }
+    val controller = MessagesController.getInstance(account.slot)
+    val chat = if (dialogId < 0) controller.getChat(-dialogId) else null
+    val sender = if (chat != null && ChatObject.isChannel(chat)) {
+        val full = checkNotNull(controller.getChatFull(chat.id)) { "发送身份尚未加载。" }
+        val id = ChatObject.getSendAsPeerId(chat, full, true)
+        check(id == account.userId || id < 0 && ChatObject.isChannel(controller.getChat(-id))) { "发言身份尚未加载。" }
+        id
+    } else 0L
+    return SendMessageChatArguments.Builder().apply {
+        setConfirmedSender(account.key, sender)
+        setRejectPaidMessages(true)
+        if (current != null) setCurrentCheck { current() }
+    }.build()
+}
 
-private class PreparedPart(
-    val album: ArrayList<SendMessagesHelper.SendingMediaInfo>? = null,
-    val single: SendMessagesHelper.SendMessageParams? = null
-)
+internal fun ChatKey.outgoingIdentity(): TLRPC.InputPeer? = outgoingArguments().confirmedSenderId.takeIf { it != 0L }?.let {
+    MessagesController.getInstance(account.slot).getInputPeer(it)
+}
 
-/** The draft of one message among several. The first of them has the text. */
-private fun LocalChatDraft.only(item: IndexedValue<DraftAttachment>): LocalChatDraft =
-    withAttachments(listOf(item.value)).let { if (item.index == 0) it else it.copy(text = "", entitySpans = emptyList()) }
-
-internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = null, permissions: ChatPermissions? = null): ChatBusiness {
+internal fun nativeChatBusiness(
+    key: ChatKey, metadata: PermissionMetadata? = null, permissions: ChatPermissions? = null,
+    commentPost: String? = null
+): ChatBusiness {
     val controller = MessagesController.getInstance(key.account.slot)
     val data = MediaDataController.getInstance(key.account.slot)
     fun sendAsId(): Long {
@@ -389,96 +404,38 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
         checkCurrent(MediaKind.fromLabel(params.params["expressive_media_kind"]))
     suspend fun dispatchWithOptions(draft: LocalChatDraft, token: String, expected: NativeDraft, options: SendOptions) {
         val attachments = draft.allAttachments
+        val arguments = try { key.outgoingArguments() } catch (e: IllegalStateException) { throw NotSubmitted(e.message.orEmpty()) }
+        key.requireSupportedSchedule(options)
         val files = restriction(MediaKind.Document) == null
-        val firstKind = attachments.firstOrNull()?.kind
-        if (options.scheduleDate > 0) {
-            val nowSec = ConnectionsManager.getInstance(key.account.slot).currentTime
-            validateScheduleDate(options.scheduleDate, nowSec)?.let { throw NotSubmitted(it) }
-        }
-        if (attachments.size >= 2) {
-            val prepared = try {
-                attachments.forEach { checkCurrent(it.kind) }
-                val sender = sendAsId()
-                val reply = loadReplySource(draft)
-                val top = resolveThreadTopMessage(key)
-                if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
-                check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-                val parts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    albumParts(attachments) { it.standsAlone(it.photoQuality(files)) }
-                }
-                check(parts.size == 1 || !oneAtATime()) { "慢速模式下一次只能发送一条消息。动图和很长的图片不能放进相册，请分开发送。" }
-                val prepared = parts.map { part ->
-                    val item = part.singleOrNull() ?: return@map PreparedPart(album = prepareGroupedMediaInfo(ApplicationLoader.applicationContext, key, draft, token, part))
-                    val params = attachmentSendParams(ApplicationLoader.applicationContext, key, draft.only(item), reply, top, token, options, files)
-                    params.params["expressive_album_index"] = item.index.toString()
-                    params.params["expressive_keep_draft"] = "1"
-                    PreparedPart(single = params)
-                }
-                attachments.forEach { checkCurrent(it.kind) }
-                prepared.forEach { part -> part.single?.let(::checkSentKind) }
-                check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
-                check(nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-                val topMessageObj = top?.let { MessageObject(key.account.slot, it, false, false).apply { isTopicMainMessage = !key.isCommentThread } }
-                val replyMessageObj = reply?.let { MessageObject(key.account.slot, it, false, false) } ?: topMessageObj
-                val quoteObj = if (replyMessageObj != null && draftQuoteText(draft, reply?.message) != null) {
-                    runCatching { org.telegram.messenger.ReplyQuote.from(replyMessageObj, draft.quoteStart, draft.quoteEnd) }.getOrNull()
-                } else null
-                PreparedParts(prepared, replyMessageObj, topMessageObj, quoteObj)
-            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-            catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
-            for (part in prepared.parts) {
-                val album = part.album
-                if (album == null) {
-                    SendMessagesHelper.afterPreparedMedia { SendMessagesHelper.getInstance(key.account.slot).sendMessage(part.single) }
-                    continue
-                }
-                SendMessagesHelper.prepareSendingMedia(
-                    AccountInstance.getInstance(key.account.slot),
-                    album,
-                    key.dialogId,
-                    prepared.reply,
-                    prepared.top,
-                    null,
-                    prepared.quote,
-                    false,
-                    true,
-                    null,
-                    options.notify,
-                    options.scheduleDate,
-                    0,
-                    0,
-                    false,
-                    null,
-                    null,
-                    0L,
-                    false,
-                    0L,
-                    0L,
-                    null
-                )
+        val prepared = try {
+            if (options.scheduleDate > 0) {
+                validateScheduleDate(options.scheduleDate, ConnectionsManager.getInstance(key.account.slot).currentTime)?.let { error(it) }
             }
-        } else {
-            val params = try {
-                checkCurrent(firstKind)
-                val sender = sendAsId()
-                val reply = loadReplySource(draft)
-                checkCurrent(firstKind)
-                check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
-                val top = resolveThreadTopMessage(key)
-                if (key.topicId != 0L) check(top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
-                check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-                val prepared = if (attachments.isEmpty()) textSendParams(key, draft, reply, top, token, options)
-                else attachmentSendParams(ApplicationLoader.applicationContext, key, draft, reply, top, token, options, files).also(::checkSentKind)
-                checkCurrent(firstKind)
-                check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
-                check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-                if (options.leavesDraft(expected, draft)) prepared.params["expressive_keep_draft"] = "1"
-                prepared
-            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-            catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
-            SendMessagesHelper.getInstance(key.account.slot).sendMessage(params)
-        }
-
+            if (attachments.isEmpty()) checkCurrent() else attachments.forEach { checkCurrent(it.kind) }
+            val sender = sendAsId()
+            val reply = loadReplySource(draft)
+            val top = resolveThreadTopMessage(key)
+            check(key.topicId == 0L || top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
+            check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
+            val messages = if (attachments.isEmpty()) listOf(textSendParams(key, draft, reply, top, token, options))
+                else prepareOutgoingMedia(ApplicationLoader.applicationContext, key, draft, token, reply, top, options, files)
+            check(messages.size == 1 || !oneAtATime() || messages.first().params["groupId"] != null &&
+                messages.all { it.params["groupId"] == messages.first().params["groupId"] }) {
+                "慢速模式下一次只能发送一条消息。动图和很长的图片不能放进相册，请分开发送。"
+            }
+            messages.forEach(::checkSentKind)
+            check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
+            check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
+            messages.onEach { message ->
+                message.sendMessageChatArguments = arguments
+                options.beforeEnqueue?.let { checkpoint -> message.beforeEnqueue = Utilities.CallbackReturn { checkpoint(it) } }
+                message.consumeMatchingDraft = !options.leavesDraft(expected, draft)
+                if (!message.consumeMatchingDraft) message.params["expressive_keep_draft"] = "1"
+            }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
+        val helper = SendMessagesHelper.getInstance(key.account.slot)
+        check(helper.sendPreparedMessages(prepared)) { "发送中断，请核对原消息状态。" }
     }
     return ChatBusiness(
         readDraft = { check(key.account.isCurrent()) { "账号已变化。" }; nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) },
@@ -486,6 +443,14 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
         send = { draft, token, expected -> dispatchWithOptions(draft, token, expected, SendOptions()) },
         sendWithOptions = ::dispatchWithOptions,
         notifications = NotificationCenter.getInstance(key.account.slot),
+        mayKeepCopy = {
+            val ttl = listOfNotNull(
+                controller.dialogs_dict.get(key.dialogId)?.ttl_period,
+                metadata?.userFull?.ttl_period,
+                if (key.dialogId < 0) controller.getChatFull(-key.dialogId)?.ttl_period else controller.getUserFull(key.dialogId)?.ttl_period
+            )
+            !isSecretDialog(key.dialogId) && key.account.isCurrent() && ttl.isNotEmpty() && ttl.all { it == 0 }
+        },
         retry = { message ->
             checkCurrent(MediaKind.fromLabel(message.source?.params?.get("expressive_media_kind")) ?: message.media?.kind)
             check(!SendMessagesHelper.getInstance(key.account.slot).isSendingMessage(message.id)) { "原消息已在发送中。" }
@@ -495,6 +460,9 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
             check(fresh != null && fresh.source != null && sameOutgoingSubmission(message, fresh, MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) { "原消息或发送标识已变化，请刷新后核对。" }
             check(!SendMessagesHelper.getInstance(key.account.slot).isSendingMessage(message.id)) { "原消息已在发送中。" }
             val source = fresh.source
+            source.params?.get("expressive_sender")?.let { sender ->
+                check(sender.toLongOrNull() == key.outgoingArguments().confirmedSenderId) { "发言身份已变化，请切回原身份再重试。" }
+            }
             check(SendMessagesHelper.getInstance(key.account.slot).retrySendMessage(MessageObject(key.account.slot, source, false, false), false, 0)) { "原消息重试失败，请检查网络或重新发送。" }
         },
         mediaPermission = { restriction(it) },
@@ -507,7 +475,9 @@ internal fun nativeChatBusiness(key: ChatKey, metadata: PermissionMetadata? = nu
                 val recipient = DialogObject.getDialogTitle(chat ?: controller.getUser(key.dialogId))
                 val senderId = if (chat != null) ChatObject.getSendAsPeerId(chat, controller.getChatFull(chat.id), true) else key.account.userId
                 val sender = DialogObject.getDialogTitle(if (senderId < 0) controller.getChat(-senderId) else controller.getUser(senderId))
-                "${sender.ifBlank { "账号 ${key.account.slot + 1}" }} → ${recipient.ifBlank { key.dialogId.toString() }}"
+                val identity = sender.ifBlank { senderId.toString() }
+                if (commentPost == null) "$identity → ${recipient.ifBlank { key.dialogId.toString() }}"
+                else "账号 ${key.account.slot + 1}（${key.account.userId}） · 发言身份 $identity（$senderId）\n$commentPost"
             }
         },
         syncNativeDraft = { text, replyId ->
@@ -590,6 +560,7 @@ internal fun textSendParams(
     token: String,
     options: SendOptions = SendOptions()
 ): SendMessagesHelper.SendMessageParams {
+    key.requireSupportedSchedule(options)
     val hasAttachments = draft.hasAttachments
     require((draft.text.isNotBlank() || hasAttachments) && draft.text.length <= composerTextLimit(key.account.slot, hasAttachments))
     require(token.isNotBlank())
@@ -614,11 +585,23 @@ internal fun textSendParams(
     }
 }
 
+/** A receipt with no message body can also arrive during difference recovery. */
+internal fun matchingReceipt(key: ChatKey, token: String, localId: Int, randomId: Long, args: Array<out Any?>): Int? {
+    if (localId >= 0 || args.getOrNull(0) != localId || args.getOrNull(3) != key.dialogId) return null
+    val serverId = args.getOrNull(1) as? Int ?: return null
+    if (if (isSecretDialog(key.dialogId)) serverId != localId else serverId <= 0) return null
+    val message = args.getOrNull(2) as? TLRPC.Message
+    if (message != null) {
+        if (message.random_id != 0L && message.random_id != randomId) return null
+        if (message.params?.get("expressive_submission")?.let { it != token } == true) return null
+    }
+    return serverId
+}
+
 /** Telegram can assign a new id to the same album item. Never count that as another attachment. */
-internal class DraftHandoff(draft: LocalChatDraft) {
-    val token = draft.submission
-    private val required = draft.allAttachments.size.coerceAtLeast(1)
-    private data class Item(val index: Int?, val randomId: Long)
+internal class DraftHandoff(val token: String, private val required: Int) {
+    constructor(draft: LocalChatDraft) : this(draft.submission, draft.allAttachments.size.coerceAtLeast(1))
+    private data class Item(val index: Int?, val randomId: Long, val serverId: Int = 0)
     private val rows = mutableMapOf<Int, Item>()
 
     fun record(id: Int, source: TLRPC.Message, state: Int) {
@@ -642,6 +625,12 @@ internal class DraftHandoff(draft: LocalChatDraft) {
     /** Takes note of one of [HANDOFF_EVENTS] about the chat [key]. */
     fun observe(event: Int, args: Array<out Any?>, key: ChatKey) {
         when (event) {
+            NotificationCenter.messageReceivedByServer -> {
+                val localId = args.firstOrNull() as? Int ?: return
+                val item = rows[localId] ?: return
+                val serverId = matchingReceipt(key, token, localId, item.randomId, args) ?: return
+                rows[localId] = item.copy(serverId = serverId)
+            }
             NotificationCenter.messageSendError -> (args.firstOrNull() as? Int)?.let(::remove)
             NotificationCenter.messagesDeleted -> {
                 val channel = args.getOrNull(1) as? Long ?: 0L
@@ -660,13 +649,35 @@ internal class DraftHandoff(draft: LocalChatDraft) {
         }
     }
 
+    fun restore(entries: List<DispatchEntry>) {
+        for (entry in entries) {
+            if (entry.localId == 0 || entry.index !in -1 until required) continue
+            val index = entry.index.takeIf { it >= 0 }
+            if (rows.values.any { it.index == index || it.randomId == entry.randomId }) continue
+            rows[entry.localId] = Item(index, entry.randomId, entry.serverId)
+        }
+    }
+
+    val seen get() = rows.isNotEmpty()
+
+    suspend fun persisted(key: ChatKey): Boolean {
+        if (!complete) return false
+        val snapshot = rows.toMap()
+        val durable = readStorage(key, false) { db ->
+            snapshot.all { (id, item) ->
+                hasStoredSubmission(db, key, token, id, item.index, item.randomId, item.serverId)
+            }
+        }
+        return durable && snapshot == rows && key.account.isCurrent()
+    }
+
     // Older versions only stored the submission token. Do not mix those rows with indexed items.
     val complete: Boolean get() = rows.size >= required &&
         (rows.values.all { it.index == null } || rows.values.count { it.index != null } == required)
 }
 
 internal val HANDOFF_EVENTS: IntArray
-    get() = intArrayOf(NotificationCenter.didReceiveNewMessages, NotificationCenter.messageSendError, NotificationCenter.messagesDeleted)
+    get() = intArrayOf(NotificationCenter.didReceiveNewMessages, NotificationCenter.messageSendError, NotificationCenter.messagesDeleted, NotificationCenter.messageReceivedByServer)
 
 private const val HANDOFF_WATCH_MS = 10 * 60_000L
 private const val HANDOFF_PATIENCE_MS = 3_000L
@@ -674,44 +685,52 @@ private const val HANDOFF_PATIENCE_MS = 3_000L
 /** A message that was submitted goes out even if its chat is left right away. */
 internal val submissionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-/** Frees the composer once Telegram has taken [pending] over, whether or not its chat is still open. */
-private fun watchHandoff(key: ChatKey, pending: LocalChatDraft, store: ChatDraftStore, business: ChatBusiness) {
-    val center = business.notifications ?: return
+/** Preparation outlives the composition. A second screen for the same draft must also wait. */
+internal val preparingSubmissions = mutableStateMapOf<String, Boolean>()
+
+/** A synchronous SENDING notification only triggers a read behind putMessages on the storage queue. */
+private fun watchHandoff(key: ChatKey, pending: LocalChatDraft, store: ChatDraftStore, business: ChatBusiness): kotlinx.coroutines.Job? {
+    val center = business.notifications ?: return null
     val handoff = DraftHandoff(pending)
-    submissionScope.launch {
-        withTimeoutOrNull(HANDOFF_WATCH_MS) {
-            suspendCancellableCoroutine<Unit> { continuation ->
-                val events = HANDOFF_EVENTS
-                lateinit var observer: NotificationCenter.NotificationCenterDelegate
-                fun stop() = events.forEach { center.removeObserver(observer, it) }
-                observer = NotificationCenter.NotificationCenterDelegate { event, slot, args ->
-                    if (slot != key.account.slot || !continuation.isActive) return@NotificationCenterDelegate
-                    handoff.observe(event, args, key)
-                    if (handoff.complete) {
-                        stop()
-                        runCatching { finishSubmission(key, pending.submission, store, business) }.onFailure { FileLog.e(it) }
-                        continuation.resume(Unit)
+    return submissionScope.launch {
+        val changes = Channel<Unit>(Channel.CONFLATED)
+        val observer = NotificationCenter.NotificationCenterDelegate { event, slot, args ->
+            if (slot != key.account.slot) return@NotificationCenterDelegate
+            handoff.observe(event, args, key)
+            if (event == NotificationCenter.messageReceivedByServer) store.recordReceipt(key, pending.submission, args)
+            if (handoff.seen) store.noteHandoff(key, pending.submission)
+            if (handoff.complete) changes.trySend(Unit)
+        }
+        HANDOFF_EVENTS.forEach { center.addObserver(observer, it) }
+        try {
+            withTimeoutOrNull(HANDOFF_WATCH_MS) {
+                for (ignored in changes) {
+                    if (store.read(key).submission != pending.submission) break
+                    if (handoff.complete && business.verifyHandoff(key, handoff) && handoff.complete) {
+                        finishSubmission(key, pending.submission, store, business)
+                        break
                     }
                 }
-                events.forEach { center.addObserver(observer, it) }
-                continuation.invokeOnCancellation { AndroidUtilities.runOnUIThread { stop() } }
             }
-        }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (error: Exception) { FileLog.e(error) }
+        finally { HANDOFF_EVENTS.forEach { center.removeObserver(observer, it) } }
     }
 }
 
 /** Telegram has the message. Whoever notices first clears the composer, so a second call does nothing. */
 internal fun finishSubmission(key: ChatKey, submission: String, store: ChatDraftStore, business: ChatBusiness) {
-    store.endSubmission(key, submission, failed = false)
-    business.consumeCaption(submission)
+    if (store.endSubmission(key, submission, failed = false)) business.consumeCaption(submission)
 }
 
-internal fun LocalChatDraft.hasCachedHandoff(messages: List<CachedMessage>): Boolean {
+internal fun LocalChatDraft.hasCachedHandoff(messages: List<CachedMessage>) = cachedHandoff(messages).complete
+
+internal fun LocalChatDraft.cachedHandoff(messages: List<CachedMessage>): DraftHandoff {
     val handoff = DraftHandoff(this)
     for (row in messages) {
         if (row.mine && row.source != null) handoff.record(row.id, row.source, row.sendState)
     }
-    return handoff.complete
+    return handoff
 }
 
 /** An own message that is not at the server. Not only the composer sends them: also the stickers, a forward, or a reply from a notification. */
@@ -734,6 +753,7 @@ internal fun sameOutgoingSubmission(original: CachedMessage, fresh: CachedMessag
         source.grouped_id == current.grouped_id && source.attachPath == current.attachPath &&
         source.params?.get("expressive_album_index") == current.params?.get("expressive_album_index") &&
         source.params?.get("expressive_media_kind") == current.params?.get("expressive_media_kind") &&
+        source.params?.get("expressive_sender") == current.params?.get("expressive_sender") &&
         source.media?.document?.id == current.media?.document?.id && source.media?.photo?.id == current.media?.photo?.id
 }
 
@@ -749,6 +769,7 @@ internal suspend fun submitChatDraft(
     onPending: (LocalChatDraft) -> Unit = {},
     options: SendOptions = SendOptions()
 ): LocalChatDraft {
+    key.requireSupportedSchedule(options)
     val attachments = draft.allAttachments
     val limit = composerTextLimit(key.account.slot, attachments.isNotEmpty())
     check((draft.text.isNotBlank() || attachments.isNotEmpty()) && draft.text.length <= limit) {
@@ -756,26 +777,32 @@ internal suspend fun submitChatDraft(
     }
     val current = store.read(key)
     check(draft.submission.isEmpty() && current.submission.isEmpty()) { "这份草稿已提交，请查看消息状态。" }
-    check(current == draft.copy(anchor = current.anchor, offset = current.offset, synced = current.synced, attachment = draft.primaryAttachment, attachments = attachments)) {
+    check(current.sameContent(draft)) {
         "本机草稿已变化，请重新核对。"
     }
     val restriction = if (attachments.isEmpty()) business.permission() else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
     check(restriction == null) { restriction.orEmpty() }
     business.checkDraft(expected) // Another draft in the cloud does not hold the message up. It stays there.
-    val pending = current.copy(submission = UUID.randomUUID().toString())
-    store.write(key, pending)
-    if (!store.flush()) { store.write(key, current); store.flush(); throw NotSubmitted("草稿未能落盘，未提交发送。") }
+    val pending = current.copy(submission = UUID.randomUUID().toString(),
+        noHistory = current.noHistory || isSecretDialog(key.dialogId) || !business.mayKeepCopy())
+    store.beginSubmission(key, pending)
     onPending(pending)
-    business.expectHandoff(pending, expected)
-    watchHandoff(key, pending, store, business)
+    if (!options.keepDraft) business.expectHandoff(pending, expected)
+    val watcher = watchHandoff(key, pending, store, business)
+    preparingSubmissions[pending.submission] = true
     try {
         val dispatch = business.sendWithOptions
-        if (dispatch != null) dispatch(pending, pending.submission, expected, options)
+        if (dispatch != null) dispatch(pending, pending.submission, expected, options.copy(beforeEnqueue = { rows ->
+            store.checkpoint(key, pending.submission, rows)
+        }))
         else business.send(pending, pending.submission, expected)
     }
     catch (error: NotSubmitted) {
+        watcher?.cancel()
         store.endSubmission(key, pending.submission, failed = true)
         throw error
+    } finally {
+        preparingSubmissions.remove(pending.submission)
     }
     return pending
 }
@@ -790,6 +817,8 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
     if (dispatch != null) dispatch(message, message.submission, business.readDraft(), SendOptions(keepDraft = true))
     else business.send(message, message.submission, business.readDraft())
 }
+
+private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft, val options: SendOptions, val destination: String)
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun NativeChatActions(
@@ -819,7 +848,7 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
     var toolsOpen by remember(key) { mutableStateOf(false) }
     var formatBarOpen by remember(key) { mutableStateOf(false) }
     var panel by remember(key) { mutableStateOf(false) }
-    var confirm by remember(key) { mutableStateOf<NativeDraft?>(null) }
+    var confirm by remember(key) { mutableStateOf<SendReview?>(null) }
     var snapshot by remember(key) { mutableStateOf<NativeDraft?>(null) }
     var error by remember(key) { mutableStateOf<String?>(null) }
     var assistHint by remember(key) { mutableStateOf<String?>(null) }
@@ -875,7 +904,7 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
         else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
     val voiceRestriction = business.mediaPermission(MediaKind.Voice)
     val hasPickerProvider = LocalAttachmentPicker.current != null || LocalMultiAttachmentPicker.current != null
-    val pickerController = rememberAttachmentPickerController(key, draft, onDraft)
+    val pickerController = rememberAttachmentPickerController(key, draft, store, onDraft)
     LaunchedEffect(confirm != null || busy || sendOptionsOpen) {
         onSendReviewChange(confirm != null || busy || sendOptionsOpen)
     }
@@ -914,39 +943,30 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
         }
     }
 
-    fun executeDirectSend(targetDraft: LocalChatDraft, chosenOptions: SendOptions) {
-        if (busy) return
-        val native = runCatching {
-            val targetAtts = targetDraft.allAttachments
-            val r = if (targetAtts.isEmpty()) business.permission() else targetAtts.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
-            check(r == null) { r.orEmpty() }
+    fun requestSend(targetDraft: LocalChatDraft) {
+        if (busy || confirm != null || targetDraft.submission.isNotEmpty()) return
+        runCatching {
+            val items = targetDraft.allAttachments
+            val reason = if (items.isEmpty()) business.permission() else items.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
+            check(reason == null) { reason.orEmpty() }
+            check(store.read(key).sameContent(targetDraft)) { "本机草稿已变化，请重新核对。" }
             business.syncEditedDraft(targetDraft)
-            business.readDraft()
-        }.getOrElse {
-            error = it.message
-            return
-        }
-        submit(native, targetDraft, chosenOptions)
+            val native = business.readDraft()
+            error = null
+            if (confirmBeforeSend) confirm = SendReview(native, targetDraft, sendOptions, business.destination())
+            else submit(native, targetDraft, sendOptions)
+        }.onFailure { error = it.message }
     }
 
     LaunchedEffect(externalSendNonce) {
         if (externalSendNonce > 0) {
-            // Without a draft this is an old request: the composer was away for a while, and is back.
             val targetDraft = externalDraftToSend ?: return@LaunchedEffect
             onExternalSendConsumed()
-            if (confirmBeforeSend) {
-                runCatching {
-                    val targetAtts = targetDraft.allAttachments
-                    val r = if (targetAtts.isEmpty()) business.permission() else targetAtts.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
-                    check(r == null) { r.orEmpty() }
-                    business.syncEditedDraft(targetDraft)
-                    business.readDraft()
-                }.onSuccess { confirm = it; error = null }.onFailure { error = it.message }
-            } else {
-                executeDirectSend(targetDraft, sendOptions)
-            }
+            requestSend(targetDraft)
         }
     }
+
+    LockedReplyBanner(key, store, draft, active, onDraft)
 
     val complexNativeDraft = remember(key, draft.text, draft.replyId, panel, permissionTick) {
         runCatching { business.readDraft() }.getOrNull()?.takeIf { !it.empty && !it.simple }
@@ -986,7 +1006,7 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
         draft = draft,
         voiceRestriction = voiceRestriction,
         store = store,
-        onVoiceReady = { voice -> onDraft(draft.withAttachments(listOf(voice))) }
+        onVoiceReady = { voice -> onDraft(store.read(key).withAttachments(listOf(voice))) }
     )
 
     // Usually the handoff takes no time. One that does not come needs a look at the messages.
@@ -1000,12 +1020,13 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
     }
     ChatVoiceRecorderBar(voiceController, voiceTriggerNonce)
 
-    if (draft.submission.isEmpty() && restriction == null) {
+    if (!isSecretDialog(key.dialogId) && draft.submission.isEmpty() && restriction == null) {
         ChatInputAssistStrip(
             key = key,
             text = draft.text,
             cursor = clampedSelection.end,
             replyToId = draft.replyId,
+            confirmTarget = if (confirmBeforeSend) business.destination else null,
             onApplyMention = { mention, trig ->
                 val insertText = if (mention.username.isNotBlank()) "@${mention.username} " else "${mention.displayName} "
                 val before = draft.text.substring(0, trig.replaceStart)
@@ -1035,9 +1056,13 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
                 }
             },
             onInlineSent = {
-                textSelection = TextRange(0)
-                cursorState?.pendingSelection = TextRange(0)
-                onDraft(draft.withReply(0).copy(text = "", entitySpans = emptyList()))
+                // Inline results are independent sends. Do not erase an edit made while the RPC was pending.
+                val current = store.read(key)
+                if (current.mayClearInlineQuery(draft, clampedSelection.end)) {
+                    textSelection = TextRange(0)
+                    cursorState?.pendingSelection = TextRange(0)
+                    onDraft(current.copy(text = ""))
+                }
                 onRefresh()
             },
             onError = { error = it }
@@ -1073,12 +1098,17 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
         )
     }
 
-    if (sending && uncertain && !busy) {
+    if (sending && uncertain && !busy && draft.submission !in preparingSubmissions) {
         UnconfirmedSendCard(
             text = draft.text,
-            onKeepCopy = { runCatching { store.nextDraft(key, draft.submission) }.onSuccess(onDraft).onFailure { error = it.message } },
+            recovery = store.recovery(key, draft),
+            allowCopy = !draft.noHistory && !isSecretDialog(key.dialogId) && business.mayKeepCopy(),
+            onKeepCopy = {
+                runCatching { store.nextDraft(key, draft.submission, allowHistory = business.mayKeepCopy()) }
+                    .onSuccess(onDraft).onFailure { error = it.message }
+            },
             onReturnText = {
-                runCatching { store.endSubmission(key, draft.submission, failed = true); store.read(key) }.onSuccess {
+                runCatching { store.restoreUnsubmitted(key, draft.submission); store.read(key) }.onSuccess {
                     cursorState?.pendingSelection = TextRange(it.composerText.length)
                     onDraft(it)
                 }.onFailure { error = it.message }
@@ -1215,17 +1245,7 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
                         enabled = canSendNow,
                         onClickLabel = sendLabel,
                         onLongClickLabel = "发送选项",
-                        onClick = {
-                            if (confirmBeforeSend) {
-                                runCatching {
-                                    check(restriction == null) { restriction.orEmpty() }
-                                    business.syncEditedDraft(draft)
-                                    business.readDraft()
-                                }.onSuccess { confirm = it; error = null }.onFailure { error = it.message }
-                            } else {
-                                executeDirectSend(draft, sendOptions)
-                            }
-                        },
+                        onClick = { requestSend(draft) },
                         onLongClick = { sendOptionsOpen = true }
                     )
             ) {
@@ -1281,14 +1301,14 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
                 ComposerToolButton(if (formatBarOpen) "隐藏格式栏" else "文本格式", onClick = { formatBarOpen = !formatBarOpen; toolsOpen = false })
                 if (canSendPoll) ComposerToolButton("发起投票", onClick = { pollDialogOpen = true; toolsOpen = false })
                 ComposerToolButton(
-                    if (sendOptions == SendOptions()) "静音 / 定时发送" else "调整发送选项",
+                    if (sendOptions != SendOptions()) "调整发送选项" else if (isSecretDialog(key.dialogId)) "发送选项" else "静音 / 定时发送",
                     onClick = { sendOptionsOpen = true }
                 )
                 TextButton(
                     onClick = { runCatching { business.readDraft() }.onSuccess { snapshot = it; panel = true }.onFailure { error = it.message } },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) { Text("原生草稿") }
-                TextButton(
+                if (!isSecretDialog(key.dialogId)) TextButton(
                     onClick = { runCatching { store.submittedCopies(key) }.onSuccess { copies = it }.onFailure { error = it.message } },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) { Text("提交副本") }
@@ -1300,6 +1320,7 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
         CreatePollDialog(
             key = key,
             replyToId = draft.replyId,
+            confirmTarget = if (confirmBeforeSend) business.destination else null,
             onSent = { msg -> pollDialogOpen = false; assistHint = msg; onRefresh() },
             onDismiss = { pollDialogOpen = false }
         )
@@ -1308,12 +1329,15 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
     if (sendOptionsOpen) {
         SendOptionsDialog(
             current = sendOptions,
+            allowSchedule = !isSecretDialog(key.dialogId),
             onDismiss = { sendOptionsOpen = false },
             onApply = { next -> sendOptions = next; sendOptionsOpen = false }
         )
     }
 
-    copies?.let { saved -> SubmittedCopiesDialog(saved, onDismiss = { copies = null }) }
+    copies?.let { saved ->
+        SubmittedCopiesDialog(saved, onClear = { store.clearSubmittedCopies(key); copies = null }, onDismiss = { copies = null })
+    }
     if (panel) {
         NativeDraftDialog(
             snapshot = snapshot,
@@ -1342,15 +1366,20 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
             onDismiss = { panel = false }
         )
     }
-    confirm?.let { native ->
+    confirm?.let { review ->
         ConfirmSendDialog(
-            destination = business.destination(),
+            destination = review.destination,
             key = key,
-            draft = draft,
+            draft = review.draft,
             files = takesFiles,
-            options = sendOptions,
+            options = review.options,
             busy = busy,
-            onConfirm = { submit(native, draft, sendOptions) },
+            onConfirm = {
+                if (business.destination() != review.destination) {
+                    confirm = null
+                    error = "发送身份或目标已变化，请重新核对。"
+                } else submit(review.native, review.draft, review.options)
+            },
             onDismiss = { confirm = null }
         )
     }
@@ -1359,11 +1388,12 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
 @Composable
 internal fun SendOptionsDialog(
     current: SendOptions,
+    allowSchedule: Boolean,
     onDismiss: () -> Unit,
     onApply: (SendOptions) -> Unit
 ) {
     var silent by remember(current) { mutableStateOf(!current.notify) }
-    var scheduleDate by remember(current) { mutableIntStateOf(current.scheduleDate) }
+    var scheduleDate by remember(current, allowSchedule) { mutableIntStateOf(if (allowSchedule) current.scheduleDate else 0) }
     var linkPreview by remember(current) { mutableStateOf(current.linkPreview) }
     val pickerContext = androidx.compose.ui.platform.LocalContext.current
     AlertDialog(
@@ -1394,41 +1424,43 @@ internal fun SendOptionsDialog(
                     }
                     Switch(checked = linkPreview, onCheckedChange = { linkPreview = it })
                 }
-                HorizontalDivider()
-                Text("定时发送", style = MaterialTheme.typography.titleSmall)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(
-                        selected = scheduleDate == 0,
-                        onClick = { scheduleDate = 0 },
-                        label = { Text("立即发送") },
-                        shape = RoundedCornerShape(14.dp)
-                    )
-                    SchedulePreset.entries.forEach { preset ->
-                        val computed = remember(preset) { computeScheduleEpochSeconds(preset, System.currentTimeMillis()) }
+                if (allowSchedule) {
+                    HorizontalDivider()
+                    Text("定时发送", style = MaterialTheme.typography.titleSmall)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(
-                            selected = scheduleDate != 0 && kotlin.math.abs(scheduleDate - computed) < 120,
-                            onClick = { scheduleDate = computeScheduleEpochSeconds(preset, System.currentTimeMillis()) },
-                            label = { Text(preset.label) },
+                            selected = scheduleDate == 0,
+                            onClick = { scheduleDate = 0 },
+                            label = { Text("立即发送") },
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        SchedulePreset.entries.forEach { preset ->
+                            val computed = remember(preset) { computeScheduleEpochSeconds(preset, System.currentTimeMillis()) }
+                            FilterChip(
+                                selected = scheduleDate != 0 && kotlin.math.abs(scheduleDate - computed) < 120,
+                                onClick = { scheduleDate = computeScheduleEpochSeconds(preset, System.currentTimeMillis()) },
+                                label = { Text(preset.label) },
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                        }
+                        // P2-B5: any date + time via the system pickers.
+                        val isCustom = scheduleDate != 0 && SchedulePreset.entries.none {
+                            kotlin.math.abs(scheduleDate - computeScheduleEpochSeconds(it, System.currentTimeMillis())) < 120
+                        }
+                        FilterChip(
+                            selected = isCustom,
+                            onClick = { showScheduleDateTimePicker(pickerContext, scheduleDate) { picked -> scheduleDate = picked } },
+                            label = { Text("自定义日期时间…") },
                             shape = RoundedCornerShape(14.dp)
                         )
                     }
-                    // P2-B5: any date + time via the system pickers.
-                    val isCustom = scheduleDate != 0 && SchedulePreset.entries.none {
-                        kotlin.math.abs(scheduleDate - computeScheduleEpochSeconds(it, System.currentTimeMillis())) < 120
+                    if (scheduleDate > 0) {
+                        Text(
+                            "计划于 ${formatScheduleLabel(scheduleDate)} 发送",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                     }
-                    FilterChip(
-                        selected = isCustom,
-                        onClick = { showScheduleDateTimePicker(pickerContext, scheduleDate) { picked -> scheduleDate = picked } },
-                        label = { Text("自定义日期时间…") },
-                        shape = RoundedCornerShape(14.dp)
-                    )
-                }
-                if (scheduleDate > 0) {
-                    Text(
-                        "计划于 ${formatScheduleLabel(scheduleDate)} 发送",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
                 }
             }
         },

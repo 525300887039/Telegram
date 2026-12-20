@@ -75,8 +75,9 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         val typing = mutableListOf<Boolean>()
         val events = NotificationCenter(key.account.slot)
         var directToken = ""
+        var committed = false
         val probe = ChatBusiness({ native }, { null }, { _, token, _ -> directToken = token }, {},
-            syncNativeDraft = { text, _ -> syncs.add(text) }, notifications = events)
+            syncNativeDraft = { text, _ -> syncs.add(text) }, notifications = events, verifyHandoff = { _, proof -> committed && proof.complete })
         var probeRows by mutableStateOf(emptyList<CachedMessage>())
         var scheduledLoads = 0
         val scheduled = ScheduledMessagesProvider(load = { scheduledLoads++; emptyList() })
@@ -144,6 +145,10 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
             val source = TLRPC.TL_message().apply { params = hashMapOf("expressive_submission" to pending.submission) }
             probeRows = listOf(CachedMessage(-33, pending.text, 21, true, true, source = source, sendState = 1))
         }
+        settle()
+        check(store.read(key).submission == directToken) { "Memory-only SENDING row consumed the draft" }
+        check(runCatching { store.restoreUnsubmitted(key, directToken) }.isFailure)
+        runOnMainSync { committed = true; probeRows = probeRows.map { it.copy(date = 22) } }
         await("matching handoff unlocks composer") { store.read(key).submission.isEmpty() && searchText().isEmpty() }
         closeComposer(); settle()
         progress("isolated native queue: scheduled album needs both distinct items and the right dialog")

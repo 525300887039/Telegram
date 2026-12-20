@@ -83,7 +83,7 @@ private class FollowState {
     onOpenUsername: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
     onOpenPeer: ((dialogId: Long, messageId: Int) -> Unit)? = null,
-    onOpenDialogWithDraft: ((Long, Long, String) -> Unit)? = null,
+    onOpenDialogWithDraft: ((ChatSelection) -> Unit)? = null,
     onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
     onAccountGone: () -> Unit
 ) {
@@ -224,13 +224,13 @@ private class FollowState {
             onLatest = { scope.launch { history.open() } },
             position = position,
             business = remember(target) { nativeChatBusiness(target, metadata, permissions) },
-            cloudHistory = cloudHistory,
-            onLoadCloudLatest = {
+            cloudHistory = if (secretChat) null else cloudHistory,
+            onLoadCloudLatest = if (secretChat) null else ({
                 scope.launch {
                     if (cloudHistory.load(0, 100)) history.refresh()
                 }
-            },
-            onLoadCloudOlder = { offsetId ->
+            }),
+            onLoadCloudOlder = if (secretChat) null else { offsetId ->
                 scope.launch {
                     if (cloudHistory.load(offsetId, 100)) history.refresh()
                 }
@@ -348,7 +348,7 @@ private class FollowState {
     onBotCallback: (suspend (CachedMessage, ByteArray) -> BotCallbackResult)? = null,
     /** Goes to a person or a chat that a message names, or to a message there. */
     onOpenPeer: ((dialogId: Long, messageId: Int) -> Unit)? = null,
-    onOpenDialogWithDraft: ((Long, Long, String) -> Unit)? = null,
+    onOpenDialogWithDraft: ((ChatSelection) -> Unit)? = null,
     onRefresh: () -> Unit
 ) {
     val restored = remember(target) { runCatching { store.read(target) } }
@@ -387,7 +387,6 @@ private class FollowState {
                     screen.dismissedReplyKeyboardMsgId = keyboard.messageId
                     screen.replyKeyboardOpen = false
                 }
-                if (replyId != 0 && draft.replyId == replyId && draft.submission.isEmpty()) save(draft.withReply(0))
                 onRefresh()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
@@ -513,7 +512,7 @@ private class FollowState {
     val positionSettled = positionRestored && !returningToLatest && screen.pendingJumpId == null && result?.isSuccess == true
     val chatInView = hostActive && LocalChatInView.current && viewer == null
     LaunchedEffect(target, scheduledProvider, hostActive, screen.scheduledRefreshNonce) {
-        if (scheduledProvider != null && hostActive) {
+        if (!isSecretDialog(target.dialogId) && scheduledProvider != null && hostActive) {
             runCatching { scheduledProvider.load() }.onSuccess { screen.scheduledItems = it }
         }
     }
@@ -574,7 +573,8 @@ private class FollowState {
     }
 
     // Scheduled messages and fast sends can leave the local history window before its next query.
-    var handoff by remember(target) { mutableStateOf("") }
+    var handoff by remember(target) { mutableStateOf<DraftHandoff?>(null) }
+    var handoffRevision by remember(target) { mutableIntStateOf(0) }
     var sentHere by remember(target) { mutableIntStateOf(0) }
     val follow = remember(target) { FollowState() }
     val center = business?.notifications
@@ -584,7 +584,6 @@ private class FollowState {
             if (slot != target.account.slot) return@NotificationCenterDelegate
             if (event == NotificationCenter.messageReceivedByServer) {
                 if (args.getOrNull(3) == target.dialogId && args.getOrNull(6) == true) screen.scheduledRefreshNonce++
-                return@NotificationCenterDelegate
             }
             if (event == NotificationCenter.didReceiveNewMessages && args.firstOrNull() == target.dialogId && args.getOrNull(2) != true &&
                 (args.getOrNull(1) as? List<*>).orEmpty().any { it is MessageObject && it.id < 0 && it.messageOwner?.out == true }) {
@@ -601,18 +600,25 @@ private class FollowState {
             observed.observe(event, args, target)
             if (event == NotificationCenter.didReceiveNewMessages && args.firstOrNull() == target.dialogId && args.getOrNull(2) == true &&
                 observed.complete) screen.scheduledRefreshNonce++
-            handoff = if (observed.complete) token else ""
+            if (event == NotificationCenter.messageReceivedByServer) store.recordReceipt(target, token, args)
+            if (observed.seen) store.noteHandoff(target, token)
+            handoff = observed.takeIf { it.complete }
+            if (handoff != null) handoffRevision++
         }
-        val events = HANDOFF_EVENTS + intArrayOf(NotificationCenter.messageReceivedByServer, NotificationCenter.newDraftReceived)
+        val events = HANDOFF_EVENTS + NotificationCenter.newDraftReceived
         events.forEach { center?.addObserver(observer, it) }
         onDispose { events.forEach { center?.removeObserver(observer, it) } }
     }
-    LaunchedEffect(messages, draft.submission, business, handoff, ChatDraftStore.submissionsEnded) {
+    LaunchedEffect(messages, draft.submission, business, handoffRevision, ChatDraftStore.submissionsEnded) {
         val token = draft.submission
         if (business == null || token.isEmpty()) return@LaunchedEffect
         runCatching {
             if (store.read(target).submission == token) {
-                if (handoff != token && !draft.hasCachedHandoff(messages)) return@LaunchedEffect
+                val proof = handoff?.takeIf { it.token == token && it.complete } ?: draft.cachedHandoff(messages).also {
+                    if (!it.complete) it.restore(store.dispatchEntries(target, token))
+                }
+                if (proof.seen) store.noteHandoff(target, token)
+                if (!proof.complete || !business.verifyHandoff(target, proof) || !proof.complete) return@LaunchedEffect
                 finishSubmission(target, token, store, business)
             }
             val next = store.read(target)
@@ -914,6 +920,15 @@ private class FollowState {
             }
         )
     }
+    screen.inlineQuery?.let { request ->
+        InlineQueryReplacement(request, target, store, business, onApplyHere = {
+            composerCursor.pendingSelection = TextRange(it.text.length)
+            save(it)
+        }, onOpen = onOpenDialogWithDraft, onClose = {
+            screen.inlineQuery = null
+            if (it != null) screen.feedback = it
+        })
+    }
     screen.switchInlinePick?.let { queryText ->
         val pickTargets = remember(queryText) { messageActions?.forwardTargets?.invoke().orEmpty() }
         var pickFilter by remember(queryText) { mutableStateOf("") }
@@ -931,7 +946,7 @@ private class FollowState {
                                 t.name,
                                 Modifier.fillMaxWidth().clickable {
                                     screen.switchInlinePick = null
-                                    onOpenDialogWithDraft?.invoke(t.dialogId, t.topicId, queryText)
+                                    screen.inlineQuery = InlineQueryRequest(t, queryText)
                                 }.padding(vertical = 10.dp),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -945,17 +960,23 @@ private class FollowState {
         )
     }
     screen.keyboardConfirm?.let { (keyboard, text) ->
+        val destination = remember(keyboard, text) { business?.destination?.invoke() }
+        val reply = remember(keyboard, text) { draft.replyId }
         AlertDialog(
             onDismissRequest = { screen.keyboardConfirm = null },
             title = { Text("发送到当前会话") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    business?.let { Text(it.destination(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    destination?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     Text(text, maxLines = 6, overflow = TextOverflow.Ellipsis)
-                    if (draft.replyId != 0) Text("回复消息 #${draft.replyId}", style = MaterialTheme.typography.bodySmall)
+                    if (reply != 0) Text("回复消息 #$reply", style = MaterialTheme.typography.bodySmall)
                 }
             },
-            confirmButton = { TextButton(onClick = { screen.keyboardConfirm = null; sendKeyboardButton(keyboard, text) }) { Text("确认发送") } },
+            confirmButton = { TextButton(onClick = {
+                screen.keyboardConfirm = null
+                if (reply == draft.replyId && destination == business?.destination?.invoke()) sendKeyboardButton(keyboard, text)
+                else screen.actionError = "回复目标或发言身份已变化，请重新核对。"
+            }) { Text("确认发送") } },
             dismissButton = { TextButton(onClick = { screen.keyboardConfirm = null }) { Text(Ex.cancel) } }
         )
     }
@@ -967,7 +988,7 @@ private class FollowState {
             confirmButton = { TextButton(onClick = { screen.botCallbackAlert = null }) { Text(Ex.ok) } }
         )
     }
-    if (screen.scheduledQueueOpen && scheduledProvider != null) {
+    if (!secretDialog && screen.scheduledQueueOpen && scheduledProvider != null) {
         ChatScheduledQueueDialog(
             provider = scheduledProvider,
             initialItems = screen.scheduledItems,
@@ -979,7 +1000,7 @@ private class FollowState {
     if (screen.secretInfoOpen) {
         SecretChatInfoDialog(target.account.slot, target.dialogId, onFeedback = { screen.feedback = it }, onDismiss = { screen.secretInfoOpen = false })
     }
-    if (screen.pinnedListOpen) {
+    if (!secretDialog && screen.pinnedListOpen) {
         PinnedMessagesDialog(key = target, onJump = { id -> jumpToMessage(id) }, onDismiss = { screen.pinnedListOpen = false })
     }
     screen.stickerSetInput?.let { input ->
@@ -1096,7 +1117,7 @@ private class FollowState {
                         Text("Reaction 排行")
                     }
                 }
-                if (scheduledProvider != null && screen.scheduledItems.isNotEmpty()) {
+                if (!secretDialog && scheduledProvider != null && screen.scheduledItems.isNotEmpty()) {
                     TextButton(
                         onClick = { screen.scheduledQueueOpen = true },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
@@ -1129,7 +1150,7 @@ private class FollowState {
     if (pinnedMessageId > 0) PinnedMessageBar(
         messages.firstOrNull { it.id == pinnedMessageId }?.preview ?: pinnedText,
         onJump = { jumpToMessage(pinnedMessageId) },
-        onShowAll = if (onJumpToMessage != null) ({ screen.pinnedListOpen = true }) else null
+        onShowAll = if (!secretDialog && onJumpToMessage != null) ({ screen.pinnedListOpen = true }) else null
     )
     if (searchOpen) {
         val searchFocus = remember { FocusRequester() }
@@ -1175,7 +1196,9 @@ private class FollowState {
                             ) { Text("较新一条") }
                         }
                     }
-                    if (onJumpToMessage != null) {
+                    if (secretDialog) {
+                        Text("私密聊天仅搜索已加载的本机消息", style = MaterialTheme.typography.labelMedium)
+                    } else if (onJumpToMessage != null) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                             val showingCloud = screen.cloudQuery == searchQuery.trim() && screen.cloudQuery.isNotEmpty()
                             Text(
@@ -1650,11 +1673,9 @@ private class FollowState {
                                             val queryText = buildSwitchInlineQuery(botUser, action.query).take(4096)
                                             if (!action.samePeer && onOpenDialogWithDraft != null) {
                                                 screen.switchInlinePick = queryText
-                                            } else if (draft.submission.isEmpty()) {
-                                                composerCursor.pendingSelection = TextRange(queryText.length)
-                                                save(draft.copy(text = queryText, attachment = null, attachments = emptyList(), entitySpans = emptyList()))
-                                                screen.feedback = "已填入行内查询内容"
-                                            }
+                                            } else if (action.samePeer) {
+                                                screen.inlineQuery = InlineQueryRequest(null, queryText)
+                                            } else screen.feedback = "当前页面不支持选择其他会话。"
                                         }
                                         is InlineButtonAction.UserProfile -> {
                                             if (onOpenPeer != null && action.userId > 0L) onOpenPeer(action.userId, 0)
@@ -2001,11 +2022,11 @@ private class FollowState {
                         },
                         onStickerSent = { msg ->
                             screen.feedback = msg
-                            if (draft.replyId != 0 && draft.submission.isEmpty()) save(draft.withReply(0))
                             onRefresh()
                         },
                         onClose = { screen.emojiPanelOpen = false },
                         confirmBeforeSend = confirmBeforeSend,
+                        confirmationTarget = if (target.isCommentThread) business?.destination else null,
                         replyToId = if (draft.submission.isEmpty()) draft.replyId else 0
                     )
                 }

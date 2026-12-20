@@ -131,7 +131,8 @@ foreach ($s in $suites) {
 - `navigation` 在独立临时 SQLite 文件中验证[数据库升级和索引恢复](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/DatabaseMigrationCheck.kt)：v177 正常升级、v179 在建完一张或两张组件表后重启，以及替换索引失败、写锁冲突、读游标占用时的回滚与重试。通知回归关闭系统展示，只比较并取消未发送的通知动作。
 - `screens` 用私有文件和 Activity 重建检查相机结果，不打开外部相机。群组邀请用合成对象，只构造、解析接听和入会命令，不启动通话服务或请求权限。`transfers` 后应紧接 `transfer-restore`，验证新进程能恢复同一份未完成提交。
 - 可选的 [`stability`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/StabilityCheck.kt) 不计入上面的 13 项。确认没有通话、设备仍满足第 4 节条件后，在 `foreach` 前加一行 `$suites += 'stability'`。同一进程播放本地视频 180 轮，期间重建 Activity 36 次。保留该项的 `$out` 核对 `Soak:` 输出：基线、每 15 轮及请求 GC 后共 14 个样本，都应有 `players=0 videoFds=0`。总 FD 和内存另看趋势。
-- 可选的 [`fixes`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/AuditFixesCheck.kt) 也不计入 13 项，逐项检查 2026-12-15 审计修复的实际效果：外部链接、机器人键盘、视频续播与屏幕常亮、提及和回应的已读、黑名单、登录页连接、新登录提醒，以及阅读频道时发现的问题（点图片、聊天内搜索、评论引用、发送者名字、频道资料页、自定义表情、核心文字的语言、语言包提示卡），还有 2026-12-16 的两批日常使用修复。目前只在 MuMu 上跑过。
+- [第一阶段可靠性回归 `reliability`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/DailyDriverCheck.kt) 独立于常规 13 项。执行日常主力候选版验收时，在 `foreach` 前加一行 `$suites += 'reliability'`。使用临时 SQLite 和本机草稿，覆盖部分提交、密聊序列化、回执、附件与评论确认。`transfers` 和 `transfer-restore` 另验证进程重启前后附件与下一条文字的归属。
+- 可选的 [`fixes`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/AuditFixesCheck.kt#L68) 也不计入常规 13 项。在 `foreach` 前加一行 `$suites += 'fixes'` 即可执行。`7a374a931` 登记了 54 个分项，覆盖 12 月 15–17 日的外链、键盘、阅读、输入、发送、媒体、通知、登录和频道修复，含最近表情、分享卡片、回复原文、入群和清缓存。已有 MuMu 记录只覆盖部分阶段。设备验收时保留分项输出，核对最后的 `PASS cached chat fixes:` 及中途的失败记录。详见[日常可用性盘点](daily-use-review-2026-12-20.md)。
 - 在 MuMu 上改用 `afatDebug` 的两个 APK，并给每一项加 `-e ime known-mumu-no-keyboard-window`。它的输入法没有系统键盘窗口，`fixture` 和 `business` 会跳过键盘位置检查，输出中出现 `SKIPPED` 属于正常。
 - MuMu 的音频输出比实际时间快一倍：`dumpsys media.audio_flinger` 标称 48000 Hz，每秒却消耗约 95500 帧。有声音的视频和音乐在它上面按两倍速度播放，不要当成应用的问题。
 

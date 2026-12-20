@@ -316,11 +316,13 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
         return MessageObject(key.account.slot, msg, false, false)
     }
 
-    fun inlineSendAs(): TLRPC.InputPeer? {
-        if (key.dialogId >= 0L) return null
-        val full = controller.getChatFull(-key.dialogId) ?: return null
-        val peer = full.default_send_as ?: return null
-        return controller.getInputPeer(peer)
+    suspend fun sendDocument(doc: TLRPC.Document, replyId: Int, top: MessageObject?) {
+        val arguments = key.outgoingArguments()
+        val reply = resolveReplyObject(replyId) ?: top
+        check(arguments.confirmedSenderId == key.outgoingArguments().confirmedSenderId) { "发言身份已变化，请重新核对。" }
+        SendMessagesHelper.getInstance(key.account.slot).sendSticker(
+            doc, null, key.dialogId, reply, top, null, null, null, true, 0, 0, true, null, arguments, 0L, 0L, null
+        )
     }
 
     return StickerPanelProvider(
@@ -394,11 +396,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                 check(chat != null && ChatObject.canSendStickers(chat)) { "当前群组不允许发送贴纸。" }
             }
             val doc = choice.document ?: error("贴纸文件不可用。")
-            val top = resolveTopMsg()
-            val reply = resolveReplyObject(replyId) ?: top
-            SendMessagesHelper.getInstance(key.account.slot).sendSticker(
-                doc, null, key.dialogId, reply, top, null, null, null, true, 0, 0, true, null, null, 0L, 0L, null
-            )
+            sendDocument(doc, replyId, resolveTopMsg())
         },
         canSendGifs = {
             if (!permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) false
@@ -425,6 +423,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
             }
             val top = resolveTopMsg()
             if (choice.inlineQueryId != 0L && choice.inlineResultId.isNotBlank()) {
+                check(!isSecretDialog(key.dialogId)) { "私密聊天不支持在线 GIF。" }
                 val req = TLRPC.TL_messages_sendInlineBotResult().apply {
                     peer = controller.getInputPeer(key.dialogId) ?: error("会话地址尚未加载。")
                     random_id = Utilities.random.nextLong()
@@ -435,7 +434,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                         flags = flags or 1
                         reply_to = it
                     }
-                    inlineSendAs()?.let {
+                    key.outgoingIdentity()?.let {
                         flags = flags or 8192
                         send_as = it
                     }
@@ -446,13 +445,10 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                 }
             } else {
                 val doc = choice.document ?: error("GIF 文件不可用。")
-                val reply = resolveReplyObject(replyId) ?: top
-                SendMessagesHelper.getInstance(key.account.slot).sendSticker(
-                    doc, null, key.dialogId, reply, top, null, null, null, true, 0, 0, true, null, null, 0L, 0L, null
-                )
+                sendDocument(doc, replyId, top)
             }
         },
-        searchOnlineGifs = { queryText ->
+        searchOnlineGifs = if (isSecretDialog(key.dialogId)) null else { queryText ->
             val trimmed = queryText.trim()
             if (trimmed.isEmpty() || !permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) {
                 emptyList()
@@ -499,6 +495,7 @@ internal fun ChatEmojiStickerPanel(
     onStickerSent: (String) -> Unit,
     onClose: () -> Unit,
     confirmBeforeSend: Boolean = false,
+    confirmationTarget: (() -> String)? = null,
     replyToId: Int = 0
 ) {
     var tab by remember { mutableIntStateOf(0) } // 0 = Emoji, 1 = Stickers, 2 = GIF
@@ -793,7 +790,7 @@ internal fun ChatEmojiStickerPanel(
                     OutlinedTextField(
                         value = gifSearchQuery,
                         onValueChange = { gifSearchQuery = it.take(64) },
-                        placeholder = { Text("搜索动图（@gif）…") },
+                        placeholder = { Text(if (provider.searchOnlineGifs == null) "搜索本机动图…" else "搜索动图（@gif）…") },
                         singleLine = true,
                         shape = RoundedCornerShape(18.dp),
                         trailingIcon = if (gifSearchQuery.isNotEmpty()) ({
@@ -818,7 +815,7 @@ internal fun ChatEmojiStickerPanel(
                     }
                 } else if (displayGifs.isEmpty()) {
                     Text(
-                        onlineGifError ?: if (gifSearchQuery.isBlank()) "本机尚无最近 GIF，输入关键词可搜索在线动图。" else "没有找到匹配的 GIF。",
+                        onlineGifError ?: if (gifSearchQuery.isBlank() && provider.searchOnlineGifs != null) "本机尚无最近 GIF，输入关键词可搜索在线动图。" else "没有找到匹配的 GIF。",
                         Modifier.padding(12.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -886,16 +883,16 @@ internal fun ChatEmojiStickerPanel(
     }
 
     previewSticker?.let { chosen ->
+        val destination = remember(chosen) { confirmationTarget?.invoke() }
         AlertDialog(
             onDismissRequest = { if (!sending) previewSticker = null },
             shape = RoundedCornerShape(26.dp),
             title = { Text("发送贴纸 ${chosen.emoji}") },
             text = {
-                Text(
-                    "确认发送贴纸「${chosen.title}」到当前会话？",
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Column {
+                    destination?.let { Text(it) }
+                    Text("确认发送贴纸「${chosen.title}」到当前会话？", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
             },
             confirmButton = {
                 Button(
@@ -904,6 +901,7 @@ internal fun ChatEmojiStickerPanel(
                         sending = true; error = null
                         scope.launch {
                             try {
+                                check(destination == confirmationTarget?.invoke()) { "发言身份已变化，请重新核对。" }
                                 provider.sendSticker(chosen, replyToId)
                                 sending = false
                                 previewSticker = null
@@ -926,16 +924,16 @@ internal fun ChatEmojiStickerPanel(
     }
 
     previewGif?.let { chosen ->
+        val destination = remember(chosen) { confirmationTarget?.invoke() }
         AlertDialog(
             onDismissRequest = { if (!sending) previewGif = null },
             shape = RoundedCornerShape(26.dp),
             title = { Text("发送 GIF 动图") },
             text = {
-                Text(
-                    "确认发送「${chosen.title}」到当前会话？",
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Column {
+                    destination?.let { Text(it) }
+                    Text("确认发送「${chosen.title}」到当前会话？", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
             },
             confirmButton = {
                 Button(
@@ -944,6 +942,7 @@ internal fun ChatEmojiStickerPanel(
                         sending = true; error = null
                         scope.launch {
                             try {
+                                check(destination == confirmationTarget?.invoke()) { "发言身份已变化，请重新核对。" }
                                 provider.sendGif(chosen, replyToId)
                                 sending = false
                                 previewGif = null

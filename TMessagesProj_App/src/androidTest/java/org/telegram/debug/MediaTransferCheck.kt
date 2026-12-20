@@ -60,7 +60,13 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
     var permission: String? = null
     var native = NativeDraft()
     val business = ChatBusiness({ native }, { permission }, { draft, token, expected ->
-        check(draft.attachment != null && token == draft.submission && expected == native); sends++
+        check(draft.attachment != null && token == draft.submission && expected == native)
+        val row = TLRPC.TL_message().apply {
+            id = -31; random_id = 567; out = true; dialog_id = key.dialogId
+            params = hashMapOf("expressive_submission" to token, "expressive_album_index" to "0")
+        }
+        check(store.checkpoint(key, token, listOf(row)))
+        sends++
     }, { message -> check(message.id == -31 && message.source?.random_id == 567L); retries++ }, mediaPermission = { permission })
     fun capture(name: String) {
         settle(); android.os.SystemClock.sleep(300); settle()
@@ -120,12 +126,13 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
             val items = listOf(importAttachment(fixtureContext, key, uri(image), MediaKind.Photo),
                 importAttachment(fixtureContext, key, uri(video), MediaKind.Video))
             val album = LocalChatDraft("相册说明").withAttachments(items)
-            val infos = prepareGroupedMediaInfo(fixtureContext, key, album, "test-album")
+            val infos = prepareOutgoingMedia(fixtureContext, key, album, "test-album", null, null, SendOptions(), true)
             check(infos.map { it.params["expressive_album_index"] } == listOf("0", "1"))
             check(infos.all { it.params["expressive_submission"] == "test-album" && it.params["expressive_keep_draft"] == "1" })
-            check(infos.first().caption == album.text && infos.last().caption.isNullOrEmpty() && infos.last().isVideo)
+            check(infos.first().caption == album.text && infos.last().caption.isNullOrEmpty() && MessageObject.isVideoDocument(infos.last().document))
+            check(infos.first().params["groupId"] != null && infos.first().params["groupId"] == infos.last().params["groupId"] && infos.last().params["final"] == "1")
             check(File(items.last().path).delete())
-            check(runCatching { prepareGroupedMediaInfo(fixtureContext, key, album, "missing-member") }.isFailure)
+            check(runCatching { prepareOutgoingMedia(fixtureContext, key, album, "missing-member", null, null, SendOptions(), true) }.isFailure)
         }
         progress("isolated native retry: one failed album member must not wait for missing siblings")
         val sender = object : SendMessagesHelper(key.account.slot) {
@@ -213,6 +220,8 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         }
         prefs.edit().clear().commit(); sends = 0
         progress("same UI: choose image, preview, remove, picker cancellation, explicit confirmation, no duplicate handoff")
+        fun viewerOpen() = has("关闭查看器") || hasDescription("关闭查看器")
+        fun closeViewer() = if (has("关闭查看器")) tap("关闭查看器") else tapDescription("关闭查看器")
         var cancelPick = false
         runOnMainSync {
             checkNotNull(composeView(activity.window.decorView)).setContent {
@@ -226,18 +235,29 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         await("tools button") { hasDescription("附件与工具") }
         tapDescription("附件与工具")
         await("picker actions") { has("选择照片/视频") }
-        tap("选择照片/视频"); await("selected image preview") { has("关闭查看器") && nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
+        tap("选择照片/视频"); await("selected image preview") { viewerOpen() && nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
         capture("preview"); check(sends == 0)
-        tap("关闭查看器"); await("selected attachment") { hasDescription("发送附件") }
-        check(store.read(key).attachment?.kind == MediaKind.Photo)
+        closeViewer(); await("selected attachment") { hasDescription("发送附件") }
+        val original = store.read(key)
+        check(original.attachment?.kind == MediaKind.Photo)
+        tapDescription("附件与工具"); tap("选择文件")
+        await("replace decision") { has("保留原附件") }
+        tap("保留原附件")
+        check(store.read(key).sameContent(original))
+        cancelPick = true
+        tapDescription("附件与工具"); tap("选择文件")
+        await("confirm before selecting") { has("替换附件") }
+        tap("替换附件")
+        await("cancelled without replacing the photo") { hasDescription("发送附件") && !has("正在读取所选文件…") }
+        check(store.read(key).sameContent(original))
         tap("移除附件"); await("removed attachment") { store.read(key).attachment == null }
         cancelPick = true
         tapDescription("附件与工具"); await("file option") { has("选择文件") }
         tap("选择文件"); await("picker cancel finished") { !has("正在读取所选文件…") }; check(store.read(key).attachment == null && sends == 0)
         cancelPick = false
         tapDescription("附件与工具"); await("file option 2") { has("选择文件") }
-        tap("选择文件"); await("file preview") { has("关闭查看器") && has("此文件暂不支持内置预览。") }
-        tap("关闭查看器"); await("file send action") { hasDescription("发送附件") }
+        tap("选择文件"); await("file preview") { viewerOpen() && has("此文件暂不支持内置预览。") }
+        closeViewer(); await("file send action") { hasDescription("发送附件") }
         tapDescription("发送附件"); await("file review") { has("确认发送") }; capture("confirm")
         tap("取消"); await("confirmation canceled") { !has("确认发送") }; check(sends == 0)
         tapDescription("发送附件"); await("confirm again") { has("确认发送") }; tap("确认发送")
@@ -274,7 +294,19 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         val restoreKey = key.copy(dialogId = -904)
         val restoredAttachment = runBlocking { importAttachment(fixtureContext, restoreKey, uri(file), MediaKind.Document) }
         val restoreStore = ChatDraftStore(targetContext.getSharedPreferences("expressive-transfer-restore", Context.MODE_PRIVATE))
-        restoreStore.write(restoreKey, LocalChatDraft("另起进程恢复附件 👋", submission = "uncertain-fixture-handoff", attachment = restoredAttachment))
+        val pending = LocalChatDraft("另起进程恢复附件 👋", submission = "uncertain-fixture-handoff", attachment = restoredAttachment)
+        restoreStore.write(restoreKey, pending) // Pre-journal upgrade case.
+        val mixed = restoreKey.copy(topicId = 15)
+        val items = runBlocking { listOf(importAttachment(fixtureContext, mixed, uri(gif), MediaKind.Gif),
+            importAttachment(fixtureContext, mixed, uri(image), MediaKind.Photo)) }
+        restoreStore.beginSubmission(mixed, pending.copy(submission = "mixed", nextText = "新消息").withAttachments(items))
+        val first = TLRPC.TL_message().apply {
+            id = -43; random_id = 984; out = true; dialog_id = mixed.dialogId
+            params = hashMapOf("expressive_submission" to "mixed", "expressive_album_index" to "0")
+        }
+        check(restoreStore.checkpoint(mixed, "mixed", listOf(first)))
+        restoreStore.recordReceipt(mixed, "mixed", arrayOf(-43, 19, first, mixed.dialogId, 0L, 0, false))
+        restoreStore.beginSubmission(restoreKey.copy(topicId = 16), pending.copy(submission = "not-started", nextText = "仍在"))
         check(restoreStore.flush())
         progress("PASS: photo/video/file import and parameters, persisted media handoff, explicit transfer UI; no real upload/download/send")
     } catch (failure: Throwable) { capture("failure"); throw failure }
@@ -301,6 +333,18 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransferRestore() {
         check(runCatching { submitChatDraft(key, NativeDraft(), restored, store, business) }.isFailure && sends == 0)
     }
     check(store.nextDraft(key, restored.submission).attachment == null && store.submittedCopies(key).any { it.contains("sample.txt") })
+    val mixed = key.copy(topicId = 15)
+    check(store.dispatchEntries(mixed, "mixed").map { it.serverId } == listOf(19, 0))
+    check(runCatching { store.restoreUnsubmitted(mixed, "mixed") }.isFailure)
+    val next = store.nextDraft(mixed, "mixed")
+    val photo = next.allAttachments.single()
+    check(next.text == "新消息" && photo.kind == MediaKind.Photo && photo.name == "图片.png")
+    validateAttachment(fixtureContext, mixed, photo)
+    val unstarted = key.copy(topicId = 16)
+    store.restoreUnsubmitted(unstarted, "not-started")
+    check(store.read(unstarted).text == restored.text + "\n仍在")
+    check(store.read(unstarted).allAttachments == restored.allAttachments)
+    attachmentDirectory(fixtureContext, mixed).deleteRecursively()
     prefs.edit().clear().commit(); attachmentDirectory(fixtureContext, key).deleteRecursively()
     sendStatus(0, Bundle().apply { putString("stream", "Transfers: fresh process restored attachment bytes, caption and submission lock; duplicate handoff rejected\n") })
 }

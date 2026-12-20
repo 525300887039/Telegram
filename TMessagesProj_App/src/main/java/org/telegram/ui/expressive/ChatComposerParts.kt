@@ -111,7 +111,7 @@ internal fun ComposerField(
 
 /** Shown for a message that was handed over, but has not appeared in the chat since. */
 @Composable
-internal fun UnconfirmedSendCard(text: String, onKeepCopy: () -> Unit, onReturnText: () -> Unit) {
+internal fun UnconfirmedSendCard(text: String, recovery: String?, allowCopy: Boolean, onKeepCopy: () -> Unit, onReturnText: () -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
         shape = RoundedCornerShape(14.dp),
@@ -119,13 +119,16 @@ internal fun UnconfirmedSendCard(text: String, onKeepCopy: () -> Unit, onReturnT
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
             Text("这条消息不确定有没有发出，请先看看会话里有没有它：", style = MaterialTheme.typography.bodySmall)
+            recovery?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             if (text.isNotBlank()) {
                 Text(text, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
             }
             val padding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
             @OptIn(ExperimentalLayoutApi::class)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onKeepCopy, contentPadding = padding) { Text("保留提交副本，写新草稿") }
+                TextButton(onClick = onKeepCopy, contentPadding = padding) {
+                    Text(if (allowCopy) "保留提交副本，写新草稿" else "已核对，不留副本，写新草稿")
+                }
                 TextButton(onClick = onReturnText, contentPadding = padding) { Text("没有发出，放回输入框") }
             }
         }
@@ -209,16 +212,17 @@ internal fun VoiceRecordButton(key: ChatKey, enabled: Boolean, controller: Voice
 }
 
 @Composable
-internal fun SubmittedCopiesDialog(copies: List<String>, onDismiss: () -> Unit) {
+internal fun SubmittedCopiesDialog(copies: List<String>, onClear: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("提交副本") },
         text = {
             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
-                Text("${copies.size} 份历史副本，仅供核对；发送结果请以会话消息状态为准。")
+                Text("本会话有 ${copies.size} 份待核对记录，最多保留 $COPIES_PER_CHAT 份、7 天。发送结果请查看聊天记录。")
                 copies.forEach { HorizontalDivider(); SelectionContainer { Text(it) } }
             }
         },
+        dismissButton = { if (copies.isNotEmpty()) TextButton(onClick = onClear) { Text("清空本会话副本") } },
         confirmButton = { TextButton(onClick = onDismiss) { Text(Ex.close) } }
     )
 }
@@ -279,11 +283,12 @@ internal fun ConfirmSendDialog(
     val qualities = rememberPhotoQualities(attachments, files)
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("发送到当前会话") },
+        title = { Text(if (key.isCommentThread) "确认发布评论" else "发送到当前会话") },
         text = {
             Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
                 Text(destination)
-                Text("账号 ${key.account.slot + 1} · 会话 ${key.dialogId}" + if (key.topicId != 0L) " · 话题 ${key.topicId}" else "")
+                if (key.isCommentThread) Text("讨论串 #${key.topicId}")
+                else Text("账号 ${key.account.slot + 1} · 会话 ${key.dialogId}" + if (key.topicId != 0L) " · 话题 ${key.topicId}" else "")
                 if (options != SendOptions()) {
                     Text(options.summary(), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
                 }
@@ -295,7 +300,7 @@ internal fun ConfirmSendDialog(
                 attachmentNote(attachments, qualities)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 Text(draft.text)
                 if (draft.replyId != 0) Text("回复消息 #${draft.replyId}")
-                Text("确认后使用 Telegram 发送；相同的原生草稿会被消费。本机保留已提交副本。")
+                Text("确认后将提交给 Telegram。发送结果请在会话中核对。")
             }
         },
         confirmButton = { TextButton(enabled = !busy, onClick = onConfirm) { Text("确认发送") } },

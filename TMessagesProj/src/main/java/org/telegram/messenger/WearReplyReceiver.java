@@ -18,7 +18,11 @@ import androidx.core.app.RemoteInput;
 
 import org.telegram.tgnet.TLRPC;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.util.ArrayList;
+import java.util.UUID;
 
 public class WearReplyReceiver extends BroadcastReceiver {
 
@@ -43,6 +47,10 @@ public class WearReplyReceiver extends BroadcastReceiver {
             return;
         }
         AccountInstance accountInstance = AccountInstance.getInstance(currentAccount);
+        if (ExpressiveEntryIntent.isAppLocked()) {
+            keepAsDraft(accountInstance, text.toString(), dialogId, topicId, maxId);
+            return;
+        }
         if (DialogObject.isUserDialog(dialogId)) {
             TLRPC.User user = accountInstance.getMessagesController().getUser(dialogId);
             if (user == null) {
@@ -111,28 +119,19 @@ public class WearReplyReceiver extends BroadcastReceiver {
         }
     }
 
-    /**
-     * The app was locked after its notification had offered the reply, and nothing is sent from a locked app. What was
-     * written goes into the message field of the chat, below anything that is there already, and a notification says so.
-     */
+    /** Keep each unsent reply separate from the composer and the cloud, even if the chat is not loaded yet. */
     static void keepAsDraft(AccountInstance accountInstance, String text, long dialogId, long topicId, int maxId) {
-        MediaDataController drafts = accountInstance.getMediaDataController();
-        TLRPC.DraftMessage draft = drafts.getDraft(dialogId, topicId);
-        if (draft instanceof TLRPC.TL_draftMessageEmpty) draft = null;
-        int replyId = draft == null ? maxId : draft.reply_to == null ? 0 : draft.reply_to.reply_to_msg_id;
-        TLRPC.TL_message reply = null;
-        if (replyId != 0) {
-            reply = new TLRPC.TL_message();
-            reply.message = "";
-            reply.id = replyId;
-            reply.dialog_id = dialogId;
-            reply.peer_id = accountInstance.getMessagesController().getPeer(dialogId);
-        }
-        if (draft == null) {
-            drafts.saveDraft(dialogId, topicId, text, null, reply, null, null, 0, false, false);
-        } else {
-            String before = TextUtils.isEmpty(draft.message) ? "" : draft.message + "\n";
-            drafts.saveDraft(dialogId, topicId, before + text, draft.entities, reply, null, draft.suggested_post, draft.effect, draft.no_webpage, false, draft.rich_message);
+        int slot = accountInstance.getCurrentAccount();
+        UserConfig user = UserConfig.getInstance(slot);
+        String key = slot + ":" + user.getClientUserId() + ":" + user.loginTime + ":" + dialogId + ":" + topicId;
+        try {
+            JSONObject reply = new JSONObject().put("text", text).put("reply", maxId).put("created", System.currentTimeMillis());
+            boolean saved = ApplicationLoader.applicationContext.getSharedPreferences("expressive_chat_drafts", Context.MODE_PRIVATE)
+                    .edit().putString(key + ":locked:" + UUID.randomUUID(), reply.toString()).commit();
+            if (!saved) return;
+        } catch (JSONException e) {
+            FileLog.e(e);
+            return;
         }
         accountInstance.getNotificationsController().showReplyKept(dialogId, topicId);
     }

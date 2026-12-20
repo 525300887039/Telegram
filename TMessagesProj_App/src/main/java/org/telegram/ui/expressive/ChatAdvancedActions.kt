@@ -152,6 +152,7 @@ internal suspend fun nativeCloudSearch(key: ChatKey, query: String, pinnedOnly: 
         .filter { it.id > 0 && it !is TLRPC.TL_messageEmpty }.map { hitFromMessage(key.account.slot, it) }
 
 internal suspend fun nativeSearchMessages(key: ChatKey, query: String, pinnedOnly: Boolean, offsetId: Int = 0, limit: Int): TLRPC.messages_Messages {
+    check(!isSecretDialog(key.dialogId)) { "私密聊天仅支持本机搜索。" }
     val slot = key.account.slot
     val controller = MessagesController.getInstance(slot)
     val peer = controller.getInputPeer(key.dialogId)

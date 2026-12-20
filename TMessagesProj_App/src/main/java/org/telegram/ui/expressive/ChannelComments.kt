@@ -207,7 +207,10 @@ internal fun ColumnScope.ChannelCommentsScreen(
         onRetry = { scope.launch { history.retry() } },
         onLatest = { scope.launch { history.open() } },
         position = position,
-        business = remember(target) { nativeChatBusiness(target, metadata, permissions) },
+        business = remember(target, destination.channelMessageId) {
+            nativeChatBusiness(target, metadata, permissions,
+                commentPost = "${destination.selection.name} · 帖子 #${destination.channelMessageId}\n${previewText.take(96)}")
+        },
         cloudHistory = cloudHistory,
         onLoadCloudLatest = { scope.launch { if (cloudHistory.load(0, 100)) history.refresh() } },
         onLoadCloudOlder = { offsetId -> scope.launch { if (cloudHistory.load(offsetId, 100)) history.refresh() } },
@@ -220,6 +223,7 @@ internal fun ColumnScope.ChannelCommentsScreen(
         onOpenDialogWithDraft = null,
         initialAnchorId = commentAnchorId,
         onRegisterBackHandler = onRegisterBackHandler,
+        confirmBeforeSend = livePrefs.confirmBeforeSend,
         autoMarkReadEnabled = livePrefs.autoMarkRead,
         onContentSeen = seenContent::report,
         onRefresh = { generation++ }

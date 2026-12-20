@@ -121,7 +121,10 @@ internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0):
             when {
                 !onlyHistory -> leaveAndDeleteDialog(account, dialogId, revoke)
                 clearsCacheOnly(controller.getChat(-dialogId)) -> controller.deleteDialog(dialogId, 2, false)
-                else -> controller.deleteDialog(dialogId, 1, revoke)
+                else -> {
+                    controller.deleteDialog(dialogId, 1, revoke)
+                    clearDialogCopies(account, dialogId)
+                }
             }
         },
         clearsCacheOnly = { dialogId -> dialogId < 0 && clearsCacheOnly(controller.getChat(-dialogId)) }
@@ -172,6 +175,12 @@ internal suspend fun leaveAndDeleteDialog(account: DialogAccount, dialogId: Long
         (updates as? TLRPC.Updates)?.let { controller.processUpdates(it, false) }
     }
     controller.deleteDialog(dialogId, 0, revoke)
+    clearDialogCopies(account, dialogId)
+}
+
+internal fun clearDialogCopies(account: DialogAccount, dialogId: Long) {
+    ChatDraftStore.open(org.telegram.messenger.ApplicationLoader.applicationContext)
+        .clearSubmittedCopies(ChatKey(account, dialogId), allTopics = true)
 }
 
 /** P1-11: pin / unpin a dialog inside a custom folder (messages.updateDialogFilter with new pinned_peers). */

@@ -144,6 +144,7 @@ jobs:
             "$APKSIGNER" verify --verbose --print-certs "$apk"
           done
 
+          node docs/design/check-dex-registers.mjs "$ARM64_APK" "$AFAT_APK"
           ARM64_BYTES=$(stat -c%s "$ARM64_APK")
           ARM64_MB=$(awk "BEGIN { printf \"%.2f\", $ARM64_BYTES / 1048576 }")
           AFAT_BYTES=$(stat -c%s "$AFAT_APK")
@@ -154,13 +155,17 @@ jobs:
             echo ""
             echo "| Artifact | Size | Budget Status | SHA256 |"
             echo "| --- | --- | --- | --- |"
-            echo "| \`$ARM64_APK\` | **${ARM64_MB} MB** (${ARM64_BYTES} bytes) | $([ "$ARM64_BYTES" -le $((38 * 1048576)) ] && echo 'OK (<= 38 MB)' || echo 'WARNING: > 38 MB') | \`$(sha256sum "$ARM64_APK" | awk '{print $1}')\` |"
-            echo "| \`$AFAT_APK\` | **${AFAT_MB} MB** (${AFAT_BYTES} bytes) | $([ "$AFAT_BYTES" -le $((65 * 1048576)) ] && echo 'OK (<= 65 MB)' || echo 'WARNING: > 65 MB') | \`$(sha256sum "$AFAT_APK" | awk '{print $1}')\` |"
+            echo "| \`$ARM64_APK\` | **${ARM64_MB} MiB** (${ARM64_BYTES} bytes) | $([ "$ARM64_BYTES" -le $((38 * 1048576)) ] && echo 'OK (<= 38 MiB)' || echo 'FAILED: > 38 MiB') | \`$(sha256sum "$ARM64_APK" | awk '{print $1}')\` |"
+            echo "| \`$AFAT_APK\` | **${AFAT_MB} MiB** (${AFAT_BYTES} bytes) | $([ "$AFAT_BYTES" -le $((65 * 1048576)) ] && echo 'OK (<= 65 MiB)' || echo 'FAILED: > 65 MiB') | \`$(sha256sum "$AFAT_APK" | awk '{print $1}')\` |"
             echo ""
             echo "- Signing Source: ${SIGNING_SOURCE}"
             echo "- R8 (arm64Release): ${R8_ARM64}"
             echo "- R8 (afatRelease): ${R8_AFAT}"
           } >> "$GITHUB_STEP_SUMMARY"
+          if (( ARM64_BYTES > 38 * 1048576 || AFAT_BYTES > 65 * 1048576 )); then
+            echo "::error::Release APK exceeds its size budget (arm64 38 MiB, afat 65 MiB)"
+            exit 1
+          fi
 
       - name: Upload arm64 release APK
         uses: actions/upload-artifact@v4

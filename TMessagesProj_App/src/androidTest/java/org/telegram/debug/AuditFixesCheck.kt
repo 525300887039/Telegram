@@ -294,7 +294,10 @@ private fun ReadOnlyDialogsCheck.checkPlayback(activity: Activity, folder: File)
 
 private fun ReadOnlyDialogsCheck.checkScreenLock(activity: Activity, folder: File) {
     /** The window manager holds this lock for as long as a visible window asks to keep the screen on. */
-    fun screenHeld() = shell("dumpsys power").lineSequence().any { "WAKE_LOCK" in it && "'WindowManager'" in it }
+    // Android 15's WindowManager adds a display id to the lock name.
+    fun screenHeld() = shell("dumpsys power").lineSequence().any {
+        "WAKE_LOCK" in it && ("'WindowManager'" in it || "'WindowManager/displayId:0'" in it)
+    }
     val row = video(clip(folder, "screen.mp4"))
     show(activity) { ExpressiveExoVideo(0, row, active = true, modifier = Modifier.width(380.dp)) }
     await("player") { has("播放视频") }
@@ -433,7 +436,8 @@ private fun ReadOnlyDialogsCheck.checkViewerPages(activity: Activity, folder: Fi
     val shown = Collections.synchronizedList(ArrayList<Int>())
     val pages = (1..2).map { CachedMessage(it, "", it, false, true, media = CachedMedia(MediaKind.Photo, "图 $it", file = image, image = image)) }
     show(activity) { LocalMediaViewer(pages, 1, onShown = { shown.add(it.id) }, onClose = {}) }
-    await("first page") { shown.toList() == listOf(1) }
+    // The pager callback precedes the dialog's accessibility window on a busy device.
+    await("first page and visible pager controls") { shown.toList() == listOf(1) && has("1 / 2") && has("下一项") }
     tap("下一项")
     await("second page") { shown.toList() == listOf(1, 2) }
 }

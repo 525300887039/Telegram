@@ -17,7 +17,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -37,9 +36,12 @@ internal data class ExpressivePendingShare(
     val uris: List<Uri>,
     val mimeType: String?,
     val preselectedDialogId: Long = 0L,
+    /** Account identity attached to a trusted Direct Share shortcut. */
+    val preselectedAccountKey: String? = null,
     val token: Long = System.nanoTime(),
     /** Non-null when the shared content cannot be sent (e.g. vCard); shown as an explicit error banner. */
-    val unsupportedReason: String? = null
+    val unsupportedReason: String? = null,
+    val attachmentIssue: String? = null
 )
 
 private val SHARE_MIME_EXT_FALLBACK = mapOf(
@@ -81,9 +83,11 @@ internal fun buildShareFileName(
     return if (hasExt || ext.isNullOrBlank()) base else "$base.$ext"
 }
 
-/** Android 10+ Direct Share shortcut ids are "did3_<peerId>". */
-internal fun parseDirectShareShortcutId(shortcutId: String?): Long =
-    shortcutId?.takeIf { it.startsWith("did3_") }?.removePrefix("did3_")?.toLongOrNull() ?: 0L
+/** Old shortcut ids name a peer but cannot prove which login selected it. */
+internal fun parseDirectShareShortcutId(shortcutId: String?, account: DialogAccount): Long {
+    val prefix = "did4_${account.key}_"
+    return shortcutId?.takeIf { it.startsWith(prefix) }?.removePrefix(prefix)?.toLongOrNull() ?: 0L
+}
 
 internal fun classifyShareKind(mime: String, lowerUri: String): MediaKind = when {
     mime == "image/gif" || lowerUri.endsWith(".gif") -> MediaKind.Gif
@@ -124,63 +128,44 @@ internal fun extractPendingShare(intent: Intent?): ExpressivePendingShare? {
     }
 
     val collected = ArrayList<Uri>()
-    if (action == Intent.ACTION_SEND) {
+    var missing = false
+    fun collect(value: Any?) {
+        if (value is Uri && value.scheme == "content" && !AndroidUtilities.isInternalUri(value)) collected.add(value)
+        else missing = true
+    }
+    if (intent.hasExtra(Intent.EXTRA_STREAM)) {
         @Suppress("DEPRECATION")
-        val parcelable = intent.getParcelableExtra<Parcelable>(Intent.EXTRA_STREAM)
-        val uri = when (parcelable) {
-            is Uri -> parcelable
-            null -> null
-            else -> runCatching { Uri.parse(parcelable.toString()) }.getOrNull()
-        }
-        if (uri != null && !AndroidUtilities.isInternalUri(uri)) {
-            collected.add(uri)
-        } else if (uri == null && intent.clipData != null) {
-            val clip = intent.clipData
-            if (clip != null) {
-                for (i in 0 until clip.itemCount) {
-                    val itemUri = clip.getItemAt(i)?.uri
-                    if (itemUri != null && !AndroidUtilities.isInternalUri(itemUri)) {
-                        collected.add(itemUri)
-                    }
-                }
-            }
-        }
-    } else {
-        @Suppress("DEPRECATION")
-        val list = intent.getParcelableArrayListExtra<Parcelable>(Intent.EXTRA_STREAM)
-        if (list != null) {
-            for (item in list) {
-                val uri = when (item) {
-                    is Uri -> item
-                    else -> runCatching { Uri.parse(item.toString()) }.getOrNull()
-                }
-                if (uri != null && !AndroidUtilities.isInternalUri(uri)) {
-                    collected.add(uri)
-                }
-            }
-        } else if (intent.clipData != null) {
-            val clip = intent.clipData
-            if (clip != null) {
-                for (i in 0 until clip.itemCount) {
-                    val itemUri = clip.getItemAt(i)?.uri
-                    if (itemUri != null && !AndroidUtilities.isInternalUri(itemUri)) {
-                        collected.add(itemUri)
-                    }
-                }
-            }
+        if (action == Intent.ACTION_SEND) collect(intent.getParcelableExtra<Parcelable>(Intent.EXTRA_STREAM))
+        else {
+            val list = intent.getParcelableArrayListExtra<Parcelable>(Intent.EXTRA_STREAM)
+            if (list.isNullOrEmpty()) missing = true else list.forEach(::collect)
         }
     }
-
+    intent.clipData?.let { clip ->
+        for (i in 0 until clip.itemCount) {
+            val item = clip.getItemAt(i)
+            if (item.uri != null || item.text == null && item.htmlText == null) collect(item.uri)
+        }
+    }
+    if (collected.isEmpty() && (action == Intent.ACTION_SEND_MULTIPLE ||
+            !type.isNullOrBlank() && !type.startsWith("text/"))) missing = true
     val distinctUris = collected.distinct()
     val rawDialogId = intent.getLongExtra("dialogId", 0L)
     val directHash = intent.getStringExtra("hash")
-    val preselectedDialogId = if (
-        rawDialogId != 0L &&
-        !SharedConfig.directShareHash.isNullOrEmpty() &&
-        SharedConfig.directShareHash == directHash
-    ) rawDialogId else parseDirectShareShortcutId(intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID))
-    if (rawText.isBlank() && distinctUris.isEmpty()) return null
-    return ExpressivePendingShare(rawText, distinctUris, type, preselectedDialogId)
+    val slot = UserConfig.selectedAccount
+    val config = UserConfig.getInstance(slot)
+    val account = DialogAccount(slot, config.clientUserId, config.loginTime)
+    val preselectedDialogId = when {
+        account.userId == 0L -> 0L
+        intent.hasExtra(Intent.EXTRA_SHORTCUT_ID) -> parseDirectShareShortcutId(intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID), account)
+        !directHash.isNullOrEmpty() && directHash == SharedConfig.directShareHash &&
+            intent.getStringExtra("expressiveAccountKey") == account.key && intent.getIntExtra("currentAccount", -1) == slot -> rawDialogId
+        else -> 0L
+    }
+    if (!missing && rawText.isBlank() && distinctUris.isEmpty()) return null
+    return ExpressivePendingShare(rawText, distinctUris, type, preselectedDialogId,
+        preselectedAccountKey = account.key.takeIf { preselectedDialogId != 0L },
+        attachmentIssue = if (missing) "有附件缺失或无法读取，请重新选择文件。" else null)
 }
 
 /** Staging root that AndroidUtilities.isInternalUri() accepts (Telegram cache dir, then external cache). */
@@ -199,11 +184,12 @@ internal fun shareStagingRoot(context: Context): File {
     return File(context.filesDir, "cache/expressive-share").apply { mkdirs() }
 }
 
-private suspend fun stageShareUris(
+internal suspend fun stageShareUris(
     context: Context,
     pending: ExpressivePendingShare,
     accountSlot: Int
 ): List<StagedShareFile> = withContext(Dispatchers.IO) {
+    check(pending.attachmentIssue == null) { pending.attachmentIssue.orEmpty() }
     if (pending.uris.isEmpty()) return@withContext emptyList()
     val maxBytes = maxAttachmentBytesForAccount(accountSlot)
     val rootDir = shareStagingRoot(context)
@@ -211,52 +197,59 @@ private suspend fun stageShareUris(
     rootDir.listFiles()?.forEach { child ->
         if (child.lastModified() < cutoff) child.deleteRecursively()
     }
-    val batchDir = File(rootDir, pending.token.toString()).apply { check(mkdirs() || isDirectory) }
+    val batchDir = File(rootDir, "${pending.token}-${UUID.randomUUID()}").apply { check(mkdirs()) }
     val resolver = context.contentResolver
     val out = ArrayList<StagedShareFile>(pending.uris.size)
 
-    for ((idx, uri) in pending.uris.withIndex()) {
-        currentCoroutineContext().ensureActive()
-        val mime = (resolver.getType(uri) ?: pending.mimeType ?: "application/octet-stream")
-            .lowercase(Locale.ROOT)
-        val lowerUri = uri.toString().lowercase(Locale.ROOT)
-        val kind = classifyShareKind(mime, lowerUri)
-        val rawName = runCatching {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            }
-        }.getOrNull()
-        val displayName = buildShareFileName(rawName, mime, kind, idx) { m ->
-            android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(m)
-        }
-        // One sub directory per item so equal display names never collide.
-        val itemDir = File(batchDir, idx.toString()).apply { check(mkdirs() || isDirectory) }
-        val file = File(itemDir, displayName)
-        try {
-            resolver.openInputStream(uri)?.use { input ->
-                file.outputStream().use { output ->
-                    val buffer = ByteArray(65536)
-                    var total = 0L
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        total += read
-                        require(total < maxBytes) { "共享文件超过 ${AndroidUtilities.formatFileSize(maxBytes)} 上限。" }
-                        output.write(buffer, 0, read)
-                    }
-                    output.fd.sync()
+    try {
+        for ((idx, uri) in pending.uris.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            require(uri.scheme == "content" && !AndroidUtilities.isInternalUri(uri)) { "第 ${idx + 1} 个附件无法读取，请重新选择。" }
+            val mime = (runCatching { resolver.getType(uri) }.getOrNull() ?: pending.mimeType ?: "application/octet-stream")
+                .lowercase(Locale.ROOT)
+            val lowerUri = uri.toString().lowercase(Locale.ROOT)
+            val kind = classifyShareKind(mime, lowerUri)
+            val rawName = runCatching {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
                 }
-            } ?: error("无法读取系统共享的内容（$displayName）。")
-            require(file.length() > 0L) { "不能发送空文件（$displayName）。" }
-            val quality = if (kind == MediaKind.Photo) photoQuality(file) else PhotoQuality.Standard
-            out.add(StagedShareFile(file.absolutePath, displayName, mime, kind, file.length(), quality))
-        } catch (t: Throwable) {
-            file.delete()
-            throw t
+            }.getOrNull()
+            val displayName = buildShareFileName(rawName, mime, kind, idx) { m ->
+                android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(m)
+            }
+            // One sub directory per item so equal display names never collide.
+            val itemDir = File(batchDir, idx.toString()).apply { check(mkdirs() || isDirectory) }
+            val file = File(itemDir, displayName)
+            try {
+                resolver.openInputStream(uri)?.use { input ->
+                    file.outputStream().use { output ->
+                        val buffer = ByteArray(65536)
+                        var total = 0L
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            require(total < maxBytes) { "共享文件超过 ${AndroidUtilities.formatFileSize(maxBytes)} 上限。" }
+                            output.write(buffer, 0, read)
+                        }
+                        output.fd.sync()
+                    }
+                } ?: error("无法读取系统共享的内容（$displayName）。")
+                require(file.length() > 0L) { "不能发送空文件（$displayName）。" }
+                val quality = if (kind == MediaKind.Photo) photoQuality(file) else PhotoQuality.Standard
+                out.add(StagedShareFile(file.absolutePath, displayName, mime, kind, file.length(), quality))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error("第 ${idx + 1} 个附件「$displayName」准备失败。${failure.message.orEmpty()}")
+            }
         }
+        out
+    } catch (failure: Throwable) {
+        batchDir.deleteRecursively()
+        throw failure
     }
-    out
 }
 
 /** Null for a chat that nothing can be sent to. */
@@ -280,120 +273,55 @@ private fun loadShareableDialogs(account: DialogAccount): List<ChatSelection> {
     return (listOf(account.userId) + dialogs).distinct().mapNotNull { shareTarget(account, it) }
 }
 
-/** Hands everything that is shared to Telegram: pictures and videos first, then GIFs, then files. */
-internal fun dispatchShareToTarget(
-    accountSlot: Int,
-    targetDialogId: Long,
-    captionText: String,
-    staged: List<StagedShareFile>
-) {
-    val trimmed = captionText.trim()
-    if (staged.isEmpty()) {
-        require(trimmed.isNotEmpty()) { "没有可发送的内容。" }
-        val params = SendMessagesHelper.SendMessageParams.of(trimmed, targetDialogId).apply {
-            notify = true
-        }
-        SendMessagesHelper.getInstance(accountSlot).sendMessage(params)
-        return
+private fun ChatSelection.isForum() = dialogId < 0 &&
+    ChatObject.isForum(MessagesController.getInstance(account.slot).getChat(-dialogId))
+
+@Composable
+private fun ShareTopicPicker(target: ChatSelection, onSelect: (ChatSelection) -> Unit, onDismiss: () -> Unit) {
+    val topics = MessagesController.getInstance(target.account.slot).topicsController
+    var revision by remember(target) { mutableIntStateOf(0) }
+    DisposableEffect(target) {
+        val center = NotificationCenter.getInstance(target.account.slot)
+        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> revision++ }
+        center.addObserver(observer, NotificationCenter.topicsDidLoaded)
+        preloadForumTopics(target.account.slot, target.dialogId)
+        onDispose { center.removeObserver(observer, NotificationCenter.topicsDidLoaded) }
     }
-
-    val (gifs, rest) = staged.partition { it.kind == MediaKind.Gif }
-    // Where files are not allowed, a long picture can only be a sharper photo.
-    val chat = if (targetDialogId < 0) MessagesController.getInstance(accountSlot).getChat(-targetDialogId) else null
-    val files = chat == null || ChatObject.canSendDocument(chat)
-    val (mediaFiles, docFiles) = rest.partition { it.kind == MediaKind.Video || (it.kind == MediaKind.Photo && (it.quality != PhotoQuality.Original || !files)) }
-    // A text that is short enough goes along with whatever is first.
-    val separateText = trimmed.length > 1024
-    var firstCaption = trimmed.takeIf { it.isNotEmpty() && !separateText }
-    fun takeCaption(): String? = firstCaption.also { firstCaption = null }
-
-    fun sendMedia(media: ArrayList<SendMessagesHelper.SendingMediaInfo>, album: Boolean) {
-        SendMessagesHelper.prepareSendingMedia(
-            AccountInstance.getInstance(accountSlot),
-            media,
-            targetDialogId,
-            null,
-            null,
-            null,
-            null,
-            false,
-            album,
-            null,
-            true,
-            0,
-            0,
-            CHAT_MODE_DEFAULT,
-            false,
-            null,
-            null,
-            0L,
-            false,
-            0L,
-            0L,
-            null
-        )
+    val choices = remember(target, revision) {
+        topics.getTopics(-target.dialogId).orEmpty().filter { it.id > 0 && !it.closed && !it.hidden && it !is TLRPC.TL_forumTopicDeleted }
     }
-
-    if (mediaFiles.isNotEmpty()) {
-        val infos = mediaFiles.mapTo(ArrayList(mediaFiles.size)) { file ->
-            SendMessagesHelper.SendingMediaInfo().apply {
-                path = file.path
-                isVideo = file.kind == MediaKind.Video
-                forceImage = file.kind == MediaKind.Photo
-                highQuality = file.quality != PhotoQuality.Standard
-                caption = takeCaption()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("${target.name} · 选择话题") },
+        text = { LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+            if (choices.isEmpty()) item { Text("暂无可用话题，请加载后重试。") }
+            items(choices, key = { it.id }) { topic ->
+                val title = topic.title.orEmpty().ifBlank { "话题 #${topic.id}" }
+                TextButton(onClick = {
+                    onSelect(target.copy(initialTopicId = topic.id.toLong(), name = "${target.name} · $title"))
+                }) { Text(title) }
             }
-        }
-        // The helper only looks at highQuality on its way to an album, also to one of a single photo.
-        sendMedia(infos, infos.size > 1 || infos.first().highQuality)
-    }
-    // One by one, and not as files: in an album they would be still pictures, and as files nobody would see them move.
-    gifs.forEach { file -> sendMedia(arrayListOf(SendMessagesHelper.SendingMediaInfo().apply { path = file.path; caption = takeCaption() }), false) }
-
-    if (docFiles.isNotEmpty()) {
-        val paths = ArrayList<String>(docFiles.map { it.path })
-        val fileCaption = takeCaption()
-        // Files are prepared apart from the pictures, and would overtake them.
-        SendMessagesHelper.afterPreparedMedia {
-            SendMessagesHelper.prepareSendingDocuments(
-                AccountInstance.getInstance(accountSlot),
-                paths,
-                paths,
-                null,
-                fileCaption,
-                docFiles.firstOrNull()?.mime,
-                targetDialogId,
-                null,
-                null,
-                null,
-                null,
-                null,
-                true,
-                0,
-                null,
-                null,
-                0L,
-                false,
-                0L
-            )
-        }
-    }
-
-    if (separateText) {
-        val params = SendMessagesHelper.SendMessageParams.of(trimmed, targetDialogId).apply {
-            notify = true
-        }
-        SendMessagesHelper.getInstance(accountSlot).sendMessage(params)
-    }
+            if (!topics.endIsReached(-target.dialogId) || choices.isEmpty()) item {
+                TextButton(onClick = { topics.loadTopics(-target.dialogId) }) { Text("加载更多话题") }
+            }
+        } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(Ex.cancel) } }
+    )
 }
 
 @Composable
 internal fun ExpressiveShareSheetScreen(
     account: DialogAccount,
     pending: ExpressivePendingShare,
+    session: ShareSession,
+    current: () -> Boolean,
     onSentAndOpen: (ChatSelection) -> Unit,
     onCancel: () -> Unit
 ) {
+    if (session.owner != account) {
+        Text("分享账号已变化，请返回后重新分享。")
+        return
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     // P0-8: a cold start lands here before the dialog list is loaded; observe reloads and kick a load.
@@ -425,48 +353,57 @@ internal fun ExpressiveShareSheetScreen(
     }
     val targets = remember(account, pending.token, dialogsRevision) { loadShareableDialogs(account) }
     LaunchedEffect(targets.size) { if (targets.size > 1) loadingDialogs = false }
-    var caption by remember(pending.token) { mutableStateOf(pending.text) }
-    var query by remember(pending.token) { mutableStateOf("") }
-    val selected = remember(pending.token) { mutableStateListOf<ChatSelection>() }
-    var stagedFiles by remember(pending.token) { mutableStateOf<List<StagedShareFile>>(emptyList()) }
-    var staging by remember(pending.token) { mutableStateOf(pending.uris.isNotEmpty()) }
-    var sending by remember(pending.token) { mutableStateOf(false) }
-    var error by remember(pending.token) { mutableStateOf<String?>(pending.unsupportedReason) }
-
-    LaunchedEffect(pending.token, targets) {
-        if (pending.preselectedDialogId != 0L && selected.isEmpty() && account.isCurrent()) {
+    var query by remember(session) { mutableStateOf("") }
+    val selected = session.targets
+    val stagedFiles = session.staged
+    val sending = session.sending
+    val staging = session.preparing
+    val picker = LocalMultiAttachmentPicker.current
+    var chooseTopic by remember(session) { mutableStateOf<ChatSelection?>(null) }
+    var discard by remember(session) { mutableStateOf(false) }
+    fun select(target: ChatSelection) {
+        if (session.locked) return
+        if (target.isForum() && target.initialTopicId == 0L) chooseTopic = target
+        else if (selected.none { it.shareKey == target.shareKey }) selected.add(target)
+    }
+    chooseTopic?.let { target ->
+        ShareTopicPicker(target, onSelect = { chooseTopic = null; select(it) }, onDismiss = { chooseTopic = null })
+    }
+    if (discard) AlertDialog(
+        onDismissRequest = { discard = false },
+        title = { Text("放弃所有附件？") },
+        text = { Text("之后点发送只会分享文字。") },
+        confirmButton = { TextButton(onClick = {
+            discard = false
+            session.prepareAgain(pending.copy(uris = emptyList(), attachmentIssue = null))
+        }) { Text("放弃附件，仅保留文字") } },
+        dismissButton = { TextButton(onClick = { discard = false }) { Text(Ex.cancel) } }
+    )
+    LaunchedEffect(pending.token) {
+        if (pending.preselectedDialogId != 0L && pending.preselectedAccountKey == account.key && !session.preselectionDone && account.isCurrent()) {
             runCatching { loadStoredChat(account, pending.preselectedDialogId) }.onFailure { if (it is CancellationException) throw it }
-            if (selected.isEmpty()) shareTarget(account, pending.preselectedDialogId)?.let { selected.add(it) }
+            if (selected.isEmpty()) shareTarget(account, pending.preselectedDialogId)?.let(::select)
+            session.preselectionDone = true
         }
     }
-
-    LaunchedEffect(pending.token) {
-        if (pending.uris.isEmpty()) {
-            stagedFiles = emptyList()
-            staging = false
-            return@LaunchedEffect
-        }
-        staging = true
-        error = null
+    LaunchedEffect(session, session.source, staging) {
+        if (!staging) return@LaunchedEffect
         try {
-            stagedFiles = stageShareUris(context, pending, account.slot)
-        } catch (c: CancellationException) {
-            throw c
-        } catch (t: Throwable) {
-            error = t.message ?: "读取分享文件失败。"
-        } finally {
-            staging = false
+            session.staged = stageShareUris(context, session.source, account.slot)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            session.fileError = failure.message ?: "读取分享文件失败。"
         }
+        session.preparing = false
     }
 
     val found = rememberFound(account, query) { wanted -> findStoredChats(account, wanted).mapNotNull { shareTarget(account, it) } }
     val needle = query.trim()
-    val listed = remember(targets) { targets.mapTo(HashSet()) { it.dialogId } }
-    // What was picked stays in sight, also when the list has not got to it yet.
-    val filteredTargets = if (needle.isEmpty()) selected.filter { it.dialogId !in listed } + targets
+    val filteredTargets = if (needle.isEmpty()) targets
         else (targets.filter { it.name.contains(needle, ignoreCase = true) } + found).distinctBy { it.dialogId }
     val listState = rememberLazyListState()
-    LoadAtEnd(listState, enabled = needle.isEmpty()) { loadMoreChats(account) }
+    LoadAtEnd(listState, enabled = !session.locked && needle.isEmpty()) { loadMoreChats(account) }
 
     Column(Modifier.fillMaxSize()) {
         LazyColumn(
@@ -476,11 +413,11 @@ internal fun ExpressiveShareSheetScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item("share-preview") {
-                SettingsCard("分享内容") {
+                SettingsCard("分享内容 · 账号 ${account.slot + 1}（${account.userId}）") {
                     if (staging) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Text("正在准备 ${pending.uris.size} 个共享文件…", style = MaterialTheme.typography.bodySmall)
+                            Text("正在准备 ${session.source.uris.size} 个共享文件…", style = MaterialTheme.typography.bodySmall)
                         }
                     } else if (stagedFiles.isNotEmpty()) {
                         stagedFiles.forEach { f ->
@@ -505,21 +442,57 @@ internal fun ExpressiveShareSheetScreen(
                         }
                     }
                     OutlinedTextField(
-                        value = caption,
-                        onValueChange = { caption = it; error = null },
-                        label = { Text(if (pending.uris.isEmpty()) "分享文本" else "附带说明（可选）") },
+                        value = session.caption,
+                        onValueChange = { session.caption = it },
+                        label = { Text(if (session.source.uris.isEmpty()) "分享文本" else "附带说明（可选）") },
                         minLines = 2,
                         maxLines = 5,
-                        enabled = !sending,
+                        enabled = !session.locked,
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
-                    error?.let {
+                    if (session.caption.trim().length > 4096) Text("文字最多 4096 字符。", color = MaterialTheme.colorScheme.error)
+                    else if (stagedFiles.isNotEmpty() && session.caption.trim().length > 1024) Text("说明较长，将在附件全部提交后单独发送。")
+                    (pending.unsupportedReason ?: session.fileError)?.let {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                    if (session.fileError != null && !staging && !sending) {
+                        TextButton(onClick = { session.prepareAgain() }) { Text("重新准备附件") }
+                        if (!session.locked) {
+                            if (picker != null) TextButton(onClick = {
+                                scope.launch {
+                                    try {
+                                        val uris = picker(MediaKind.Document)
+                                        if (uris.isNotEmpty() && !session.locked) session.prepareAgain(pending.copy(
+                                            uris = uris, attachmentIssue = null, mimeType = null))
+                                    } catch (cancelled: CancellationException) { throw cancelled }
+                                    catch (e: Exception) { session.fileError = e.message ?: "重新选择失败。" }
+                                }
+                            }) { Text("重新选择文件") }
+                            TextButton(onClick = { discard = true }) { Text("放弃附件") }
+                        }
                     }
                 }
             }
-
+            items(selected, key = { "selected:${it.shareKey.storageKey}" }) { target ->
+                val status = session.results[target.shareKey]
+                val state = when (status?.status) {
+                    ShareStatus.Submitted -> "已提交到本机发送队列"
+                    ShareStatus.Failed -> "未提交 · ${status.reason}"
+                    ShareStatus.Uncertain -> "待核对，请查看会话，避免重复发送"
+                    null -> if (sending) "正在核对" else "已选择"
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("${target.name}（${target.dialogId}）" +
+                        (if (target.initialTopicId > 0) " · 话题 #${target.initialTopicId}" else "") + "\n$state",
+                        Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    if (!session.locked) TextButton(onClick = {
+                        selected.remove(target)
+                        session.results.remove(target.shareKey)
+                    }) { Text("移除") }
+                }
+            }
+            if (session.locked) return@LazyColumn
             if (loadingDialogs) {
                 item("share-loading") {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -546,13 +519,16 @@ internal fun ExpressiveShareSheetScreen(
             }
 
             items(filteredTargets, key = { it.dialogId }) { target ->
-                val isPicked = selected.any { it.dialogId == target.dialogId }
+                val isPicked = selected.any { it.shareKey == target.shareKey }
+                val forum = target.isForum()
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = if (isPicked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceContainerLow,
                     modifier = Modifier.fillMaxWidth().clickable(enabled = !sending) {
-                        if (isPicked) selected.removeAll { it.dialogId == target.dialogId }
-                        else selected.add(target)
+                        if (isPicked) {
+                            selected.removeAll { it.shareKey == target.shareKey }
+                            session.results.remove(target.shareKey)
+                        } else select(target)
                     }
                 ) {
                     Row(
@@ -560,17 +536,7 @@ internal fun ExpressiveShareSheetScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Checkbox(
-                            checked = isPicked,
-                            enabled = !sending,
-                            onCheckedChange = { next ->
-                                if (next) {
-                                    if (selected.none { it.dialogId == target.dialogId }) selected.add(target)
-                                } else {
-                                    selected.removeAll { it.dialogId == target.dialogId }
-                                }
-                            }
-                        )
+                        if (!forum) Checkbox(checked = isPicked, onCheckedChange = null)
                         ExpressiveAvatar(target.name, target.dialogId, target.kind, target.avatarFile, size = 40.dp)
                         Column(Modifier.weight(1f)) {
                             Text(target.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -578,7 +544,7 @@ internal fun ExpressiveShareSheetScreen(
                                 when (target.kind) {
                                     PeerKind.Self -> "个人收藏"
                                     PeerKind.User -> "私聊"
-                                    PeerKind.Group -> "群组"
+                                    PeerKind.Group -> if (forum) "群组 · 选择话题" else "群组"
                                     PeerKind.Channel -> "频道"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
@@ -601,43 +567,41 @@ internal fun ExpressiveShareSheetScreen(
                 enabled = !sending,
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.weight(1f).heightIn(min = 46.dp)
-            ) { Text(Ex.cancel) }
+            ) { Text(if (session.locked) "关闭" else Ex.cancel) }
+            val count = session.remaining.size
             Button(
                 onClick = {
-                    if (!account.isCurrent() || isExpressivePasscodeLocked()) {
-                        error = "当前账号或锁定状态已变化，无法发送。"
-                        return@Button
-                    }
-                    if (selected.isEmpty()) return@Button
-                    if (stagedFiles.isEmpty() && caption.isBlank()) {
-                        error = "请输入要发送的文字内容。"
-                        return@Button
-                    }
-                    sending = true
-                    error = null
-                    val targetsSnapshot = selected.toList()
+                    if (!session.canSubmit) return@Button
+                    val text = session.caption.trim()
+                    val files = session.staged
                     scope.launch {
-                        runCatching {
-                            targetsSnapshot.forEach { target ->
-                                dispatchShareToTarget(account.slot, target.dialogId, caption, stagedFiles)
+                        var prepared: PreparedShare? = null
+                        val complete = session.send(validate = { target ->
+                            prepared = prepareShareTarget(context, account, target, text, files, current)
+                        }, submit = { target ->
+                            checkNotNull(prepared).submit(target.shareKey, current)
+                        }, current = current)
+                        if (complete && current() && account.isCurrent() && UserConfig.selectedAccount == account.slot && !isExpressivePasscodeLocked()) onSentAndOpen(selected.first())
+                        else {
+                            if (files.isNotEmpty()) {
+                                try { withContext(Dispatchers.IO) { validateStagedFiles(files, maxAttachmentBytesForAccount(account.slot)) } }
+                                catch (failure: IllegalStateException) { session.fileError = failure.message }
                             }
-                        }.onSuccess {
-                            onSentAndOpen(targetsSnapshot.first())
-                        }.onFailure { err ->
-                            error = err.message ?: "发送共享内容失败。"
+                            listState.scrollToItem(0)
                         }
-                        sending = false
                     }
                 },
-                enabled = pending.unsupportedReason == null && !staging && !sending && selected.isNotEmpty() && (stagedFiles.isNotEmpty() || caption.isNotBlank()),
+                enabled = session.canSubmit,
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.weight(1.5f).heightIn(min = 46.dp)
             ) {
-                Text(
-                    if (sending) "正在发送…"
-                    else if (selected.isEmpty()) "请选择会话"
-                    else "发送（${selected.size}）"
-                )
+                Text(when {
+                    sending -> "正在提交…"
+                    selected.isEmpty() -> "请选择会话"
+                    count == 0 -> "请到会话核对"
+                    session.results.isNotEmpty() -> "重试未提交项（$count）"
+                    else -> "发送（$count）"
+                })
             }
         }
     }

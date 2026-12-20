@@ -48,9 +48,14 @@ import java.io.File
 import java.util.UUID
 
 internal val LocalNotificationPermissionRequester = staticCompositionLocalOf<(suspend () -> Boolean)?> { null }
-internal val LocalCameraCapturer = staticCompositionLocalOf<(suspend (ChatKey, Boolean) -> Unit)?> { null }
+internal val LocalCameraCapturer = staticCompositionLocalOf<(suspend (ChatKey, Boolean, LocalChatDraft) -> Unit)?> { null }
 internal val ChatKey.cameraTarget: String get() = "$storageKey:$isCommentThread"
-internal class RecoveredCameraCapture(val uri: Uri, val isVideo: Boolean, val target: String, val onConsumed: () -> Unit)
+internal class RecoveredCameraCapture(
+    val uri: Uri, val isVideo: Boolean, val target: String, val original: LocalChatDraft?, val onConsumed: () -> Unit
+) {
+    // Restored activities have no trusted in-memory snapshot. Never persist draft text in a Bundle.
+    var needsDecision by mutableStateOf(original == null)
+}
 internal val LocalRecoveredCameraCaptures = staticCompositionLocalOf<List<RecoveredCameraCapture>> { emptyList() }
 internal val LocalImageUriPicker = staticCompositionLocalOf<(suspend () -> Uri?)?> { null }
 /** P0-9: requests several runtime permissions and resumes with true when all were granted. */
@@ -83,12 +88,7 @@ class ExpressiveActivity : FragmentActivity() {
             else -> null
         }
 
-    private val chatDrafts by lazy {
-        ChatDraftStore(
-            getSharedPreferences("expressive_chat_drafts", Context.MODE_PRIVATE),
-            File(filesDir, "expressive-attachments")
-        )
-    }
+    private val chatDrafts by lazy { ChatDraftStore.open(this) }
 
     private var passcodeLocked by mutableStateOf(false)
     private var addAccountSlot by mutableStateOf<Int?>(null)
@@ -121,7 +121,12 @@ class ExpressiveActivity : FragmentActivity() {
         val uris = if (result.resultCode == Activity.RESULT_OK && data != null) {
             val clip = data.clipData
             if (clip != null && clip.itemCount > 0) {
-                (0 until minOf(clip.itemCount, MAX_DRAFT_ATTACHMENTS)).mapNotNull { clip.getItemAt(it)?.uri }
+                val picked = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it)?.uri }
+                if (picked.size != clip.itemCount) {
+                    if (cont?.isActive == true) cont.resumeWith(Result.failure(IllegalStateException("有文件不可读取，请重新选择。")))
+                    return@registerForActivityResult
+                }
+                picked
             } else {
                 listOfNotNull(data.data)
             }
@@ -141,6 +146,7 @@ class ExpressiveActivity : FragmentActivity() {
     private var pendingCameraPath: String? = null
     private var pendingCameraIsVideo = false
     private var pendingCameraTarget: String? = null
+    private var pendingCameraDraft: LocalChatDraft? = null
     private val recoveredCameraCaptures = mutableStateListOf<RecoveredCameraCapture>()
 
     private fun onCameraResult(success: Boolean) {
@@ -148,10 +154,12 @@ class ExpressiveActivity : FragmentActivity() {
         val target = pendingCameraTarget
         pendingCameraPath = null
         pendingCameraTarget = null
-        if (success && target != null) retainCapture(file, pendingCameraIsVideo, target) else file.delete()
+        val original = pendingCameraDraft
+        pendingCameraDraft = null
+        if (success && target != null) retainCapture(file, pendingCameraIsVideo, target, original) else file.delete()
     }
 
-    private fun retainCapture(file: File, isVideo: Boolean, target: String) {
+    private fun retainCapture(file: File, isVideo: Boolean, target: String, original: LocalChatDraft? = null) {
         if (file.parentFile != File(filesDir, "cache/expressive-camera") || !file.name.startsWith("camera_")) return
         val uri = if (file.isFile && file.length() > 0) {
             runCatching { FileProvider.getUriForFile(this, "${packageName}.provider", file) }.getOrNull()
@@ -160,7 +168,7 @@ class ExpressiveActivity : FragmentActivity() {
             file.delete()
             return
         }
-        recoveredCameraCaptures += RecoveredCameraCapture(uri, isVideo, target) {
+        recoveredCameraCaptures += RecoveredCameraCapture(uri, isVideo, target, original) {
             recoveredCameraCaptures.removeAll { it.uri == uri }
             file.delete()
         }
@@ -210,9 +218,8 @@ class ExpressiveActivity : FragmentActivity() {
         if (intent?.action != "org.telegram.messenger.DEBUG_EXPRESSIVE") {
             runCatching { ExpressiveLauncher.guardFor(this).beginLaunch() }
         }
-        // P2-A4: startup GC of attachment copies nobody references any more.
-        hostScope.launch(kotlinx.coroutines.Dispatchers.IO) { runCatching { chatDrafts.pruneUnreferencedAttachments() } }
         ApplicationLoader.postInitApplication()
+        hostScope.launch(kotlinx.coroutines.Dispatchers.IO) { runCatching { chatDrafts.pruneAfterStartup() }.onFailure { FileLog.e(it) } }
         AndroidUtilities.checkDisplaySize(this, resources.configuration)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= 21) {
@@ -634,16 +641,17 @@ class ExpressiveActivity : FragmentActivity() {
     }
 
     private suspend fun pickAttachments(kind: MediaKind): List<Uri> {
-        val selection = activeChatSelection ?: error("请先选择会话。")
-        val identity = selection.account
-        fun current() = activeChatSelection == selection && UserConfig.selectedAccount == identity.slot &&
+        val selection = activeChatSelection
+        val share = nav.current as? ExpressiveDestination.ShareSheet
+        val identity = selection?.account ?: share?.session?.owner ?: error("请先选择会话。")
+        fun current() = activeChatSelection == selection && (share == null || nav.current === share) && UserConfig.selectedAccount == identity.slot &&
             identity.isCurrent() && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter
         check(current())
         val uris = suspendCancellableCoroutine<List<Uri>> { cont ->
             check(attachmentContinuation == null) { "文件选择器已打开。" }
             attachmentContinuation = cont
             try {
-                attachmentLauncher.launch(attachmentIntent(kind))
+                attachmentLauncher.launch(attachmentIntent(kind).apply { if (share != null) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true) })
             } catch (err: Exception) {
                 attachmentContinuation = null
                 cont.resumeWith(Result.failure(err))
@@ -695,7 +703,7 @@ class ExpressiveActivity : FragmentActivity() {
 
     private suspend fun requestCameraPermission(): Boolean = requestPermissions(arrayOf(Manifest.permission.CAMERA))
 
-    private suspend fun captureCameraMedia(key: ChatKey, isVideo: Boolean) {
+    private suspend fun captureCameraMedia(key: ChatKey, isVideo: Boolean, original: LocalChatDraft) {
         val selection = activeChatSelection ?: error("请先选择会话。")
         fun current() = activeChatSelection == selection && selection.account == key.account &&
             (if (key.isCommentThread) nav.current is ExpressiveDestination.ChannelComments else nav.visibleChat == key) &&
@@ -718,11 +726,13 @@ class ExpressiveActivity : FragmentActivity() {
         pendingCameraPath = tempFile.absolutePath
         pendingCameraIsVideo = isVideo
         pendingCameraTarget = key.cameraTarget
+        pendingCameraDraft = original
         try {
             if (isVideo) captureVideoLauncher.launch(outputUri) else takePictureLauncher.launch(outputUri)
         } catch (err: Exception) {
             pendingCameraPath = null
             pendingCameraTarget = null
+            pendingCameraDraft = null
             tempFile.delete()
             throw err
         }

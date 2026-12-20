@@ -26,7 +26,7 @@ class ExpressiveComposerTest {
     @Test
     fun refusedMessageComesBackTogetherWithTheNextOne() {
         val sent = LocalChatDraft("第一条", replyId = 7, submission = "token", synced = true)
-        assertEquals(LocalChatDraft("第一条", replyId = 7, synced = true), sent.resumeAfterFailure())
+        assertEquals(LocalChatDraft("第一条", replyId = 7), sent.resumeAfterFailure())
         assertEquals(LocalChatDraft("第一条\n第二条", replyId = 7), sent.withComposerText("第二条").resumeAfterFailure())
 
         val caption = LocalChatDraft(submission = "token").withAttachments(listOf(photo)).withComposerText("第二条").resumeAfterFailure()
@@ -59,7 +59,7 @@ class ExpressiveComposerTest {
         // Whatever is not a matter of time is taken as it is.
         assertEquals(sending, composerEdit(sending, sending))
         assertEquals(written.copy(text = "改了"), composerEdit(written, written.withComposerText("改了")))
-        assertEquals(listOf(photo), composerEdit(sending, written.withAttachments(listOf(photo))).allAttachments)
+        assertEquals(sending, composerEdit(sending, written.withAttachments(listOf(photo))))
     }
 
     private var cloud = NativeDraft()

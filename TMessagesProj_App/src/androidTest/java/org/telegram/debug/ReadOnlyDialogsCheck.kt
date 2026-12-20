@@ -115,6 +115,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
                 "stability" -> checkStability(activity)
                 "adaptive" -> checkAdaptivePerf(activity)
                 "fixes" -> checkAuditFixes(activity)
+                "reliability" -> checkDailyDriver(activity)
                 else -> error("Unknown chat check")
             }
             check(UserConfig.selectedAccount == selectedBefore)

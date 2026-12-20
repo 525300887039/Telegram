@@ -183,9 +183,13 @@ class ExpressiveAuditP0Test {
 
     @Test
     fun shareHelpers_directShareAndGif() {
-        assertEquals(-100123L, parseDirectShareShortcutId("did3_-100123"))
-        assertEquals(0L, parseDirectShareShortcutId("other_1"))
-        assertEquals(0L, parseDirectShareShortcutId(null))
+        val owner = DialogAccount(0, 123, 45)
+        val shortcut = "did4_${owner.key}_-100123"
+        assertEquals(-100123L, parseDirectShareShortcutId(shortcut, owner))
+        assertEquals(0L, parseDirectShareShortcutId(shortcut, owner.copy(loginTime = 46)))
+        assertEquals(0L, parseDirectShareShortcutId(shortcut, owner.copy(slot = 1)))
+        assertEquals(0L, parseDirectShareShortcutId("did3_-100123", owner))
+        assertEquals(0L, parseDirectShareShortcutId(null, owner))
         assertEquals(MediaKind.Gif, classifyShareKind("image/gif", "content://x/1"))
         assertEquals(MediaKind.Photo, classifyShareKind("image/png", "content://x/1"))
         assertEquals(MediaKind.Video, classifyShareKind("video/mp4", "content://x/1"))

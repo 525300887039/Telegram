@@ -11,6 +11,7 @@ import org.json.JSONObject
 import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.SQLite.SQLiteException
 import org.telegram.tgnet.TLRPC
+import org.telegram.ui.expressive.*
 import java.io.File
 
 internal fun NotificationsController.readFixtureThrough(topic: Long, remaining: Int) =
@@ -55,19 +56,40 @@ internal fun Instrumentation.checkReplyKept(await: (String, () -> Boolean) -> Un
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return // Nobody can look at the notifications there.
     val account = AccountInstance.getInstance(0)
     val drafts = account.mediaDataController
-    val chat = DialogObject.makeEncryptedDialogId(9315) // The draft of a secret chat stays on the device.
+    val chat = -9315L
     val tag = NotificationsController.replyKeptTag(0, chat)
     val manager = targetContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    fun keep(text: String, messageId: Int) = runOnMainSync { WearReplyReceiver.keepAsDraft(account, text, chat, 0, messageId) }
-    fun draft() = drafts.getDraft(chat, 0)?.let { it.message to it.reply_to?.reply_to_msg_id }
+    val store = ChatDraftStore(targetContext.getSharedPreferences("expressive_chat_drafts", Context.MODE_PRIVATE))
+    val user = UserConfig.getInstance(0)
+    val key = ChatKey(DialogAccount(0, user.clientUserId, user.loginTime), chat, 4)
+    val before = LocalChatDraft("原稿", replyId = 2, submission = "pending", nextText = "下一条",
+        attachment = DraftAttachment("file", "原文件", "text/plain", MediaKind.Document, 23))
+    val native = drafts.getDraft(chat, 4)
+    val bot = key.copy(dialogId = 9316, topicId = 0)
+    fun keep(text: String, messageId: Int) = runOnMainSync { WearReplyReceiver.keepAsDraft(account, text, chat, 4, messageId) }
     try {
+        for (topic in listOf(4, 5)) {
+            val scope = MediaDataController.forumDraftReply(topic, null)
+            check(scope.reply_to_msg_id == topic && scope.top_msg_id == topic && scope.flags and 1 != 0)
+            val reply = MediaDataController.forumDraftReply(topic, TLRPC.TL_inputReplyToMessage().apply { reply_to_msg_id = 40 })
+            check(reply.reply_to_msg_id == 40 && reply.top_msg_id == topic && reply.flags and 1 != 0)
+        }
+        runOnMainSync { WearReplyReceiver.keepAsDraft(account, "原话题", bot.dialogId, 17, 21) }
+        val saved = store.lockedReplies(bot, allTopics = true).single()
+        check(saved.topicId == 17L && saved.text == "原话题" && store.lockedReplies(bot).isEmpty())
+        store.write(key, before)
         keep("马上到", 18)
-        check(draft() == "马上到" to 18) { "The draft is ${draft()}" }
         await("a notification that says so") { manager.activeNotifications.any { it.tag == tag } }
         keep("带上伞", 19)
-        check(draft() == "马上到\n带上伞" to 18) { "The second reply left ${draft()}" }
+        check(store.lockedReplies(key).map { it.text to it.replyId }.toSet() == setOf("马上到" to 18, "带上伞" to 19))
+        check(store.lockedReplies(key.copy(topicId = 5)).isEmpty())
+        check(store.lockedReplies(key.copy(account = key.account.copy(loginTime = user.loginTime + 1))).isEmpty())
+        check(store.read(key) == before && drafts.getDraft(chat, 4) === native)
     } finally {
-        runOnMainSync { drafts.cleanDraft(chat, 0, false) }
+        store.lockedReplies(bot, allTopics = true).forEach { store.removeLockedReply(bot.copy(topicId = it.topicId), it) }
+        manager.activeNotifications.filter { it.tag == NotificationsController.replyKeptTag(0, bot.dialogId) }.forEach { manager.cancel(it.tag, it.id) }
+        store.lockedReplies(key).forEach { store.removeLockedReply(key, it) }
+        targetContext.getSharedPreferences("expressive_chat_drafts", Context.MODE_PRIVATE).edit().remove(key.storageKey).commit()
         manager.activeNotifications.filter { it.tag == tag }.forEach { manager.cancel(it.tag, it.id) }
     }
 }

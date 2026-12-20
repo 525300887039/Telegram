@@ -37,7 +37,7 @@ private class FixtureComposer(id: Int, val store: ChatDraftStore) {
             refusal?.let { throw NotSubmitted(it) }
             sent.add(Submitted(draft, token, expected, options))
         },
-        notifications = events
+        notifications = events, verifyHandoff = { _, proof -> proof.complete }
     )
     private val rows = listOf(CachedMessage(1, "消息 1", 1_700_000_000, false, true))
 
@@ -128,6 +128,10 @@ internal fun ReadOnlyDialogsCheck.checkSendingAfterLeaving(activity: Activity, s
         check(chat.draft.let { it.text == text && it.submission.isNotEmpty() }) { "${chat.draft}" }
     }
     sendAndLeave("发完就走")
+    open(activity, chat)
+    android.os.SystemClock.sleep(3300)
+    check(!has("没有发出，放回输入框") && runCatching { store.restoreUnsubmitted(chat.key, chat.draft.submission) }.isFailure)
+    leave(activity)
     runOnMainSync { chat.gate.complete(Unit) }
     await("the message goes out") { chat.sent.size == 1 }
     open(activity, chat)

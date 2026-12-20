@@ -226,7 +226,7 @@ internal fun ExpressiveRootScreen(
                 if (nav.current is ExpressiveDestination.ShareSheet) {
                     nav.pop()
                 }
-                nav.push(ExpressiveDestination.ShareSheet(action.pending))
+                nav.push(ExpressiveDestination.ShareSheet(action.pending, activeAccount))
             }
             is ExpressiveIncomingAction.OpenSettings -> {
                 hideKeyboardNow()
@@ -998,24 +998,10 @@ internal fun ExpressiveRootScreen(
                                             onOpenUsername = { username -> openUsernameTarget(username) },
                                             onOpenUrl = callbacks.onOpenUrl,
                                             onOpenPeer = { dialogId, messageId -> openPeer(dialogId, messageId, from = reading.dialogId) },
-                                            onOpenDialogWithDraft = { dialogId, topicId, text ->
-                                                scope.launch {
-                                                    val sel = resolveDialogSelectionById(reading.account, dialogId, 0, topicId)
-                                                    if (sel == null) {
-                                                        Toast.makeText(context, "目标会话不可用", Toast.LENGTH_SHORT).show()
-                                                        return@launch
-                                                    }
-                                                    val draftKey = ChatKey(sel.account, sel.dialogId, topicId)
-                                                    val existing = runCatching { chatDrafts.read(draftKey) }.getOrNull()
-                                                    if (existing != null && existing.submission.isEmpty()) {
-                                                        runCatching { chatDrafts.write(draftKey, existing.copy(text = text, entitySpans = emptyList())) }
-                                                    }
-                                                    if (sel.dialogId == reading.dialogId && sel.account == reading.account) {
-                                                        draftReloadNonce++
-                                                    }
-                                                    hideKeyboardNow()
-                                                    nav.openChat(sel.copy(initialTopicId = topicId))
-                                                }
+                                            onOpenDialogWithDraft = { sel ->
+                                                if (sel.dialogId == reading.dialogId) draftReloadNonce++
+                                                hideKeyboardNow()
+                                                nav.openChat(sel)
                                             },
                                             onRegisterBackHandler = onRegisterChatBackHandler,
                                             onAccountGone = {
@@ -1167,18 +1153,20 @@ internal fun ExpressiveRootScreen(
                                             Button(onClick = { nav.pop() }) { Text(Ex.back) }
                                         }
                                     } else {
-                                        ExpressiveShareSheetScreen(
-                                            account = shareAcc,
-                                            pending = destination.pending,
-                                            onSentAndOpen = { sel ->
-                                                hideKeyboardNow()
-                                                nav.popToChatOrOpen(sel)
-                                            },
-                                            onCancel = {
-                                                hideKeyboardNow()
-                                                nav.pop()
-                                            }
-                                        )
+                                        key(destination.pending.token) {
+                                            ExpressiveShareSheetScreen(
+                                                account = shareAcc,
+                                                pending = destination.pending,
+                                                session = destination.session,
+                                                current = { nav.current === destination },
+                                                onSentAndOpen = { sel ->
+                                                    if (nav.finishShare(destination.pending.token, sel)) hideKeyboardNow()
+                                                },
+                                                onCancel = {
+                                                    if (nav.finishShare(destination.pending.token)) hideKeyboardNow()
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                                 ExpressiveDestination.Home -> if (inChat && debugDemoAllowed) {

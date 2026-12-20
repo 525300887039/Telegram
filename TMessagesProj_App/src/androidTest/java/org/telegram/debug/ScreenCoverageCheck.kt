@@ -404,7 +404,7 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
         check(ready.target == target && ready.uri.lastPathSegment == file.name && !ready.isVideo)
         val second = recreate(first)
         val restored = checkNotNull(captureOf(second)) { "Unconsumed camera result lost on second recreation" }
-        check(restored.uri == ready.uri && restored.target == target && !restored.isVideo)
+        check(restored.uri == ready.uri && restored.target == target && !restored.isVideo && restored.needsDecision)
         runBlocking(Dispatchers.Main) { restored.onConsumed() }
         check(!file.exists() && captureOf(recreate(second)) == null) { "Consumed camera result replayed" }
     } finally { file.delete() }

@@ -74,7 +74,10 @@ internal sealed interface ExpressiveDestination {
         val selection: ChatSelection,
         val seedMessages: List<CachedMessage> = emptyList()
     ) : ExpressiveDestination
-    data class ShareSheet(val pending: ExpressivePendingShare) : ExpressiveDestination
+    data class ShareSheet(val pending: ExpressivePendingShare, val owner: DialogAccount? = null) : ExpressiveDestination {
+        // Keep attempted destinations across lock/unlock and remounts of this sheet only.
+        val session = ShareSession(pending, owner)
+    }
 }
 
 /** Strongly-typed navigation back stack for Expressive screens and future dual-pane layouts. */
@@ -133,6 +136,14 @@ internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
             return true
         }
         return false
+    }
+
+    /** Only the owner of the visible sheet can complete or cancel it. */
+    fun finishShare(token: Long, target: ChatSelection? = null): Boolean {
+        if ((current as? ExpressiveDestination.ShareSheet)?.pending?.token != token) return false
+        pop()
+        if (target != null) popToChatOrOpen(target)
+        return true
     }
 
     fun popToChatOrOpen(selection: ChatSelection, initialAnchorId: Int = 0, autoOpenSearch: Boolean = false) {

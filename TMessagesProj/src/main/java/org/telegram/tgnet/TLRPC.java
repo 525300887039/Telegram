@@ -60096,7 +60096,7 @@ public class TLRPC {
                         }
 
                         if ((id < 0 || send_state == 3 || legacy || isPollWithAttachedMedia) && attachPath.startsWith("||")) {
-                            String args[] = attachPath.split("\\|\\|");
+                            String args[] = attachPath.split("\\|\\|", -1); // Keep the empty path after the last secret-chat parameter.
                             if (args.length > 0) {
                                 if (params == null) {
                                     params = new HashMap<>();

@@ -331,8 +331,11 @@ internal class VoiceRecorderController(
     var holdLocked by mutableStateOf(false)
         private set
     private var attachWhenReady = false
+    private var recordingBase: LocalChatDraft? = null
+    var replace by mutableStateOf<LocalChatDraft?>(null)
+        private set
     /** Gesture ended while the recorder was still starting: 1 = stop + attach, 2 = cancel. */
-    var pendingAfterStart by mutableIntStateOf(0)
+    private var pendingAfterStart = 0
 
     /** The chat is not on the screen any more. */
     private var left = false
@@ -388,19 +391,40 @@ internal class VoiceRecorderController(
                 return@launch
             }
             recorded = VoiceRecording(current.file, current.mime, waveform, elapsedSeconds)
-            if (attachWhenReady && !left && !occupied) {
-                attachRecorded()
-            } else {
-                store?.keepRecording(key, recorded)
-                if (left) finishedAway++
+            store?.keepRecording(key, recorded)
+            if (left) finishedAway++
+            if (attachWhenReady && !left && !away && wanted) {
+                val before = recordingBase
+                if (before == null || runCatching { store?.read(key)?.sameContent(before) }.getOrNull() == true) attachRecorded()
+                else error = "录音期间草稿已变化，录音已保留，请核对后再加入。"
             }
         }
     }
 
     fun attachRecorded() {
         val voice = recorded ?: return
-        release()
+        if (!wanted) return
+        runCatching {
+            val current = store?.read(key)
+            check(current == null || current.submission.isEmpty()) { "提交尚未完成，录音已保留。" }
+            if (current?.hasAttachments == true) replace = current else addVoice(voice)
+        }.onFailure { error = it.message }
+    }
+
+    fun confirmReplacement(confirmed: Boolean) {
+        val before = replace ?: return
+        replace = null
+        if (!confirmed || !wanted) return
+        runCatching {
+            check(store?.read(key)?.sameContent(before) == true) { "草稿已变化，录音已保留。" }
+            addVoice(checkNotNull(recorded))
+        }.onFailure { error = it.message }
+    }
+
+    private fun addVoice(voice: VoiceRecording) {
+        check(voice.file.isFile && voice.file.length() > 0L) { "录音文件已不可用，未替换附件。" }
         onVoiceReady(voice.attachment())
+        release()
     }
 
     fun discardRecorded() {
@@ -445,6 +469,7 @@ internal class VoiceRecorderController(
             holdActive = false
             return
         }
+        recordingBase = runCatching { store?.read(key) }.getOrNull()
         starting = true
         pendingAfterStart = 0
         submissionScope.launch {
@@ -464,6 +489,11 @@ internal class VoiceRecorderController(
             engine = started
             elapsedSeconds = 0
             recording = true
+            // Consume the gesture inside this start attempt. A recomposition cannot cancel the stop.
+            val action = pendingAfterStart
+            pendingAfterStart = 0
+            if (action == 1) delay(400)
+            if (action != 0 && engine === started) finishStop(keepFile = action == 1, attach = action == 1)
         }
     }
 
@@ -490,10 +520,10 @@ internal class VoiceRecorderController(
     }
 
     fun beginHold() {
+        if (!enabled || occupied || starting || !free) return
         holdLocked = false
         pendingAfterStart = 0
         error = null
-        if (!enabled || occupied || starting || !free) return
         val restr = voiceRestriction
         if (restr != null) {
             error = restr
@@ -551,7 +581,8 @@ internal fun rememberVoiceRecorderController(
     val controller = remember(key, store) { VoiceRecorderController(context.applicationContext, key, store) }
     controller.permissionRequester = LocalAudioPermissionRequester.current
     controller.enabled = draft.submission.isEmpty()
-    controller.occupied = draft.allAttachments.any { it.kind != MediaKind.Voice }
+    // A finished recording may replace existing attachments only through the review dialog.
+    controller.occupied = draft.submission.isNotEmpty()
     controller.voiceRestriction = voiceRestriction
     controller.onVoiceReady = onVoiceReady
     VoiceRecorderEffects(controller)
@@ -580,14 +611,6 @@ internal fun VoiceRecorderEffects(controller: VoiceRecorderController) {
         }
     }
     LaunchedEffect(controller, lifecycle, VoiceRecorderController.finishedAway) { controller.enter() }
-    LaunchedEffect(controller, controller.recording, controller.pendingAfterStart) {
-        if (controller.recording && controller.pendingAfterStart != 0) {
-            val action = controller.pendingAfterStart
-            controller.pendingAfterStart = 0
-            delay(if (action == 1) 400 else 0)
-            controller.finishStop(keepFile = action == 1, attach = action == 1)
-        }
-    }
     LaunchedEffect(controller, controller.recording) {
         if (controller.recording) {
             val startMs = System.currentTimeMillis()
@@ -606,6 +629,10 @@ internal fun ChatVoiceRecorderBar(controller: VoiceRecorderController, triggerRe
         if (triggerRecordNonce > 0 && controller.free) controller.requestAndStartRecording()
     }
 
+    controller.replace?.let { original ->
+        ConfirmAttachmentReplacement(original, onReplace = { controller.confirmReplacement(true) },
+            onCancel = { controller.confirmReplacement(false) })
+    }
     val recorded = controller.recorded
     if (controller.recording || controller.stopping) {
         Surface(

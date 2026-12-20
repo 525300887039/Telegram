@@ -315,7 +315,7 @@ internal fun forwardKindRestriction(slot: Int, targetDialogId: Long, source: TLR
     return refused?.let { "该会话不允许发送$it，没有转发。" }
 }
 
-private fun resolveForwardTopMessage(
+internal fun resolveForwardTopMessage(
     controller: MessagesController,
     slot: Int,
     target: ForwardTarget

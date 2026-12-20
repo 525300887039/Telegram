@@ -196,7 +196,7 @@ internal data class TransferBadge(val size: String)
     }
     if (badge == null) (error ?: state.error)?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     if (confirm) AlertDialog(onDismissRequest = { if (!busy) confirm = false }, title = { Text("取消本次发送？") }, text = {
-        Text("停止原生上传并移除待发消息。本机提交副本保留；已交付服务器的消息可能无法取消，请刷新核对。")
+        Text("停止上传并移除待发消息。已交付服务器的消息可能无法取消，请刷新核对。")
     }, confirmButton = { TextButton(enabled = !busy, onClick = { action(true) }) { Text("确认取消发送") } },
         dismissButton = { TextButton(enabled = !busy, onClick = { confirm = false }) { Text("继续发送") } })
 }

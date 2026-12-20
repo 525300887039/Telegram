@@ -60,7 +60,8 @@ internal fun mapScheduledTlMessages(messages: List<TLRPC.Message>): List<Schedul
             )
         }
 
-internal fun nativeScheduledMessagesProvider(key: ChatKey): ScheduledMessagesProvider {
+internal fun nativeScheduledMessagesProvider(key: ChatKey): ScheduledMessagesProvider? {
+    if (isSecretDialog(key.dialogId)) return null
     val controller = MessagesController.getInstance(key.account.slot)
     return ScheduledMessagesProvider(
         load = {

@@ -206,6 +206,14 @@ internal fun ReadOnlyDialogsCheck.checkRecordingIsKept(activity: Activity, folde
     settle()
     check(store.keptRecording(key) == null && files().isEmpty() && !says("语音试听"))
 
+    // A release while starting must stop the same engine even after a recomposition.
+    slowStart = CountDownLatch(1)
+    runOnMainSync { checkNotNull(controller).apply { beginHold(); finishHold(350) } }
+    settle()
+    checkNotNull(slowStart).countDown()
+    await("slow recorder stopped and attached once") { attached.size == 2 && !player.isRecordingAudio }
+    check(store.keptRecording(key) == null && File(attached.last().path).delete())
+
     // The chat is left while the recorder is still on its way.
     slowStart = CountDownLatch(1)
     start()

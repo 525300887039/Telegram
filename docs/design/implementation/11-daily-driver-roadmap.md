@@ -30,18 +30,18 @@
 - 回归先重现了普通消息回执后数据库仍指向原负 ID、不同会话回执误写两种情况。修复后同时验证当前会话、原始 ID、随机 ID、提交令牌及可用的回执。密聊用实际 `TL_message_secret` 测试空附件路径序列化和负 ID 回执。混合批次的恢复覆盖首项有、无回执及第二项尚未尝试，并在独立进程重读附件和下一条文字。
 - 锁定通知回复按登录身份、会话和话题单独保留。显式提交副本只保留正文、文件名和时间，密聊和限时消息排除。密聊隐藏并阻止云端历史、搜索、在线 GIF 和行内查询及定时发送。相机恢复、慢启动录音、投票取消、评论快捷键和行内查询均有针对性检查。
 
-**提交前验收**使用基线 `7a374a9316465a4659233ff890ed81f696f2dbfd` 加本节改动。首次盘点的 249 例和首轮实现的 262 例仅为历史结果。最终 arm64、afat 各强制执行 23 个 JVM 测试类、271 例，均无失败、错误或跳过。六个 APK 构建成功。四个主包 DEX 最大寄存器数分别为 Debug 204、Release 223。双 Release 的 R8 审计各覆盖 1,491 个 Expressive 类、644 个核心类、1,951 个成员引用和 3 个反射桥接签名，缺失符号为 0。签名 v1/v2、16 KiB ZIP 对齐、版本、基线 revision 及 38/65 MiB 上限通过。签名仍使用仓库示例证书。
+**提交前验收**使用基线 `7a374a9316465a4659233ff890ed81f696f2dbfd` 加本节改动。首轮实现的 262 例仅为历史结果。最终提交为 `28bef2b513e7783af36b7249430e5cfea9976d47`。arm64、afat 各强制执行 23 个 JVM 测试类、271 例，均无失败、错误或跳过。六个 APK 构建成功。四个主包 DEX 最大寄存器数分别为 Debug 204、Release 223。双 Release 的 R8 审计各覆盖 1,491 个 Expressive 类、644 个核心类、1,951 个成员引用和 3 个反射桥接签名，缺失符号为 0。签名 v1/v2、16 KiB ZIP 对齐、版本、候选提交 revision 及 38/65 MiB 上限通过。签名仍使用仓库示例证书。详细证据见[第一阶段复验记录](../evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)。
 
-| 提交前产物 | SHA-256 |
+| 候选提交产物 | SHA-256 |
 | --- | --- |
-| arm64 Release（24,873,370 字节） | `663a3dfa2b0399c08788f303ee0242b302f24f6485582a6ec2ac609301ef33e1` |
-| afat Release（60,989,497 字节） | `d8ecd6a4c889371b0f229e194636b9861a99b165a2e9d93d603071ca73a8385d` |
+| arm64 Release | `c2db793727b03add3678e5b42c40ae4236e7f4226f355c7320ea68370dcda010` |
+| afat Release | `9d2bb04c54896ce022abe670ae97d21299b1552c5a26fd5a0d0bcf197628a2c9` |
 | arm64 Debug | `464ce3abed220e28ab9dc0fabc6d8736f2a7312b746a84ee8a252968935fc550` |
 | afat Debug | `57b0286f16b80271718aaa85f5101d71f3de99fab6c8454a58c3f98d9619fec4` |
 | arm64 AndroidTest | `6374deaab8b271be967f1627132b38a8de3151dfc44074e1271375937310cd44` |
 | afat AndroidTest | `c2c54051eb5af9288175ffe7af8a0363fd34ec1592561415b38b2a0584d236a1` |
 
-未登录 AOSP Android 15（API 35，x86_64，1600×2560，320 dpi）使用表中的 afat Debug 和 AndroidTest。安装后逐包核对哈希。此前查看器的页面回调早于无障碍窗口，测试已改为同时等待页码和下一项控件，仍检查每次翻页的打开记录。最终在竖屏逐套确认 `reliability`、`transfers`、`transfer-restore`、`business` 和 `fixes` 均通过，`fixes` 共 54 项。未登录、未向服务器发送消息。
+未登录 AOSP Android 15（API 35，x86_64，1600×2560，320 dpi）使用候选提交的 afat Debug 和 AndroidTest。安装后逐包核对哈希。此前查看器的页面回调早于无障碍窗口，测试已改为同时等待页码和下一项控件，地图系统提示也已在检查中关闭。最终在 `emulator-5586` 上逐套确认 `reliability`、`transfers`、`transfer-restore`、`business` 和 `fixes` 均通过，`fixes` 共 54 项。未登录、未向服务器发送消息。设备包哈希和边界见[第一阶段复验记录](../evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)。
 
 第二阶段需从已提交源码重建候选包。真实收发、付费响应、发言身份、系统回收时序、跨设备草稿、推送延迟、通话和长期后台稳定性仍待专用测试账号验收。
 

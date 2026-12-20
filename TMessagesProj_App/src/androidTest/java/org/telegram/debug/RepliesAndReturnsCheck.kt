@@ -249,7 +249,9 @@ internal fun ReadOnlyDialogsCheck.checkSharedCards(activity: Activity, store: Ch
         check(leaving("打开地图").dataString.orEmpty().startsWith("https://www.openstreetmap.org/?mlat=31.234500&mlon=121.473700")) { "Without a map: ${left.single()}" }
         without = setOf("geo", "https")
         tap("打开地图")
-        await("nothing can show it") { has("没有可以显示地图的应用") }
+        await("nothing can show it") { has("没有可以显示地图的应用") && has("知道了") }
+        tap("知道了")
+        await("venue visible after dismissing the error") { !has("没有可以显示地图的应用") && has("人民公园") }
         without = emptySet()
         val held = generateSequence(nodes().first { it.text?.toString() == "人民公园" }) { it.parent }.first { it.isLongClickable }
         check(held.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) { "The card swallows a long press" }

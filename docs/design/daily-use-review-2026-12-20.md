@@ -1,8 +1,8 @@
 # TG Expressive 日常可用性盘点与迭代计划
 
-2026-12-20 · 审查版本 `fix/audit-2026-12-15` / `7a374a931` · Telegram Android 客户端 13.4.4（74079）
+2026-12-20 盘点基线 · 第一阶段候选提交 `28bef2b513e7783af36b7249430e5cfea9976d47` · Telegram Android 客户端 13.4.4（74079）
 
-**建议先用它读频道、试用普通聊天，重要通知保留一个可靠的接收端。** 阅读、查找、输入、收发和媒体的常用操作已有入口。作为唯一主力客户端之前，建议先解决草稿被改写、分享漏附件、评论跳过确认和本机副本留存问题，再用收件端及第二台设备核对实际结果。
+**建议先用它读频道、试用普通聊天，重要通知保留一个可靠的接收端。** 第一阶段已经完成草稿、分享、评论确认和本机交接保护，并在未登录隔离设备上完成复验。作为唯一主力客户端之前，仍需用获授权的收件端及第二台设备核对真实送达、跨设备草稿和后台通知。
 
 这里按中文用户日常在手机和平板之间切换、处理私聊、群组和频道的场景排序。若日常工作依赖通话，来电与蓝牙验收应与收发验收一起进行。文中的优先级和试用门槛是本轮建议，历史验收只适用于其标明的版本。
 
@@ -27,12 +27,12 @@
 
 | 层次 | 截至盘点日能确认的结果 |
 | --- | --- |
-| 本地代码 | `7a374a931`，最后一次提交在 12 月 17 日。相对本地及远端 `master` 的 `9243a70bc` 多 33 个提交，涉及 122 个文件。其中 26 个修复提交、1 个功能提交、3 个测试提交、3 个文档提交。Expressive 主界面有 89 个 Kotlin 文件 |
+| 本地代码 | 盘点基线为 `7a374a931`。第一阶段候选提交为 `28bef2b513e7783af36b7249430e5cfea9976d47`，新增消息交接、草稿恢复、分享保护和对应测试。Expressive 主界面有 89 个 Kotlin 文件 |
 | 远端仓库 | [分支列表](https://github.com/525300887039/Telegram/branches)未见本地修复分支。`release/v2.2.0-standalone` 指向合并 13.4.4 之前的 `ed2ae15ae`。按本地提交查询到 0 次 Actions 运行。[最近一次成功运行](https://github.com/525300887039/Telegram/actions/runs/47981039921)是 `c8f58e1e7` 的 Debug 检查，Release 作业跳过 |
 | 上游 | 本地 `upstream/master` 在 `7606ec2c4`。在线核对[上游 13.4.6](https://github.com/TelegramMessenger/Telegram-Android/commit/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7)为 `4a0740dc2`（7421），中间还有 13.4.5。差异触及 `MessageObject`、`MessagesController`、`SendMessagesHelper`，建议单独验证合并 |
 | 应用架构 | Debug 和 Release 都走 [ExpressiveActivity](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveActivity.kt) 和 Compose Material 3 Expressive，复用 Telegram 核心、SQLite、媒体与通话服务。主导航为消息、联系人、设置。旧 Java UI 已移除。最低 API 23，目标与编译 SDK 36 |
-| 本轮本机验证 | Windows、JDK 17、Gradle 9.9.2 离线增量构建。强制重跑两个 Debug JVM 任务，各 21 个测试类、249/249 通过，失败、错误、跳过均为 0。两边是同一组用例。arm64 和 afat 的 Debug、AndroidTest、Release 六个组装任务都成功，两个 Release 复用最新产物。43 个已跟踪 JS/MJS 逐文件语法检查通过 |
-| 本轮未做 | 无已连接的 ADB 设备，未安装或启动 APK，没有操作真实账号。当前设备集成功能未启用，AndroidTest 只完成组装和验签。此前 MuMu 的部分检查、平板的旧版数据和本轮 JVM 结果分别记录 |
+| 第一阶段本机验证 | Windows、JDK 17、Gradle 9.9.2。arm64、afat 各强制重跑 23 个 JVM 测试类，271/271 通过，失败、错误、跳过均为 0。Debug、AndroidTest 和双 Release 构建及静态检查成功。候选包 revision 为 `28bef2b5`，证据见[第一阶段复验记录](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md) |
+| 第一阶段未做 | 没有操作真实账号。真实服务器送达、跨设备草稿、锁屏推送、系统回收时序、实际付费行为、通话和连续七天稳定性仍待第二阶段。设备结果来自未登录隔离环境 |
 
 ### 当前 Release 产物
 
@@ -54,7 +54,7 @@
 | [`b1609d16b` 平板 Release](evidence/telegram-tablet-tb321fu/13.4.4-b1609d16b.md) | TB321FU、API 36，已登录只看列表和设置。3 次冷启动中位数 243 ms，横屏列表 2,160 帧中 20 帧卡顿，P95 为 6–8 ms，卡顿率 0.93%。当时通知权限未授予 | 当前提交的聊天滚动、中文打字、长时间内存和耗电、实际提醒 |
 | [`d4185c7dd` 平板 Beta](evidence/telegram-tablet-tb321fu/13.4.4-d4185c7dd.md) | 未登录横竖屏各 13/13，另做 180 轮本地播放释放。临时库覆盖迁移和索引中断，群组邀请走到接听命令解析 | 新版实机结果、真实大库升级、播放器数小时稳定性、实际入会 |
 | [12 月 15 日起的 MuMu 记录](implementation/10-daily-driver-audit-fixes-and-completeness.md#L447) | 有官方公开频道只读浏览、外链、播放及部分隔离检查记录。模拟器键盘和音频时钟有限制 | 12 月 17 日最后一批代码完整通过全部套件、第三方拼音输入、真机蓝牙和系统推送 |
-| 当前 [测试入口](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ReadOnlyDialogsCheck.kt#L72) | 常规 13 套外另有 `stability` 和 [`fixes`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/AuditFixesCheck.kt#L68)。`fixes` 已登记 54 个分项，覆盖 12 月 17 日的两批改动 | 54 是源码中的检查项数。当前提交仍需设备逐项运行，不能计入本轮通过数 |
+| 当前 [测试入口](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ReadOnlyDialogsCheck.kt#L72) | 常规 13 套外另有 `stability`、`reliability` 和 [`fixes`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/AuditFixesCheck.kt#L68)。第一阶段候选包上的 `reliability`、`transfers`、`transfer-restore`、`business` 和 54 个 `fixes` 分项均已通过 | 这些结果属于未登录隔离环境。真实服务器、跨设备和后台行为仍未验证 |
 
 ## 3. 全量功能盘点
 

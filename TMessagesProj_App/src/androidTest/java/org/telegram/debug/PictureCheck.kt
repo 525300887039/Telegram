@@ -93,6 +93,13 @@ internal fun ReadOnlyDialogsCheck.checkPicturePage(activity: Activity, folder: F
         check(read.width in wanted - 3..wanted && abs(read.width * shape.second / shape.first - read.height) < 3) { "$shape read for $side is ${read.width} x ${read.height}" }
     }
     val metrics = activity.resources.displayMetrics
+    // The platform fits this dialog outside a side cutout. Measure its available width independently.
+    val availableWidth = if (android.os.Build.VERSION.SDK_INT >= 30) {
+        val window = activity.windowManager.currentWindowMetrics
+        val safe = window.windowInsets.getInsetsIgnoringVisibility(
+            android.view.WindowInsets.Type.displayCutout() or android.view.WindowInsets.Type.navigationBars())
+        window.bounds.width() - safe.left - safe.right
+    } else metrics.widthPixels
     val image = picture(File(folder, "page.png"), 2560, 1440)
     fun photo(id: Int, timer: Int = 0) = CachedMessage(id, "", id, mine = timer > 0, replyable = true, secretMediaTtlSeconds = timer,
         media = CachedMedia(MediaKind.Photo, "图 $id", file = image, image = image, secretTtlSeconds = timer))
@@ -100,7 +107,7 @@ internal fun ReadOnlyDialogsCheck.checkPicturePage(activity: Activity, folder: F
     val label = "全屏本机图片"
     await("the page") { hasDescription(label) && has("关闭查看器") && has("放大") && has("1 / 2") }
     val page = frame(label)
-    check(page.width() >= metrics.widthPixels * 0.95f && page.height() >= metrics.heightPixels * 0.8f) { "The picture has only $page" }
+    check(page.width() >= availableWidth * 0.95f && page.height() >= metrics.heightPixels * 0.8f) { "The picture has only $page" }
 
     /** How much of the page is picture, along the lines through its middle. */
     fun covered(color: Int = Color.MAGENTA): Pair<Float, Float> {
@@ -127,7 +134,7 @@ internal fun ReadOnlyDialogsCheck.checkPicturePage(activity: Activity, folder: F
     // What says that a picture is timed is on the same page, above the picture.
     show(activity) { LocalMediaViewer(listOf(photo(3, timer = 30)), 3, onClose = {}) }
     await("the timed picture") { hasDescription(label) && has("限时媒体 · 30秒") }
-    check(frame(label).let { it.width() >= metrics.widthPixels * 0.95f && it.contains(bounds("限时媒体 · 30秒")) }) { "The notice is beside the page: ${bounds("限时媒体 · 30秒")}" }
+    check(frame(label).let { it.width() >= availableWidth * 0.95f && it.contains(bounds("限时媒体 · 30秒")) }) { "The notice is beside the page: ${bounds("限时媒体 · 30秒")}" }
 
     val film = CachedMessage(4, "", 4, false, true, media = CachedMedia(MediaKind.Video, "视频 4", file = clip))
     show(activity) { LocalMediaViewer(listOf(film), 4, onClose = {}) }

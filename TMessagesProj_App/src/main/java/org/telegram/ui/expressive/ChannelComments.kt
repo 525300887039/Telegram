@@ -1,5 +1,6 @@
 package org.telegram.ui.expressive
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -74,7 +75,8 @@ internal fun nativeChannelCommentsLoader(): ChannelCommentsLoader = ChannelComme
     check(permissionIdentityValid(key)) { "账号或锁定状态已变化。" }
     controller.putUsers(response.users, false)
     controller.putChats(ArrayList(response.chats.filter { it !is TLRPC.TL_community }), false)
-    val root = response.messages.firstOrNull() ?: error("未找到关联讨论消息。")
+    val root = response.messages.firstOrNull { it !is TLRPC.TL_messageEmpty && it.id > 0 }
+        ?: error("未找到关联讨论消息，原帖可能已删除。")
     val discussionDialogId = DialogObject.getPeerDialogId(root.peer_id)
     check(discussionDialogId != 0L) { "关联讨论群地址无效。" }
     val safe = cachedMessage(root, root.id, root.date, root.out, root.ttl_period, ignoredRestrictionReasonsForAccount(selection.account.slot))
@@ -93,6 +95,8 @@ internal fun ColumnScope.ChannelCommentsScreen(
     onOpenUsername: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
     onOpenPeer: ((dialogId: Long, messageId: Int) -> Unit)? = null,
+    onCancelPendingOrigin: () -> Unit = {},
+    originPending: () -> Boolean = { false },
     onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
     onAccountGone: () -> Unit = {}
 ) {
@@ -105,7 +109,17 @@ internal fun ColumnScope.ChannelCommentsScreen(
         loading = true
         error = null
         try {
-            anchor = loader.resolveDiscussion(destination.selection, destination.channelMessageId)
+            val account = destination.selection.account
+            val channel = ChatKey(account, destination.selection.dialogId)
+            fun current() = account.slot == UserConfig.selectedAccount && permissionIdentityValid(channel)
+            check(current()) { "账号或锁定状态已变化，请重新打开评论区。" }
+            // A return to these comments also works offline. A new visit resolves the association afresh.
+            val resolved = destination.visit.discussion ?: loader.resolveDiscussion(destination.selection, destination.channelMessageId)
+            currentCoroutineContext().ensureActive()
+            check(current()) { "账号或锁定状态已变化，请重新打开评论区。" }
+            check(resolved.matches(destination)) { "关联讨论已变化或原帖已失效，请从频道重新打开。" }
+            destination.visit.discussion = resolved
+            anchor = resolved
         } catch (c: CancellationException) { throw c }
         catch (e: Exception) { error = e.message ?: "无法加载评论区，请重试。" }
         finally { loading = false }
@@ -114,16 +128,8 @@ internal fun ColumnScope.ChannelCommentsScreen(
     val previewText = anchor?.postPreview?.takeIf { it.isNotBlank() }
         ?: destination.postPreview.ifBlank { "频道消息 #${destination.channelMessageId}" }
 
-    Surface(
-        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
-    ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text("频道原帖", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-            Text(previewText, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-    }
+    val post = CommentPost(destination.selection.dialogId, destination.channelMessageId, previewText)
+    if (loading || error != null) CommentPostHeader(post, onOpenPeer)
 
     if (loading) {
         Row(
@@ -164,36 +170,29 @@ internal fun ColumnScope.ChannelCommentsScreen(
     val history = remember(target) { nativeCachedHistory(target, cloudHistory) }
     val position = remember(target) { LazyListState() }
     val metadata = remember(target) { PermissionMetadata() }
-    val permissions = remember(target) { ChatPermissions({ permissionIdentityValid(target) }) { loadPermissionMetadata(target, metadata) } }
+    val permissions = rememberChatPermissions(target, metadata)
     var mediaRevision by remember(target) { mutableIntStateOf(0) }
     var generation by rememberChatNotificationGeneration(target.account, target.dialogId) { mediaRevision++ }
     val active = remember(generation, destination.selection.account) { destination.selection.account.isCurrent() }
     if (!active) { LaunchedEffect(Unit) { onAccountGone() }; return }
     val mediaActive = LocalChatMediaActive.current
-    LaunchedEffect(target, mediaActive) { if (mediaActive && !permissions.ready) permissions.load() }
+    ChatPermissionEffect(target, permissions, mediaActive)
     DisposableEffect(permissions) { onDispose { permissions.close() } }
     DisposableEffect(cloudHistory) { onDispose { cloudHistory.close() } }
-    val returning = remember(target, destination) { destination.visit.arrived }
-    val commentAnchorId = if (returning) 0 else destination.commentId
-    LaunchedEffect(target, commentAnchorId) {
-        if (commentAnchorId > 0) ensureMessageCached(target, commentAnchorId)
-        history.open(if (returning) runCatching { store.read(target).anchor }.getOrDefault(0) else commentAnchorId)
-        destination.visit.arrived = true
-    }
+    val livePrefs = rememberExpressivePreferences()
+    val opening = rememberChatOpening(target, destination.visit, history, position, store,
+        destination.commentId, livePrefs.autoMarkRead) ?: return
     LaunchedEffect(generation) {
-        if (generation > 0) {
-            if (history.initialized) history.refresh() else history.open(commentAnchorId)
-        }
+        if (generation > 0 && history.initialized) history.refresh()
     }
     LaunchedEffect(mediaRevision) {
         if (mediaRevision > 0 && history.initialized) history.remapMedia(target.account.slot)
     }
-    SyncHistoryEffect(target, history, position, mediaActive)
+    SyncHistoryEffect(target, history, position, mediaActive, opening)
     PermissionStatus(permissions)
     CloudHistoryStatus(cloudHistory) {
         scope.launch { if (cloudHistory.retry()) history.refresh() }
     }
-    val livePrefs = rememberExpressivePreferences()
     val seenContent = remember(target) { SeenContentReporter(target) }
     CachedChatBody(
         target = target,
@@ -205,7 +204,7 @@ internal fun ColumnScope.ChannelCommentsScreen(
         onOlder = { scope.launch { history.older() } },
         onNewer = { scope.launch { history.newer() } },
         onRetry = { scope.launch { history.retry() } },
-        onLatest = { scope.launch { history.open() } },
+        onLatest = { history.open() },
         position = position,
         business = remember(target, destination.channelMessageId) {
             nativeChatBusiness(target, metadata, permissions,
@@ -219,13 +218,38 @@ internal fun ColumnScope.ChannelCommentsScreen(
         onOpenUsername = onOpenUsername,
         onOpenUrl = onOpenUrl,
         onOpenPeer = onOpenPeer,
-        stickerProvider = remember(target) { nativeStickerPanelProvider(target) },
+        commentPost = post,
+        onCancelPendingOrigin = onCancelPendingOrigin,
+        originPending = originPending,
+        stickerProvider = remember(target) { nativeStickerPanelProvider(target, metadata, permissions) },
         onOpenDialogWithDraft = null,
-        initialAnchorId = commentAnchorId,
+        onEnsureJumpTarget = { id -> ensureMessageCached(target, id) },
+        onJumpToMessage = { id -> history.openForJump(id) },
+        opening = opening,
+        initialAnchorId = opening.anchorId,
         onRegisterBackHandler = onRegisterBackHandler,
         confirmBeforeSend = livePrefs.confirmBeforeSend,
         autoMarkReadEnabled = livePrefs.autoMarkRead,
         onContentSeen = seenContent::report,
         onRefresh = { generation++ }
     )
+}
+
+internal data class CommentPost(val dialogId: Long, val id: Int, val preview: String)
+
+@Composable
+internal fun CommentPostHeader(post: CommentPost, onOpenPeer: ((Long, Int) -> Unit)?) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+            .clickable(enabled = onOpenPeer != null && post.id > 0, onClickLabel = "查看频道原帖") {
+                onOpenPeer?.invoke(post.dialogId, post.id)
+            }
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("频道原帖", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+            Text(post.preview, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
 }

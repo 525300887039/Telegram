@@ -6,7 +6,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Job
 import org.telegram.tgnet.TLRPC
+
+/** Null while resolving an unread target, zero for latest. Even equal ids have separate owners. */
+internal class ChatJump(val id: Int?, val fromSearch: Boolean, val unread: CachedMessage? = null) {
+    var loading: Job? = null
+    var scroll: Job? = null
+}
 
 /**
  * What is open, picked and reported on the screen of one chat. These are no variables of CachedChatBody, because each of
@@ -21,7 +28,18 @@ internal class ChatScreenState {
     var actionTarget by mutableStateOf<CachedMessage?>(null)
     var retrying by mutableStateOf<Int?>(null)
     var highlightMessageId by mutableStateOf<Int?>(null)
-    var pendingJumpId by mutableStateOf<Int?>(null)
+    var unreadFromJump by mutableStateOf<CachedMessage?>(null)
+    var jump by mutableStateOf<ChatJump?>(null)
+        private set
+
+    val resolvingUnread get() = jump?.let { it.id == null } == true
+
+    fun replaceJump(next: ChatJump? = null) {
+        val old = jump
+        jump = next
+        old?.loading?.cancel()
+        old?.scroll?.cancel()
+    }
     var pinnedListOpen by mutableStateOf(false)
     var stickerSetInput by mutableStateOf<TLRPC.InputStickerSet?>(null)
     var contactCard by mutableStateOf<SharedContact?>(null)
@@ -31,15 +49,13 @@ internal class ChatScreenState {
     var batchForwardOpen by mutableStateOf(false)
     var batchDeleteOpen by mutableStateOf(false)
 
-    // Search in the cloud
-    var cloudHits by mutableStateOf<List<CloudSearchHit>>(emptyList())
-    var cloudCursor by mutableIntStateOf(0)
-    var cloudSearching by mutableStateOf(false)
-    var cloudQuery by mutableStateOf("")
+    // Bound to this login, chat and topic along with the rest of the screen.
+    val search = ChatSearchState()
 
     // Composer
     var tooLong by mutableStateOf(false)
     var emojiPanelOpen by mutableStateOf(false)
+    var pollOpen by mutableStateOf(false)
     var sendReviewActive by mutableStateOf(false)
     var externalSendNonce by mutableIntStateOf(0)
     var externalDraftToSend by mutableStateOf<LocalChatDraft?>(null)

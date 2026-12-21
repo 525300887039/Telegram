@@ -176,6 +176,9 @@ internal suspend fun importAttachment(context: Context, key: ChatKey, uri: Uri, 
         withContext(Dispatchers.IO) { copyAttachment(context, key, uri, kind, file) }
     } catch (error: Throwable) {
         file.delete()
+        if (error is java.io.IOException && AndroidUtilities.isENOSPC(error)) {
+            throw IllegalStateException("设备存储空间不足，原草稿已保留。请释放空间后重试。", error)
+        }
         throw error
     }
 }
@@ -197,7 +200,7 @@ private suspend fun copyAttachment(context: Context, key: ChatKey, uri: Uri, kin
         if (it.moveToFirst()) it.getString(0) else null
     }.orEmpty().replace(Regex("[\\p{Cntrl}/\\\\]"), "_").take(200).ifBlank { "附件" }
     val dir = checkNotNull(file.parentFile)
-    check(dir.mkdirs() || dir.isDirectory)
+    check(dir.mkdirs() || dir.isDirectory) { "无法创建附件目录，请检查设备存储空间后重试。" }
     val maxBytes = maxAttachmentBytesForAccount(key.account.slot)
     resolver.openInputStream(uri)?.use { input -> file.outputStream().use { output ->
         val buffer = ByteArray(65536)
@@ -224,16 +227,45 @@ internal fun validateAttachment(context: Context, key: ChatKey, attachment: Draf
     require(attachment.kind in listOf(MediaKind.Photo, MediaKind.Video, MediaKind.Gif, MediaKind.Document, MediaKind.Voice))
 }
 
+/** One sequential preparation. Only the strict JPEG writer can add files, immediately after exclusive creation. */
+internal class UploadPhotoFiles {
+    private val created = ArrayList<File>(2)
+
+    fun generate(sender: SendMessagesHelper, path: String, sharp: Boolean) =
+        sender.generatePhotoSizesForUpload(path, sharp, created)
+
+    suspend fun release() {
+        if (created.isEmpty()) return
+        withContext(NonCancellable + Dispatchers.IO) {
+            for (file in created) runCatching { file.delete() }
+            created.clear()
+        }
+    }
+
+    suspend fun <T> prepareOnIo(block: suspend CoroutineScope.() -> T): T =
+        prepare { withContext(Dispatchers.IO, block) }
+
+    // Catch outside withContext as well. Cancellation can discard a fully written image on return from IO.
+    suspend fun <T> prepare(block: suspend (UploadPhotoFiles) -> T): T = try {
+        val result = block(this)
+        currentCoroutineContext().ensureActive()
+        result
+    } catch (failure: Throwable) {
+        release()
+        throw failure
+    }
+}
+
 /** Prepare every member before entering the native group. There are no asynchronous gaps between items. */
 internal suspend fun prepareOutgoingMedia(
     context: Context, key: ChatKey, draft: LocalChatDraft, token: String, reply: TLRPC.Message?, top: TLRPC.Message?,
-    options: SendOptions, files: Boolean
-): List<SendMessagesHelper.SendMessageParams> {
+    options: SendOptions, files: Boolean, uploads: UploadPhotoFiles = UploadPhotoFiles()
+): List<SendMessagesHelper.SendMessageParams> = uploads.prepare {
     val attachments = draft.allAttachments
     require(attachments.isNotEmpty())
     val prepared = attachments.mapIndexed { index, attachment ->
         val item = draft.withAttachments(listOf(attachment)).let { if (index == 0) it else it.copy(text = "", entitySpans = emptyList()) }
-        attachmentSendParams(context, key, item, reply, top, token, options, files).apply {
+        attachmentSendParams(context, key, item, reply, top, token, options, files, uploads).apply {
             params["expressive_album_index"] = index.toString()
             params["expressive_keep_draft"] = "1"
         }
@@ -245,13 +277,10 @@ internal suspend fun prepareOutgoingMedia(
         album.forEach { it.value.params["groupId"] = id }
         album.last().value.params["final"] = "1"
     }
-    return prepared
+    prepared
 }
 
-/**
- * Builds local TL media only. sendMessage remains the sole native handoff after final identity checks. Without [files], which not every
- * chat takes, a long picture is not made one.
- */
+/** Build local TL media only. The caller still rechecks identity and the final media kind before handoff. */
 internal suspend fun attachmentSendParams(
     context: Context,
     key: ChatKey,
@@ -260,11 +289,13 @@ internal suspend fun attachmentSendParams(
     top: TLRPC.Message?,
     token: String,
     options: SendOptions = SendOptions(),
-    files: Boolean = true
-): SendMessagesHelper.SendMessageParams = withContext(Dispatchers.IO) {
+    files: Boolean = true,
+    uploads: UploadPhotoFiles = UploadPhotoFiles()
+): SendMessagesHelper.SendMessageParams = uploads.prepareOnIo {
     val attachment = checkNotNull(draft.primaryAttachment)
     validateAttachment(context, key, attachment)
     val quality = attachment.photoQuality(files)
+    if (attachment.kind == MediaKind.Photo) photoSendProblem(quality, files)?.let { error(it) }
     val kind = if (quality == PhotoQuality.Original) MediaKind.Document else attachment.kind
     val captionLimit = serverCaptionLimit(key.account.slot)
     require(draft.text.length <= captionLimit) { "媒体说明最多 $captionLimit 字符，草稿保留。" }
@@ -276,8 +307,20 @@ internal suspend fun attachmentSendParams(
     if (kind == MediaKind.Document) result.params["forceDocument"] = "1"
     if (kind == MediaKind.Photo) {
         val sharp = quality == PhotoQuality.Sharp
-        result.photo = SendMessagesHelper.getInstance(key.account.slot).generatePhotoSizes(null, attachment.path, null, sharp)
-            ?: error("图片无法解码，请作为文件发送。")
+        result.photo = try {
+            uploads.generate(SendMessagesHelper.getInstance(key.account.slot), attachment.path, sharp)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: OutOfMemoryError) {
+            throw IllegalStateException("内存不足，原草稿已保留。请稍后重试。", failure)
+        } catch (failure: Exception) {
+            val reason = if (AndroidUtilities.isENOSPC(failure)) {
+                "设备存储空间不足，原草稿已保留。请释放空间后重试。"
+            } else {
+                "无法保存图片，原草稿已保留。请检查设备存储空间后重试。"
+            }
+            throw IllegalStateException(reason, failure)
+        } ?: error("图片无法解码，原草稿已保留。请重新选择图片。")
         result.sendingHighQuality = sharp
     } else {
         result.document = TLRPC.TL_document().apply {
@@ -430,19 +473,35 @@ internal fun rememberAttachmentPickerController(
         capture.needsDecision = true
         if (!captureAllowed() || !unchanged(original) || selecting) return
         selecting = true
+        error = null
         try {
+            val drafts = checkNotNull(store) { "无法保存草稿，拍摄原件已保留。" }
+            val name = checkNotNull(capture.uri.lastPathSegment) { "无法识别拍摄文件。" }
+            if (drafts.hasCaptureReceipt(key.cameraTarget, name)) {
+                capture.onConsumed()
+                return
+            }
             val kind = if (capture.isVideo) MediaKind.Video else MediaKind.Photo
             val imported = importAttachment(context, key, capture.uri, kind)
-            if (!captureAllowed() || !unchanged(original)) {
-                File(imported.path).delete()
-                error("账号或草稿已变化，拍摄内容未加入。")
+            val next = try {
+                currentCoroutineContext().ensureActive()
+                check(captureAllowed() && unchanged(original)) { "账号或草稿已变化，拍摄内容未加入。" }
+                drafts.commitCapture(key, original, name, imported)
+            } catch (failure: Exception) {
+                // Only this attempt's private copy can be released. The camera owns the original.
+                val unused = runCatching { drafts.read(key).allAttachments.none { it.path == imported.path } }
+                if (unused.getOrDefault(false)) {
+                    File(imported.path).delete()
+                }
+                throw failure
             }
-            val items = current.allAttachments + imported
-            val next = current.withAttachments(items)
-            update(next)
-            check(store == null || store.read(key).sameContent(next)) { "草稿未保存，拍摄内容仍在。" }
-            previewIndex = items.lastIndex
             capture.onConsumed()
+            // onDraft writes through with apply(). Never publish an uncommitted or stale snapshot.
+            val latest = drafts.read(key)
+            if (captureAllowed() && current.sameContent(original) && latest.sameContent(next)) {
+                update(latest)
+                previewIndex = latest.allAttachments.lastIndex
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -462,7 +521,7 @@ internal fun rememberAttachmentPickerController(
         } else AlertDialog(
             onDismissRequest = { later = true },
             title = { Text("将拍摄内容加入当前草稿？") },
-            text = { Text("拍摄期间草稿或页面已变化，请核对后再加入。\n" + draft.text.take(120)) },
+            text = { Text((error ?: "拍摄期间草稿或页面已变化，请核对后再加入。") + "\n" + draft.text.take(120)) },
             confirmButton = { TextButton(onClick = { scope.launch { addCapture(recoveredCapture, draft) } }) { Text("加入草稿") } },
             dismissButton = { Row {
                 TextButton(onClick = recoveredCapture.onConsumed) { Text("丢弃拍摄内容") }
@@ -547,7 +606,8 @@ internal fun AttachmentBannerAndPreview(
     draft: LocalChatDraft,
     controller: AttachmentPickerController,
     onDraft: (LocalChatDraft) -> Unit,
-    files: Boolean = true
+    files: Boolean = true,
+    review: PhotoReview = rememberPhotoReview(draft.allAttachments, files)
 ) {
     if (controller.selecting) {
         Text("正在读取所选文件…", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -556,7 +616,6 @@ internal fun AttachmentBannerAndPreview(
         Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
     }
     val all = draft.allAttachments
-    val qualities = rememberPhotoQualities(all, files)
     if (all.isNotEmpty()) {
         val totalBytes = all.sumOf { it.bytes }
         Surface(
@@ -606,6 +665,9 @@ internal fun AttachmentBannerAndPreview(
                             ) {
                                 Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text("${idx + 1}. ${att.name}", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+                                    if (att.kind == MediaKind.Photo) review[att.path]?.let { quality ->
+                                        Text(quality.label, style = MaterialTheme.typography.labelSmall)
+                                    }
                                     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                         TextButton(onClick = { controller.openPreview(idx) }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("预览", style = MaterialTheme.typography.labelSmall) }
                                         if (idx > 0) {
@@ -634,15 +696,17 @@ internal fun AttachmentBannerAndPreview(
                         }
                     }
                 }
-                attachmentNote(all, qualities)?.let {
-                    Text(it, Modifier.padding(horizontal = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                attachmentNote(all, review)?.let {
+                    val blocked = review.blockingReason != null && review.blockingReason != CHECKING_PHOTOS
+                    Text(it, Modifier.padding(horizontal = 6.dp), style = MaterialTheme.typography.bodySmall,
+                        color = if (blocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
         controller.previewIndex?.let { idx ->
             val selectedAtt = all.getOrNull(idx)
             if (selectedAtt != null) {
-                LocalMediaViewer(listOf(CachedMessage(1, draft.text, 0, true, false, media = selectedAtt.media(qualities[selectedAtt.path] ?: PhotoQuality.Standard))), 1) { controller.closePreview() }
+                LocalMediaViewer(listOf(CachedMessage(1, draft.text, 0, true, false, media = selectedAtt.media(review[selectedAtt.path] ?: PhotoQuality.Standard))), 1) { controller.closePreview() }
             }
         }
     }

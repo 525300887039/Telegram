@@ -43,7 +43,21 @@ internal enum class SettingsSubSection(val key: String, val title: String) {
 }
 
 /** One visit to a chat. The message or the search that it begins with is for the arrival: whoever comes back finds the chat as they left it. */
-internal class ChatVisit { var arrived = false }
+internal class ChatVisit {
+    var arrived = false
+    // The draft is shared between visits to a chat. A back-stack entry owns its own reading position.
+    // A newly selected topic may have no rows yet. Its selection survives even then.
+    var selectedKey: ChatKey? = null
+    var place: ChatReadingPlace? = null
+    var reader: (() -> ChatReadingPlace?)? = null
+    var discussion: DiscussionAnchor? = null
+
+    fun placeFor(key: ChatKey): ChatReadingPlace? = place?.takeIf { it.key == key }
+
+    fun topicFor(selection: ChatSelection): Long = selectedKey?.takeIf {
+        !it.isCommentThread && it.account == selection.account && it.dialogId == selection.dialogId
+    }?.topicId ?: selection.initialTopicId
+}
 
 internal sealed interface ExpressiveDestination {
     data object Home : ExpressiveDestination
@@ -95,7 +109,7 @@ internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
 
     fun topicFor(selection: ChatSelection): Long = visibleChat?.takeIf {
         it.account == selection.account && it.dialogId == selection.dialogId
-    }?.topicId ?: selection.initialTopicId
+    }?.topicId ?: (current as? ExpressiveDestination.Chat)?.visit?.topicFor(selection) ?: selection.initialTopicId
     val backStack = mutableStateListOf<ExpressiveDestination>(ExpressiveDestination.Home)
 
     val current: ExpressiveDestination

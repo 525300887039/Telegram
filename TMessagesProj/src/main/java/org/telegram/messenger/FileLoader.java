@@ -758,6 +758,11 @@ public class FileLoader extends BaseController {
         return false;
     }
 
+    /** Includes queued uploads and operations without a dialog in the visible list. */
+    public boolean hasActiveUploads() {
+        return !uploadOperationPaths.isEmpty() || !uploadOperationPathsEnc.isEmpty();
+    }
+
     public boolean isLoadingFile(final String fileName) {
         return fileName != null && loadOperationPathsUI.containsKey(fileName);
     }

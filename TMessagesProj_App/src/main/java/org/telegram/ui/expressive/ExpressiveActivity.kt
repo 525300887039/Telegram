@@ -161,6 +161,15 @@ class ExpressiveActivity : FragmentActivity() {
 
     private fun retainCapture(file: File, isVideo: Boolean, target: String, original: LocalChatDraft? = null) {
         if (file.parentFile != File(filesDir, "cache/expressive-camera") || !file.name.startsWith("camera_")) return
+        fun removeOriginal() {
+            if (runCatching { file.delete() || !file.exists() }.getOrDefault(false)) {
+                runCatching { chatDrafts.forgetCapture(target, file.name) }
+            }
+        }
+        if (runCatching { chatDrafts.hasCaptureReceipt(target, file.name) }.getOrDefault(false)) {
+            removeOriginal()
+            return
+        }
         val uri = if (file.isFile && file.length() > 0) {
             runCatching { FileProvider.getUriForFile(this, "${packageName}.provider", file) }.getOrNull()
         } else null
@@ -170,7 +179,7 @@ class ExpressiveActivity : FragmentActivity() {
         }
         recoveredCameraCaptures += RecoveredCameraCapture(uri, isVideo, target, original) {
             recoveredCameraCaptures.removeAll { it.uri == uri }
-            file.delete()
+            removeOriginal()
         }
     }
 

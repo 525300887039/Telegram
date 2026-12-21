@@ -65,7 +65,14 @@ private const val REPLIES_AT_ONCE = 100
 /** Hands over the messages whose reply leads to one that this device does not have. */
 @Composable
 private fun MissingRepliesEffect(items: List<ChatDisplayItem>, position: LazyListState, active: Boolean, load: ((List<CachedMessage>) -> Unit)?) {
-    val missing = remember(items) { items.flatMap { it.messages }.filter { it.replyMissing } }
+    val missing = remember(items, load != null) {
+        if (load == null) emptyList() else buildList {
+            for (item in items) when (item) {
+                is ChatDisplayItem.Single -> if (item.message.replyMissing) add(item.message)
+                is ChatDisplayItem.Album -> item.items.filterTo(this) { it.replyMissing }
+            }
+        }
+    }
     val asked = remember(position) { HashSet<Int>() }
     LaunchedEffect(missing, active, load) {
         if (!active || load == null) return@LaunchedEffect

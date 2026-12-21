@@ -3,6 +3,7 @@ package org.telegram.ui.expressive
 import android.graphics.BitmapFactory
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -32,7 +33,8 @@ internal enum class PhotoQuality(val label: String) {
 
 /**
  * A long screenshot that is made to fit 1280 pixels is a strip that nobody can read. It is sent sharper, or as the file that it is
- * if that would not do either. Not every chat takes [files]: there, it is sharper at best.
+ * if that would not do either. Without [files], sharp is the fallback up to the native 10:1 limit.
+ * Beyond that limit a file is required, even if this makes the picture unsendable.
  */
 internal fun photoQuality(width: Int, height: Int, files: Boolean = true): PhotoQuality {
     val longer = maxOf(width, height)
@@ -48,24 +50,90 @@ internal fun photoQuality(width: Int, height: Int, files: Boolean = true): Photo
     }
 }
 
-/** Reads only how large the picture is, but that from its file. */
-internal fun photoQuality(file: File, files: Boolean = true): PhotoQuality {
+/** Read bounds only. A decode failure must not advertise a compressed photo. */
+private fun decodedPhotoQuality(file: File, files: Boolean): PhotoQuality? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     return photoQuality(bounds.outWidth, bounds.outHeight, files)
 }
 
-/** Null for everything that is no photo. */
-internal fun DraftAttachment.photoQuality(files: Boolean = true): PhotoQuality? =
-    if (kind == MediaKind.Photo) photoQuality(File(path), files) else null
+internal fun photoQuality(file: File, files: Boolean = true): PhotoQuality =
+    decodedPhotoQuality(file, files) ?: PhotoQuality.Standard
 
-/** The photos among [attachments], by their path. Empty until their files have been looked at. */
-@Composable
-internal fun rememberPhotoQualities(attachments: List<DraftAttachment>, files: Boolean = true): Map<String, PhotoQuality> {
-    val qualities by produceState(emptyMap<String, PhotoQuality>(), attachments, files) {
-        value = withContext(Dispatchers.IO) { attachments.mapNotNull { item -> item.photoQuality(files)?.let { item.path to it } }.toMap() }
+internal fun DraftAttachment.photoQuality(files: Boolean = true): PhotoQuality? =
+    if (kind == MediaKind.Photo) decodedPhotoQuality(File(path), files) else null
+
+/** Both the preview and the actual preparation use the same rule. */
+internal fun photoSendProblem(quality: PhotoQuality?, files: Boolean): String? = when {
+    quality == null -> "无法读取图片，请重新选择。"
+    !files && quality == PhotoQuality.Original ->
+        "图片长宽比超过 10，只能作为原图文件发送。当前会话暂不能发文件，请裁剪图片或移除附件。"
+    else -> null
+}
+
+internal const val CHECKING_PHOTOS = "正在核对图片发送格式…"
+
+/** Only fall back to a sharp photo if photos are available. A shared failure (connection,
+ * metadata, slow mode) supplies no evidence of a file ban. The actual kind is always checked. */
+internal fun usePhotoFiles(attachments: List<DraftAttachment>, permission: (MediaKind) -> String?): Boolean =
+    attachments.none { it.kind == MediaKind.Photo } || permission(MediaKind.Document) == null || permission(MediaKind.Photo) != null
+
+private val PhotoQuality.outgoingKind: MediaKind
+    get() = if (this == PhotoQuality.Original) MediaKind.Document else MediaKind.Photo
+
+internal class PhotoReview(val qualities: Map<String, PhotoQuality>, val files: Boolean, val blockingReason: String? = null) {
+    operator fun get(path: String) = qualities[path]
+
+    fun restriction(attachments: List<DraftAttachment>, permission: (MediaKind) -> String?): String? {
+        blockingReason?.let { return it }
+        for (item in attachments) {
+            val kind = if (item.kind == MediaKind.Photo) {
+                this[item.path]?.outgoingKind ?: return "附件已变化，请重新核对。"
+            } else item.kind
+            permission(kind)?.let { return it }
+        }
+        return null
     }
-    return qualities
+
+    fun matchesPreparedPhoto(item: DraftAttachment, kind: MediaKind?, sharp: Boolean): Boolean {
+        if (item.kind != MediaKind.Photo) return true
+        val quality = this[item.path] ?: return false
+        return kind == quality.outgoingKind && sharp == (quality == PhotoQuality.Sharp)
+    }
+}
+
+internal fun reviewPhotos(attachments: List<DraftAttachment>, files: Boolean, qualities: Map<String, PhotoQuality>): PhotoReview {
+    for ((index, item) in attachments.withIndex()) {
+        if (item.kind != MediaKind.Photo) continue
+        val reason = photoSendProblem(qualities[item.path], files) ?: continue
+        val prefix = if (attachments.size > 1) "第 ${index + 1} 个附件的" else ""
+        return PhotoReview(qualities, files, prefix + reason)
+    }
+    return PhotoReview(qualities, files)
+}
+
+internal suspend fun readPhotoReview(attachments: List<DraftAttachment>, files: Boolean): PhotoReview {
+    if (attachments.none { it.kind == MediaKind.Photo }) return PhotoReview(emptyMap(), files)
+    return withContext(Dispatchers.IO) {
+        val qualities = attachments.mapNotNull { item ->
+            val quality = try { item.photoQuality(files) } catch (_: SecurityException) { null }
+            quality?.let { item.path to it }
+        }.toMap()
+        reviewPhotos(attachments, files, qualities)
+    }
+}
+
+/** Recheck whenever the chat, selection or file policy changes. */
+@Composable
+internal fun rememberPhotoReview(attachments: List<DraftAttachment>, files: Boolean = true, owner: ChatKey? = null): PhotoReview {
+    if (attachments.none { it.kind == MediaKind.Photo }) return PhotoReview(emptyMap(), files)
+    return key(owner, attachments, files) {
+        val review by produceState(PhotoReview(emptyMap(), files, CHECKING_PHOTOS)) {
+            value = readPhotoReview(attachments, files)
+        }
+        review
+    }
 }
 
 /** Only photos and videos make up an album. A GIF, or a picture that goes out as a file, is a message of its own. */
@@ -85,6 +153,20 @@ internal fun <T> albumParts(items: List<T>, alone: (T) -> Boolean): List<List<In
         open = !single
     }
     return parts
+}
+
+/** Used by the composer and the final confirmation, including mixed albums. */
+internal fun attachmentNote(attachments: List<DraftAttachment>, review: PhotoReview): String? {
+    review.blockingReason?.let { return it }
+    val note = attachmentNote(attachments, review.qualities)
+    if (attachments.size == 1 && review.files && note != null) return note
+    val formats = attachments.filter { it.kind == MediaKind.Photo }.mapNotNull { review[it.path] }
+    if (formats.isEmpty()) return note
+    val summary = formats.groupingBy { it }.eachCount().entries.joinToString("、") { (quality, count) ->
+        "${count} 张${quality.label}"
+    }
+    val split = if (attachments.size > 1 && attachments.any { it.standsAlone(review[it.path]) }) note.orEmpty() else ""
+    return "将发送$summary。$split"
 }
 
 /** Says what is not sent the way that photos usually are. */

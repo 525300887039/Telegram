@@ -123,7 +123,8 @@ internal data class SendOptions(
     val linkPreview: Boolean = true,
     /** For text that did not come from the composer: the cloud draft is neither compared nor consumed. */
     val keepDraft: Boolean = false,
-    val beforeEnqueue: ((List<TLRPC.Message>) -> Boolean)? = null
+    val beforeEnqueue: ((List<TLRPC.Message>) -> Boolean)? = null,
+    val reviewedPhotos: PhotoReview? = null
 ) {
     /** Whether the cloud draft outlives this message. Only the plain text of that very draft uses it up. */
     fun leavesDraft(cloud: NativeDraft, draft: LocalChatDraft): Boolean =
@@ -199,11 +200,12 @@ internal class ChatBusiness(
     val syncNativeDraft: ((String, Int) -> Unit)? = null,
     val clearNativeDraft: (() -> Unit)? = null,
     val isBlockedPeer: (() -> Boolean)? = null,
-    val unblockPeer: ((() -> Unit) -> Unit)? = null,
+    val unblockPeer: (suspend () -> Unit)? = null,
     val slowmodeRemaining: (() -> Int)? = null,
     val sendWithOptions: (suspend (LocalChatDraft, String, NativeDraft, SendOptions) -> Unit)? = null,
     val notifications: NotificationCenter? = null,
     val mayKeepCopy: () -> Boolean = { true },
+    val permissionState: ChatPermissions? = null,
     val verifyHandoff: suspend (ChatKey, DraftHandoff) -> Boolean = { key, proof -> proof.persisted(key) }
 ) {
     // Only an edit based on the same plain cloud draft may replace it. Opening a chat is not an edit.
@@ -265,16 +267,24 @@ internal fun nativeSendRestriction(key: ChatKey, kind: MediaKind? = null, metada
     if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) return "请先解锁 Telegram。"
     if (UserConfig.selectedAccount != key.account.slot) return "请先在 Telegram 主界面切换到此账号，再发送。"
     val controller = MessagesController.getInstance(key.account.slot)
+    val target = PermissionTarget(key, controller.permissionLoginGeneration)
+    if (metadata?.target != null) {
+        if (metadata.target != target) return "账号或会话已变化，请重新打开。"
+        if (!permissionConnectionReady(ConnectionsManager.getInstance(key.account.slot).connectionState)) return CHAT_PERMISSION_WAITING
+    }
+    if (needsPermissionCheck(target)) return CHAT_PERMISSION_CHECKING
     if (isSecretDialog(key.dialogId)) return secretChatRestriction(secretChatState(secretChatOf(key.account.slot, key.dialogId)))
     if (!DialogObject.isUserDialog(key.dialogId) && !DialogObject.isChatDialog(key.dialogId)) return "此会话暂不支持发送。"
     if (controller.blockePeers.indexOfKey(key.dialogId) >= 0) return "此会话已被屏蔽，请先解除屏蔽后再发送。"
     if (key.dialogId > 0) {
         val user = controller.getUser(key.dialogId) ?: return "用户资料尚未加载。"
         if (UserObject.isDeleted(user) || user is TLRPC.TL_userEmpty) return "用户已不可用。"
-        val full = metadata?.userFull ?: controller.getUserFull(key.dialogId)
+        val current = controller.getUserFull(key.dialogId)?.takeIf { it.id == key.dialogId }
+        val full = if (metadata == null) current else metadata.fullFor(key.dialogId, current)
         if (key.dialogId != key.account.userId && full == null) return "发送权限资料尚未加载。"
-        userFullRestriction(full, controller.getUserFull(key.dialogId), UserConfig.getInstance(key.account.slot).isPremium)?.let { return it }
-        if ((full?.contact_require_premium == true || user.contact_require_premium) && !UserConfig.getInstance(key.account.slot).isPremium)
+        val premium = UserConfig.getInstance(key.account.slot).isPremium
+        userFullRestriction(full, current, premium)?.let { return it }
+        if (!premium && (user.contact_require_premium || DialogObject.isPremiumBlocked(controller.isUserContactBlocked(key.dialogId, true))))
             return "对方仅接收联系人或 Telegram Premium 用户的消息。"
         if (user.bot && key.topicId != 0L) return "当前独立版暂不支持机器人话题内发送。"
     } else {
@@ -320,7 +330,7 @@ internal fun nativeSendRestriction(key: ChatKey, kind: MediaKind? = null, metada
     return null
 }
 
-/** Neither a stale controller snapshot nor a local fallback may relax the other's restrictions. */
+/** Only an independent fallback is combined with the live controller. A superseded snapshot has no veto. */
 internal fun userFullRestriction(fetched: TLRPC.UserFull?, current: TLRPC.UserFull?, premium: Boolean): String? {
     val snapshots = listOfNotNull(fetched, current)
     if (snapshots.any { it.blocked }) return "此用户已被屏蔽，请先解除屏蔽后再发送。"
@@ -369,8 +379,48 @@ internal fun ChatKey.outgoingArguments(current: (() -> Boolean)? = null): SendMe
     }.build()
 }
 
-internal fun ChatKey.outgoingIdentity(): TLRPC.InputPeer? = outgoingArguments().confirmedSenderId.takeIf { it != 0L }?.let {
-    MessagesController.getInstance(account.slot).getInputPeer(it)
+internal fun ChatKey.outgoingIdentity(): TLRPC.InputPeer? {
+    // Inline results and an already-open poll editor submit outside the normal text/media path.
+    check(permissionConnectionReady(ConnectionsManager.getInstance(account.slot).connectionState)) { CHAT_PERMISSION_WAITING }
+    return outgoingArguments().confirmedSenderId.takeIf { it != 0L }?.let {
+        MessagesController.getInstance(account.slot).getInputPeer(it)
+    }
+}
+
+private fun checkedChatSendRestriction(
+    key: ChatKey, kind: MediaKind?, metadata: PermissionMetadata?, permissions: ChatPermissions?, confirmed: Boolean = false
+): String? {
+    if (confirmed && permissions != null) {
+        if (!permissions.readyForSubmission) return permissions.sendRestriction() ?: CHAT_PERMISSION_CHECKING
+    } else permissions?.sendRestriction()?.let { return it }
+    // Both gates read connectedNow() synchronously. Native metadata also binds the login generation.
+    return nativeSendRestriction(key, kind, metadata)
+}
+
+/** The sticker panel sends directly. Leave local emoji insertion and browsing available while offline. */
+internal fun nativeStickerPanelProvider(
+    key: ChatKey, metadata: PermissionMetadata, permissions: ChatPermissions
+): StickerPanelProvider {
+    val restriction: (MediaKind) -> String? = { checkedChatSendRestriction(key, it, metadata, permissions) }
+    return nativeStickerPanelProvider(key) { checkedChatSendRestriction(key, it, metadata, permissions, confirmed = true) }
+        .withSendPermission(restriction)
+}
+
+internal fun StickerPanelProvider.withSendPermission(restriction: (MediaKind) -> String?): StickerPanelProvider {
+    val source = this
+    return StickerPanelProvider(
+        accountSlot = accountSlot, canSendStickers = canSendStickers, canSendGifs = canSendGifs,
+        recentEmojis = recentEmojis, emojiPicked = emojiPicked, stickers = stickers, stickerPacks = stickerPacks,
+        gifs = gifs, searchOnlineGifs = searchOnlineGifs, prefetchThumb = prefetchThumb, refreshGif = refreshGif,
+        sendSticker = { sticker, replyId ->
+            restriction(MediaKind.Sticker)?.let { throw NotSubmitted(it) }
+            source.sendSticker(sticker, replyId)
+        },
+        sendGif = { gif, replyId ->
+            restriction(MediaKind.Gif)?.let { throw NotSubmitted(it) }
+            source.sendGif(gif, replyId)
+        }
+    )
 }
 
 internal fun nativeChatBusiness(
@@ -383,9 +433,7 @@ internal fun nativeChatBusiness(
         val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
         return if (chat != null) ChatObject.getSendAsPeerId(chat, controller.getChatFull(chat.id), true) else key.account.userId
     }
-    fun restriction(kind: MediaKind? = null): String? =
-        if (permissions != null && !permissions.ready) "发送权限资料尚未就绪。"
-        else nativeSendRestriction(key, kind, metadata)
+    fun restriction(kind: MediaKind? = null): String? = checkedChatSendRestriction(key, kind, metadata, permissions)
     fun checkCurrent(kind: MediaKind? = null) { check(Looper.myLooper() == Looper.getMainLooper()); check(restriction(kind) == null) { restriction(kind).orEmpty() } }
     /** Secret chats may reply to their own (negative id) delivered messages. */
     suspend fun loadReplySource(draft: LocalChatDraft): TLRPC.Message? {
@@ -400,46 +448,78 @@ internal fun nativeChatBusiness(
         val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
         return chat?.slowmode_enabled == true && !ChatObject.hasAdminRights(chat)
     }
-    fun checkSentKind(params: SendMessagesHelper.SendMessageParams) =
-        checkCurrent(MediaKind.fromLabel(params.params["expressive_media_kind"]))
+    fun checkSentKind(params: SendMessagesHelper.SendMessageParams) {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val kind = MediaKind.fromLabel(params.params["expressive_media_kind"])
+        checkedChatSendRestriction(key, kind, metadata, permissions, confirmed = true)?.let { error(it) }
+    }
     suspend fun dispatchWithOptions(draft: LocalChatDraft, token: String, expected: NativeDraft, options: SendOptions) {
         val attachments = draft.allAttachments
         val arguments = try { key.outgoingArguments() } catch (e: IllegalStateException) { throw NotSubmitted(e.message.orEmpty()) }
         key.requireSupportedSchedule(options)
-        val files = restriction(MediaKind.Document) == null
-        val prepared = try {
+        val helper = SendMessagesHelper.getInstance(key.account.slot)
+        var refusedFirst = false
+        suspend fun prepare(uploads: UploadPhotoFiles): List<SendMessagesHelper.SendMessageParams> {
             if (options.scheduleDate > 0) {
                 validateScheduleDate(options.scheduleDate, ConnectionsManager.getInstance(key.account.slot).currentTime)?.let { error(it) }
             }
-            if (attachments.isEmpty()) checkCurrent() else attachments.forEach { checkCurrent(it.kind) }
+            check(Looper.myLooper() == Looper.getMainLooper())
             val sender = sendAsId()
+            val photos = options.reviewedPhotos
+                ?: readPhotoReview(attachments, usePhotoFiles(attachments, ::restriction))
+            if (attachments.isEmpty()) checkCurrent() else photos.restriction(attachments, ::restriction)?.let { error(it) }
             val reply = loadReplySource(draft)
             val top = resolveThreadTopMessage(key)
             check(key.topicId == 0L || top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
             check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
             val messages = if (attachments.isEmpty()) listOf(textSendParams(key, draft, reply, top, token, options))
-                else prepareOutgoingMedia(ApplicationLoader.applicationContext, key, draft, token, reply, top, options, files)
+                else prepareOutgoingMedia(ApplicationLoader.applicationContext, key, draft, token, reply, top, options, photos.files, uploads)
             check(messages.size == 1 || !oneAtATime() || messages.first().params["groupId"] != null &&
                 messages.all { it.params["groupId"] == messages.first().params["groupId"] }) {
                 "慢速模式下一次只能发送一条消息。动图和很长的图片不能放进相册，请分开发送。"
             }
+            if (attachments.isNotEmpty()) {
+                check(messages.size == attachments.size) { "附件已变化，请重新核对。" }
+                messages.forEachIndexed { index, message ->
+                    val kind = MediaKind.fromLabel(message.params["expressive_media_kind"])
+                    check(photos.matchesPreparedPhoto(attachments[index], kind, message.sendingHighQuality)) {
+                        "图片发送格式已变化，请重新核对。"
+                    }
+                }
+            }
             messages.forEach(::checkSentKind)
             check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
             check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
-            messages.onEach { message ->
+            return messages.onEach { message ->
                 message.sendMessageChatArguments = arguments
-                options.beforeEnqueue?.let { checkpoint -> message.beforeEnqueue = Utilities.CallbackReturn { checkpoint(it) } }
+                options.beforeEnqueue?.let { checkpoint ->
+                    message.beforeEnqueue = Utilities.CallbackReturn { rows ->
+                        val accepted = checkpoint(rows)
+                        if (!accepted && messages.first() === message && message.params["groupId"] == null) refusedFirst = true
+                        accepted
+                    }
+                }
                 message.consumeMatchingDraft = !options.leavesDraft(expected, draft)
                 if (!message.consumeMatchingDraft) message.params["expressive_keep_draft"] = "1"
             }
-        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        }
+        val uploads = UploadPhotoFiles()
+        val prepared = try { uploads.prepare(::prepare) }
+        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (error: Exception) { throw NotSubmitted(error.message.orEmpty()) }
-        val helper = SendMessagesHelper.getInstance(key.account.slot)
-        check(helper.sendPreparedMessages(prepared)) { "发送中断，请核对原消息状态。" }
+        // Only a refused first standalone checkpoint proves that no member has reached storage or upload.
+        if (!helper.sendPreparedMessages(prepared)) {
+            if (refusedFirst) {
+                uploads.release()
+                throw NotSubmitted("未能保存发送记录，已保留草稿。请检查剩余空间。")
+            }
+            error("发送中断，请核对原消息状态。")
+        }
     }
     return ChatBusiness(
         readDraft = { check(key.account.isCurrent()) { "账号已变化。" }; nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) },
         permission = { restriction() },
+        permissionState = permissions,
         send = { draft, token, expected -> dispatchWithOptions(draft, token, expected, SendOptions()) },
         sendWithOptions = ::dispatchWithOptions,
         notifications = NotificationCenter.getInstance(key.account.slot),
@@ -513,14 +593,9 @@ internal fun nativeChatBusiness(
                     (key.dialogId < 0 && controller.getChatFull(-key.dialogId)?.blocked == true)
                 )
         },
-        unblockPeer = { onDone ->
-            if (Looper.myLooper() == Looper.getMainLooper() &&
-                permissionIdentityValid(key) &&
-                !isSecretDialog(key.dialogId) &&
-                UserConfig.selectedAccount == key.account.slot
-            ) {
-                controller.unblockPeer(key.dialogId) { onDone() }
-            }
+        unblockPeer = {
+            val target = metadata?.target ?: PermissionTarget(key, controller.permissionLoginGeneration)
+            unblockAndVerifyPeer(target)
         },
         slowmodeRemaining = {
             if (key.dialogId >= 0) 0 else {
@@ -755,6 +830,11 @@ internal fun sameOutgoingSubmission(original: CachedMessage, fresh: CachedMessag
 
 internal class NotSubmitted(message: String) : IllegalStateException(message)
 
+
+
+private fun ChatBusiness.draftRestriction(attachments: List<DraftAttachment>, photos: PhotoReview): String? =
+    if (attachments.isEmpty()) permission() else photos.restriction(attachments, mediaPermission)
+
 /** Persist a submission lock before dispatch. An uncertain/crashed handoff is never automatically resent. */
 internal suspend fun submitChatDraft(
     key: ChatKey,
@@ -763,7 +843,8 @@ internal suspend fun submitChatDraft(
     store: ChatDraftStore,
     business: ChatBusiness,
     onPending: (LocalChatDraft) -> Unit = {},
-    options: SendOptions = SendOptions()
+    options: SendOptions = SendOptions(),
+    reviewedPhotos: PhotoReview? = null
 ): LocalChatDraft {
     key.requireSupportedSchedule(options)
     val attachments = draft.allAttachments
@@ -771,13 +852,14 @@ internal suspend fun submitChatDraft(
     check((draft.text.isNotBlank() || attachments.isNotEmpty()) && draft.text.length <= limit) {
         if (attachments.isEmpty()) "文字最多 4096 字符。" else "媒体说明最多 $limit 字符。"
     }
+    // Non-composer callers also need an actual format. Re-read the draft after any bounds I/O.
+    val photos = reviewedPhotos ?: readPhotoReview(attachments, usePhotoFiles(attachments, business.mediaPermission))
     val current = store.read(key)
     check(draft.submission.isEmpty() && current.submission.isEmpty()) { "这份草稿已提交，请查看消息状态。" }
     check(current.sameContent(draft)) {
         "本机草稿已变化，请重新核对。"
     }
-    val restriction = if (attachments.isEmpty()) business.permission() else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
-    check(restriction == null) { restriction.orEmpty() }
+    business.draftRestriction(attachments, photos)?.let { error(it) }
     business.checkDraft(expected) // Another draft in the cloud does not hold the message up. It stays there.
     val pending = current.copy(submission = UUID.randomUUID().toString(),
         noHistory = current.noHistory || isSecretDialog(key.dialogId) || !business.mayKeepCopy())
@@ -788,10 +870,11 @@ internal suspend fun submitChatDraft(
     preparingSubmissions[pending.submission] = true
     try {
         val dispatch = business.sendWithOptions
-        if (dispatch != null) dispatch(pending, pending.submission, expected, options.copy(beforeEnqueue = { rows ->
-            store.checkpoint(key, pending.submission, rows)
-        }))
-        else business.send(pending, pending.submission, expected)
+        if (dispatch != null) {
+            dispatch(pending, pending.submission, expected, options.copy(
+                reviewedPhotos = photos, beforeEnqueue = { rows -> store.checkpoint(key, pending.submission, rows) }
+            ))
+        } else business.send(pending, pending.submission, expected)
     }
     catch (error: NotSubmitted) {
         watcher?.cancel()
@@ -814,11 +897,14 @@ internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: Strin
     else business.send(message, message.submission, business.readDraft())
 }
 
-private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft, val options: SendOptions, val destination: String)
+private data class SendReview(
+    val native: NativeDraft, val draft: LocalChatDraft, val options: SendOptions, val destination: String, val photos: PhotoReview
+)
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun NativeChatActions(
     key: ChatKey,
+    screen: ChatScreenState,
     draft: LocalChatDraft,
     store: ChatDraftStore,
     business: ChatBusiness,
@@ -853,13 +939,11 @@ private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft
     var sendOptionsOpen by remember(key) { mutableStateOf(false) }
     var sendOptions by remember(key) { mutableStateOf(SendOptions()) }
     var voiceTriggerNonce by remember(key) { mutableIntStateOf(0) }
-    var pollDialogOpen by remember(key) { mutableStateOf(false) }
-    // P2-B4: polls are a group/channel feature and honour the send_polls restriction.
-    val canSendPoll = remember(key) {
-        key.dialogId < 0 && runCatching {
-            MessagesController.getInstance(key.account.slot).getChat(-key.dialogId)?.let { org.telegram.messenger.ChatObject.canSendPolls(it) } == true
+    // An open poll must stay composed when posting rights change. Only gate entry here.
+    val canSendPoll = toolsOpen && key.dialogId < 0 && !isSecretDialog(key.dialogId) &&
+        business.mediaPermission(MediaKind.Poll) == null && runCatching {
+            MessagesController.getInstance(key.account.slot).getChat(-key.dialogId)?.let { ChatObject.canSendPolls(it) } == true
         }.getOrDefault(false)
-    }
     // P0-1: hold the full TextFieldValue (incl. IME composition) instead of rebuilding it every recomposition.
     val composerText = draft.composerText
     val sending = draft.submission.isNotEmpty()
@@ -896,8 +980,9 @@ private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft
     permissionTick
     @Suppress("UNUSED_EXPRESSION")
     slowmodeTick
-    val restriction = if (attachments.isEmpty()) business.permission()
-        else attachments.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
+    val photoReview = rememberPhotoReview(attachments, usePhotoFiles(attachments, business.mediaPermission), key)
+    // The attachment banner already reports a pending or failed format check.
+    val restriction = if (photoReview.blockingReason == null) business.draftRestriction(attachments, photoReview) else null
     val voiceRestriction = business.mediaPermission(MediaKind.Voice)
     val hasPickerProvider = LocalAttachmentPicker.current != null || LocalMultiAttachmentPicker.current != null
     val pickerController = rememberAttachmentPickerController(key, draft, store, onDraft)
@@ -914,13 +999,13 @@ private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft
         if (emojiPanelOpen || replyKeyboardOpen) toolsOpen = false
     }
 
-    fun submit(native: NativeDraft, targetDraft: LocalChatDraft, chosenOptions: SendOptions) {
+    fun submit(native: NativeDraft, targetDraft: LocalChatDraft, chosenOptions: SendOptions, photos: PhotoReview) {
         if (busy) return
         busy = true
         error = null
         submissionScope.launch {
             try {
-                val pending = submitChatDraft(key, native, targetDraft, store, business, onDraft, chosenOptions)
+                val pending = submitChatDraft(key, native, targetDraft, store, business, onDraft, chosenOptions, photos)
                 sendOptions = SendOptions()
                 // A text is taken over at once. Nothing has to look locked then, not even for a moment.
                 store.read(key).let { if (it.submission != pending.submission) onDraft(it) }
@@ -940,17 +1025,20 @@ private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft
     }
 
     fun requestSend(targetDraft: LocalChatDraft) {
-        if (busy || confirm != null || targetDraft.submission.isNotEmpty()) return
+        if (busy || confirm != null || targetDraft.submission.isNotEmpty() || business.permissionState?.ready == false) return
         runCatching {
             val items = targetDraft.allAttachments
-            val reason = if (items.isEmpty()) business.permission() else items.firstNotNullOfOrNull { business.mediaPermission(it.kind) }
-            check(reason == null) { reason.orEmpty() }
+            val photos = if (items.any { it.kind == MediaKind.Photo }) {
+                check(items == attachments) { "附件已变化，请重新核对。" }
+                photoReview
+            } else PhotoReview(emptyMap(), true)
+            business.draftRestriction(items, photos)?.let { error(it) }
             check(store.read(key).sameContent(targetDraft)) { "本机草稿已变化，请重新核对。" }
             business.syncEditedDraft(targetDraft)
             val native = business.readDraft()
             error = null
-            if (confirmBeforeSend) confirm = SendReview(native, targetDraft, sendOptions, business.destination())
-            else submit(native, targetDraft, sendOptions)
+            if (confirmBeforeSend) confirm = SendReview(native, targetDraft, sendOptions, business.destination(), photos)
+            else submit(native, targetDraft, sendOptions, photos)
         }.onFailure { error = it.message }
     }
 
@@ -1010,15 +1098,16 @@ private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft
     LaunchedEffect(key, draft.submission, busy) {
         if (draft.submission.isNotEmpty() && !busy) { delay(HANDOFF_PATIENCE_MS); uncertain = true }
     }
-    val takesFiles = business.mediaPermission(MediaKind.Document) == null
-    if ((hasPickerProvider || pickerController.canCapture) && (!sending || uncertain)) {
-        AttachmentBannerAndPreview(draft, pickerController, onDraft, takesFiles)
+    if ((hasPickerProvider || pickerController.canCapture || attachments.isNotEmpty()) && (!sending || uncertain)) {
+        AttachmentBannerAndPreview(draft, pickerController, onDraft, photoReview.files, photoReview)
     }
     ChatVoiceRecorderBar(voiceController, voiceTriggerNonce)
 
-    if (!isSecretDialog(key.dialogId) && draft.submission.isEmpty() && restriction == null) {
+    if (!isSecretDialog(key.dialogId) && draft.submission.isEmpty() && business.permissionState?.ready != false &&
+        (restriction == null || parseInputAssistTrigger(draft.text, clampedSelection.end) is InputAssistTrigger.InlineBot &&
+            business.mediaPermission(MediaKind.Document) == null)) {
         ChatInputAssistStrip(
-            key = key,
+            key = key, business = business,
             text = draft.text,
             cursor = clampedSelection.end,
             replyToId = draft.replyId,
@@ -1111,7 +1200,8 @@ private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft
             }
         )
     }
-    restriction?.let {
+    // PermissionStatus already explains an outstanding check or offers a retry.
+    restriction?.takeUnless { business.permissionState?.ready == false }?.let {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1120,7 +1210,21 @@ private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft
             Text(it, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (business.isBlockedPeer?.invoke() == true && business.unblockPeer != null) {
                 TextButton(
-                    onClick = { business.unblockPeer.invoke { error = null; permissionTick++; onRefresh() } },
+                    onClick = {
+                        submissionScope.launch {
+                            try {
+                                business.unblockPeer.invoke()
+                                error = null
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                error = failure.message ?: "解除屏蔽未确认，请重试。"
+                            } finally {
+                                permissionTick++
+                                onRefresh()
+                            }
+                        }
+                    },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                 ) { Text("解除屏蔽") }
             }
@@ -1131,7 +1235,8 @@ private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft
     }
 
     val hasContentToSend = composerText.isNotBlank() || attachments.isNotEmpty() && !sending
-    val canSendNow = restriction == null && hasContentToSend && composerText.length <= textLimit && !sending && !busy
+    val canSendNow = business.permissionState?.ready != false && restriction == null && photoReview.blockingReason == null &&
+        hasContentToSend && composerText.length <= textLimit && !sending && !busy
     val sendLabel = when {
         attachments.isEmpty() -> "发送"
         attachments.size > 1 -> "发送 ${attachments.size} 个附件"
@@ -1295,7 +1400,7 @@ private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft
                     icon = ExpressiveIcons.Mic
                 )
                 ComposerToolButton(if (formatBarOpen) "隐藏格式栏" else "文本格式", onClick = { formatBarOpen = !formatBarOpen; toolsOpen = false })
-                if (canSendPoll) ComposerToolButton("发起投票", onClick = { pollDialogOpen = true; toolsOpen = false })
+                if (canSendPoll) ComposerToolButton("发起投票", onClick = { screen.pollOpen = true; toolsOpen = false })
                 ComposerToolButton(
                     if (sendOptions != SendOptions()) "调整发送选项" else if (isSecretDialog(key.dialogId)) "发送选项" else "静音 / 定时发送",
                     onClick = { sendOptionsOpen = true }
@@ -1312,15 +1417,7 @@ private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft
         }
     }
 
-    if (pollDialogOpen) {
-        CreatePollDialog(
-            key = key,
-            replyToId = draft.replyId,
-            confirmTarget = if (confirmBeforeSend) business.destination else null,
-            onSent = { msg -> pollDialogOpen = false; assistHint = msg; onRefresh() },
-            onDismiss = { pollDialogOpen = false }
-        )
-    }
+
 
     if (sendOptionsOpen) {
         SendOptionsDialog(
@@ -1367,14 +1464,15 @@ private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft
             destination = review.destination,
             key = key,
             draft = review.draft,
-            files = takesFiles,
+            review = review.photos,
+            restriction = business.draftRestriction(review.draft.allAttachments, review.photos),
             options = review.options,
             busy = busy,
             onConfirm = {
                 if (business.destination() != review.destination) {
                     confirm = null
                     error = "发送身份或目标已变化，请重新核对。"
-                } else submit(review.native, review.draft, review.options)
+                } else submit(review.native, review.draft, review.options, review.photos)
             },
             onDismiss = { confirm = null }
         )

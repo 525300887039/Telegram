@@ -44,7 +44,8 @@ public class TopicsController extends BaseController {
 
     LongSparseArray<ArrayList<TLRPC.TL_forumTopic>> topicsByChatId = new LongSparseArray<>();
     LongSparseArray<LongSparseArray<TLRPC.TL_forumTopic>> topicsMapByChatId = new LongSparseArray<>();
-    LongSparseIntArray topicsIsLoading = new LongSparseIntArray();
+    private final LongSparseArray<TopicLoad> topicLoads = new LongSparseArray<>();
+    private final LongSparseArray<ForumPages> forumPages = new LongSparseArray<>();
     LongSparseIntArray endIsReached = new LongSparseIntArray();
     LongSparseArray<TLRPC.TL_forumTopic> topicsByTopMsgId = new LongSparseArray<>();
     // the most used icons of the forum's recent topics, from the first page of its topics; the server keeps them for 300 seconds
@@ -55,8 +56,201 @@ public class TopicsController extends BaseController {
     LongSparseIntArray currentOpenTopicsCounter = new LongSparseIntArray();
     LongSparseIntArray openedTopicsByChatId = new LongSparseIntArray();
 
+    private UserConfig.Login cacheLogin;
+
+    private UserConfig.Login currentLogin() {
+        if (cacheLogin != null && !cacheLogin.isCurrent()) clearTopicCache();
+        if (cacheLogin == null) cacheLogin = getUserConfig().captureLogin();
+        return cacheLogin;
+    }
+
+    private void clearTopicCache() {
+        cacheLogin = null;
+        topicsByChatId.clear();
+        topicsMapByChatId.clear();
+        topicsByTopMsgId.clear();
+        topicLoads.clear();
+        forumPages.clear();
+        endIsReached.clear();
+        offsets.clear();
+    }
+
+    private static final class TopicLoad {
+        final UserConfig.Login login;
+        final boolean fromCache;
+        int afterCache = -1;
+
+        TopicLoad(UserConfig.Login login, boolean fromCache) {
+            this.login = login;
+            this.fromCache = fromCache;
+        }
+    }
+
+    private boolean finishLoad(long chatId, TopicLoad load) {
+        if (topicLoads.get(chatId) != load) return false;
+        topicLoads.remove(chatId);
+        return load.login.isCurrent();
+    }
+
+    // Cache, by-ID and search results can overlap the pages or contain topics no longer in the forum.
+    // A null entry means the ID was on a page, but its counters could not safely be applied.
+    static final class ForumPages {
+        private final HashMap<Integer, TLRPC.TL_forumTopic> seen = new HashMap<>();
+        private int count = -1, pts;
+        private boolean retry;
+
+        void invalidate() {
+            seen.clear();
+            count = -1;
+        }
+
+        boolean needsFirstPage() {
+            return count < 0;
+        }
+
+        boolean begin(boolean first, int total, int serverPts) {
+            if (serverPts > 0 && serverPts < pts) return false;
+            if (!first && (needsFirstPage() || total != count)) {
+                invalidate();
+                return false;
+            }
+            if (first) seen.clear();
+            count = total;
+            pts = Math.max(pts, serverPts);
+            return true;
+        }
+
+        void record(TLRPC.TL_forumTopic topic, boolean applied) {
+            if (topic.id > 0) seen.put(topic.id, applied && hasValidTopicCounters(topic) ? topic : null);
+        }
+
+        boolean reachedEnd() {
+            return count >= 0 && seen.size() >= count;
+        }
+
+        boolean complete(List<TLRPC.TL_forumTopic> topics) {
+            if (count <= 0 || topics == null || topics.size() != count || seen.size() != count) return false;
+            for (TLRPC.TL_forumTopic topic : topics) {
+                if (seen.get(topic.id) != topic || !hasValidTopicCounters(topic)) return false;
+            }
+            return true;
+        }
+    }
+
+    public static boolean hasValidTopicCounters(TLRPC.TL_forumTopic topic) {
+        return topic.id > 0 && !topic.isShort && !(topic instanceof TLRPC.TL_forumTopicDeleted) &&
+                topic.top_message > 0 && topic.top_message < Integer.MAX_VALUE &&
+                topic.read_inbox_max_id >= 0 && topic.read_inbox_max_id < Integer.MAX_VALUE &&
+                topic.unread_count >= 0 && topic.unread_mentions_count >= 0 && topic.unread_reactions_count >= 0 &&
+                (topic.unread_count == 0 || topic.read_inbox_max_id < topic.top_message);
+    }
+
+    public boolean hasCompleteTopicCounters(long chatId) {
+        ForumPages pages = forumPages.get(chatId);
+        return pages != null && endIsReached(chatId) && pages.complete(getTopics(chatId));
+    }
+
+    // Counters can change without moving either cursor (for example, marking reactions read).
+    static final class TopicSnapshot {
+        final TLRPC.TL_forumTopic topic;
+        final int top, read, unread, mentions, reactions;
+
+        TopicSnapshot(TLRPC.TL_forumTopic topic) {
+            this.topic = topic;
+            top = topic.top_message;
+            read = topic.read_inbox_max_id;
+            unread = topic.unread_count;
+            mentions = topic.unread_mentions_count;
+            reactions = topic.unread_reactions_count;
+        }
+
+        // A receipt can run on storageQueue before the page is saved but reach the UI after merge().
+        // Only reconcile the fields still owned by this page or by that same receipt.
+        boolean reconcile(TLRPC.TL_forumTopic local, TLRPC.TL_forumTopic saved, boolean contentRead) {
+            if (local != topic || local.id != saved.id || top != saved.top_message || local.top_message != top ||
+                    (local.topMessage != null && local.topMessage.id != top)) return false;
+            if (saved.read_inbox_max_id > read &&
+                    (local.read_inbox_max_id == read && local.unread_count == unread ||
+                     local.read_inbox_max_id == saved.read_inbox_max_id &&
+                             local.unread_count == unreadLimit(local, saved.read_inbox_max_id, unread))) {
+                local.read_inbox_max_id = saved.read_inbox_max_id;
+                local.unread_count = saved.unread_count;
+                if (local.topMessage != null && !local.topMessage.out && !local.topMessage.from_scheduled) {
+                    local.topMessage.unread = top > saved.read_inbox_max_id && saved.unread_count > 0;
+                }
+            }
+            if (mentions != saved.unread_mentions_count && local.unread_mentions_count == mentions) {
+                local.unread_mentions_count = saved.unread_mentions_count;
+            }
+            if (contentRead && local.topMessage != null) local.topMessage.media_unread = false;
+            return true;
+        }
+
+        boolean merge(TLRPC.TL_forumTopic local, TLRPC.TL_forumTopic remote, TLRPC.Message message) {
+            if (topic != local || local.id != remote.id || !hasValidTopicCounters(remote) || top < 0 ||
+                    (local.topMessage != null && (local.topMessage.id < 0 || local.topMessage.id > remote.top_message)) ||
+                    local.top_message != top || local.read_inbox_max_id != read || local.unread_count != unread ||
+                    local.unread_mentions_count != mentions || local.unread_reactions_count != reactions ||
+                    remote.top_message < top || remote.read_inbox_max_id < read ||
+                    (remote.top_message > top && (message == null || message.id != remote.top_message))) return false;
+            if (remote.top_message > top) {
+                local.top_message = remote.top_message;
+                local.topMessage = message;
+                local.groupedMessages = null;
+            } else if ((local.topMessage == null || local.topMessage.id != top) && message != null && message.id == top) {
+                local.topMessage = message;
+            }
+            local.isShort = false;
+            local.read_inbox_max_id = remote.read_inbox_max_id;
+            local.read_outbox_max_id = Math.max(local.read_outbox_max_id, remote.read_outbox_max_id);
+            local.unread_count = remote.unread_count;
+            local.unread_mentions_count = remote.unread_mentions_count;
+            local.unread_reactions_count = remote.unread_reactions_count;
+            return true;
+        }
+    }
+
+    private final NotificationCenter.NotificationCenterDelegate connectionObserver =
+            (event, account, args) -> onForumConnectionChanged();
+
     public TopicsController(int num) {
         super(num);
+        AndroidUtilities.runOnUIThread(() -> getNotificationCenter().addWeakObserver(
+                connectionObserver, NotificationCenter.didUpdateConnectionState));
+    }
+
+    // NotificationCenter delivers this on the UI thread, like the page response and its offset.
+    private void onForumConnectionChanged() {
+        if (cacheLogin == null || !cacheLogin.isCurrent()) return;
+        int state = getConnectionsManager().getConnectionState();
+        boolean online = state == ConnectionsManager.ConnectionStateConnected || state == ConnectionsManager.ConnectionStateUpdating;
+        ArrayList<Long> changed = new ArrayList<>();
+        for (int i = 0; i < forumPages.size(); i++) {
+            long chatId = forumPages.keyAt(i);
+            ForumPages pages = forumPages.valueAt(i);
+            if (online) {
+                if (pages.retry) changed.add(chatId);
+                continue;
+            }
+            // Keep cached rows for offline use. A matching total after reconnect proves nothing about membership.
+            TopicLoad running = topicLoads.get(chatId);
+            if (running != null && !running.fromCache) {
+                topicLoads.remove(chatId); // finishLoad rejects its late response, even after a new first page.
+                pages.retry = true;
+            }
+            if (pages.needsFirstPage()) continue;
+            pages.invalidate();
+            clearLoadingOffset(chatId);
+            if (endIsReached(chatId)) {
+                endIsReached.delete(chatId);
+                getUserConfig().getPreferences().edit().remove("topics_end_reached_" + chatId).apply();
+            }
+            changed.add(chatId);
+        }
+        for (long chatId : changed) {
+            if (online) loadTopics(chatId);
+            else getNotificationCenter().postNotificationName(NotificationCenter.topicsDidLoaded, chatId, false);
+        }
     }
 
     public void preloadTopics(long chatId) {
@@ -68,14 +262,18 @@ public class TopicsController extends BaseController {
     }
 
     public void loadTopics(long chatId, boolean fromCache, int loadType) {
-        if (topicsIsLoading.get(chatId, 0) != 0) {
+        final UserConfig.Login login = currentLogin();
+        TopicLoad running = topicLoads.get(chatId);
+        if (running != null) {
+            if (running.fromCache && !fromCache && !getMessagesController().isMonoForum(-chatId)) running.afterCache = loadType;
             return;
         }
 
         if (BuildVars.LOGS_ENABLED) {
             FileLog.d("load topics " + chatId + " fromCache=" + fromCache + " loadType=" + loadType);
         }
-        topicsIsLoading.put(chatId, 1);
+        final TopicLoad load = new TopicLoad(login, fromCache);
+        topicLoads.put(chatId, load);
 
         if (fromCache) {
             getMessagesStorage().loadTopics(-chatId, topics -> {
@@ -84,15 +282,28 @@ public class TopicsController extends BaseController {
                         FileLog.d("loaded from cache " + chatId + " topics_count=" + (topics == null ? 0 : topics.size()));
                     }
 
-                    topicsIsLoading.put(chatId, 0);
+                    if (!finishLoad(chatId, load)) return;
                     processTopics(chatId, topics, null, fromCache, loadType, -1);
                     sortTopics(chatId);
+                    if (load.afterCache >= 0) loadTopics(chatId, false, load.afterCache);
                 });
             });
             return;
         }
 
         final boolean isMonoForum = getMessagesController().isMonoForum(-chatId);
+        final HashMap<Integer, TopicSnapshot> before = new HashMap<>();
+        if (!isMonoForum && forumPages.get(chatId) == null) forumPages.put(chatId, new ForumPages());
+        final ForumPages pages = isMonoForum ? null : forumPages.get(chatId);
+        final MessagesStorage.ForumPageReceipts receipts = pages == null ? null : getMessagesStorage().beginForumPage(-chatId);
+        if (pages != null) {
+            pages.retry = false;
+            if (getTopics(chatId) != null) {
+                for (TLRPC.TL_forumTopic topic : getTopics(chatId)) before.put(topic.id, new TopicSnapshot(topic));
+            }
+        }
+        final boolean firstPage = loadType != LOAD_TYPE_LOAD_NEXT || endIsReached(chatId) ||
+                getLoadOffset(chatId).lastTopicId == 0 || (pages != null && pages.needsFirstPage());
         TLObject request;
         if (isMonoForum) {
             TLRPC.TL_messages_getSavedDialogs getForumTopics = new TLRPC.TL_messages_getSavedDialogs();
@@ -127,7 +338,7 @@ public class TopicsController extends BaseController {
                 getForumTopics.limit = MAX_PRELOAD_COUNT;
             } else if (loadType == LOAD_TYPE_LOAD_NEXT) {
                 getForumTopics.limit = 100;
-                TopicsLoadOffset loadOffsets = getLoadOffset(chatId);
+                TopicsLoadOffset loadOffsets = firstPage ? new TopicsLoadOffset() : getLoadOffset(chatId);
                 getForumTopics.offset_date = loadOffsets.lastMessageDate;
                 getForumTopics.offset_id = loadOffsets.lastMessageId;
                 getForumTopics.offset_topic = (int) loadOffsets.lastTopicId;
@@ -148,11 +359,11 @@ public class TopicsController extends BaseController {
                 }
 
                 AndroidUtilities.runOnUIThread(() -> {
+                    if (!finishLoad(chatId, load)) return;
                     getMessagesStorage().putUsersAndChats(topics.users, topics.chats, true, true);
                     getMessagesController().putUsers(topics.users, false);
                     getMessagesController().putChats(topics.chats, false);
 
-                    topicsIsLoading.put(chatId, 0);
                     processTopics(chatId, monoForumTopicToTopic(topics.dialogs), messagesMap, false, loadType, topics.dialogs.size());
                     sortTopics(chatId);
                     getMessagesStorage().saveTopics(-chatId, topicsByChatId.get(chatId), true, true, getConnectionsManager().getCurrentTime());
@@ -174,11 +385,11 @@ public class TopicsController extends BaseController {
                 }
 
                 AndroidUtilities.runOnUIThread(() -> {
+                    if (!finishLoad(chatId, load)) return;
                     getMessagesStorage().putUsersAndChats(topics.users, topics.chats, true, true);
                     getMessagesController().putUsers(topics.users, false);
                     getMessagesController().putChats(topics.chats, false);
 
-                    topicsIsLoading.put(chatId, 0);
                     processTopics(chatId, monoForumTopicToTopic(topics.dialogs), messagesMap, false, loadType, topics.count);
                     sortTopics(chatId);
                     getMessagesStorage().saveTopics(-chatId, topicsByChatId.get(chatId), true, true, getConnectionsManager().getCurrentTime());
@@ -196,7 +407,7 @@ public class TopicsController extends BaseController {
             } else if (response instanceof TLRPC.TL_messages_savedDialogsNotModified) {
                 TLRPC.TL_messages_savedDialogsNotModified res = (TLRPC.TL_messages_savedDialogsNotModified) response;
                 AndroidUtilities.runOnUIThread(() -> {
-                    topicsIsLoading.put(chatId, 0);
+                    if (!finishLoad(chatId, load)) return;
                     ArrayList<TLRPC.TL_forumTopic> topics = getTopics(chatId);
                     long count = topics != null ? topics.size() : 0;
                     if (count >= res.count) {
@@ -212,21 +423,36 @@ public class TopicsController extends BaseController {
                     messagesMap.put(topics.messages.get(i).id, topics.messages.get(i));
                 }
                 AndroidUtilities.runOnUIThread(() -> {
-                    getMessagesStorage().putUsersAndChats(((TLRPC.TL_messages_forumTopics) response).users, ((TLRPC.TL_messages_forumTopics) response).chats, true, true);
-                    getMessagesController().putUsers(((TLRPC.TL_messages_forumTopics) response).users, false);
-                    getMessagesController().putChats(((TLRPC.TL_messages_forumTopics) response).chats, false);
-
-                    topicsIsLoading.put(chatId, 0);
+                    if (!finishLoad(chatId, load)) return;
+                    if (pages == null || pages != forumPages.get(chatId) || !pages.begin(firstPage, topics.count, topics.pts)) {
+                        getNotificationCenter().postNotificationName(NotificationCenter.topicsDidLoaded, chatId, false);
+                        return;
+                    }
+                    getMessagesStorage().putUsersAndChats(topics.users, topics.chats, true, true);
+                    getMessagesController().putUsers(topics.users, false);
+                    getMessagesController().putChats(topics.chats, false);
                     putTopIcons(chatId, topics.top_icons);
-                    processTopics(chatId, topics.topics, messagesMap, false, loadType, ((TLRPC.TL_messages_forumTopics) response).count);
+                    processTopics(chatId, topics.topics, messagesMap, false, loadType, topics.count, pages, before);
                     sortTopics(chatId);
-                    getMessagesStorage().saveTopics(-chatId, topicsByChatId.get(chatId), true, true, getConnectionsManager().getCurrentTime());
-                    getMessagesStorage().putMessages(topics.messages, false, true, false, 0, false, 0, 0);
+                    // Never replace the forum with a partial page or persist an unverified, older counter.
+                    boolean complete = hasCompleteTopicCounters(chatId);
+                    List<TLRPC.TL_forumTopic> save = complete ? getTopics(chatId) : new ArrayList<>();
+                    if (!complete) {
+                        for (TLRPC.TL_forumTopic topic : topics.topics) {
+                            TLRPC.TL_forumTopic applied = pages.seen.get(topic.id);
+                            if (applied != null) save.add(applied);
+                        }
+                    }
+                    if (!save.isEmpty()) {
+                        getMessagesStorage().saveForumPage(-chatId, save, complete, topics.messages, getConnectionsManager().getCurrentTime(), receipts);
+                    }
 
                     if (!topics.topics.isEmpty() && loadType == LOAD_TYPE_LOAD_NEXT) {
                         TLRPC.TL_forumTopic lastTopic = topics.topics.get(topics.topics.size() - 1);
                         TLRPC.Message lastTopicMessage = messagesMap.get(lastTopic.top_message);
                         saveLoadOffset(chatId, lastTopic.top_message, lastTopicMessage == null ? 0 : lastTopicMessage.date, lastTopic.id);
+                    } else if (topics.topics.isEmpty()) {
+                        clearLoadingOffset(chatId);
                     } else if (getTopics(chatId) == null || getTopics(chatId).size() < topics.count) {
                         clearLoadingOffset(chatId);
                         loadTopics(chatId);
@@ -234,7 +460,7 @@ public class TopicsController extends BaseController {
                 });
             } else {
                 AndroidUtilities.runOnUIThread(() -> {
-                    topicsIsLoading.put(chatId, 0);
+                    if (!finishLoad(chatId, load)) return;
                     getNotificationCenter().postNotificationName(NotificationCenter.topicsDidLoaded, chatId, false);
                 });
             }
@@ -243,6 +469,11 @@ public class TopicsController extends BaseController {
     }
 
     public void processTopics(long chatId, ArrayList<TLRPC.TL_forumTopic> newTopics, LongSparseArray<TLRPC.Message> messagesMap, boolean fromCache, int loadType, int totalCount) {
+        processTopics(chatId, newTopics, messagesMap, fromCache, loadType, totalCount, null, null);
+    }
+
+    private void processTopics(long chatId, ArrayList<TLRPC.TL_forumTopic> newTopics, LongSparseArray<TLRPC.Message> messagesMap,
+                               boolean fromCache, int loadType, int totalCount, ForumPages pages, HashMap<Integer, TopicSnapshot> before) {
         if (loadType == LOAD_TYPE_HASH_CHECK && getMessagesController().isMonoForum(-chatId)) {
             getUserConfig().getPreferences().edit().remove("topics_end_reached_" + chatId).apply();
             topicsByChatId.remove(chatId);
@@ -272,6 +503,11 @@ public class TopicsController extends BaseController {
         if (newTopics != null) {
             for (int i = 0; i < newTopics.size(); i++) {
                 TLRPC.TL_forumTopic newTopic = newTopics.get(i);
+                if (pages != null) {
+                    pages.record(newTopic, false);
+                    // A deletion while this request was in flight must not resurrect the topic.
+                    if (before.containsKey(newTopic.id) && !topicsMap.containsKey(newTopic.id)) continue;
+                }
                 if (newTopic instanceof TLRPC.TL_forumTopicDeleted) {
                     if (deletedTopics == null) {
                         deletedTopics = new ArrayList<>();
@@ -300,11 +536,29 @@ public class TopicsController extends BaseController {
                     }
                     topics.add(newTopic);
                     topicsMap.put(newTopic.id, newTopic);
+                    if (pages != null) pages.record(newTopic, true);
                     topicsByTopMsgId.put(messageHash(newTopic.top_message, chatId), newTopic);
                     changed = true;
                 } else if (!newTopic.isShort) {
                     TLRPC.TL_forumTopic oldTopic = topicsMap.get(newTopic.id);
                     if (oldTopic != null) {
+                        if (pages != null) {
+                            TopicSnapshot snapshot = before.get(newTopic.id);
+                            TLRPC.Message top = messagesMap.get(newTopic.top_message);
+                            boolean applied = snapshot != null && snapshot.merge(oldTopic, newTopic, top);
+                            pages.record(oldTopic, applied);
+                            if (applied && snapshot.top != oldTopic.top_message) {
+                                topicsByTopMsgId.remove(messageHash(snapshot.top, chatId));
+                                topicsByTopMsgId.put(messageHash(oldTopic.top_message, chatId), oldTopic);
+                                changed = true;
+                            }
+                        } else if (!fromCache && forumPages.get(chatId) != null &&
+                                (oldTopic.top_message != newTopic.top_message || oldTopic.read_inbox_max_id != newTopic.read_inbox_max_id ||
+                                 oldTopic.unread_count != newTopic.unread_count || oldTopic.unread_mentions_count != newTopic.unread_mentions_count ||
+                                 oldTopic.unread_reactions_count != newTopic.unread_reactions_count)) {
+                            // A by-ID lookup has no request snapshot. Recheck it on the next page instead.
+                            forumPages.get(chatId).record(oldTopic, false);
+                        }
                         if (oldTopic.closed != newTopic.closed) {
                             oldTopic.closed = newTopic.closed;
                             getMessagesStorage().updateTopicData(-chatId, newTopic, TOPIC_FLAG_CLOSE);
@@ -364,7 +618,14 @@ public class TopicsController extends BaseController {
         }
         if (topicsToReload != null && loadType != LOAD_TYPE_LOAD_UNKNOWN) {
             reloadTopics(chatId, topicsToReload, null);
-        } else if (((loadType == LOAD_TYPE_PRELOAD && !fromCache) || loadType == LOAD_TYPE_LOAD_NEXT || loadType == LOAD_TYPE_HASH_CHECK) && topics.size() >= totalCount && totalCount >= 0 && !endIsReached(chatId)) {
+        }
+        if (pages != null && !pages.reachedEnd()) {
+            if (endIsReached(chatId)) {
+                endIsReached.delete(chatId);
+                getUserConfig().getPreferences().edit().remove("topics_end_reached_" + chatId).apply();
+            }
+        } else if ((pages != null || topicsToReload == null) && !fromCache && loadType != LOAD_TYPE_LOAD_UNKNOWN &&
+                topics.size() >= totalCount && totalCount >= 0 && !endIsReached(chatId)) {
             endIsReached.put(chatId, 1);
             getUserConfig().getPreferences().edit().putBoolean("topics_end_reached_" + chatId, true).apply();
             changed = true;
@@ -395,9 +656,10 @@ public class TopicsController extends BaseController {
 
         getNotificationCenter().postNotificationName(NotificationCenter.topicsDidLoaded, chatId, true);
 
-        if ((loadType == LOAD_TYPE_PRELOAD || (loadType == LOAD_TYPE_PRELOAD && !fromCache)) && fromCache && topicsByChatId.get(chatId).isEmpty()) {
+        if (loadType == LOAD_TYPE_PRELOAD && fromCache && topicsByChatId.get(chatId).isEmpty()) {
+            UserConfig.Login owner = currentLogin();
             AndroidUtilities.runOnUIThread(() -> {
-                loadTopics(chatId, false, LOAD_TYPE_PRELOAD);
+                if (owner == cacheLogin && owner.isCurrent()) loadTopics(chatId, false, LOAD_TYPE_PRELOAD);
             });
         }
     }
@@ -408,6 +670,7 @@ public class TopicsController extends BaseController {
 
 
     public ArrayList<TLRPC.TL_forumTopic> getTopics(long chatId) {
+        if (cacheLogin != null && !cacheLogin.isCurrent()) return null;
         return topicsByChatId.get(chatId);
     }
 
@@ -539,6 +802,7 @@ public class TopicsController extends BaseController {
     }
 
     public void reloadTopics(long chatId, ArrayList<TLRPC.TL_forumTopic> topicsToReload, Runnable callback) {
+        final UserConfig.Login owner = currentLogin();
         final boolean isMonoForum = getMessagesController().isMonoForum(-chatId);
         TLObject request;
 
@@ -570,6 +834,7 @@ public class TopicsController extends BaseController {
                 }
 
                 AndroidUtilities.runOnUIThread(() -> {
+                    if (owner != cacheLogin || !owner.isCurrent()) return;
                     getMessagesController().putUsers(dialogs.users, false);
                     getMessagesController().putChats(dialogs.chats, false);
 
@@ -597,11 +862,12 @@ public class TopicsController extends BaseController {
                     messagesMap.put(topics.messages.get(i).id, topics.messages.get(i));
                 }
                 AndroidUtilities.runOnUIThread(() -> {
+                    if (owner != cacheLogin || !owner.isCurrent()) return;
                     getMessagesController().putUsers(((TLRPC.TL_messages_forumTopics) response).users, false);
                     getMessagesController().putChats(((TLRPC.TL_messages_forumTopics) response).chats, false);
 
                     processTopics(chatId, topics.topics, messagesMap, false, LOAD_TYPE_LOAD_UNKNOWN, -1);
-                    getMessagesStorage().saveTopics(-chatId, topicsByChatId.get(chatId), true, true, getConnectionsManager().getCurrentTime());
+                    getMessagesStorage().saveTopics(-chatId, topicsByChatId.get(chatId), false, true, getConnectionsManager().getCurrentTime());
                     getMessagesStorage().putMessages(topics.messages, false, true, false, 0, false, 0, 0);
                     if (callback != null) {
                         callback.run();
@@ -618,6 +884,7 @@ public class TopicsController extends BaseController {
 
     /** The forum's topics matching the query, icon and closed state on the server, also the ones not loaded yet; they are kept like the loaded ones. */
     public int searchTopics(long chatId, String query, long iconEmojiId, Boolean closed, TopicsSearchOffset offset, int limit, Utilities.Callback3<ArrayList<TLRPC.TL_forumTopic>, TopicsSearchOffset, Integer> onResult) {
+        final UserConfig.Login owner = currentLogin();
         final TL_forum.TL_messages_getForumTopics req = new TL_forum.TL_messages_getForumTopics();
         req.peer = getMessagesController().getInputPeer(-chatId);
         req.q = TextUtils.isEmpty(query) ? null : query;
@@ -630,6 +897,7 @@ public class TopicsController extends BaseController {
         }
         req.limit = limit;
         return getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+            if (owner != cacheLogin || !owner.isCurrent()) return;
             final ArrayList<TLRPC.TL_forumTopic> result = new ArrayList<>();
             TopicsSearchOffset next = null;
             int count = 0;
@@ -643,7 +911,7 @@ public class TopicsController extends BaseController {
                 getMessagesController().putChats(topics.chats, false);
 
                 processTopics(chatId, topics.topics, messagesMap, false, LOAD_TYPE_LOAD_UNKNOWN, -1);
-                getMessagesStorage().saveTopics(-chatId, topicsByChatId.get(chatId), true, true, getConnectionsManager().getCurrentTime());
+                getMessagesStorage().saveTopics(-chatId, topicsByChatId.get(chatId), false, true, getConnectionsManager().getCurrentTime());
                 getMessagesStorage().putMessages(topics.messages, false, true, false, 0, false, 0, 0);
                 for (TLRPC.TL_forumTopic topic : topics.topics) {
                     final TLRPC.TL_forumTopic kept = findTopic(chatId, topic.id);
@@ -695,17 +963,66 @@ public class TopicsController extends BaseController {
 
     public void updateMaxReadId(long chatId, long topicId, int readMaxId, int unreadCount, int mentionsUnread) {
         TLRPC.TL_forumTopic topic = findTopic(chatId, topicId);
-        if (topic != null) {
-            topic.read_inbox_max_id = readMaxId;
-            topic.unread_count = unreadCount;
-            if (mentionsUnread >= 0) {
-                topic.unread_mentions_count = mentionsUnread;
+        if (topic != null) updateMaxReadId(chatId, topicId, readMaxId, unreadCount, mentionsUnread, topic.top_message);
+    }
+
+    void updateMaxReadId(long chatId, long topicId, int readMaxId, int unreadCount, int mentionsUnread, int expectedTop) {
+        TLRPC.TL_forumTopic topic = findTopic(chatId, topicId);
+        if (applyRead(topic, expectedTop, readMaxId, unreadCount, mentionsUnread)) {
+            if (topic.top_message != expectedTop && (topic.topMessage == null || topic.top_message - readMaxId > 1)) {
+                recheckCounters(chatId, topic);
             }
             sortTopics(chatId);
         }
     }
 
+    private void recheckCounters(long chatId, TLRPC.TL_forumTopic topic) {
+        ForumPages pages = forumPages.get(chatId);
+        if (pages != null && pages.seen.get(topic.id) == topic) {
+            pages.record(topic, false);
+            pages.retry = true; // Next visible page or reconnect, never a loop of stale responses.
+        }
+    }
+
+    void reconcileForumPage(long chatId, TopicSnapshot source, TLRPC.TL_forumTopic saved, boolean contentRead, boolean incomplete) {
+        TLRPC.TL_forumTopic local = findTopic(chatId, saved.id);
+        if (!source.reconcile(local, saved, contentRead)) return;
+        if (incomplete) recheckCounters(chatId, local);
+        sortTopics(chatId);
+    }
+
+    // IDs are shared by every topic. Their distance is only an upper bound until storage checks the rows.
+    private static int unreadLimit(TLRPC.TL_forumTopic topic, int readMaxId, int unread) {
+        int slots = Math.max(0, topic.top_message - readMaxId);
+        if (slots > 0 && topic.topMessage != null && (topic.topMessage.out || topic.topMessage.from_scheduled)) slots--;
+        return Math.min(slots, unread);
+    }
+
+    static boolean applyRead(TLRPC.TL_forumTopic topic, int expectedTop, int readMaxId, int unreadCount, int mentionsUnread) {
+        if (topic == null || readMaxId < topic.read_inbox_max_id ||
+                (topic.topMessage != null && topic.topMessage.id != topic.top_message)) return false;
+        if (topic.top_message != expectedTop) {
+            // The old count describes a different suffix. Keep the cursor, never its stale count or mentions.
+            if (expectedTop <= 0 || topic.top_message < expectedTop || readMaxId <= topic.read_inbox_max_id ||
+                    (topic.topMessage == null && readMaxId < expectedTop)) return false;
+            topic.unread_count = unreadLimit(topic, readMaxId, topic.unread_count);
+            topic.read_inbox_max_id = readMaxId;
+            if (topic.topMessage != null && !topic.topMessage.out && !topic.topMessage.from_scheduled) {
+                topic.topMessage.unread = topic.unread_count > 0;
+            }
+            return true;
+        }
+        if (readMaxId == topic.read_inbox_max_id && (unreadCount > topic.unread_count || mentionsUnread > topic.unread_mentions_count)) {
+            return false;
+        }
+        topic.read_inbox_max_id = readMaxId;
+        topic.unread_count = unreadCount;
+        if (mentionsUnread >= 0) topic.unread_mentions_count = mentionsUnread;
+        return true;
+    }
+
     public TLRPC.TL_forumTopic findTopic(long chatId, long topicId) {
+        if (cacheLogin != null && !cacheLogin.isCurrent()) return null;
         LongSparseArray<TLRPC.TL_forumTopic> topicsMap = topicsMapByChatId.get(chatId);
         if (topicsMap != null) {
             TLRPC.TL_forumTopic topic = topicsMap.get(topicId);
@@ -802,7 +1119,8 @@ public class TopicsController extends BaseController {
     public void saveTopics(long chatId) {
         ArrayList<TLRPC.TL_forumTopic> list = topicsByChatId.get(chatId);
         if (list != null) {
-            getMessagesStorage().saveTopics(-chatId, topicsByChatId.get(chatId), true, true, getConnectionsManager().getCurrentTime());
+            boolean replace = getMessagesController().isMonoForum(-chatId) || hasCompleteTopicCounters(chatId);
+            getMessagesStorage().saveTopics(-chatId, list, replace, true, getConnectionsManager().getCurrentTime());
         }
     }
 
@@ -849,6 +1167,7 @@ public class TopicsController extends BaseController {
                 if (topic != null) {
                     topicsByTopMsgId.remove(messageHash(topic.top_message, chatId));
                     topicsArray.remove(topic);
+                    forumPages.remove(chatId);
                 }
             }
             sortTopics(chatId);
@@ -1078,10 +1397,29 @@ public class TopicsController extends BaseController {
     }
 
     public void updateMentionsUnread(long dialogId, long topicId, int topicMentionsCount) {
+        updateMentionsUnread(dialogId, topicId, topicMentionsCount, 0, null, getUserConfig().captureLogin());
+    }
+
+    // A receipt owns its message IDs, but its absolute counter belongs only to the old top.
+    static boolean applyMentionReceipt(TLRPC.TL_forumTopic topic, int top, int left, HashSet<Integer> consumed) {
+        if (topic.topMessage != null && consumed.contains(topic.topMessage.id)) topic.topMessage.media_unread = false;
+        if (topic.top_message != top || (topic.topMessage != null && topic.topMessage.id != top) ||
+                topic.unread_mentions_count < left || topic.unread_mentions_count > (long) left + consumed.size()) return false;
+        topic.unread_mentions_count = left;
+        return true;
+    }
+
+    void updateMentionsUnread(long dialogId, long topicId, int topicMentionsCount, int expectedTop,
+                              HashSet<Integer> consumed, UserConfig.Login owner) {
         AndroidUtilities.runOnUIThread(() -> {
+            if (!owner.isCurrent()) return;
             TLRPC.TL_forumTopic topic = findTopic(-dialogId, topicId);
             if (topic != null) {
-                topic.unread_mentions_count = topicMentionsCount;
+                if (consumed == null) {
+                    topic.unread_mentions_count = topicMentionsCount;
+                } else if (!applyMentionReceipt(topic, expectedTop, topicMentionsCount, consumed)) {
+                    recheckCounters(-dialogId, topic);
+                }
                 sortTopics(-dialogId, true);
             }
         });
@@ -1278,7 +1616,7 @@ public class TopicsController extends BaseController {
     }
 
     public boolean isLoading(long chatId) {
-        return topicsIsLoading.get(chatId, 0) == 1 && (topicsByChatId.get(chatId) == null || topicsByChatId.get(chatId).isEmpty());
+        return topicLoads.get(chatId) != null && (topicsByChatId.get(chatId) == null || topicsByChatId.get(chatId).isEmpty());
     }
 
     public void onTopicsDeletedServerSide(long chatId, long topicId) {
@@ -1302,6 +1640,7 @@ public class TopicsController extends BaseController {
                     for (int k = 0; k < topics.size(); k++) {
                         if ((getMessagesController().isMonoForum(topicKey.dialogId) ? DialogObject.getPeerDialogId(topics.get(k).from_id) : topics.get(k).id) == topicKey.topicId) {
                             topics.remove(k);
+                            forumPages.remove(chatId);
                             getNotificationCenter().postNotificationName(NotificationCenter.dialogDeleted, -chatId, topicKey.topicId);
                             changedChatId.add(chatId);
                             break;
@@ -1326,6 +1665,8 @@ public class TopicsController extends BaseController {
             topicsByChatId.remove(chatId);
             topicsMapByChatId.remove(chatId);
             endIsReached.delete(chatId);
+            topicLoads.remove(chatId);
+            forumPages.remove(chatId);
             clearLoadingOffset(chatId);
 
             TLRPC.Chat chat = getMessagesController().getChat(chatId);
@@ -1338,9 +1679,7 @@ public class TopicsController extends BaseController {
 
     public void databaseCleared() {
         AndroidUtilities.runOnUIThread(() -> {
-            topicsByChatId.clear();
-            topicsMapByChatId.clear();
-            endIsReached.clear();
+            clearTopicCache();
 
             SharedPreferences.Editor editor = getUserConfig().getPreferences().edit();
             for (String key : getUserConfig().getPreferences().getAll().keySet()) {
@@ -1431,12 +1770,14 @@ public class TopicsController extends BaseController {
     }
 
     public void loadTopic(long chatId, long topicId, Runnable runnable) {
+        final UserConfig.Login owner = currentLogin();
         getMessagesStorage().loadTopics(-chatId, topics -> {
             AndroidUtilities.runOnUIThread(() -> {
                 if (BuildVars.LOGS_ENABLED) {
                     FileLog.d("loaded from cache " + chatId + " topics_count=" + (topics == null ? 0 : topics.size()));
                 }
 
+                if (owner != cacheLogin || !owner.isCurrent()) return;
                 processTopics(chatId, topics, null, true, LOAD_TYPE_PRELOAD, -1);
                 sortTopics(chatId);
                 if (findTopic(chatId, topicId) != null) {

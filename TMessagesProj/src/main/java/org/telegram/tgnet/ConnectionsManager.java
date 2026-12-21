@@ -127,6 +127,12 @@ public class ConnectionsManager extends BaseController {
     private boolean appPaused = true;
     private boolean isUpdating;
     private int connectionState;
+    // UI-thread generation. A background submission may have outlived its screen's connection observer.
+    private long disconnectGeneration;
+
+    public long getDisconnectGeneration() {
+        return disconnectGeneration;
+    }
     private AtomicInteger lastRequestToken = new AtomicInteger(1);
     private int appResumeCount;
 
@@ -876,7 +882,12 @@ public class ConnectionsManager extends BaseController {
 
     public static void onConnectionStateChanged(final int state, final int currentAccount) {
         AndroidUtilities.runOnUIThread(() -> {
-            getInstance(currentAccount).connectionState = state;
+            ConnectionsManager manager = getInstance(currentAccount);
+            if (state != ConnectionStateConnected && state != ConnectionStateUpdating &&
+                    (manager.connectionState == ConnectionStateConnected || manager.connectionState == ConnectionStateUpdating)) {
+                manager.disconnectGeneration++;
+            }
+            manager.connectionState = state;
             AccountInstance.getInstance(currentAccount).getNotificationCenter().postNotificationName(NotificationCenter.didUpdateConnectionState);
         });
     }

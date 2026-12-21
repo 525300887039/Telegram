@@ -452,8 +452,7 @@ public class FilePathDatabase {
                 return;
             }
             try {
-                deleteMissing("paths");
-                deleteMissing("paths_by_dialog_id");
+                forgetMissingPaths(database);
             } catch (Throwable e) {
                 FileLog.e(e);
             }
@@ -461,7 +460,12 @@ public class FilePathDatabase {
         });
     }
 
-    private void deleteMissing(String table) throws SQLiteException {
+    public static void forgetMissingPaths(SQLiteDatabase database) throws SQLiteException {
+        deleteMissing(database, "paths");
+        deleteMissing(database, "paths_by_dialog_id");
+    }
+
+    private static void deleteMissing(SQLiteDatabase database, String table) throws SQLiteException {
         ArrayList<String> missing = new ArrayList<>();
         SQLiteCursor cursor = database.queryFinalized("SELECT DISTINCT path FROM " + table);
         try {

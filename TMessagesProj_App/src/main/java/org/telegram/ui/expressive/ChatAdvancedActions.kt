@@ -18,9 +18,12 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
+import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLRPC
 import java.util.Calendar
 import java.util.TimeZone
@@ -29,8 +32,10 @@ import java.util.TimeZone
 // P2-B5 pure helpers (unit-tested)
 // ---------------------------------------------------------------------------------------------
 
-/** One cloud search / pinned-list hit. */
-internal data class CloudSearchHit(val id: Int, val date: Int, val preview: String, val sender: String = "")
+/** A hit keeps its sender id so a name shared by several people can still be filtered precisely. */
+internal data class CloudSearchHit(
+    val id: Int, val date: Int, val preview: String, val sender: String = "", val senderId: Long = 0L
+)
 
 /** The match that a step from row [from] leads to, around the end if need be. [matches] are rows, newest first. */
 internal fun nextSearchMatch(matches: List<Int>, from: Int, older: Boolean): Int =
@@ -126,52 +131,114 @@ internal fun draftQuoteText(draft: LocalChatDraft, sourceText: String?): String?
 // Native lookups
 // ---------------------------------------------------------------------------------------------
 
-private fun hitFromMessage(slot: Int, m: TLRPC.Message): CloudSearchHit {
-    val controller = MessagesController.getInstance(slot)
-    val fromId = MessageObject.getPeerId(m.from_id)
-    val sender = when {
-        fromId > 0 -> DialogObject.getDialogTitle(controller.getUser(fromId))
-        fromId < 0 -> DialogObject.getDialogTitle(controller.getChat(-fromId))
-        else -> ""
-    }
-    val body = m.message?.takeIf { it.isNotBlank() }?.replace('\n', ' ')
-        ?: when (m.media) {
-            null, is TLRPC.TL_messageMediaEmpty -> "消息"
-            is TLRPC.TL_messageMediaPhoto -> "[图片]"
-            is TLRPC.TL_messageMediaPoll -> "[投票]"
-            is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaVenue -> "[位置]"
-            is TLRPC.TL_messageMediaContact -> "[联系人]"
-            else -> "[媒体]"
-        }
-    return CloudSearchHit(m.id, m.date, body.take(160), sender)
-}
-
-/** P2-B5: messages.search across the whole cloud history of this chat (topic-aware). */
-internal suspend fun nativeCloudSearch(key: ChatKey, query: String, pinnedOnly: Boolean = false, offsetId: Int = 0, limit: Int = 50): List<CloudSearchHit> =
-    nativeSearchMessages(key, query, pinnedOnly, offsetId, limit).messages
-        .filter { it.id > 0 && it !is TLRPC.TL_messageEmpty }.map { hitFromMessage(key.account.slot, it) }
-
-internal suspend fun nativeSearchMessages(key: ChatKey, query: String, pinnedOnly: Boolean, offsetId: Int = 0, limit: Int): TLRPC.messages_Messages {
+/** Build the actual generated TL method. Both a forum topic and a discussion thread have a top message. */
+internal fun chatSearchMethod(
+    request: ChatSearchRequest,
+    dialog: TLRPC.InputPeer,
+    sender: TLRPC.InputPeer?
+): TLRPC.TL_messages_search {
+    val key = request.key
     check(!isSecretDialog(key.dialogId)) { "私密聊天仅支持本机搜索。" }
-    val slot = key.account.slot
-    val controller = MessagesController.getInstance(slot)
-    val peer = controller.getInputPeer(key.dialogId)
-    check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
-    val req = TLRPC.TL_messages_search().apply {
-        this.peer = peer
-        q = query.trim()
-        filter = if (pinnedOnly) TLRPC.TL_inputMessagesFilterPinned() else TLRPC.TL_inputMessagesFilterEmpty()
-        offset_id = offsetId
-        this.limit = limit
-        if (key.topicId > 0 && !key.isCommentThread) {
+    check(key.topicId in 0L..Int.MAX_VALUE.toLong() && (!key.isCommentThread || key.topicId > 0)) { "话题地址无效。" }
+    check(dialog !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
+    check((request.filters.sender == null) == (sender == null) && sender !is TLRPC.TL_inputPeerEmpty) { "发送人资料尚未加载。" }
+    return TLRPC.TL_messages_search().apply {
+        peer = dialog
+        q = request.query.trim()
+        filter = if (request.pinnedOnly) TLRPC.TL_inputMessagesFilterPinned() else TLRPC.TL_inputMessagesFilterEmpty()
+        offset_id = request.offsetId
+        limit = request.limit
+        saved_reaction = null // The TL writer sets flag 3 for any non-null vector, even an empty one.
+        if (sender != null) {
+            from_id = sender
+            flags = flags or 1
+        }
+        if (key.topicId != 0L) {
             top_msg_id = key.topicId.toInt()
             flags = flags or 2
         }
+        request.filters.day?.let { day ->
+            // messages.search uses strict bounds. Recheck the half-open local day when merging results.
+            min_date = (day.start - 1).coerceAtLeast(0)
+            max_date = day.endExclusive
+        }
     }
-    val res = sendExpressiveRpc(slot, req) as? TLRPC.messages_Messages ?: error("搜索结果格式异常。")
+}
+
+internal fun inChatSearchScope(key: ChatKey, message: TLRPC.Message): Boolean {
+    if (message.id <= 0 || message is TLRPC.TL_messageEmpty) return false
+    val peer = DialogObject.getPeerDialogId(message.peer_id)
+    val incoming = peer == key.account.userId && !message.out && key.dialogId > 0L &&
+        DialogObject.getPeerDialogId(message.from_id) == key.dialogId
+    if (peer != key.dialogId && !incoming) return false
+    if (key.topicId == 0L) return !key.isCommentThread
+    if (!key.isCommentThread) {
+        return MessageObject.getTopicId(key.account.slot, message, MessagesStorage.FORUM_TYPE_CHAT) == key.topicId
+    }
+    val reply = message.reply_to ?: return false
+    if (reply.reply_to_top_id != 0) return reply.reply_to_top_id.toLong() == key.topicId
+    val rootPeer = DialogObject.getPeerDialogId(reply.reply_to_peer_id)
+    return (rootPeer == 0L || rootPeer == key.dialogId) && reply.reply_to_msg_id.toLong() == key.topicId
+}
+
+private suspend fun fetchChatSearch(request: ChatSearchRequest): TLRPC.messages_Messages {
+    val key = request.key
+    check(!isSecretDialog(key.dialogId)) { "私密聊天仅支持本机搜索。" }
+    fun checkCurrent() = check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
+    checkCurrent()
+    val slot = key.account.slot
+    check(ConnectionsManager.getInstance(slot).connectionState != ConnectionsManager.ConnectionStateWaitingForNetwork) {
+        "当前没有网络，请联网后重试。"
+    }
+    val controller = MessagesController.getInstance(slot)
+    val peer = controller.getInputPeer(key.dialogId) ?: error("会话地址尚未加载。")
+    val sender = request.filters.sender?.let { controller.getInputPeer(it.id) }
+    val method = chatSearchMethod(request, peer, sender)
+    val res = sendTimedExpressiveRpc(slot, method, "网络超时，请重试。") as? TLRPC.messages_Messages
+        ?: error("搜索结果格式异常。")
+    currentCoroutineContext().ensureActive()
+    checkCurrent()
+    check(res !is TLRPC.TL_messages_messagesNotModified) { "未收到搜索结果，请重试。" }
     controller.putUsers(res.users, false)
-    controller.putChats(res.chats, false)
+    controller.putChats(ArrayList(res.chats.filter { it !is TLRPC.TL_community }), false)
     return res
+}
+
+internal suspend fun nativeChatSearchPage(request: ChatSearchRequest): ChatSearchPage {
+    val result = fetchChatSearch(request)
+    val key = request.key
+    val controller = MessagesController.getInstance(key.account.slot)
+    val ignored = ignoredRestrictionReasonsForAccount(key.account.slot)
+    val hits = result.messages.mapNotNull { message ->
+        if (!inChatSearchScope(key, message)) return@mapNotNull null
+        val from = searchSenderId(key, DialogObject.getPeerDialogId(message.from_id), message.out, message.post)
+        if (!request.filters.accepts(message.date, from)) return@mapNotNull null
+        val name = when {
+            from == key.account.userId -> "我"
+            from > 0 -> DialogObject.getDialogTitle(controller.getUser(from))
+            from < 0 -> DialogObject.getDialogTitle(controller.getChat(-from))
+            else -> ""
+        }
+        val row = cachedMessage(message, message.id, message.date, message.out, message.ttl_period, ignored)
+        CloudSearchHit(message.id, message.date, row.preview.replace('\n', ' ').take(160), name, from)
+    }
+    val total = when {
+        result.inexact -> null
+        result.count > 0 -> result.count
+        result is TLRPC.TL_messages_messages -> result.messages.size
+        else -> null
+    }
+    return ChatSearchPage(hits, result.messages.map { it.id }, total)
+}
+
+internal suspend fun nativeCloudSearch(key: ChatKey, query: String, pinnedOnly: Boolean = false, offsetId: Int = 0, limit: Int = 50): List<CloudSearchHit> =
+    nativeChatSearchPage(ChatSearchRequest(key, query, pinnedOnly = pinnedOnly, offsetId = offsetId, limit = limit)).hits
+
+/** The pin summary consumes TL messages directly, with the same scope as the full list. */
+internal suspend fun nativeSearchMessages(key: ChatKey, query: String, pinnedOnly: Boolean, offsetId: Int = 0, limit: Int): TLRPC.messages_Messages {
+    val answer = fetchChatSearch(ChatSearchRequest(key, query, pinnedOnly = pinnedOnly, offsetId = offsetId, limit = limit))
+    answer.messages = ArrayList(answer.messages.filter { inChatSearchScope(key, it) })
+    return answer
 }
 
 internal fun nativePinScope(key: ChatKey): PinScope {
@@ -316,32 +383,29 @@ internal fun PinOptionsDialog(scope: PinScope, onConfirm: (oneSide: Boolean, not
     )
 }
 
-/** P2-B5: list every pinned message of the chat (messages.search + inputMessagesFilterPinned). */
+/** Pin paging never moves the chat until a particular row is chosen. */
 @Composable
 internal fun PinnedMessagesDialog(key: ChatKey, onJump: (Int) -> Unit, onDismiss: () -> Unit) {
-    var hits by remember(key) { mutableStateOf<List<CloudSearchHit>?>(null) }
-    var error by remember(key) { mutableStateOf<String?>(null) }
-    LaunchedEffect(key) {
-        try { hits = nativeCloudSearch(key, "", pinnedOnly = true, limit = 100) }
-        catch (c: CancellationException) { throw c }
-        catch (e: Exception) { error = formatExpressiveRpcError(e, "置顶列表加载失败") }
+    val state = remember(key) { ChatSearchState().apply { request(key, "", pinnedOnly = true) } }
+    val position = rememberLazyListState()
+    ChatSearchLoadEffect(state)
+    LaunchedEffect(state, state.cursor) {
+        if (state.cursor > 0) position.scrollToItem(state.cursor)
     }
+    fun close() { state.cancel(); onDismiss() }
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::close,
         shape = RoundedCornerShape(24.dp),
-        title = { Text("全部置顶消息${hits?.let { " · ${it.size}" }.orEmpty()}") },
+        title = { Text("全部置顶消息" + if (state.hits.isEmpty()) "" else " · ${state.hits.size}") },
         text = {
             Column(Modifier.heightIn(max = 420.dp)) {
-                when {
-                    error != null -> Text(error!!, color = MaterialTheme.colorScheme.error)
-                    hits == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                    hits!!.isEmpty() -> Text("没有置顶消息。")
-                    else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(hits!!, key = { it.id }) { hit ->
+                if (state.hits.isNotEmpty()) {
+                    LazyColumn(Modifier.weight(1f, fill = false), state = position, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(state.hits, key = { it.id }) { hit ->
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.fillMaxWidth().clickable { onJump(hit.id); onDismiss() }
+                                modifier = Modifier.fillMaxWidth().clickable { onJump(hit.id); close() }
                             ) {
                                 Column(Modifier.padding(10.dp)) {
                                     Text(
@@ -355,9 +419,19 @@ internal fun PinnedMessagesDialog(key: ChatKey, onJump: (Int) -> Unit, onDismiss
                         }
                     }
                 }
+                when {
+                    isSecretDialog(key.dialogId) -> Text("私密聊天仅支持本机搜索。")
+                    state.pending != null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                    state.error != null -> {
+                        Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error)
+                        TextButton(onClick = { state.request(key, "", pinnedOnly = true) }) { Text("重试") }
+                    }
+                    state.hasMore -> TextButton(onClick = { state.request(key, "", pinnedOnly = true) }) { Text("加载更多") }
+                    state.hits.isEmpty() -> Text("没有置顶消息。")
+                }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text(Ex.close) } }
+        confirmButton = { TextButton(onClick = ::close) { Text(Ex.close) } }
     )
 }
 

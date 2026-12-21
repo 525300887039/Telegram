@@ -227,8 +227,10 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         return !writeFailed
     }
 
-    fun read(key: ChatKey): LocalChatDraft {
-        val raw = prefs.getString(key.storageKey, null) ?: return LocalChatDraft()
+    fun read(key: ChatKey): LocalChatDraft = decode(prefs.getString(key.storageKey, null))
+
+    private fun decode(raw: String?): LocalChatDraft {
+        if (raw == null) return LocalChatDraft()
         val json = JSONObject(raw) // Do not silently discard an unreadable draft.
         val list = json.optJSONArray("attachments")?.let { arr ->
             (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx)?.let(DraftAttachment::fromJson) }
@@ -256,6 +258,58 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
 
     fun write(key: ChatKey, draft: LocalChatDraft) {
         prefs.edit().putString(key.storageKey, encode(draft)).apply()
+    }
+
+    // The owner removes this receipt only after deleting the original. It covers a process
+    // death between committing the draft and consuming the camera result.
+    private fun captureReceipt(target: String, name: String) = "$target:camera:$name"
+
+    fun hasCaptureReceipt(target: String, name: String): Boolean {
+        val receipt = captureReceipt(target, name)
+        return receipt !in unconfirmedCaptures && prefs.contains(receipt)
+    }
+
+    fun forgetCapture(target: String, name: String) {
+        val receipt = captureReceipt(target, name)
+        if (prefs.contains(receipt)) prefs.edit().remove(receipt).apply()
+        unconfirmedCaptures.remove(receipt)
+    }
+
+    /** Called on the composer thread, without suspending between the final check and commit. */
+    fun commitCapture(key: ChatKey, expected: LocalChatDraft, name: String, imported: DraftAttachment): LocalChatDraft {
+        val receipt = captureReceipt(key.cameraTarget, name)
+        val previous = prefs.getString(key.storageKey, null)
+        val current = decode(previous)
+        check(current.sameContent(expected) && current.canAddCapture() && !prefs.contains(receipt)) {
+            "草稿已变化，请核对拍摄内容。"
+        }
+        // Preserve scrolling and sync changes that arrived during the copy.
+        val next = current.withAttachments(current.allAttachments + imported)
+        val encoded = encode(next)
+        unconfirmedCaptures.add(receipt)
+        val committed = try {
+            prefs.edit().putString(key.storageKey, encoded).putString(receipt, imported.path).commit()
+        } catch (_: Exception) {
+            false
+        }
+        if (!committed) {
+            writeFailed = true
+            // Even a failed commit can update the in-memory map. Roll back just this attempt,
+            // never a newer draft written by a listener or another screen.
+            val receiptGone = runCatching {
+                val restore = prefs.edit()
+                if (prefs.getString(key.storageKey, null) == encoded) restore.putString(key.storageKey, previous)
+                if (prefs.getString(receipt, null) == imported.path) restore.remove(receipt)
+                restore.commit()
+                !prefs.contains(receipt)
+            }.getOrDefault(false)
+            // If even restoring memory failed, this process must not trust that receipt.
+            if (receiptGone) unconfirmedCaptures.remove(receipt)
+            error("草稿保存失败，拍摄原件已保留。请检查存储空间后重试。")
+        }
+        unconfirmedCaptures.remove(receipt)
+        writeFailed = false
+        return next
     }
 
     private fun encode(draft: LocalChatDraft): String {
@@ -419,6 +473,9 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     }
 
     companion object {
+        // Multiple stores can share Android's in-memory preferences, including after recreation.
+        private val unconfirmedCaptures = mutableSetOf<String>()
+
         fun open(context: Context) = ChatDraftStore(
             context.getSharedPreferences("expressive_chat_drafts", Context.MODE_PRIVATE),
             File(context.filesDir, "expressive-attachments")

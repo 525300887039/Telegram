@@ -11,6 +11,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
@@ -276,23 +278,57 @@ internal suspend fun nativeJoinPublicChannel(target: ChatKey): String {
     return if (wasMegagroup) "已加入群组" else "已订阅频道"
 }
 
-internal suspend fun nativeSendBotStart(target: ChatKey, startParam: String?) {
-    check(permissionIdentityValid(target)) { "账号已切换，请重试。" }
-    check(target.dialogId > 0L) { "仅私聊机器人支持开始对话。" }
+/** An allowed media send may still be in a chat that forbids plain text. */
+internal fun ChatBusiness.requireSendPermission(kind: MediaKind? = null) {
+    val reason = permissionState?.sendRestriction() ?: if (kind == null) permission() else mediaPermission(kind)
+    if (reason != null) throw NotSubmitted(reason)
+}
+
+/** A result's thumbnail or attached document can just be a preview of a text message. */
+internal fun inlineResultSendKind(result: TLRPC.BotInlineResult): MediaKind? = when (result.send_message) {
+    is TLRPC.TL_botInlineMessageText -> null
+    is TLRPC.TL_botInlineMessageMediaWebPage -> MediaKind.WebPage
+    is TLRPC.TL_botInlineMessageMediaGeo, is TLRPC.TL_botInlineMessageMediaVenue -> MediaKind.Location
+    is TLRPC.TL_botInlineMessageMediaContact -> MediaKind.Contact
+    is TLRPC.TL_botInlineMessageMediaInvoice -> MediaKind.Invoice
+    else -> when (result.type) {
+        "game" -> MediaKind.Game
+        "photo" -> MediaKind.Photo
+        "gif", "mpeg4_gif" -> MediaKind.Gif
+        "sticker" -> MediaKind.Sticker
+        "voice" -> MediaKind.Voice
+        "audio" -> MediaKind.Audio
+        "video" -> MediaKind.Video
+        else -> result.document?.let { inspectDocumentMedia(it).kind } ?: when {
+            result.photo != null -> MediaKind.Photo
+            result.type == "file" || result.type == "document" -> MediaKind.Document
+            else -> null
+        }
+    }
+}
+
+internal suspend fun nativeSendBotStart(target: ChatKey, startParam: String?, business: ChatBusiness) {
+    currentCoroutineContext().ensureActive()
+    check(target.dialogId > 0L && !isSecretDialog(target.dialogId) && target.topicId == 0L && !target.isCommentThread) {
+        "仅私聊机器人支持开始对话。"
+    }
+    business.requireSendPermission()
+    check(permissionIdentityValid(target) && UserConfig.selectedAccount == target.account.slot) {
+        "当前账号已切换或锁定，请重新打开会话。"
+    }
     val controller = MessagesController.getInstance(target.account.slot)
-    val user = controller.getUser(target.dialogId)
+    val user = controller.getUser(target.dialogId)?.takeIf { it.bot } ?: error("机器人资料已变化，请重新打开会话。")
     val cleanParam = startParam?.trim()?.takeIf { it.isNotEmpty() }
-    if (cleanParam != null && user != null) {
+    if (cleanParam != null) {
         val req = TLRPC.TL_messages_startBot().apply {
             bot = controller.getInputUser(user)
             peer = controller.getInputPeer(user.id)
             start_param = cleanParam
             random_id = Utilities.random.nextLong()
         }
-        val res = withTimeout(12_000L) { sendExpressiveRpc(target.account.slot, req) }
-        if (res is TLRPC.Updates) {
-            controller.processUpdates(res, false)
-        }
+        val res = sendTimedExpressiveRpc(target.account.slot, req, "启动结果尚未确认，请先核对聊天记录。", 12_000L)
+            as? TLRPC.Updates ?: error("启动结果尚未确认，请先核对聊天记录。")
+        if (target.account.isCurrent()) controller.processUpdates(res, false)
     } else {
         val params = SendMessagesHelper.SendMessageParams.of(
             "/start",
@@ -310,7 +346,10 @@ internal suspend fun nativeSendBotStart(target: ChatKey, startParam: String?) {
             null,
             false
         )
-        SendMessagesHelper.getInstance(target.account.slot).sendMessage(params)
+        params.sendMessageChatArguments = target.outgoingArguments { business.permission() == null }
+        check(SendMessagesHelper.getInstance(target.account.slot).sendPreparedMessages(listOf(params))) {
+            "启动机器人未完成，请先核对聊天记录。"
+        }
     }
 }
 

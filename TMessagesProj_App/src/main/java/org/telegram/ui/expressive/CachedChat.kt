@@ -21,8 +21,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -76,6 +74,8 @@ private class FollowState {
     store: ChatDraftStore,
     nav: ExpressiveNavState,
     visit: ChatVisit,
+    onCancelPendingOrigin: () -> Unit = {},
+    originPending: () -> Boolean = { false },
     autoOpenSearch: Boolean = false,
     draftReloadNonce: Int = 0,
     onOpenReactionRank: ((List<CachedMessage>) -> Unit)? = null,
@@ -90,7 +90,7 @@ private class FollowState {
     val account = selection.account
     var mediaRevision by remember(selection) { mutableIntStateOf(0) }
     var generation by rememberChatNotificationGeneration(account, selection.dialogId) { mediaRevision++ }
-    var topicId by rememberSaveable(selection) { mutableLongStateOf(selection.initialTopicId) }
+    var topicId by rememberSaveable(selection) { mutableLongStateOf(visit.topicFor(selection)) }
     val active = remember(generation, account) { account.isCurrent() }
     if (!active) { LaunchedEffect(Unit) { onAccountGone() }; return }
     val topicsController = MessagesController.getInstance(account.slot).topicsController
@@ -123,12 +123,7 @@ private class FollowState {
         val position = remember(target) { LazyListState() }
         val scope = rememberCoroutineScope()
         val metadata = remember(target) { PermissionMetadata() }
-        val initialPermReady = remember(target) { isPermissionMetadataCached(target, metadata) }
-        val permissions = remember(target) {
-            ChatPermissions({ permissionIdentityValid(target) }, initialReady = initialPermReady) {
-                loadPermissionMetadata(target, metadata)
-            }
-        }
+        val permissions = rememberChatPermissions(target, metadata)
         val messageActions = remember(target) { nativeChatMessageActions(target, context) }
         val mediaActive = LocalChatMediaActive.current
         DisposableEffect(target, mediaActive) {
@@ -140,13 +135,13 @@ private class FollowState {
             // and explicit actions may retire the outstanding message and reaction notifications.
             onDispose { nc?.setOpenedDialogId(0, 0) }
         }
-        LaunchedEffect(target, mediaActive) { if (mediaActive && !permissions.ready) permissions.load() }
+        ChatPermissionEffect(target, permissions, mediaActive)
         LaunchedEffect(target, mediaActive, permissions.ready) { if (mediaActive && permissions.ready) loadMissingChatFull(target) }
         DisposableEffect(permissions) { onDispose { permissions.close() } }
         DisposableEffect(cloudHistory) { onDispose { cloudHistory.close() } }
         var botStartConsumed by rememberSaveable(target) { mutableStateOf(false) }
-        val unjoinedMode = remember(target, generation) { readUnjoinedChannelMode(target) }
-        val isBotPeer = remember(target, generation) {
+        val unjoinedMode = remember(target, generation, permissions.revision) { readUnjoinedChannelMode(target) }
+        val isBotPeer = remember(target, generation, permissions.revision) {
             target.dialogId > 0L && MessagesController.getInstance(account.slot).getUser(target.dialogId)?.bot == true
         }
         val bottomBarMode = determineChatBottomBarMode(
@@ -170,34 +165,28 @@ private class FollowState {
         }
         val livePrefs = rememberExpressivePreferences()
         val secretChat = isSecretDialog(target.dialogId)
-        var opening by remember(target) { mutableStateOf(ChatOpening()) }
         val arriving = remember(target) { !visit.arrived }
-        val initialAnchorId = if (arriving) selection.initialAnchorId else 0
-        LaunchedEffect(target, initialAnchorId) {
-            if (initialAnchorId > 0) {
-                ensureMessageCached(target, initialAnchorId)
-                history.open(initialAnchorId)
-            } else {
-                val anchor = runCatching { store.read(target).anchor }.getOrDefault(0)
-                // Turning the device puts the chat up again, but the reader never left it.
-                val state = if (nav.returnsTo(target)) ChatReadState() else loadChatReadState(target)
-                opening = history.openChat(state, anchor, livePrefs.autoMarkRead, secretChat)
-            }
-            visit.arrived = true
-        }
+        val opening = rememberChatOpening(
+            target, visit, history, position, store,
+            selection.initialAnchorId.takeIf { topicId == selection.initialTopicId } ?: 0,
+            livePrefs.autoMarkRead, skipUnread = nav.returnsTo(target)
+        )
+        if (opening != null) {
+        val initialAnchorId = opening.anchorId
         LaunchedEffect(generation) {
             if (generation > 0 && history.initialized) {
                 history.refresh()
             }
         }
-        SyncHistoryEffect(target, history, position, mediaActive)
+        SyncHistoryEffect(target, history, position, mediaActive, opening)
         val readRevision = rememberNotificationRevision(account.slot, NotificationCenter.updateInterfaces) { id, args ->
             isInterfaceUpdate(id, args, MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE)
         }
         val readState = remember(target, generation, readRevision) { nativeChatReadState(target) ?: ChatReadState() }
         val pinned = rememberPinnedMessage(target, generation, permissions.ready)
-        val stickerProvider = remember(target) { nativeStickerPanelProvider(target) }
-        val scheduledProvider = remember(target) { nativeScheduledMessagesProvider(target) }
+        val stickerProvider = remember(target) { nativeStickerPanelProvider(target, metadata, permissions) }
+        val business = remember(target) { nativeChatBusiness(target, metadata, permissions) }
+        val scheduledProvider = remember(target) { nativeScheduledMessagesProvider(target, business) }
         val isBroadcastChannel = remember(target, generation) {
             if (selection.kind != PeerKind.Channel || selection.dialogId >= 0) false
             else {
@@ -221,9 +210,9 @@ private class FollowState {
             onOlder = { scope.launch { history.older() } },
             onNewer = { scope.launch { history.newer() } },
             onRetry = { scope.launch { history.retry() } },
-            onLatest = { scope.launch { history.open() } },
+            onLatest = { history.open() },
             position = position,
-            business = remember(target) { nativeChatBusiness(target, metadata, permissions) },
+            business = business,
             cloudHistory = if (secretChat) null else cloudHistory,
             onLoadCloudLatest = if (secretChat) null else ({
                 scope.launch {
@@ -250,11 +239,7 @@ private class FollowState {
             autoOpenSearch = arriving && autoOpenSearch,
             draftReloadNonce = draftReloadNonce,
             onEnsureJumpTarget = { msgId -> ensureMessageCached(target, msgId) },
-            onJumpToMessage = { msgId ->
-                scope.launch {
-                    history.open(msgId)
-                }
-            },
+            onJumpToMessage = { msgId -> history.openForJump(msgId) },
             initialAnchorId = initialAnchorId,
             onOpenUsername = onOpenUsername,
             onOpenUrl = onOpenUrl,
@@ -277,16 +262,19 @@ private class FollowState {
                 notice
             },
             onBotStart = {
-                nativeSendBotStart(target, selection.botStartParam)
+                nativeSendBotStart(target, selection.botStartParam, business)
                 botStartConsumed = true
                 history.refresh()
                 generation++
             },
             onBotCallback = { msg, data -> nativeSendBotCallback(target, msg.id, data) },
             onOpenPeer = onOpenPeer,
+            onCancelPendingOrigin = onCancelPendingOrigin,
+            originPending = originPending,
             onOpenDialogWithDraft = onOpenDialogWithDraft,
             onRefresh = { generation++ }
         )
+        }
     }
 }
 
@@ -303,11 +291,236 @@ private class FollowState {
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+// Keep these independent effects and controls out of CachedChatBody to stay below the DEX register limit.
+@Composable
+private fun HistoryPrefetchEffect(
+    target: ChatKey, position: LazyListState, messageCount: Int, positionSettled: Boolean,
+    hasOlder: Boolean, hasNewer: Boolean, loading: Boolean, filling: HistoryPage?,
+    onOlder: () -> Unit, onNewer: () -> Unit
+) {
+    val requestOlder by rememberUpdatedState(onOlder)
+    val requestNewer by rememberUpdatedState(onNewer)
+    // The next page is there before the reader is. What did not come, for want of a connection, is asked for again later.
+    val nearOlder by remember(position) {
+        derivedStateOf { position.layoutInfo.run { (visibleItemsInfo.lastOrNull()?.index ?: 0) + PREFETCH_ROWS >= totalItemsCount } }
+    }
+    val nearNewer by remember(position) { derivedStateOf { position.firstVisibleItemIndex < PREFETCH_ROWS } }
+    var olderAskedAt by remember(target) { mutableIntStateOf(-1) }
+    var newerAskedAt by remember(target) { mutableIntStateOf(-1) }
+    LaunchedEffect(nearOlder, nearNewer, hasOlder, hasNewer, messageCount, positionSettled, loading, filling, olderAskedAt, newerAskedAt) {
+        if (!positionSettled || loading || filling != null || messageCount == 0) return@LaunchedEffect
+        val newer = nearNewer && hasNewer
+        val older = nearOlder && hasOlder
+        if (newer && newerAskedAt != messageCount) {
+            newerAskedAt = messageCount
+            requestNewer()
+        } else if (older && olderAskedAt != messageCount) {
+            olderAskedAt = messageCount
+            requestOlder()
+        } else if (newer || older) {
+            delay(PAGE_RETRY_MS)
+            newerAskedAt = -1
+            olderAskedAt = -1
+        }
+    }
+}
+
+@Composable
+private fun ChatUrlAuthDialog(
+    screen: ChatScreenState, target: ChatKey, scope: kotlinx.coroutines.CoroutineScope, openUrl: ((String) -> Unit)?
+) {
+    screen.urlAuthPrompt?.let { (authMsgId, ask) ->
+        var allowWrite by remember(ask) { mutableStateOf(ask.requestWrite) }
+        var authBusy by remember(ask) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!authBusy) screen.urlAuthPrompt = null },
+            title = { Text("登录 ${ask.domain}？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${ask.botName.ifBlank { "该机器人" }} 请求使用你的 Telegram 账号登录 ${ask.domain}。对方将获得你的名字、用户名和头像。")
+                    if (ask.requestWrite) {
+                        Row(
+                            Modifier.fillMaxWidth().clickable { allowWrite = !allowWrite },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(checked = allowWrite, onCheckedChange = { allowWrite = it })
+                            Text("允许 ${ask.botName.ifBlank { "机器人" }} 给我发消息", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !authBusy, onClick = {
+                    authBusy = true
+                    scope.launch {
+                        val finalUrl = runCatching { nativeAcceptUrlAuth(target, authMsgId, ask, allowWrite) }
+                            .onFailure { screen.actionError = formatExpressiveRpcError(it, "授权登录失败") }
+                            .getOrNull()
+                        authBusy = false
+                        screen.urlAuthPrompt = null
+                        if (finalUrl != null) openUrl?.invoke(finalUrl)
+                    }
+                }) { Text(if (authBusy) "登录中…" else "登录并打开") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(enabled = !authBusy, onClick = { screen.urlAuthPrompt = null; openUrl?.invoke(ask.url) }) { Text("仅打开链接") }
+                    TextButton(enabled = !authBusy, onClick = { screen.urlAuthPrompt = null }) { Text(Ex.cancel) }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun InlineTargetDialog(screen: ChatScreenState, messageActions: ChatMessageActions?) {
+    screen.switchInlinePick?.let { queryText ->
+        val pickTargets = remember(queryText) { messageActions?.forwardTargets?.invoke().orEmpty() }
+        var pickFilter by remember(queryText) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { screen.switchInlinePick = null },
+            title = { Text("选择要发送行内查询的会话") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(pickFilter, { pickFilter = it }, singleLine = true, label = { Text("搜索会话") }, modifier = Modifier.fillMaxWidth())
+                    val shown = pickTargets.filter { pickFilter.isBlank() || it.name.contains(pickFilter.trim(), ignoreCase = true) }.take(60)
+                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+                        items(shown.size) { idx ->
+                            val t = shown[idx]
+                            Text(
+                                t.name,
+                                Modifier.fillMaxWidth().clickable {
+                                    screen.switchInlinePick = null
+                                    screen.inlineQuery = InlineQueryRequest(t, queryText)
+                                }.padding(vertical = 10.dp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (pickTargets.isEmpty()) Text("暂无可选会话", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = { screen.switchInlinePick = null }) { Text(Ex.cancel) } }
+        )
+    }
+}
+
+@Composable
+private fun ChatSelectionBar(
+    screen: ChatScreenState, selectedMessages: List<CachedMessage>, messageActions: ChatMessageActions
+) {
+    val allForwardable = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canForward(it) }
+    val allDeletable = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canDelete(it) }
+    val anyCopyable = selectedMessages.any { messageActions.canCopy(it) }
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        tonalElevation = 3.dp
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("已选 ${selectedMessages.size} 条消息", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                TextButton(onClick = { screen.selectedIds = emptySet() }) { Text("退出多选") }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalButton(
+                    enabled = anyCopyable,
+                    onClick = {
+                        runCatching { messageActions.copyBatch(selectedMessages) }
+                            .onSuccess { screen.feedback = "已批量复制 ${selectedMessages.size} 条消息"; screen.selectedIds = emptySet(); screen.actionError = null }
+                            .onFailure { screen.actionError = it.message }
+                    },
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Icon(ExpressiveIcons.Copy, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("批量复制")
+                }
+                FilledTonalButton(
+                    enabled = allForwardable,
+                    onClick = { screen.batchForwardOpen = true },
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Icon(ExpressiveIcons.Forward, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("批量转发")
+                }
+                FilledTonalButton(
+                    enabled = allDeletable,
+                    onClick = { screen.batchDeleteOpen = true },
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                    ),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Icon(ExpressiveIcons.Delete, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("批量删除")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatMembershipBar(
+    screen: ChatScreenState, bottomBarMode: ChatBottomBarMode, scope: kotlinx.coroutines.CoroutineScope,
+    onJoinChannel: (suspend () -> String)?, onBotStart: (suspend () -> Unit)?
+) {
+    ChatSpecialBottomBar(
+        mode = bottomBarMode,
+        busy = screen.specialBarBusy,
+        notice = screen.specialBarNotice,
+        onJoinChannel = {
+            val joinFn = onJoinChannel
+            if (!screen.specialBarBusy && joinFn != null) {
+                screen.specialBarBusy = true
+                screen.specialBarNotice = null
+                scope.launch {
+                    runCatching { joinFn() }
+                        .onSuccess { msg -> screen.specialBarNotice = msg; screen.feedback = msg; screen.actionError = null }
+                        .onFailure { screen.specialBarNotice = it.message ?: "加入失败" }
+                    screen.specialBarBusy = false
+                }
+            }
+        },
+        onBotStart = {
+            val startFn = onBotStart
+            if (!screen.specialBarBusy && startFn != null) {
+                screen.specialBarBusy = true
+                screen.specialBarNotice = null
+                scope.launch {
+                    runCatching { startFn() }
+                        .onSuccess { screen.specialBarNotice = null; screen.actionError = null }
+                        .onFailure { screen.specialBarNotice = it.message ?: "启动失败" }
+                    screen.specialBarBusy = false
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun ChatCacheFailure(onRetry: () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+    ) {
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("缓存读取失败，草稿已保留。", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = onRetry) { Text("重试加载") }
+        }
+    }
+}
+
 @Composable internal fun ColumnScope.CachedChatBody(
     target: ChatKey, result: Result<List<CachedMessage>>?, store: ChatDraftStore,
     loading: Boolean = false, hasOlder: Boolean = false, hasNewer: Boolean = false,
-    onOlder: () -> Unit = {}, onNewer: () -> Unit = {}, onRetry: () -> Unit = {}, onLatest: (() -> Unit)? = null,
+    onOlder: () -> Unit = {}, onNewer: () -> Unit = {}, onRetry: (() -> Unit)? = null, onLatest: (suspend () -> Unit)? = null,
     position: LazyListState = remember(target) { LazyListState() }, business: ChatBusiness? = null,
     cloudHistory: CloudHistoryLoader? = null,
     onLoadCloudLatest: (() -> Unit)? = null,
@@ -326,12 +539,15 @@ private class FollowState {
     autoOpenSearch: Boolean = false,
     draftReloadNonce: Int = 0,
     onEnsureJumpTarget: (suspend (Int) -> Boolean)? = null,
-    onJumpToMessage: ((Int) -> Unit)? = null,
+    onJumpToMessage: (suspend (Int) -> Unit)? = null,
+    onCancelPendingOrigin: () -> Unit = {},
+    originPending: () -> Boolean = { false },
     initialAnchorId: Int = 0,
     onOpenUsername: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
     stickerProvider: StickerPanelProvider? = null,
     scheduledProvider: ScheduledMessagesProvider? = null,
+    commentPost: CommentPost? = null,
     onOpenReactionRank: (() -> Unit)? = null,
     onOpenComments: ((CachedMessage) -> Unit)? = null,
     onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
@@ -351,6 +567,120 @@ private class FollowState {
     onOpenDialogWithDraft: ((ChatSelection) -> Unit)? = null,
     onRefresh: () -> Unit
 ) {
+    ChatBodyInputs(
+        target = target,
+        result = result,
+        store = store,
+        loading = loading,
+        hasOlder = hasOlder,
+        hasNewer = hasNewer,
+        onOlder = onOlder,
+        onNewer = onNewer,
+        onRetry = onRetry,
+        onLatest = onLatest,
+        position = position,
+        business = business,
+        cloudHistory = cloudHistory,
+        onLoadCloudLatest = onLoadCloudLatest,
+        onLoadCloudOlder = onLoadCloudOlder,
+        filling = filling,
+        unreadCount = unreadCount,
+        unreadMark = unreadMark,
+        readUpTo = readUpTo,
+        opening = opening,
+        onMarkRead = onMarkRead,
+        messageActions = messageActions,
+        pinnedMessageId = pinnedMessageId,
+        pinnedText = pinnedText,
+        autoOpenSearch = autoOpenSearch,
+        draftReloadNonce = draftReloadNonce,
+        onEnsureJumpTarget = onEnsureJumpTarget,
+        onJumpToMessage = onJumpToMessage,
+        onCancelPendingOrigin = onCancelPendingOrigin,
+        originPending = originPending,
+        initialAnchorId = initialAnchorId,
+        onOpenUsername = onOpenUsername,
+        onOpenUrl = onOpenUrl,
+        stickerProvider = stickerProvider,
+        scheduledProvider = scheduledProvider,
+        commentPost = commentPost,
+        onOpenReactionRank = onOpenReactionRank,
+        onOpenComments = onOpenComments,
+        onRegisterBackHandler = onRegisterBackHandler,
+        confirmBeforeSend = confirmBeforeSend,
+        autoMarkReadEnabled = autoMarkReadEnabled,
+        onAutoMarkAsRead = onAutoMarkAsRead,
+        onContentSeen = onContentSeen,
+        onTypingActivity = onTypingActivity,
+        bottomBarMode = bottomBarMode,
+        onJoinChannel = onJoinChannel,
+        onBotStart = onBotStart,
+        onBotCallback = onBotCallback,
+        onOpenPeer = onOpenPeer,
+        onOpenDialogWithDraft = onOpenDialogWithDraft,
+        onRefresh = onRefresh
+    ).ChatContent(Modifier.weight(1f))
+}
+
+// A single receiver keeps the Compose restart callback and the history rows from capturing
+// dozens of parameters. Keep the named arguments and defaults at the call site above.
+private class ChatBodyInputs(
+    val target: ChatKey,
+    val result: Result<List<CachedMessage>>?,
+    val store: ChatDraftStore,
+    val loading: Boolean,
+    val hasOlder: Boolean,
+    val hasNewer: Boolean,
+    val onOlder: () -> Unit,
+    val onNewer: () -> Unit,
+    val onRetry: (() -> Unit)?,
+    val onLatest: (suspend () -> Unit)?,
+    val position: LazyListState,
+    val business: ChatBusiness?,
+    val cloudHistory: CloudHistoryLoader?,
+    val onLoadCloudLatest: (() -> Unit)?,
+    val onLoadCloudOlder: ((Int) -> Unit)?,
+    val filling: HistoryPage?,
+    val unreadCount: Int,
+    val unreadMark: Boolean,
+    val readUpTo: Int?,
+    val opening: ChatOpening,
+    val onMarkRead: (() -> Unit)?,
+    val messageActions: ChatMessageActions?,
+    val pinnedMessageId: Int,
+    val pinnedText: String?,
+    val autoOpenSearch: Boolean,
+    val draftReloadNonce: Int,
+    val onEnsureJumpTarget: (suspend (Int) -> Boolean)?,
+    val onJumpToMessage: (suspend (Int) -> Unit)?,
+    val onCancelPendingOrigin: () -> Unit,
+    val originPending: () -> Boolean,
+    val initialAnchorId: Int,
+    val onOpenUsername: ((String) -> Unit)?,
+    val onOpenUrl: ((String) -> Unit)?,
+    val stickerProvider: StickerPanelProvider?,
+    val scheduledProvider: ScheduledMessagesProvider?,
+    val commentPost: CommentPost?,
+    val onOpenReactionRank: (() -> Unit)?,
+    val onOpenComments: ((CachedMessage) -> Unit)?,
+    val onRegisterBackHandler: ((() -> Boolean)?) -> Unit,
+    val confirmBeforeSend: Boolean,
+    val autoMarkReadEnabled: Boolean,
+    val onAutoMarkAsRead: ((CachedMessage, Boolean) -> Unit)?,
+    val onContentSeen: ((messages: List<CachedMessage>, opened: Boolean) -> Unit)?,
+    val onTypingActivity: ((Boolean) -> Unit)?,
+    val bottomBarMode: ChatBottomBarMode,
+    val onJoinChannel: (suspend () -> String)?,
+    val onBotStart: (suspend () -> Unit)?,
+    val onBotCallback: (suspend (CachedMessage, ByteArray) -> BotCallbackResult)?,
+    val onOpenPeer: ((dialogId: Long, messageId: Int) -> Unit)?,
+    val onOpenDialogWithDraft: ((ChatSelection) -> Unit)?,
+    val onRefresh: () -> Unit
+)
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     val restored = remember(target) { runCatching { store.read(target) } }
     if (restored.isFailure) {
         Text("本机草稿读取失败，已保留原数据。请返回后重试。", Modifier.padding(16.dp))
@@ -365,6 +695,36 @@ private class FollowState {
     var searchQuery by rememberSaveable(target) { mutableStateOf("") }
     // Where a step through the matches starts. Kept by message, because loading more of them moves the rows.
     var searchedMessageId by remember(target, searchQuery) { mutableIntStateOf(0) }
+    fun cancelSearchJump() {
+        if (screen.jump?.fromSearch == true) screen.replaceJump()
+    }
+    fun closeSearch() {
+        screen.search.reset()
+        cancelSearchJump()
+        searchOpen = false
+        searchQuery = ""
+    }
+    // Cancel at the click, before resolving an external target or waiting for recomposition.
+    fun interruptNavigation() {
+        onCancelPendingOrigin()
+        screen.search.cancel()
+        screen.replaceJump()
+    }
+    fun leaveSearch() {
+        interruptNavigation()
+        if (searchOpen) closeSearch()
+    }
+    fun showViewer(id: Int) {
+        interruptNavigation()
+        viewer = id
+    }
+    fun showPins() {
+        leaveSearch()
+        screen.pinnedListOpen = true
+    }
+    val openPeer = onOpenPeer?.let { open -> { id: Long, messageId: Int -> leaveSearch(); open(id, messageId) } }
+    val openUrl = onOpenUrl?.let { open -> { url: String -> leaveSearch(); open(url) } }
+    if (commentPost != null) CommentPostHeader(commentPost, openPeer)
     val composeContext = LocalContext.current
     fun save(next: LocalChatDraft) {
         var saved = runCatching { store.read(target) }.getOrNull()?.let { composerEdit(it, next) } ?: next
@@ -438,7 +798,7 @@ private class FollowState {
                 screen.emojiPanelOpen -> { screen.emojiPanelOpen = false; true }
                 screen.replyKeyboardOpen -> { screen.replyKeyboardOpen = false; true }
                 screen.selectedIds.isNotEmpty() -> { screen.selectedIds = emptySet(); true }
-                searchOpen -> { searchOpen = false; searchQuery = ""; true }
+                searchOpen -> { closeSearch(); true }
                 else -> false
             }
         }
@@ -508,9 +868,12 @@ private class FollowState {
     }
 
     var positionRestored by remember(target, initialAnchorId) { mutableStateOf(false) }
-    var returningToLatest by remember(target, initialAnchorId) { mutableStateOf(false) }
-    val positionSettled = positionRestored && !returningToLatest && screen.pendingJumpId == null && result?.isSuccess == true
+    val returningToLatest = screen.jump?.id == 0
+    val positionSettled = positionRestored && !returningToLatest && screen.jump == null && result?.isSuccess == true
     val chatInView = hostActive && LocalChatInView.current && viewer == null
+    DisposableEffect(screen, chatInView) {
+        onDispose { if (chatInView) { screen.search.cancel(); screen.replaceJump() } }
+    }
     LaunchedEffect(target, scheduledProvider, hostActive, screen.scheduledRefreshNonce) {
         if (!isSecretDialog(target.dialogId) && scheduledProvider != null && hostActive) {
             runCatching { scheduledProvider.load() }.onSuccess { screen.scheduledItems = it }
@@ -538,7 +901,10 @@ private class FollowState {
         }
     }
     if (onContentSeen != null && autoMarkReadEnabled) {
-        SeenContentEffect(displayItems, position, chatInView && positionSettled, target) { onContentSeen(it, false) }
+        SeenContentEffect(displayItems, position, chatInView && positionSettled, target, screen.unreadFromJump) { seenRows ->
+            onContentSeen(seenRows, false)
+            if (seenRows.any { it.id == screen.unreadFromJump?.id }) screen.unreadFromJump = null
+        }
     }
     // Messages count as waiting from the last one that was read, or from the end that the chat had when it was opened.
     var endWhenOpened by remember(target) { mutableStateOf<Int?>(null) }
@@ -578,6 +944,8 @@ private class FollowState {
     var sentHere by remember(target) { mutableIntStateOf(0) }
     val follow = remember(target) { FollowState() }
     val center = business?.notifications
+    val isOpeningOrigin by rememberUpdatedState(originPending)
+    fun mayFollowSend() = !isOpeningOrigin() && screen.jump == null && !searchOpen && viewer == null && screen.selectedIds.isEmpty()
     DisposableEffect(target, center) {
         var observed = DraftHandoff(draft)
         val observer = NotificationCenter.NotificationCenterDelegate { event, slot, args ->
@@ -587,8 +955,8 @@ private class FollowState {
             }
             if (event == NotificationCenter.didReceiveNewMessages && args.firstOrNull() == target.dialogId && args.getOrNull(2) != true &&
                 (args.getOrNull(1) as? List<*>).orEmpty().any { it is MessageObject && it.id < 0 && it.messageOwner?.out == true }) {
-                follow.sentHere = true
-                sentHere++
+                follow.sentHere = mayFollowSend()
+                if (follow.sentHere) sentHere++
             }
             if (event == NotificationCenter.newDraftReceived) {
                 if (args.firstOrNull() == target.dialogId) screen.cloudDraftNonce++
@@ -628,61 +996,83 @@ private class FollowState {
         }.onFailure { screen.actionError = "未能核对本机提交记录。请保留原稿并查看会话。" }
     }
 
-    // A jump target that never shows up (deleted / inaccessible) must not stay pending forever.
-    LaunchedEffect(screen.pendingJumpId) {
-        val waiting = screen.pendingJumpId ?: return@LaunchedEffect
+    val jump = screen.jump
+    val reducedMotion = LocalReducedMotion.current
+    DisposableEffect(screen) { onDispose { screen.replaceJump() } }
+    LaunchedEffect(jump) {
+        // The unread query owns its network timeout and offline fallback. Time only the resolved location.
+        if (jump?.id == null) return@LaunchedEffect
         delay(12_000)
-        if (screen.pendingJumpId == waiting) {
-            screen.pendingJumpId = null
+        if (screen.jump === jump) {
+            screen.replaceJump()
             screen.feedback = "目标消息已被删除或无法访问。"
         }
     }
-    // Every jump ends here, if need be after history.open(msgId) loaded the target. Rows that load on the way move the
-    // target, so they start the scroll again.
-    LaunchedEffect(displayItems, hasNewer, screen.pendingJumpId) {
-        val jumpId = screen.pendingJumpId ?: return@LaunchedEffect
-        val idx = displayItems.indexOfFirst { jumpId in it.allIds }
-        if (idx >= 0) {
-            try {
-                position.animateScrollToItem(idx)
-            } catch (stopped: kotlinx.coroutines.CancellationException) {
-                if (!isActive) throw stopped // Still active: a finger took the list over, and the jump is done.
-            }
-            screen.highlightMessageId = jumpId
-            screen.pendingJumpId = null
+    // A new window can move the target row. Restart only the scroll, never the lookup.
+    LaunchedEffect(displayItems, hasNewer, jump) {
+        if (jump?.id == null || jump.id == 0 || screen.jump !== jump) return@LaunchedEffect
+        val idx = displayItems.indexOfFirst { it.containsMessage(jump.id) }
+        if (idx < 0) return@LaunchedEffect
+        jump.scroll = coroutineContext[kotlinx.coroutines.Job]
+        try {
+            if (reducedMotion) position.scrollToItem(idx) else position.animateScrollToItem(idx)
+        } catch (stopped: kotlinx.coroutines.CancellationException) {
+            if (!isActive) throw stopped
+            // A finger took over the list.
+        }
+        if (screen.jump === jump) {
+            jump.scroll = null
+            screen.highlightMessageId = jump.id
+            screen.unreadFromJump = jump.unread
+            screen.replaceJump()
         }
     }
-
-    fun jumpToMessage(msgId: Int) {
+    fun requestJump(msgId: Int, fromSearch: Boolean, unread: CachedMessage? = null) {
         if (msgId == 0) return
+        onCancelPendingOrigin()
+        if (!fromSearch) screen.search.cancel()
         searchedMessageId = msgId
-        screen.pendingJumpId = null
-        if (displayItems.any { msgId in it.allIds }) {
-            screen.pendingJumpId = msgId
-        } else if (onJumpToMessage != null) {
-            screen.pendingJumpId = msgId
-            if (onEnsureJumpTarget != null && msgId > 0) {
-                scope.launch {
-                    val found = runCatching { onEnsureJumpTarget(msgId) }.getOrDefault(false)
-                    if (!isActive || screen.pendingJumpId != msgId) return@launch
-                    if (!found) {
-                        screen.pendingJumpId = null
-                        screen.feedback = "目标消息已被删除或无法访问。"
-                    } else {
-                        onJumpToMessage(msgId)
-                    }
-                }
-            } else {
-                onJumpToMessage(msgId)
-            }
-        } else {
+        val request = ChatJump(msgId, fromSearch, unread)
+        screen.replaceJump(request)
+        if (displayItems.any { it.containsMessage(msgId) }) return
+        if (onJumpToMessage == null) {
+            screen.replaceJump()
             screen.feedback = "原消息未缓存，可先拉取云端历史"
+            return
         }
+        // Keep both the lookup and the database read in this job so closing search cancels both.
+        request.loading = scope.launch {
+            try {
+                val found = msgId <= 0 || onEnsureJumpTarget?.invoke(msgId) != false
+                if (!isActive || screen.jump !== request) return@launch
+                if (found) {
+                    onJumpToMessage(msgId)
+                    return@launch
+                }
+                screen.feedback = "目标消息已被删除或无法访问。"
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                if (!isActive || screen.jump !== request) throw cancelled
+                screen.feedback = "定位消息超时，请重试。"
+            } catch (_: Exception) {
+                if (screen.jump !== request) return@launch
+                screen.feedback = "无法定位消息，请检查网络后重试。"
+            }
+            if (screen.jump === request) screen.replaceJump()
+        }
+    }
+    fun jumpToMessage(msgId: Int) = requestJump(msgId, fromSearch = false)
+    val searchGeneration = screen.search.generation
+    fun currentSearch() = searchOpen && chatInView && viewer == null && screen.selectedIds.isEmpty() &&
+        screen.search.generation === searchGeneration
+    fun jumpToSearchMessage(msgId: Int) {
+        if (currentSearch()) requestJump(msgId, fromSearch = true)
     }
 
     val entityClickHandler: (MessageEntityClick) -> Unit = { click ->
         when (click) {
             is MessageEntityClick.Hashtag -> {
+                interruptNavigation()
+                screen.search.reset()
                 searchOpen = true
                 searchQuery = click.tag
             }
@@ -694,11 +1084,11 @@ private class FollowState {
                 }
             }
             is MessageEntityClick.Username -> {
-                if (onOpenUsername != null) onOpenUsername(click.username)
+                if (onOpenUsername != null) { leaveSearch(); onOpenUsername(click.username) }
                 else screen.feedback = "已点击 @${click.username}"
             }
             is MessageEntityClick.Url -> {
-                if (onOpenUrl != null) onOpenUrl(click.url)
+                if (openUrl != null) openUrl(click.url)
                 else screen.feedback = "链接：${click.url}"
             }
             is MessageEntityClick.Email -> runCatching {
@@ -710,7 +1100,7 @@ private class FollowState {
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
             }.onFailure { screen.feedback = "无法打开拨号：${click.number}" }
             is MessageEntityClick.MentionUser -> {
-                if (onOpenPeer != null) onOpenPeer(click.userId, 0)
+                if (openPeer != null) openPeer(click.userId, 0)
                 else screen.feedback = "用户 ${click.userId}"
             }
             is MessageEntityClick.CopyCode -> {
@@ -720,7 +1110,6 @@ private class FollowState {
         }
     }
 
-    val reducedMotion = LocalReducedMotion.current
     val bubbleMaxWidth = expressiveBubbleMaxWidth(LocalExpressiveWindowClass.current)
     suspend fun scrollToIndex(idx: Int) {
         if (reducedMotion) position.scrollToItem(idx) else position.animateScrollToItem(idx)
@@ -735,6 +1124,7 @@ private class FollowState {
         val newest = displayItems.firstOrNull()
         follow.newest = newest
         follow.hadNewer = hasNewer
+        if (!mayFollowSend()) { follow.sentHere = false; follow.running = false; return@LaunchedEffect }
         if (before == null || newest == null || paged || hasNewer || !positionSettled) return@LaunchedEffect
         if (newest.key == before.key && !follow.running) return@LaunchedEffect
         val sent = follow.sentHere && newest.lead.mine
@@ -758,69 +1148,71 @@ private class FollowState {
         follow.running = false
     }
 
-    val selectedMessages = remember(messages, screen.selectedIds) { messages.filter { it.id in screen.selectedIds } }
+    val selectedMessages = remember(messages, screen.selectedIds) {
+        if (screen.selectedIds.isEmpty()) emptyList() else messages.filter { it.id in screen.selectedIds }
+    }
     val multiSelectMode = screen.selectedIds.isNotEmpty()
     val showScrollToBottom by remember(position, hasNewer, waiting) {
         derivedStateOf { hasNewer || position.firstVisibleItemIndex > 2 || waiting > 0 && position.canScrollBackward }
     }
-    val searchMatches = remember(displayItems, searchOpen, searchQuery) {
-        val needle = searchQuery.trim()
-        if (!searchOpen || needle.isEmpty()) emptyList()
-        else displayItems.mapIndexedNotNull { idx, item ->
-            val msg = item.lead
-            val hit = msg.text.contains(needle, ignoreCase = true) ||
-                msg.sender.contains(needle, ignoreCase = true) ||
-                msg.forwarded.contains(needle, ignoreCase = true) ||
-                msg.replyPreview.contains(needle, ignoreCase = true) ||
-                (msg.media?.title?.contains(needle, ignoreCase = true) == true)
-            if (hit) idx else null
-        }
+    val searchMatches = remember(target, displayItems, searchOpen, searchQuery, screen.search.filters) {
+        if (searchOpen) localChatMatches(target, displayItems, searchQuery, screen.search.filters) else emptyList()
     }
-    val searchedRow = remember(displayItems, searchedMessageId) { displayItems.indexOfFirst { searchedMessageId in it.allIds } }
-    val focusedMatch = searchMatches.indexOf(searchedRow) // -1 while that message is not loaded, or when it is no match itself.
+    val searchedRow = remember(displayItems, searchedMessageId) {
+        if (searchedMessageId == 0) -1 else displayItems.indexOfFirst { it.containsMessage(searchedMessageId) }
+    }
+    val focusedMatch = searchMatches.indexOf(searchedRow)
     val focusedMatchId = searchedMessageId.takeIf { focusedMatch >= 0 }
     fun stepMatch(older: Boolean) {
-        val from = displayItems.indexOfFirst { searchedMessageId in it.allIds } // Not searchedRow: a quick second tap comes before the next composition.
-        jumpToMessage(displayItems[nextSearchMatch(searchMatches, from, older)].lead.id)
+        if (!currentSearch() || searchMatches.isEmpty()) return
+        // A second tap can arrive before the count has recomposed.
+        val from = displayItems.indexOfFirst { it.containsMessage(searchedMessageId) }
+        jumpToSearchMessage(displayItems[nextSearchMatch(searchMatches, from, older)].lead.id)
     }
-    // Only typing and stepping move the list. A reload, such as the one for a cloud result, must not pull it back to a match.
-    LaunchedEffect(searchOpen, searchQuery) { searchMatches.firstOrNull()?.let { jumpToMessage(displayItems[it].lead.id) } }
+    // Reloading around a cloud result must never move the list back to the first local hit.
+    LaunchedEffect(target, searchOpen, searchQuery, searchGeneration) {
+        if (currentSearch()) searchMatches.firstOrNull()?.let { jumpToSearchMessage(displayItems[it].lead.id) }
+    }
     fun returnToLatest() {
         if (onLatest == null) return
-        screen.pendingJumpId = null
+        onCancelPendingOrigin()
+        screen.search.cancel()
+        val request = ChatJump(0, fromSearch = false)
+        screen.replaceJump(request)
         screen.highlightMessageId = null
-        returningToLatest = true
-        onLatest()
+        request.loading = scope.launch { onLatest() }
     }
     LaunchedEffect(sentHere) {
-        if (sentHere == 0) return@LaunchedEffect
+        if (sentHere == 0 || !mayFollowSend()) return@LaunchedEffect
         dividerAfter = null
         if (hasNewer && positionRestored) returnToLatest()
     }
     LaunchedEffect(result, hasNewer, loading, returningToLatest, initialAnchorId) {
         if (loading || result?.isSuccess != true || displayItems.isEmpty()) return@LaunchedEffect
         if (returningToLatest) {
-            if (hasNewer) return@LaunchedEffect
+            if (hasNewer || jump !== screen.jump) return@LaunchedEffect
             position.scrollToItem(0)
-            returningToLatest = false
+            if (jump !== screen.jump) return@LaunchedEffect
+            screen.replaceJump()
             positionRestored = true
         } else if (!positionRestored) {
-            val explicit = initialAnchorId > 0 && displayItems.any { initialAnchorId in it.allIds }
+            val explicit = initialAnchorId > 0 && displayItems.any { it.containsMessage(initialAnchorId) }
             val unread = if (explicit || !opening.atUnread) -1 else opening.unreadAfter?.let { firstUnreadRow(displayItems, it, secretDialog) } ?: -1
             if (unread >= 0) position.showFromTop(unread)
             else {
-                val anchorId = if (explicit) initialAnchorId else draft.anchor
-                val index = displayItems.indexOfFirst { anchorId in it.allIds }
-                position.scrollToItem(index.coerceAtLeast(0), if (index < 0 || explicit) 0 else draft.offset)
+                val place = opening.readingPlace(target, draft)
+                val anchorId = if (explicit) initialAnchorId else place.messageId
+                val index = if (anchorId == 0) -1 else displayItems.indexOfFirst { it.containsMessage(anchorId) }
+                position.scrollToItem(index.coerceAtLeast(0), if (index < 0 || explicit) 0 else place.offset)
             }
             if (explicit) screen.highlightMessageId = initialAnchorId
             positionRestored = true
         }
     }
-    val floatingDateLabel by remember(position, displayItems) {
+    val floatingDate by remember(position, displayItems) {
         derivedStateOf {
             val topVisible = position.layoutInfo.visibleItemsInfo.lastOrNull { it.key is Int }
-            displayItems.getOrNull(topVisible?.index ?: -1)?.lead?.date?.let(::formatChatDatePill).orEmpty()
+            displayItems.getOrNull(topVisible?.index ?: -1)?.lead?.date
         }
     }
     LaunchedEffect(position, positionSettled, hasNewer, autoMarkReadEnabled) {
@@ -843,31 +1235,7 @@ private class FollowState {
             }
         }
     }
-    val requestOlder by rememberUpdatedState(onOlder)
-    val requestNewer by rememberUpdatedState(onNewer)
-    // The next page is there before the reader is. What did not come, for want of a connection, is asked for again later.
-    val nearOlder by remember(position) {
-        derivedStateOf { position.layoutInfo.run { (visibleItemsInfo.lastOrNull()?.index ?: 0) + PREFETCH_ROWS >= totalItemsCount } }
-    }
-    val nearNewer by remember(position) { derivedStateOf { position.firstVisibleItemIndex < PREFETCH_ROWS } }
-    var olderAskedAt by remember(target) { mutableIntStateOf(-1) }
-    var newerAskedAt by remember(target) { mutableIntStateOf(-1) }
-    LaunchedEffect(nearOlder, nearNewer, hasOlder, hasNewer, messages.size, positionSettled, loading, filling, olderAskedAt, newerAskedAt) {
-        if (!positionSettled || loading || filling != null || messages.isEmpty()) return@LaunchedEffect
-        val newer = nearNewer && hasNewer
-        val older = nearOlder && hasOlder
-        if (newer && newerAskedAt != messages.size) {
-            newerAskedAt = messages.size
-            requestNewer()
-        } else if (older && olderAskedAt != messages.size) {
-            olderAskedAt = messages.size
-            requestOlder()
-        } else if (newer || older) {
-            delay(PAGE_RETRY_MS)
-            newerAskedAt = -1
-            olderAskedAt = -1
-        }
-    }
+    HistoryPrefetchEffect(target, position, messages.size, positionSettled, hasOlder, hasNewer, loading, filling, onOlder, onNewer)
     viewer?.let {
         LocalMediaViewer(
             messages = messages,
@@ -880,86 +1248,17 @@ private class FollowState {
             onShown = { if (autoMarkReadEnabled) onContentSeen?.invoke(listOf(it), true) }
         ) { viewer = null }
     }
-    screen.urlAuthPrompt?.let { (authMsgId, ask) ->
-        var allowWrite by remember(ask) { mutableStateOf(ask.requestWrite) }
-        var authBusy by remember(ask) { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { if (!authBusy) screen.urlAuthPrompt = null },
-            title = { Text("登录 ${ask.domain}？") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("${ask.botName.ifBlank { "该机器人" }} 请求使用你的 Telegram 账号登录 ${ask.domain}。对方将获得你的名字、用户名和头像。")
-                    if (ask.requestWrite) {
-                        Row(
-                            Modifier.fillMaxWidth().clickable { allowWrite = !allowWrite },
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Checkbox(checked = allowWrite, onCheckedChange = { allowWrite = it })
-                            Text("允许 ${ask.botName.ifBlank { "机器人" }} 给我发消息", style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(enabled = !authBusy, onClick = {
-                    authBusy = true
-                    scope.launch {
-                        val finalUrl = runCatching { nativeAcceptUrlAuth(target, authMsgId, ask, allowWrite) }
-                            .onFailure { screen.actionError = formatExpressiveRpcError(it, "授权登录失败") }
-                            .getOrNull()
-                        authBusy = false
-                        screen.urlAuthPrompt = null
-                        if (finalUrl != null) onOpenUrl?.invoke(finalUrl)
-                    }
-                }) { Text(if (authBusy) "登录中…" else "登录并打开") }
-            },
-            dismissButton = {
-                Row {
-                    TextButton(enabled = !authBusy, onClick = { screen.urlAuthPrompt = null; onOpenUrl?.invoke(ask.url) }) { Text("仅打开链接") }
-                    TextButton(enabled = !authBusy, onClick = { screen.urlAuthPrompt = null }) { Text(Ex.cancel) }
-                }
-            }
-        )
-    }
+    ChatUrlAuthDialog(screen, target, scope, openUrl)
     screen.inlineQuery?.let { request ->
         InlineQueryReplacement(request, target, store, business, onApplyHere = {
             composerCursor.pendingSelection = TextRange(it.text.length)
             save(it)
-        }, onOpen = onOpenDialogWithDraft, onClose = {
+        }, onOpen = onOpenDialogWithDraft?.let { open -> { selection -> leaveSearch(); open(selection) } }, onClose = {
             screen.inlineQuery = null
             if (it != null) screen.feedback = it
         })
     }
-    screen.switchInlinePick?.let { queryText ->
-        val pickTargets = remember(queryText) { messageActions?.forwardTargets?.invoke().orEmpty() }
-        var pickFilter by remember(queryText) { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { screen.switchInlinePick = null },
-            title = { Text("选择要发送行内查询的会话") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(pickFilter, { pickFilter = it }, singleLine = true, label = { Text("搜索会话") }, modifier = Modifier.fillMaxWidth())
-                    val shown = pickTargets.filter { pickFilter.isBlank() || it.name.contains(pickFilter.trim(), ignoreCase = true) }.take(60)
-                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
-                        items(shown.size) { idx ->
-                            val t = shown[idx]
-                            Text(
-                                t.name,
-                                Modifier.fillMaxWidth().clickable {
-                                    screen.switchInlinePick = null
-                                    screen.inlineQuery = InlineQueryRequest(t, queryText)
-                                }.padding(vertical = 10.dp),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    if (pickTargets.isEmpty()) Text("暂无可选会话", style = MaterialTheme.typography.bodySmall)
-                }
-            },
-            confirmButton = { TextButton(onClick = { screen.switchInlinePick = null }) { Text(Ex.cancel) } }
-        )
-    }
+    InlineTargetDialog(screen, messageActions)
     screen.keyboardConfirm?.let { (keyboard, text) ->
         val destination = remember(keyboard, text) { business?.destination?.invoke() }
         val reply = remember(keyboard, text) { draft.replyId }
@@ -989,6 +1288,15 @@ private class FollowState {
             confirmButton = { TextButton(onClick = { screen.botCallbackAlert = null }) { Text(Ex.ok) } }
         )
     }
+    // Posting rights or membership may change while the poll is being edited or reviewed.
+    if (screen.pollOpen && business != null) {
+        CreatePollDialog(
+            key = target, replyToId = draft.replyId, business = business,
+            confirmTarget = if (confirmBeforeSend) business.destination else null,
+            onSent = { message -> screen.pollOpen = false; screen.feedback = message; onRefresh() },
+            onDismiss = { screen.pollOpen = false }
+        )
+    }
     if (!secretDialog && screen.scheduledQueueOpen && scheduledProvider != null) {
         ChatScheduledQueueDialog(
             provider = scheduledProvider,
@@ -1014,11 +1322,11 @@ private class FollowState {
         )
     }
     screen.contactCard?.let { contact ->
-        SharedContactDialog(contact, onOpenPeer?.let { open -> { id -> open(id, 0) } }, onFeedback = { screen.feedback = it }, onDismiss = { screen.contactCard = null })
+        SharedContactDialog(contact, openPeer?.let { open -> { id -> open(id, 0) } }, onFeedback = { screen.feedback = it }, onDismiss = { screen.contactCard = null })
     }
     if (messageActions != null) {
         val mediaCaptionLimit = serverCaptionLimit(target.account.slot)
-        val actionRow = screen.actionTarget?.let { chosen -> displayItems.firstOrNull { chosen.id in it.allIds }?.messages ?: listOf(chosen) }.orEmpty()
+        val actionRow = screen.actionTarget?.let { chosen -> displayItems.firstOrNull { it.containsMessage(chosen.id) }?.messages ?: listOf(chosen) }.orEmpty()
         MessageActionDialogs(
             account = target.account,
             selectedMessage = screen.actionTarget,
@@ -1029,7 +1337,7 @@ private class FollowState {
             onRefresh = onRefresh,
             onDismiss = { screen.actionTarget = null },
             pinnedMessageId = pinnedMessageId,
-            onEnterMultiSelect = { screen.selectedIds = actionRow.map { it.id }.toSet() },
+            onEnterMultiSelect = { leaveSearch(); screen.selectedIds = actionRow.map { it.id }.toSet() },
             onQuoteReply = { msg, start, end ->
                 save(draft.copy(replyId = msg.id, quoteReplyId = msg.id, quoteStart = start, quoteEnd = end))
             },
@@ -1057,203 +1365,59 @@ private class FollowState {
         }
     }
     Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
-        FlowRow(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalArrangement = Arrangement.Center
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "本机缓存 · ${messages.size} 条",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if ((unreadCount > 0 || unreadMark) && onMarkRead != null) {
-                    TextButton(
-                        onClick = {
-                            runCatching { onMarkRead() }
-                                .onSuccess { screen.feedback = "已标记为已读"; screen.actionError = null }
-                                .onFailure { screen.actionError = it.message }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Icon(ExpressiveIcons.DoneAll, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (unreadCount > 0) "标为已读 ($unreadCount)" else "标为已读")
-                    }
-                }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                if (onLatest != null && hasNewer) {
-                    TextButton(
-                        onClick = ::returnToLatest,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) { Text("最新消息") }
-                }
-                if (isSecretDialog(target.dialogId)) {
-                    TextButton(onClick = { screen.secretInfoOpen = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                        Text("🔒 加密信息")
-                    }
-                }
-                if (onLoadCloudLatest != null || messageActions != null) {
-                    TextButton(
-                        onClick = {
-                            searchOpen = !searchOpen
-                            if (!searchOpen) searchQuery = ""
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Icon(ExpressiveIcons.Search, contentDescription = null, modifier = Modifier.size(15.dp))
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                if (onLoadCloudLatest != null || messageActions != null || onJumpToMessage != null || searchOpen) {
+                    TextButton(enabled = !multiSelectMode, onClick = { if (searchOpen) closeSearch() else { interruptNavigation(); searchOpen = true } }) {
+                        Icon(ExpressiveIcons.Search, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(if (searchOpen) "收起搜索" else "搜索")
                     }
                 }
-                if (onOpenReactionRank != null) {
-                    TextButton(
-                        onClick = onOpenReactionRank,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Icon(ExpressiveIcons.Trophy, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Reaction 排行")
-                    }
+                if (onLatest != null && hasNewer) TextButton(onClick = ::returnToLatest) { Text("最新消息") }
+                if ((unreadCount > 0 || unreadMark) && onMarkRead != null) {
+                    TextButton(onClick = {
+                        runCatching { onMarkRead() }
+                            .onSuccess { screen.feedback = "已标记为已读"; screen.actionError = null }
+                            .onFailure { screen.actionError = it.message }
+                    }) { Text(if (unreadCount > 0) "标为已读 ($unreadCount)" else "标为已读") }
                 }
                 if (!secretDialog && scheduledProvider != null && screen.scheduledItems.isNotEmpty()) {
-                    TextButton(
-                        onClick = { screen.scheduledQueueOpen = true },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
+                    TextButton(onClick = { screen.scheduledQueueOpen = true }) {
                         Text("定时 · ${screen.scheduledItems.size}")
                     }
                 }
-                if (onLoadCloudLatest != null) {
-                    TextButton(
-                        onClick = onLoadCloudLatest,
-                        enabled = cloudHistory?.loading != true,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Icon(ExpressiveIcons.Cloud, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("拉取云端")
-                    }
-                }
-                TextButton(
-                    onClick = onRefresh,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                ) {
-                    Icon(ExpressiveIcons.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("刷新缓存")
-                }
             }
+            ChatHistoryMenu(messages.size, cloudHistory?.loading == true, onRefresh, onLoadCloudLatest,
+                onOpenReactionRank?.let { open -> { leaveSearch(); open() } }, if (secretDialog) ({ screen.secretInfoOpen = true }) else null,
+                if (!secretDialog && onJumpToMessage != null) ::showPins else null)
         }
     }
     if (pinnedMessageId > 0) PinnedMessageBar(
         messages.firstOrNull { it.id == pinnedMessageId }?.preview ?: pinnedText,
         onJump = { jumpToMessage(pinnedMessageId) },
-        onShowAll = if (!secretDialog && onJumpToMessage != null) ({ screen.pinnedListOpen = true }) else null
+        onShowAll = if (!secretDialog && onJumpToMessage != null) ::showPins else null
     )
     if (searchOpen) {
-        val searchFocus = remember { FocusRequester() }
-        LaunchedEffect(Unit) { if (searchQuery.isEmpty()) searchFocus.requestFocus() } // A tapped hashtag is complete.
-        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    modifier = Modifier.fillMaxWidth().focusRequester(searchFocus),
-                    singleLine = true,
-                    shape = RoundedCornerShape(24.dp),
-                    leadingIcon = { Icon(ExpressiveIcons.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                    trailingIcon = {
-                        IconButton(onClick = { searchQuery = ""; searchOpen = false }) {
-                            Icon(ExpressiveIcons.Close, contentDescription = "关闭搜索", modifier = Modifier.size(18.dp))
-                        }
-                    },
-                    placeholder = { Text("搜索本会话已加载消息…") }
-                )
-                if (searchQuery.isNotBlank()) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(
-                            when {
-                                searchMatches.isEmpty() -> "无匹配消息"
-                                focusedMatch < 0 -> "命中 ${searchMatches.size} 条"
-                                else -> "命中 ${focusedMatch + 1} / ${searchMatches.size}"
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            val canStep = searchMatches.size > if (focusedMatch < 0) 0 else 1
-                            TextButton(
-                                enabled = canStep,
-                                onClick = { stepMatch(older = true) },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                            ) { Text("更早一条") }
-                            TextButton(
-                                enabled = canStep,
-                                onClick = { stepMatch(older = false) },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                            ) { Text("较新一条") }
-                        }
-                    }
-                    if (secretDialog) {
-                        Text("私密聊天仅搜索已加载的本机消息", style = MaterialTheme.typography.labelMedium)
-                    } else if (onJumpToMessage != null) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                            val showingCloud = screen.cloudQuery == searchQuery.trim() && screen.cloudQuery.isNotEmpty()
-                            Text(
-                                when {
-                                    screen.cloudSearching -> "正在搜索云端历史…"
-                                    showingCloud && screen.cloudHits.isEmpty() -> "云端无匹配"
-                                    showingCloud -> "云端 ${screen.cloudCursor + 1} / ${screen.cloudHits.size}：${screen.cloudHits.getOrNull(screen.cloudCursor)?.preview.orEmpty()}"
-                                    else -> "未加载的历史可搜索云端"
-                                },
-                                Modifier.weight(1f),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (showingCloud && screen.cloudHits.size > 1) {
-                                TextButton(
-                                    enabled = screen.cloudCursor < screen.cloudHits.lastIndex,
-                                    onClick = { screen.cloudCursor = stepCloudCursor(screen.cloudCursor, screen.cloudHits.size, older = true); jumpToMessage(screen.cloudHits[screen.cloudCursor].id) },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                ) { Text("上一条") }
-                                TextButton(
-                                    enabled = screen.cloudCursor > 0,
-                                    onClick = { screen.cloudCursor = stepCloudCursor(screen.cloudCursor, screen.cloudHits.size, older = false); jumpToMessage(screen.cloudHits[screen.cloudCursor].id) },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                ) { Text("下一条") }
-                            } else {
-                                TextButton(
-                                    enabled = !screen.cloudSearching,
-                                    onClick = {
-                                        val q = searchQuery.trim()
-                                        screen.cloudSearching = true
-                                        scope.launch {
-                                            try {
-                                                screen.cloudHits = nativeCloudSearch(target, q)
-                                                screen.cloudQuery = q
-                                                screen.cloudCursor = 0
-                                                screen.cloudHits.firstOrNull()?.let { jumpToMessage(it.id) }
-                                            } catch (c: kotlinx.coroutines.CancellationException) { throw c }
-                                            catch (e: Exception) { screen.feedback = formatExpressiveRpcError(e, "云端搜索失败") }
-                                            finally { screen.cloudSearching = false }
-                                        }
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                ) { Text("云端搜索") }
-                            }
-                        }
-                    }
+        ChatSearchBar(
+            key = target, state = screen.search, query = searchQuery, messages = messages,
+            matches = searchMatches.size, focused = focusedMatch,
+            onChange = { text, filters ->
+                if (text != searchQuery || filters != screen.search.filters) {
+                    interruptNavigation()
+                    screen.search.reset(filters)
+                    searchedMessageId = 0
+                    searchQuery = text
                 }
-            }
-        }
+            },
+            onClose = ::closeSearch,
+            onStep = ::stepMatch,
+            onCancelJump = ::interruptNavigation,
+            onCloudJump = if (secretDialog || !chatInView || onJumpToMessage == null) null else ::jumpToSearchMessage
+        )
     }
-    val isReadOnlyChannel = remember(target.account.slot, target.dialogId, business) {
-        if (business == null || target.dialogId >= 0) false
+    val isReadOnlyChannel = remember(target, business, business?.permissionState?.revision, business?.permissionState?.ready) {
+        if (business == null || business.permissionState?.ready == false || target.dialogId >= 0) false
         else {
             val chat = org.telegram.messenger.MessagesController.getInstance(target.account.slot).getChat(-target.dialogId)
             chat != null && org.telegram.messenger.ChatObject.isChannelAndNotMegaGroup(chat) && !org.telegram.messenger.ChatObject.canPost(chat)
@@ -1268,19 +1432,9 @@ private class FollowState {
         ChatNote(note, failed = failure != null, onClose = { if (failure != null) screen.actionError = null else screen.feedback = null })
     }
     if (result?.isFailure == true) {
-        Surface(
-            color = MaterialTheme.colorScheme.errorContainer,
-            contentColor = MaterialTheme.colorScheme.onErrorContainer,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-        ) {
-            Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("缓存读取失败，请重试；草稿仍保留。", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = onRetry) { Text("重试加载") }
-            }
-        }
+        ChatCacheFailure(onRetry ?: onRefresh)
     }
-    Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
+    Surface(historyModifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
         ChatMediaScope(target, messages, viewer == null) {
         Box(Modifier.fillMaxSize().expressiveChatBackground(MaterialTheme.colorScheme.surfaceContainer)) {
         // The first frame would show the end of the chat, whatever the place is that the list is about to go to.
@@ -1356,6 +1510,7 @@ private class FollowState {
                 val selectable = selectableIds.isNotEmpty() && !message.service && messageActions != null
                 val isSelected = selectableIds.isNotEmpty() && selectableIds.all { it in screen.selectedIds }
                 fun toggleSelection() {
+                    if (screen.selectedIds.isEmpty()) leaveSearch()
                     screen.selectedIds = if (isSelected) screen.selectedIds - selectableIds.toSet() else screen.selectedIds + selectableIds
                 }
                 val onHold = if (selectable) ({ toggleSelection() }) else null
@@ -1363,9 +1518,10 @@ private class FollowState {
                 fun follow(peer: PeerLink?): (() -> Unit)? = when {
                     peer == null -> null
                     multiSelectMode && selectable -> ({ toggleSelection() })
-                    peer.messageId > 0 && peer.dialogId == target.dialogId -> ({ jumpToMessage(peer.messageId) })
-                    onOpenPeer == null -> null
-                    else -> ({ onOpenPeer(peer.dialogId, peer.messageId) })
+                    peer.messageId > 0 && peer.dialogId == target.dialogId &&
+                        (!target.isCommentThread || openPeer == null) -> ({ jumpToMessage(peer.messageId) })
+                    openPeer == null -> null
+                    else -> ({ openPeer(peer.dialogId, peer.messageId) })
                 }
                 Column(Modifier.fillMaxWidth().padding(top = if (groupedWithAbove) 3.dp else 10.dp)) {
                 if (showDateDivider) {
@@ -1423,12 +1579,14 @@ private class FollowState {
                     }
                     val bubbleBorder = when {
                         isSelected -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
-                        focusedMatchId in item.allIds || screen.highlightMessageId in item.allIds -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+                        item.containsMessage(focusedMatchId) || item.containsMessage(screen.highlightMessageId) -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
                         else -> null
                     }
-                    val bubbleActions = remember(item, draft.submission, messageActions, isSelected) {
+                    val canReply = message.replyable && !message.service && !multiSelectMode &&
+                        draft.submission.isEmpty() && !screen.sendReviewActive && composerShown
+                    val bubbleActions = remember(item, canReply, messageActions, isSelected) {
                         buildList {
-                            if (message.replyable && draft.submission.isEmpty()) {
+                            if (canReply) {
                                 add(CustomAccessibilityAction("回复此消息") {
                                     save(draft.withReply(message.id))
                                     true
@@ -1468,7 +1626,7 @@ private class FollowState {
                             ink = if (bare) MaterialTheme.colorScheme.onSurfaceVariant else bubbleInk,
                             bare = bare,
                             secret = secretDialog,
-                            replyEnabled = draft.submission.isEmpty(),
+                            replyEnabled = canReply,
                             retryEnabled = screen.retrying == null,
                             onReact = when {
                                 messageActions?.setReactions == null || !messageActions.canReact(reactionHost) -> null
@@ -1477,7 +1635,7 @@ private class FollowState {
                             },
                             onReply = { save(draft.withReply(message.id)) },
                             onActions = if (messageActions != null && !message.service) ({ screen.actionTarget = message }) else null,
-                            onComments = if (message.hasComments && onOpenComments != null && !message.service) ({ onOpenComments(message) }) else null,
+                            onComments = if (message.hasComments && onOpenComments != null && !message.service) ({ leaveSearch(); onOpenComments(message) }) else null,
                             onRetry = if (business == null) null else { failed ->
                                 if (screen.retrying == null && failed.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) {
                                     screen.retrying = failed.id
@@ -1499,6 +1657,15 @@ private class FollowState {
                             Column(
                                 modifier = Modifier
                                     .focusable()
+                                    .swipeToReply(
+                                        enabled = canReply, consumeOnly = multiSelectMode && selectable,
+                                        key = message.id,
+                                        onReply = {
+                                            if (draft.submission.isEmpty() && screen.selectedIds.isEmpty() && !screen.sendReviewActive) {
+                                                save(draft.withReply(message.id))
+                                            }
+                                        }
+                                    )
                                     .semantics(mergeDescendants = false) {
                                         if (bubbleActions.isNotEmpty()) customActions = bubbleActions
                                     },
@@ -1515,7 +1682,7 @@ private class FollowState {
                                     selected = isSelected,
                                     onOpenViewer = if (message.media?.file != null || message.media?.image != null) ({
                                         val set = stickerSetOfMessage(message.source)
-                                        if (set != null) screen.stickerSetInput = set else viewer = message.id
+                                        if (set != null) screen.stickerSetInput = set else showViewer(message.id)
                                     }) else null,
                                     onLongPress = { if (selectable) toggleSelection() else if (messageActions != null) screen.actionTarget = message },
                                     onClickAction = if (multiSelectMode && selectable) ({ toggleSelection() }) else null
@@ -1535,6 +1702,15 @@ private class FollowState {
                                 .fillMaxWidth(if (item is ChatDisplayItem.Album || message.media != null) 1f else 0.99f)
                                 .widthIn(max = bubbleMaxWidth)
                                 .focusable()
+                                .swipeToReply(
+                                    enabled = canReply, consumeOnly = multiSelectMode && selectable,
+                                    key = message.id,
+                                    onReply = {
+                                        if (draft.submission.isEmpty() && screen.selectedIds.isEmpty() && !screen.sendReviewActive) {
+                                            save(draft.withReply(message.id))
+                                        }
+                                    }
+                                )
                                 .semantics(mergeDescendants = false) {
                                     if (bubbleActions.isNotEmpty()) customActions = bubbleActions
                                 }
@@ -1556,7 +1732,7 @@ private class FollowState {
                                     if (message.replyPreview.isNotBlank()) ReplyBar(message.replyPreview, follow(message.replied(target.dialogId)), onHold)
                                     CachedAlbumGrid(
                                         items = item.items,
-                                        onOpenItem = { openedId -> if (multiSelectMode && selectable) toggleSelection() else viewer = openedId },
+                                        onOpenItem = { openedId -> if (multiSelectMode && selectable) toggleSelection() else showViewer(openedId) },
                                         transfer = if (business != null) ({ tile -> NativeMessageTransfer(target, tile, onRefresh, TransferBadge("")) }) else null
                                     )
                                     val caption = message.source?.message
@@ -1578,7 +1754,7 @@ private class FollowState {
                                                 multiSelectMode && selectable -> toggleSelection()
                                                 set != null -> screen.stickerSetInput = set
                                                 screen.openShared(composeContext, message) -> Unit
-                                                else -> viewer = message.id
+                                                else -> showViewer(message.id)
                                             }
                                         },
                                         onLongPressMedia = onHold,
@@ -1632,7 +1808,7 @@ private class FollowState {
                                                                 screen.feedback = res.message
                                                             }
                                                             res.url?.let { targetUrl ->
-                                                                if (onOpenUrl != null) onOpenUrl(targetUrl)
+                                                                if (openUrl != null) openUrl(targetUrl)
                                                                 else screen.feedback = "链接：$targetUrl"
                                                             }
                                                             onRefresh()
@@ -1645,7 +1821,7 @@ private class FollowState {
                                             }
                                         }
                                         is InlineButtonAction.Url -> {
-                                            if (onOpenUrl != null && action.url.isNotBlank()) onOpenUrl(action.url)
+                                            if (openUrl != null && action.url.isNotBlank()) openUrl(action.url)
                                             else screen.feedback = "链接：${action.url}"
                                         }
                                         is InlineButtonAction.UrlAuth -> {
@@ -1654,7 +1830,7 @@ private class FollowState {
                                             scope.launch {
                                                 when (val outcome = runCatching { nativeRequestUrlAuth(target, message.id, action.buttonId, action.url) }
                                                     .getOrElse { UrlAuthOutcome.Open(action.url) }) {
-                                                    is UrlAuthOutcome.Open -> onOpenUrl?.invoke(outcome.url) ?: run { screen.feedback = "链接：${outcome.url}" }
+                                                    is UrlAuthOutcome.Open -> openUrl?.invoke(outcome.url) ?: run { screen.feedback = "链接：${outcome.url}" }
                                                     is UrlAuthOutcome.Ask -> screen.urlAuthPrompt = message.id to outcome
                                                 }
                                                 screen.pendingBotCallbackKey = null
@@ -1684,7 +1860,7 @@ private class FollowState {
                                             } else screen.feedback = "当前页面不支持选择其他会话。"
                                         }
                                         is InlineButtonAction.UserProfile -> {
-                                            if (onOpenPeer != null && action.userId > 0L) onOpenPeer(action.userId, 0)
+                                            if (openPeer != null && action.userId > 0L) openPeer(action.userId, 0)
                                             else screen.feedback = "用户 ID：${action.userId}"
                                         }
                                         is InlineButtonAction.Unsupported -> {
@@ -1730,7 +1906,7 @@ private class FollowState {
         }
         FloatingDatePill(
             visible = position.isScrollInProgress,
-            label = floatingDateLabel,
+            label = remember(floatingDate) { floatingDate?.let(::formatChatDatePill).orEmpty() },
             modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp)
         )
         if (result == null || cloudHistory?.loading == true || messages.isEmpty() && filling != null) {
@@ -1743,7 +1919,11 @@ private class FollowState {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            UnreadJumpButtons(target, if (autoMarkReadEnabled) onContentSeen else null, { screen.feedback = it }, onJump = ::jumpToMessage)
+            if (chatInView && !multiSelectMode) {
+                UnreadJumpButtons(target, screen, ::leaveSearch, { screen.feedback = it }) { unread ->
+                    requestJump(unread.id, fromSearch = false, unread = unread.message)
+                }
+            }
             if (showScrollToBottom) {
                 BadgedBox(
                     badge = {
@@ -1757,6 +1937,7 @@ private class FollowState {
                             if (hasNewer && onLatest != null) {
                                 returnToLatest()
                             } else {
+                                interruptNavigation()
                                 // New messages that came in further down are not skipped: the first tap goes to them.
                                 val unseen = readMark?.let { firstUnreadRow(displayItems, it, secretDialog) } ?: -1
                                 scope.launch {
@@ -1778,90 +1959,9 @@ private class FollowState {
         }
     }
     if (multiSelectMode && messageActions != null) {
-        val allForwardable = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canForward(it) }
-        val allDeletable = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canDelete(it) }
-        val anyCopyable = selectedMessages.any { messageActions.canCopy(it) }
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-            tonalElevation = 3.dp
-        ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("已选 ${selectedMessages.size} 条消息", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    TextButton(onClick = { screen.selectedIds = emptySet() }) { Text("退出多选") }
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                    FilledTonalButton(
-                        enabled = anyCopyable,
-                        onClick = {
-                            runCatching { messageActions.copyBatch(selectedMessages) }
-                                .onSuccess { screen.feedback = "已批量复制 ${selectedMessages.size} 条消息"; screen.selectedIds = emptySet(); screen.actionError = null }
-                                .onFailure { screen.actionError = it.message }
-                        },
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Icon(ExpressiveIcons.Copy, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("批量复制")
-                    }
-                    FilledTonalButton(
-                        enabled = allForwardable,
-                        onClick = { screen.batchForwardOpen = true },
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Icon(ExpressiveIcons.Forward, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("批量转发")
-                    }
-                    FilledTonalButton(
-                        enabled = allDeletable,
-                        onClick = { screen.batchDeleteOpen = true },
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                            contentColor = MaterialTheme.colorScheme.onErrorContainer
-                        ),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Icon(ExpressiveIcons.Delete, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("批量删除")
-                    }
-                }
-            }
-        }
+        ChatSelectionBar(screen, selectedMessages, messageActions)
     } else if (bottomBarMode != ChatBottomBarMode.Normal) {
-        ChatSpecialBottomBar(
-            mode = bottomBarMode,
-            busy = screen.specialBarBusy,
-            notice = screen.specialBarNotice,
-            onJoinChannel = {
-                val joinFn = onJoinChannel
-                if (!screen.specialBarBusy && joinFn != null) {
-                    screen.specialBarBusy = true
-                    screen.specialBarNotice = null
-                    scope.launch {
-                        runCatching { joinFn() }
-                            .onSuccess { msg -> screen.specialBarNotice = msg; screen.feedback = msg; screen.actionError = null }
-                            .onFailure { screen.specialBarNotice = it.message ?: "加入失败" }
-                        screen.specialBarBusy = false
-                    }
-                }
-            },
-            onBotStart = {
-                val startFn = onBotStart
-                if (!screen.specialBarBusy && startFn != null) {
-                    screen.specialBarBusy = true
-                    screen.specialBarNotice = null
-                    scope.launch {
-                        runCatching { startFn() }
-                            .onSuccess { screen.specialBarNotice = null; screen.actionError = null }
-                            .onFailure { screen.specialBarNotice = it.message ?: "启动失败" }
-                        screen.specialBarBusy = false
-                    }
-                }
-            }
-        )
+        ChatMembershipBar(screen, bottomBarMode, scope, onJoinChannel, onBotStart)
     } else {
     if (collapseReadOnlyComposer) {
         Surface(
@@ -1900,7 +2000,7 @@ private class FollowState {
                                 when {
                                     screen.emojiPanelOpen -> { screen.emojiPanelOpen = false; true }
                                     screen.replyKeyboardOpen -> { screen.replyKeyboardOpen = false; true }
-                                    searchOpen -> { searchOpen = false; searchQuery = ""; true }
+                                    searchOpen -> { closeSearch(); true }
                                     screen.selectedIds.isNotEmpty() -> { screen.selectedIds = emptySet(); true }
                                     else -> false
                                 }
@@ -1953,6 +2053,7 @@ private class FollowState {
             if (business != null) {
                 NativeChatActions(
                     key = target,
+                    screen = screen,
                     draft = draft,
                     store = store,
                     business = business,

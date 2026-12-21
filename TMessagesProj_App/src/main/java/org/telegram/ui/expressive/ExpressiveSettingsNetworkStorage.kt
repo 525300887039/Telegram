@@ -19,14 +19,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
 import java.io.File
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 
 internal fun applyActiveProxyPrefs(info: SharedConfig.ProxyInfo?, enabled: Boolean, callsEnabled: Boolean) {
     val prefs = MessagesController.getGlobalMainSettings()
@@ -486,125 +486,111 @@ internal enum class CacheBucket(val title: String) {
     Other("其他缓存")
 }
 
-private fun isProtectedCacheEntry(file: File): Boolean {
-    val n = file.name
-    return n == ".nomedia" ||
-        n.startsWith("cache4.db") ||
-        n.startsWith("tgnet.dat") ||
-        n == "expressive-attachments"
+/** Both operations enumerate the same direct files. Subdirectories can contain public albums or private app data. */
+private fun cacheDirectories(): Map<CacheBucket, List<File>> {
+    fun dirs(vararg types: Int) = types.asList().mapNotNull { FileLoader.checkDirectory(it) }
+    val cache = FileLoader.checkDirectory(FileLoader.MEDIA_DIR_CACHE)
+    return mapOf(
+        CacheBucket.Photos to dirs(FileLoader.MEDIA_DIR_IMAGE),
+        CacheBucket.Videos to dirs(FileLoader.MEDIA_DIR_VIDEO),
+        CacheBucket.Documents to dirs(FileLoader.MEDIA_DIR_DOCUMENT, FileLoader.MEDIA_DIR_FILES),
+        CacheBucket.Audio to dirs(FileLoader.MEDIA_DIR_AUDIO),
+        CacheBucket.Stickers to listOfNotNull(cache?.let { File(it, "acache") }),
+        CacheBucket.Other to dirs(FileLoader.MEDIA_DIR_CACHE, FileLoader.MEDIA_DIR_STORIES)
+    )
 }
 
-private fun computeDirSize(dir: File?, excludedChildName: String? = null): Long {
-    if (dir == null || !dir.exists()) return 0L
-    if (dir.isFile) return if (isProtectedCacheEntry(dir)) 0L else dir.length()
-    var sum = 0L
-    val children = dir.listFiles() ?: return 0L
-    for (child in children) {
-        if (isProtectedCacheEntry(child)) continue
-        if (excludedChildName != null && child.name == excludedChildName) continue
-        sum += if (child.isDirectory) computeDirSize(child, null) else child.length()
+private fun publicMediaRoots() = listOfNotNull(
+    FileLoader.checkDirectory(FileLoader.MEDIA_DIR_IMAGE_PUBLIC), FileLoader.checkDirectory(FileLoader.MEDIA_DIR_VIDEO_PUBLIC)
+).mapTo(HashSet()) { it.canonicalFile }
+
+private fun privateCacheRoots(): Set<File> {
+    val context = ApplicationLoader.applicationContext
+    return (listOf(context.cacheDir) + context.externalCacheDirs.filterNotNull() +
+        context.getExternalFilesDirs(null).filterNotNull()).mapTo(HashSet()) { it.canonicalFile }
+}
+
+internal class MediaCacheFiles(
+    private val directories: Map<CacheBucket, List<File>>, private val roots: Set<File>, private val publicRoots: Set<File>
+) {
+    private fun visit(bucket: CacheBucket, queued: Set<String>, inUse: (File) -> Boolean, accept: (File) -> Unit) {
+        for (dir in directories[bucket].orEmpty()) visitMediaCache(dir, roots, publicRoots, queued, inUse, accept)
     }
-    return sum
-}
 
-private fun clearDirFiles(dir: File?, excludedChildName: String? = null) {
-    if (dir == null || !dir.exists() || !dir.isDirectory) return
-    val children = dir.listFiles() ?: return
-    for (child in children) {
-        if (isProtectedCacheEntry(child)) continue
-        if (excludedChildName != null && child.name == excludedChildName) continue
-        if (child.isDirectory) {
-            clearDirFiles(child, null)
-            child.delete()
-        } else {
-            child.delete()
+    fun sizes() = directories.keys.associateWith { bucket ->
+        var bytes = 0L
+        visit(bucket, emptySet(), { false }) { bytes += it.length() }
+        bytes
+    }
+
+    fun candidates(selected: Set<CacheBucket>, queued: Set<String>, inUse: (File) -> Boolean): List<File> = buildList {
+        for (bucket in selected) visit(bucket, queued, inUse) { add(it) }
+    }
+
+    fun delete(
+        batch: List<File>, revision: Long = SendMessagesHelper.mediaPreparationRevision(), inUse: (File) -> Boolean
+    ): Int = batch.count { file ->
+        !SendMessagesHelper.deleteUnusedMediaCacheFile(file) { candidate ->
+            val busy = inUse(candidate)
+            check(!SendMessagesHelper.isPreparingMedia() && revision == SendMessagesHelper.mediaPreparationRevision()) {
+                "有媒体正在准备或上传，已停止清理。"
+            }
+            busy
         }
     }
 }
 
-private fun scanCacheBuckets(): Map<CacheBucket, Long> {
-    val photos = computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_IMAGE))
-    val videos = computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_VIDEO))
-    val docs = computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_DOCUMENT)) +
-        computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_FILES))
-    val audio = computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_AUDIO))
-    val cacheRoot = FileLoader.checkDirectory(FileLoader.MEDIA_DIR_CACHE)
-    val stickers = computeDirSize(cacheRoot?.let { File(it, "acache") })
-    val other = computeDirSize(cacheRoot, excludedChildName = "acache") +
-        computeDirSize(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_STORIES))
-    return mapOf(
-        CacheBucket.Photos to photos,
-        CacheBucket.Videos to videos,
-        CacheBucket.Documents to docs,
-        CacheBucket.Audio to audio,
-        CacheBucket.Stickers to stickers,
-        CacheBucket.Other to other
-    )
-}
+private fun mediaCacheFiles() = MediaCacheFiles(cacheDirectories(), privateCacheRoots(), publicMediaRoots())
+private fun scanCacheBuckets() = mediaCacheFiles().sizes()
 
-private fun clearSelectedCacheBuckets(selected: Set<CacheBucket>) {
-    val publicDirs = listOfNotNull(
-        FileLoader.checkDirectory(FileLoader.MEDIA_DIR_IMAGE_PUBLIC),
-        FileLoader.checkDirectory(FileLoader.MEDIA_DIR_VIDEO_PUBLIC)
-    ).map { it.absolutePath }
-    fun clearPrivate(type: Int) {
-        val dir = FileLoader.checkDirectory(type) ?: return
-        // The public folders can live under the image/video roots; skip them by name.
-        val excluded = publicDirs.firstOrNull { File(it).parentFile?.absolutePath == dir.absolutePath }?.let { File(it).name }
-        clearDirFiles(dir, excluded)
-    }
-    if (CacheBucket.Photos in selected) {
-        clearPrivate(FileLoader.MEDIA_DIR_IMAGE)
-    }
-    if (CacheBucket.Videos in selected) {
-        clearPrivate(FileLoader.MEDIA_DIR_VIDEO)
-    }
-    if (CacheBucket.Documents in selected) {
-        clearDirFiles(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_DOCUMENT))
-        clearDirFiles(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_FILES))
-    }
-    if (CacheBucket.Audio in selected) {
-        clearDirFiles(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_AUDIO))
-    }
-    val cacheRoot = FileLoader.checkDirectory(FileLoader.MEDIA_DIR_CACHE)
-    if (CacheBucket.Stickers in selected) {
-        clearDirFiles(cacheRoot?.let { File(it, "acache") })
-    }
-    if (CacheBucket.Other in selected) {
-        clearDirFiles(cacheRoot, excludedChildName = "acache")
-        clearDirFiles(FileLoader.checkDirectory(FileLoader.MEDIA_DIR_STORIES))
-    }
-}
+private fun cacheOwner(slot: Int) = UserConfig.getInstance(slot).let { DialogAccount(slot, it.getClientUserId(), it.loginTime) }
 
-/** Stops what is coming in, so that nothing goes on in a file that is about to be deleted. */
-private fun stopLoading(loader: FileLoader) {
-    val stopped = CountDownLatch(1)
-    // On the queue of the loader: whatever was asked for before has begun by then, and can be stopped.
-    loader.fileLoaderQueue.postRunnable {
-        loader.cancelLoadAllFiles()
-        loader.fileLoaderQueue.postRunnable { stopped.countDown() }
+/** Called from the settings screen on the main thread. Revalidate the original owner across storage and IO waits. */
+internal suspend fun clearCache(selected: Set<CacheBucket>, owner: DialogAccount = cacheOwner(UserConfig.selectedAccount)) {
+    val slot = owner.slot
+    val loader = FileLoader.getInstance(slot)
+    val revision = SendMessagesHelper.mediaPreparationRevision()
+    fun requireOwner(locked: Boolean) {
+        val current = UserConfig.selectedAccount
+        val reason = cacheScopeProblem(owner, current, cacheOwner(current),
+            otherAccount = (0 until UserConfig.MAX_ACCOUNT_COUNT).any { it != slot && UserConfig.getInstance(it).isClientActivated },
+            locked = locked)
+        check(reason == null) { reason.orEmpty() }
     }
-    stopped.await(3, TimeUnit.SECONDS)
-}
-
-/** Deletes the files of [selected]. Nothing keeps counting on them, so each is loaded again when it comes into view. Main thread only. */
-internal suspend fun clearCache(selected: Set<CacheBucket>) {
-    val slots = (0 until UserConfig.MAX_ACCOUNT_COUNT).filter { UserConfig.getInstance(it).isClientActivated }
-    withContext(Dispatchers.IO) {
-        // Unfinished downloads are among the other files.
-        if (CacheBucket.Other in selected) slots.forEach { stopLoading(FileLoader.getInstance(it)) }
-        clearSelectedCacheBuckets(selected)
+    fun requireScope() {
+        requireOwner(SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter || AndroidUtilities.needShowPasscode(false))
+        check(!hasActiveOutgoingTransfer(slot)) { "有媒体正在发送，请稍后再清理缓存。" }
     }
+    requireScope()
+    val queued = checkNotNull(queuedAttachmentPathsForActiveAccounts()) { "无法核对待发媒体，暂不清理缓存。" }
+    requireScope()
+    val (cache, files) = withContext(Dispatchers.IO) {
+        val protectedPaths = queued.mapTo(HashSet()) { File(it).canonicalPath }
+        val cache = mediaCacheFiles()
+        cache to cache.candidates(selected, protectedPaths) { loader.isLoadingFile(it.name) }
+    }
+    var missed = 0
+    for (batch in files.chunked(64)) {
+        requireScope()
+        withContext(Dispatchers.IO) {
+            missed += cache.delete(batch, revision) { file ->
+                ensureActive()
+                requireOwner(SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter)
+                check(!loader.hasActiveUploads()) { "有媒体正在准备或上传，已停止清理。" }
+                loader.isLoadingFile(file.name)
+            }
+        }
+    }
+    requireScope()
     ImageLoader.getInstance().clearMemory()
     ExpressiveBitmapCache.evictAll()
     CustomEmojiDocuments.forgetPictures()
     ChatAutoDownloadCoordinator.clear()
-    slots.forEach { slot ->
-        FileLoader.getInstance(slot).fileDatabase.clearMissing()
-        // What is on the screen beside the settings looks for its files again.
-        NotificationCenter.getInstance(slot).postNotificationName(NotificationCenter.dialogsNeedReload)
-    }
+    loader.fileDatabase.clearMissing()
+    NotificationCenter.getInstance(slot).postNotificationName(NotificationCenter.dialogsNeedReload)
+    check(missed == 0) { "有 $missed 个缓存文件未能清理，请稍后重试。" }
 }
+
 
 @Composable
 internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
@@ -612,7 +598,8 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
     var sizes by remember { mutableStateOf<Map<CacheBucket, Long>>(emptyMap()) }
     var scanning by remember { mutableStateOf(true) }
     var clearing by remember { mutableStateOf(false) }
-    var confirmClearOpen by remember { mutableStateOf(false) }
+    val owner = remember(accountSlot) { cacheOwner(accountSlot) }
+    var confirmClearOpen by remember(owner) { mutableStateOf(false) }
     var confirmResetDownloadOpen by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     val selectedBuckets = remember { mutableStateListOf(*CacheBucket.entries.toTypedArray()) }
@@ -621,9 +608,11 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
     fun rescan() {
         scanning = true
         scope.launch {
-            val scanned = withContext(Dispatchers.IO) { scanCacheBuckets() }
-            sizes = scanned
-            scanning = false
+            try {
+                sizes = withContext(Dispatchers.IO) { scanCacheBuckets() }
+            } catch (_: java.io.IOException) {
+                statusMessage = "无法统计媒体缓存，请稍后重试。"
+            } finally { scanning = false }
         }
     }
 
@@ -682,12 +671,12 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
                 ) {
                     Column {
                         Text(
-                            if (scanning) "正在统计缓存…" else "可清理缓存总计 ${AndroidUtilities.formatFileSize(totalBytes)}",
+                            if (scanning) "正在统计缓存…" else "媒体缓存约 ${AndroidUtilities.formatFileSize(totalBytes)}",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            "仅清理本地缓存文件，云端聊天记录与本机草稿附件不受影响",
+                            "媒体缓存目录由登录账号共享，多账号同时登录时会暂停清理以保护其他账号。云端聊天记录与本机草稿附件不受影响",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -811,7 +800,7 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
             onDismissRequest = { confirmClearOpen = false },
             shape = RoundedCornerShape(24.dp),
             title = { Text("确认清理缓存") },
-            text = { Text("将删除所选分类共 ${AndroidUtilities.formatFileSize(selectedBytes)} 的本地缓存文件，已接收消息仍保留在云端。") },
+            text = { Text("将清理所选分类下的本地媒体，跳过待发文件和进行中的下载。部分文件清理后可能无法重新下载。") },
             confirmButton = {
                 TextButton(onClick = {
                     val targets = selectedBuckets.toSet()
@@ -819,10 +808,17 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
                     clearing = true
                     statusMessage = null
                     scope.launch {
-                        clearCache(targets)
-                        sizes = withContext(Dispatchers.IO) { scanCacheBuckets() }
-                        clearing = false
-                        statusMessage = "缓存清理完成"
+                        try {
+                            clearCache(targets, owner)
+                            sizes = withContext(Dispatchers.IO) { scanCacheBuckets() }
+                            statusMessage = "缓存清理完成"
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            statusMessage = failure.message ?: "缓存未清理，请稍后重试。"
+                        } finally {
+                            clearing = false
+                        }
                     }
                 }) { Text("清理") }
             },

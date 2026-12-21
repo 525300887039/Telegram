@@ -23,6 +23,10 @@ private const val FOUND_CHATS = 60
 internal fun likePattern(query: String): String =
     "%" + query.trim().removePrefix("@").lowercase().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
+// Reuse the same name and username columns and literal LIKE semantics for the home list and send targets.
+internal const val STORED_USER_DIALOGS = "FROM dialogs AS d INNER JOIN users AS u ON u.uid = d.did WHERE u.name LIKE ? ESCAPE '\\'"
+internal const val STORED_CHAT_DIALOGS = "FROM dialogs AS d INNER JOIN chats AS c ON c.uid = -d.did WHERE c.name LIKE ? ESCAPE '\\'"
+
 /** Chats whose name or username has [query] in it, the latest first, followed by such contacts without a chat. Storage queue only. */
 internal fun storedChatsByName(database: SQLiteDatabase, query: String, limit: Int = FOUND_CHATS): List<Long> {
     val pattern = likePattern(query)
@@ -32,8 +36,8 @@ internal fun storedChatsByName(database: SQLiteDatabase, query: String, limit: I
         val cursor = database.queryFinalized(sql, pattern, limit)
         try { while (cursor.next()) dates.getOrPut(cursor.longValue(0)) { cursor.intValue(1) } } finally { cursor.dispose() }
     }
-    collect("SELECT d.did, d.date FROM dialogs AS d INNER JOIN users AS u ON u.uid = d.did WHERE u.name LIKE ? ESCAPE '\\' ORDER BY d.date DESC LIMIT ?")
-    collect("SELECT d.did, d.date FROM dialogs AS d INNER JOIN chats AS c ON c.uid = -d.did WHERE c.name LIKE ? ESCAPE '\\' ORDER BY d.date DESC LIMIT ?")
+    collect("SELECT d.did, d.date $STORED_USER_DIALOGS ORDER BY d.date DESC LIMIT ?")
+    collect("SELECT d.did, d.date $STORED_CHAT_DIALOGS ORDER BY d.date DESC LIMIT ?")
     collect("SELECT u.uid, 0 FROM contacts AS c INNER JOIN users AS u ON u.uid = c.uid WHERE u.name LIKE ? ESCAPE '\\' LIMIT ?")
     return dates.entries.sortedByDescending { it.value }.map { it.key }.take(limit)
 }

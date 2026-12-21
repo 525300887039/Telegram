@@ -900,9 +900,25 @@ internal fun CreateTopicDialog(selection: ChatSelection, onDone: (String) -> Uni
 // Poll composer (chat "+" panel)
 // ---------------------------------------------------------------------------------------------
 
+internal fun checkPollSubmission(business: ChatBusiness?, destination: String?, confirmTarget: (() -> String)?) {
+    val sender = business ?: throw NotSubmitted("请重新打开会话后发送投票。")
+    sender.requireSendPermission(MediaKind.Poll)
+    if (destination != confirmTarget?.invoke()) throw NotSubmitted("发言身份已变化，请重新核对。")
+}
+
 @Composable
 internal fun CreatePollDialog(
-    key: ChatKey, replyToId: Int, confirmTarget: (() -> String)?, onSent: (String) -> Unit, onDismiss: () -> Unit
+    key: ChatKey, replyToId: Int, confirmTarget: (() -> String)?, onSent: (String) -> Unit, onDismiss: () -> Unit,
+    business: ChatBusiness
+) {
+    if (key.dialogId >= 0 || isSecretDialog(key.dialogId)) return
+    key(key) { PollEditor(key, replyToId, confirmTarget, onSent, onDismiss, business) }
+}
+
+@Composable
+private fun PollEditor(
+    key: ChatKey, replyToId: Int, confirmTarget: (() -> String)?, onSent: (String) -> Unit, onDismiss: () -> Unit,
+    business: ChatBusiness
 ) {
     val slot = key.account.slot
     val controller = MessagesController.getInstance(slot)
@@ -918,13 +934,14 @@ internal fun CreatePollDialog(
     var err by remember { mutableStateOf<String?>(null) }
     val isBroadcast = remember { key.dialogId < 0 && controller.getChat(-key.dialogId)?.let { ChatObject.isChannelAndNotMegaGroup(it) } == true }
     var review by remember(key, replyToId) { mutableStateOf<Pair<PollDraftInput, String>?>(null) }
+    val permissions = business.permissionState
     fun submit(draft: PollDraftInput, destination: String?) {
         if (busy) return
+        err = null
         busy = true
         scope.launch {
             try {
-                check(destination == confirmTarget?.invoke()) { "发言身份已变化，请重新核对。" }
-                nativeSendRestriction(key, MediaKind.Poll)?.let { error(it) }
+                checkPollSubmission(business, destination, confirmTarget)
                 val sender = key.outgoingIdentity()
                 val peer = controller.getInputPeer(key.dialogId) ?: error("会话地址尚未加载。")
                 adminRpc(slot, TLRPC.TL_messages_sendMedia().apply {
@@ -940,25 +957,58 @@ internal fun CreatePollDialog(
                 })
                 onSent(if (quiz) "已发起测验" else "已发起投票")
             } catch (c: CancellationException) { throw c }
+            catch (e: NotSubmitted) {
+                err = e.message.takeIf { permissions?.sendRestriction() == null && business.mediaPermission(MediaKind.Poll) == null }
+            }
             catch (e: Exception) { err = formatExpressiveRpcError(e, "发送投票失败") }
             finally { busy = false }
         }
     }
-    review?.let { (draft, destination) ->
-        AlertDialog(
-            onDismissRequest = { review = null },
-            title = { Text("确认发送投票") },
-            text = { Text("$destination\n"+draft.question, Modifier.verticalScroll(rememberScrollState())) },
-            confirmButton = { TextButton(onClick = { review = null; submit(draft, destination) }) { Text("确认发送") } },
-            dismissButton = { TextButton(onClick = { review = null }) { Text(Ex.cancel) } }
-        )
-        return
+    // A fast refresh can finish between frames. Controller rights themselves are not Compose state.
+    @Suppress("UNUSED_EXPRESSION")
+    permissions?.revision
+    val verification = permissions?.sendRestriction()
+    val permissionNotice = verification ?: business.mediaPermission(MediaKind.Poll)
+    val status: @Composable () -> Unit = {
+        (permissionNotice ?: err)?.let {
+            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+        if (permissionNotice != null && permissions != null && !permissions.loading && !permissions.waitingForConnection &&
+            (permissions.error != null || verification == null)) {
+            // Keep the check owned by the chat, even if the user returns to editing or closes the dialog.
+            TextButton(enabled = !busy, onClick = { err = null; permissions.requestRefresh() }) { Text("重试加载权限") }
+        }
     }
-    AlertDialog(
+    val confirmation = review
+    if (confirmation != null) {
+        val (draft, destination) = confirmation
+        fun edit() {
+            if (!busy) { review = null; err = null }
+        }
+        AlertDialog(
+            onDismissRequest = ::edit,
+            title = { Text("确认发送投票") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    status()
+                    Text(destination)
+                    Text(draft.question)
+                    draft.options.filter { it.isNotBlank() }.forEach { Text("• $it") }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !busy && permissionNotice == null, onClick = { submit(draft, destination) }) {
+                    Text(if (busy) "发送中…" else "确认发送")
+                }
+            },
+            dismissButton = { TextButton(enabled = !busy, onClick = ::edit) { Text(Ex.cancel) } }
+        )
+    } else AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(if (quiz) "发起测验" else "发起投票") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                status()
                 OutlinedTextField(question, { question = it.take(255) }, label = { Text("问题") })
                 options.forEachIndexed { idx, value ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -979,13 +1029,13 @@ internal fun CreatePollDialog(
                 Row(verticalAlignment = Alignment.CenterVertically) { Text("允许多选", Modifier.weight(1f)); Switch(multiple && !quiz, { multiple = it; if (it) quiz = false }) }
                 Row(verticalAlignment = Alignment.CenterVertically) { Text("测验模式", Modifier.weight(1f)); Switch(quiz, { quiz = it; if (it) multiple = false }) }
                 if (quiz) OutlinedTextField(solution, { solution = it.take(200) }, label = { Text("答案解析（可选）") })
-                err?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
         },
         confirmButton = {
-            TextButton(enabled = !busy, onClick = {
+            TextButton(enabled = !busy && permissionNotice == null, onClick = {
                 val draft = PollDraftInput(question, options.toList(), anonymous || isBroadcast, multiple, quiz, correct, solution)
                 validatePollDraft(draft)?.let { err = it; return@TextButton }
+                err = null
                 val destination = confirmTarget?.invoke()
                 if (destination == null) submit(draft, null) else review = draft to destination
             }) { Text(Ex.send) }

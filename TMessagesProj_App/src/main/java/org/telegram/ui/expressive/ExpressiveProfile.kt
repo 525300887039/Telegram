@@ -8,7 +8,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -281,6 +283,7 @@ internal fun nativeProfileActions(
     val controller = MessagesController.getInstance(slot)
     val notifications = NotificationsController.getInstance(slot)
     val key = ChatKey(selection.account, selection.dialogId)
+    val loginGeneration = controller.permissionLoginGeneration
     fun checkActive() {
         check(Looper.myLooper() == Looper.getMainLooper())
         check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开资料页。" }
@@ -297,7 +300,8 @@ internal fun nativeProfileActions(
                 secretChatOf(slot, selection.dialogId)?.user_id ?: 0L
             } else selection.dialogId
             check(targetUserId > 0L) { "用户信息尚未加载。" }
-            if (block) controller.blockPeer(targetUserId) else controller.unblockPeer(targetUserId)
+            if (block) controller.blockPeer(targetUserId)
+            else unblockAndVerifyPeer(PermissionTarget(ChatKey(selection.account, targetUserId), loginGeneration))
         },
         leaveOrDelete = {
             checkActive()
@@ -340,7 +344,8 @@ internal fun ExpressiveProfileScreen(
     actions: ProfileActions,
     sharedMedia: SharedMediaRepository,
     onRefresh: () -> Unit = {},
-    onLeftChat: () -> Unit = {}
+    onLeftChat: () -> Unit = {},
+    listState: LazyListState = rememberLazyListState()
 ) {
     val scope = rememberCoroutineScope()
     var muted by remember(snapshot.selection, snapshot.muted) { mutableStateOf(snapshot.muted) }
@@ -552,6 +557,7 @@ internal fun ExpressiveProfileScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
+        state = listState,
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {

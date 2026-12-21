@@ -1091,6 +1091,11 @@ public class MessagesController extends BaseController implements NotificationCe
 
         /** ignoreRead: skip the exclude_read check (a read dialog kept in the list while it is open) */
         public boolean includesDialog(AccountInstance accountInstance, long dialogId, TLRPC.Dialog d, boolean ignoreRead) {
+            return includesDialog(accountInstance, dialogId, d, ignoreRead, d == null ? 0 : d.unread_mentions_count);
+        }
+
+        /** A forum can have mentions in cached topics even while the dialog counter is zero. */
+        public boolean includesDialog(AccountInstance accountInstance, long dialogId, TLRPC.Dialog d, boolean ignoreRead, int effectiveMentions) {
             if (accountInstance.getMessagesController().isNewsOnlyDialog(dialogId)) return false;
             if (neverShow.contains(dialogId)) {
                 return false;
@@ -1105,7 +1110,7 @@ public class MessagesController extends BaseController implements NotificationCe
             ContactsController contactsController = accountInstance.getContactsController();
             boolean skip = false;
 
-            if ((flags & DIALOG_FILTER_FLAG_EXCLUDE_MUTED) != 0 && messagesController.isDialogMuted(d.id, 0) && d.unread_mentions_count == 0 ||
+            if ((flags & DIALOG_FILTER_FLAG_EXCLUDE_MUTED) != 0 && messagesController.isDialogMuted(d.id, 0) && effectiveMentions == 0 ||
                     !ignoreRead && (flags & DIALOG_FILTER_FLAG_EXCLUDE_READ) != 0 && isReadForFilter(messagesController, d)) {
                 return false;
             }
@@ -8126,6 +8131,50 @@ public class MessagesController extends BaseController implements NotificationCe
         }
     }
 
+    // A slot can be reused for the same user within the same second.
+    public long getPermissionLoginGeneration() {
+        return getUserConfig().captureLogin().generation;
+    }
+
+    /** Apply just the result of a permission lookup on the UI thread, without starting a full peer load. */
+    public boolean publishCheckedUserFull(TLRPC.UserFull info, long owner, int loginTime, long generation) {
+        UserConfig.Login login = getUserConfig().captureLogin();
+        if (Looper.myLooper() != Looper.getMainLooper() || UserConfig.selectedAccount != currentAccount ||
+                owner == 0 || login.userId != owner || login.time != loginTime || login.generation != generation ||
+                !login.isCurrent() || info == null || info.id <= 0) {
+            return false;
+        }
+        info.user = getUser(info.id);
+        if (info.user == null) {
+            return false;
+        }
+        final boolean contactChanged = syncUserContactBlocked(info.id, info);
+        getMessagesStorage().updateUserInfo(info, false);
+        cacheUserFull(info.id, info);
+        if (!login.isCurrent()) {
+            return false;
+        }
+        getNotificationCenter().postNotificationName(NotificationCenter.userInfoDidLoad, info.id, info);
+        if (contactChanged) {
+            getNotificationCenter().postNotificationName(NotificationCenter.userIsPremiumBlockedUpadted);
+        }
+        return true;
+    }
+
+    private void cacheUserFull(long userId, TLRPC.UserFull info) {
+        fullUsers.put(userId, info);
+        getTranslateController().updateDialogFull(userId);
+        int index = blockePeers.indexOfKey(userId);
+        if (info.blocked != (index >= 0)) {
+            if (info.blocked) {
+                blockePeers.put(userId, 1);
+            } else {
+                blockePeers.removeAt(index);
+            }
+            getNotificationCenter().postNotificationName(NotificationCenter.blockedUsersDidLoad);
+        }
+    }
+
     public void processUserInfo(TLRPC.User user, TLRPC.UserFull info, boolean fromCache, boolean force, int classGuid, ArrayList<Integer> pinnedMessages, HashMap<Integer, MessageObject> pinnedMessagesMap, int totalPinnedCount, boolean pinnedEndReached) {
         AndroidUtilities.runOnUIThread(() -> {
             if (fromCache) {
@@ -8137,21 +8186,7 @@ public class MessagesController extends BaseController implements NotificationCe
             }
             if (info != null) {
                 if (fullUsers.get(user.id) == null) {
-                    fullUsers.put(user.id, info);
-                    getTranslateController().updateDialogFull(user.id);
-
-                    int index = blockePeers.indexOfKey(user.id);
-                    if (info.blocked) {
-                        if (index < 0) {
-                            blockePeers.put(user.id, 1);
-                            getNotificationCenter().postNotificationName(NotificationCenter.blockedUsersDidLoad);
-                        }
-                    } else {
-                        if (index >= 0) {
-                            blockePeers.removeAt(index);
-                            getNotificationCenter().postNotificationName(NotificationCenter.blockedUsersDidLoad);
-                        }
-                    }
+                    cacheUserFull(user.id, info);
                 }
                 getNotificationCenter().postNotificationName(NotificationCenter.userInfoDidLoad, user.id, info);
             }

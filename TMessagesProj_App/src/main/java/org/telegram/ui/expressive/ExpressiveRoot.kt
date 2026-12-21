@@ -313,31 +313,42 @@ internal fun ExpressiveRootScreen(
         }
     }
 
-    fun openUsernameTarget(rawUsername: String) {
-        val acc = activeAccount ?: return
-        scope.launch {
-            runCatching { resolveUsernameSelection(acc, rawUsername) }
-                .onSuccess { sel ->
-                    hideKeyboardNow()
-                    nav.openChat(sel)
-                }
-                .onFailure { err ->
-                    Toast.makeText(context, formatExpressiveRpcError(err, "无法打开该用户名"), Toast.LENGTH_SHORT).show()
-                }
+    val origins = remember(destination, activeAccount, foreground, passcodeLocked) { ChatOriginNavigation(destination) }
+    fun openChatUrl(url: String) = origins.openUrl(url, callbacks.onOpenUrl)
+    val originRequest = origins.pending
+    LaunchedEffect(originRequest) {
+        val request = originRequest ?: return@LaunchedEffect
+        val account = activeAccount ?: return@LaunchedEffect
+        if (!foreground || passcodeLocked) return@LaunchedEffect
+        fun current() = origins.current(request, nav.current, account) &&
+            account.slot == UserConfig.selectedAccount && account.isCurrent() && !isExpressivePasscodeLocked()
+        if (!current()) {
+            if (origins.pending === request) origins.cancel()
+            return@LaunchedEffect
         }
-    }
-
-    /** The profile of a person, or another chat, at its message [messageId] if there is one. A chat named in itself ([from]) leads to its profile. */
-    fun openPeer(dialogId: Long, messageId: Int, from: Long) {
-        val acc = activeAccount ?: return
-        scope.launch {
-            val sel = resolveDialogSelectionById(acc, dialogId)
-            if (sel == null) {
-                Toast.makeText(context, if (dialogId > 0L) "找不到这个用户的资料" else "找不到这个会话", Toast.LENGTH_SHORT).show()
-                return@launch
+        var failure: String? = null
+        val next = try {
+            kotlinx.coroutines.withTimeoutOrNull(12_000L) { request.resolve() }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            failure = formatExpressiveRpcError(error, "无法打开该链接")
+            null
+        }
+        ensureActive()
+        val deliver = current()
+        if (origins.pending === request) origins.cancel()
+        if (!deliver) return@LaunchedEffect
+        if (next == null) {
+            val message = failure ?: when {
+                request.messageId > 0 -> "原消息已删除、无权访问或暂时无法加载，请稍后重试。"
+                (request.peer?.dialogId ?: 0L) > 0 -> "找不到这个用户的资料"
+                else -> "找不到这个会话，请稍后重试。"
             }
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        } else {
             hideKeyboardNow()
-            if (dialogId > 0L || dialogId == from) nav.push(ExpressiveDestination.Profile(sel)) else nav.openChat(sel, initialAnchorId = messageId)
+            nav.push(next)
         }
     }
 
@@ -995,9 +1006,11 @@ internal fun ExpressiveRootScreen(
                                                     )
                                                 }
                                             },
-                                            onOpenUsername = { username -> openUsernameTarget(username) },
-                                            onOpenUrl = callbacks.onOpenUrl,
-                                            onOpenPeer = { dialogId, messageId -> openPeer(dialogId, messageId, from = reading.dialogId) },
+                                            onOpenUsername = origins::openUsername,
+                                            onOpenUrl = ::openChatUrl,
+                                            onOpenPeer = origins::openPeer,
+                                            onCancelPendingOrigin = origins::cancel,
+                                            originPending = { origins.pending != null },
                                             onOpenDialogWithDraft = { sel ->
                                                 if (sel.dialogId == reading.dialogId) draftReloadNonce++
                                                 hideKeyboardNow()
@@ -1069,13 +1082,15 @@ internal fun ExpressiveRootScreen(
                                         onChatDeleted = { nav.resetToHome(HomeTab.Chats) }
                                     )
                                 }
-                                is ExpressiveDestination.ChannelComments -> {
+                                is ExpressiveDestination.ChannelComments -> key(destination) {
                                     ChannelCommentsScreen(
                                         destination = destination,
                                         store = chatDrafts,
-                                        onOpenUsername = { username -> openUsernameTarget(username) },
-                                        onOpenUrl = callbacks.onOpenUrl,
-                                        onOpenPeer = { dialogId, messageId -> openPeer(dialogId, messageId, from = destination.selection.dialogId) },
+                                        onOpenUsername = origins::openUsername,
+                                        onOpenUrl = ::openChatUrl,
+                                        onOpenPeer = origins::openPeer,
+                                        onCancelPendingOrigin = origins::cancel,
+                                        originPending = { origins.pending != null },
                                         onRegisterBackHandler = onRegisterChatBackHandler,
                                         onAccountGone = { nav.clearForAccountChange() }
                                     )

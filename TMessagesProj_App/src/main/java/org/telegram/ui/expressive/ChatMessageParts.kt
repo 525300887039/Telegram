@@ -160,7 +160,7 @@ internal fun MessageFooter(
                 ) {
                     Icon(ExpressiveIcons.Reply, contentDescription = null, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(3.dp))
-                    Text("回复到草稿", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                    Text("回复", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                 }
             }
             if (onActions != null) {

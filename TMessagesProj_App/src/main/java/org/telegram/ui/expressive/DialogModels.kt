@@ -70,9 +70,28 @@ internal data class DialogRow(
     val senderPrefix: String = "",
     val outState: DialogOutState = DialogOutState.None,
     val online: Boolean = false,
-    /** A forum: [count] and the badges next to it are numbers of topics. */
-    val forum: Boolean = false
+    val badgeUnit: DialogBadgeUnit = DialogBadgeUnit.Items
 ) {
+    /** Kept for readers of the old row model, where forum meant that the numbers count topics. */
+    val forum: Boolean get() = badgeUnit == DialogBadgeUnit.Topics
+    val pendingForum: Boolean get() = badgeUnit == DialogBadgeUnit.UnknownTopics
+    val unreadBadgeText: String get() = if (pendingForum) "未读" else count.toString()
+    val unreadBadgeDescription: String get() = when (badgeUnit) {
+        DialogBadgeUnit.Items -> "$count 条未读"
+        DialogBadgeUnit.Topics -> "$count 个话题未读"
+        DialogBadgeUnit.UnknownTopics -> "有未读消息，话题尚未加载完整"
+    }
+    val mentionBadgeDescription: String get() = when (badgeUnit) {
+        DialogBadgeUnit.Items -> "$mentions 条提及"
+        DialogBadgeUnit.Topics -> "$mentions 个话题提到你"
+        DialogBadgeUnit.UnknownTopics -> "有消息提到你，话题尚未加载完整"
+    }
+    val reactionBadgeDescription: String get() = when (badgeUnit) {
+        DialogBadgeUnit.Items -> "$unreadReactions 个未读回应"
+        DialogBadgeUnit.Topics -> "$unreadReactions 个话题有新回应"
+        DialogBadgeUnit.UnknownTopics -> "有新回应，话题尚未加载完整"
+    }
+
     /** True while the row carries any badge that marking the chat as read takes away. */
     val hasUnread: Boolean get() = count > 0 || marked || mentions > 0 || unreadReactions > 0
 }

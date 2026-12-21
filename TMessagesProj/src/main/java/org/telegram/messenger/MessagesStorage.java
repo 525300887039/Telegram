@@ -61,6 +61,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.WeakHashMap;
 import java.io.FileInputStream;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -1232,6 +1233,7 @@ public class MessagesStorage extends BaseController {
 
     private void cleanupInternal(boolean deleteFiles) {
         historyCursors.clear();
+        forumPageReceipts.clear();
         dialogIsForumTyped.clear();
         if (deleteFiles) {
             reset();
@@ -2440,25 +2442,235 @@ public class MessagesStorage extends BaseController {
 
     public void saveTopics(long dialogId, List<TLRPC.TL_forumTopic> topics, boolean replace, boolean useQueue, int date) {
         if (useQueue) {
-            List<TLRPC.TL_forumTopic> snapshot = new ArrayList<>(topics);
-            postForCurrentLogin(() -> saveTopicsInternal(dialogId, snapshot, replace, true, date));
+            saveForumPage(dialogId, topics, replace, null, date);
         } else {
             saveTopicsInternal(dialogId, topics, replace, false, date);
         }
     }
 
-    private void saveTopicsInternal(long dialogId, List<TLRPC.TL_forumTopic> topics, boolean replace, boolean inTransaction, int date) {
+    // Only storageQueue touches these sets. An abandoned request must not keep a receipt history alive.
+    private final WeakHashMap<ForumPageReceipts, Boolean> forumPageReceipts = new WeakHashMap<>();
+
+    static final class ForumPageReceipts {
+        final long dialogId;
+        final UserConfig.Login owner;
+        final HashMap<Long, HashSet<Integer>> byTopic = new HashMap<>();
+
+        private ForumPageReceipts(long dialogId, UserConfig.Login owner) {
+            this.dialogId = dialogId;
+            this.owner = owner;
+        }
+    }
+
+    ForumPageReceipts beginForumPage(long dialogId) {
+        ForumPageReceipts request = new ForumPageReceipts(dialogId, getUserConfig().captureLogin());
+        storageQueue.postRunnable(() -> {
+            if (request.owner.isCurrent()) forumPageReceipts.put(request, Boolean.TRUE);
+        });
+        return request;
+    }
+
+    private static final class ForumPageTopic {
+        final TopicsController.TopicSnapshot source;
+        final TLRPC.TL_forumTopic copy;
+        final HashMap<Integer, TLRPC.Message> rows = new HashMap<>();
+        final HashSet<Integer> consumedMentions = new HashSet<>();
+        boolean topContentRead, incomplete, superseded;
+
+        ForumPageTopic(TLRPC.TL_forumTopic topic, TLRPC.TL_forumTopic copy) {
+            source = new TopicsController.TopicSnapshot(topic);
+            this.copy = copy;
+        }
+
+        void reconcileMentions(int storedTop, int storedMentions) {
+            if (consumedMentions.isEmpty()) return;
+            // The server may already have deducted a receipt. Keep the other local mentions and
+            // the incoming mentions beyond the old top, even when only that new top was attached.
+            int known = 0, added = 0, covered = 0;
+            for (TLRPC.Message row : rows.values()) {
+                if (row.id > storedTop) covered++;
+                if (!row.mentioned || row.out || row.from_scheduled || !row.media_unread) continue;
+                known++;
+                if (row.id > storedTop) added++;
+            }
+            int reported = copy.unread_mentions_count;
+            int floor = Math.max(known, storedMentions + added);
+            copy.unread_mentions_count = Math.min(reported, Math.max(floor, reported - consumedMentions.size()));
+            if (copy.top_message - storedTop > covered && copy.unread_mentions_count < reported) incomplete = true;
+        }
+    }
+
+    // Both indexes are written with REPLACE. A receipt may survive in only one after a cache eviction.
+    private boolean forumContentRead(long did, long topicId, int mid, boolean mention) throws SQLiteException {
+        String read = " AND read_state IN (2,3)" + (mention ? " AND mention = 1" : "");
+        return database.executeInt("SELECT 1 FROM messages_v2 WHERE uid = ?1 AND mid = ?2" + read +
+                " UNION ALL SELECT 1 FROM messages_topics WHERE uid = ?1 AND mid = ?2 AND topic_id = ?3" + read +
+                " LIMIT 1", did, mid, topicId) != null;
+    }
+
+    // Count the incoming suffix once, including this page's rows which have not been inserted yet.
+    // An absent ID may belong to a different topic or to a gap. Keep the unproven remainder until a fresh page.
+    private void reconcileForumRead(long did, ForumPageTopic page, int readMax) throws SQLiteException {
+        TLRPC.TL_forumTopic topic = page.copy;
+        topic.read_inbox_max_id = readMax;
+        int span = Math.max(0, topic.top_message - readMax);
+        if (span == 0) {
+            topic.unread_count = 0;
+            return;
+        }
+        int known = 0, covered = 0;
+        for (TLRPC.Message row : page.rows.values()) {
+            if (row.id <= readMax) continue;
+            covered++;
+            if (!row.out && !row.from_scheduled && topic.unread_count > 0) known++;
+        }
+        if (covered < span) {
+            String exclude = page.rows.isEmpty() ? "" : " AND mid NOT IN (" + TextUtils.join(",", page.rows.keySet()) + ")";
+            SQLiteCursor rows = database.queryFinalized("SELECT COUNT(*), SUM(CASE WHEN out = 0 AND read_state IN (0,2) THEN 1 ELSE 0 END)" +
+                    " FROM messages_topics WHERE uid = ? AND topic_id = ? AND mid > ? AND mid <= ?" + exclude,
+                    did, topic.id, readMax, topic.top_message);
+            try {
+                if (rows.next()) {
+                    covered += rows.intValue(0);
+                    known += rows.intValue(1);
+                }
+            } finally {
+                rows.dispose();
+            }
+        }
+        topic.unread_count = Math.max(known, Math.min(topic.unread_count, span - covered + known));
+        page.incomplete |= topic.unread_count > known;
+    }
+
+    void saveForumPage(long dialogId, List<TLRPC.TL_forumTopic> topics, boolean replace, List<TLRPC.Message> messages, int date) {
+        saveForumPage(dialogId, topics, replace, messages, date, null);
+    }
+
+    // Take ownership before posting. The UI reuses the same TL objects across reads, edits and pages.
+    void saveForumPage(long dialogId, List<TLRPC.TL_forumTopic> topics, boolean replace, List<TLRPC.Message> messages,
+                       int date, ForumPageReceipts receipts) {
+        ArrayList<TLRPC.TL_forumTopic> snapshot = new ArrayList<>(topics.size());
+        ArrayList<TLRPC.Message> rows = new ArrayList<>();
+        HashMap<Long, ForumPageTopic> page = messages == null ? null : new HashMap<>();
+        try {
+            for (TLRPC.TL_forumTopic topic : topics) {
+                TLRPC.TL_forumTopic copy = TLObject.deepCopy(topic, TLRPC.TL_forumTopic::TLdeserialize);
+                copy.topicStartMessage = TLObject.deepCopy(topic.topicStartMessage, TLRPC.Message::TLdeserialize);
+                if (copy.topicStartMessage == null) return; // Never replace a forum with an incomplete snapshot.
+                copy.pinnedOrder = topic.pinnedOrder;
+                copy.totalMessagesCount = topic.totalMessagesCount;
+                copy.nopaid_messages_exception = topic.nopaid_messages_exception;
+                snapshot.add(copy);
+                if (page != null && TopicsController.hasValidTopicCounters(copy)) {
+                    page.put((long) copy.id, new ForumPageTopic(topic, copy));
+                }
+            }
+            if (messages != null) {
+                for (TLRPC.Message message : messages) {
+                    TLRPC.Message row = TLObject.deepCopy(message, TLRPC.Message::TLdeserialize);
+                    row.dialog_id = message.dialog_id;
+                    row.unread = message.unread;
+                    rows.add(row);
+                }
+            }
+        } catch (RuntimeException e) {
+            FileLog.e(e);
+            return;
+        }
+        final UserConfig.Login owner = getUserConfig().captureLogin();
+        postForCurrentLogin(() -> {
+            if (!owner.isCurrent()) return;
+            if (receipts != null) {
+                if (page == null || receipts.dialogId != dialogId || !receipts.owner.isCurrent() ||
+                        forumPageReceipts.remove(receipts) == null) return;
+                for (Map.Entry<Long, HashSet<Integer>> entry : receipts.byTopic.entrySet()) {
+                    ForumPageTopic target = page.get(entry.getKey());
+                    if (target == null) continue;
+                    for (int mid : entry.getValue()) {
+                        if (mid > 0 && mid <= target.copy.top_message) target.consumedMentions.add(mid);
+                    }
+                }
+            }
+            if (page == null) {
+                if (!snapshot.isEmpty() || replace) saveTopicsInternal(dialogId, snapshot, replace, true, date);
+                return;
+            }
+            if (page.isEmpty()) return;
+            try {
+                // A failed merge must not turn its old messages into ordinary live deliveries.
+                for (TLRPC.Message row : rows) {
+                    if (row.id <= 0 || row.peer_id == null || row instanceof TLRPC.TL_messageEmpty ||
+                            MessageObject.getDialogId(row) != dialogId ||
+                            (dialogId < 0 && DialogObject.getPeerDialogId(row.peer_id) != dialogId)) continue;
+                    long topicId = storedTopic(dialogId, row);
+                    ForumPageTopic target = page.get(topicId);
+                    if (target == null || row.id > target.copy.top_message || target.rows.containsKey(row.id)) continue;
+                    // A returned row resolves whether the server still counted this specific receipt.
+                    boolean consumed = target.consumedMentions.remove(row.id);
+                    if (row.media_unread && (consumed || forumContentRead(dialogId, topicId, row.id, false))) {
+                        row.media_unread = false;
+                        if (row.mentioned && !row.out) target.consumedMentions.add(row.id);
+                        if (row.id == target.copy.top_message) target.topContentRead = true;
+                    }
+                    target.rows.put(row.id, row);
+                }
+            } catch (SQLiteException e) {
+                checkSQLException(e);
+                return;
+            }
+            if (!saveTopicsInternal(dialogId, snapshot, replace, true, date, page)) return;
+            rows.clear();
+            HashMap<TopicKey, Integer> pageTops = new HashMap<>();
+            ArrayList<ForumPageTopic> corrections = new ArrayList<>();
+            for (ForumPageTopic item : page.values()) {
+                if (item.superseded) continue;
+                TLRPC.TL_forumTopic topic = item.copy;
+                pageTops.put(TopicKey.of(dialogId, topic.id), topic.top_message);
+                for (TLRPC.Message row : item.rows.values()) {
+                    // Modern wire messages carry media_unread but not the inbox unread flag.
+                    if (!row.out && !row.from_scheduled) row.unread = topic.unread_count > 0 && row.id > topic.read_inbox_max_id;
+                    rows.add(row);
+                }
+                if (item.topContentRead || item.source.read != topic.read_inbox_max_id || item.source.mentions != topic.unread_mentions_count) {
+                    corrections.add(item);
+                }
+            }
+            if (!rows.isEmpty()) putMessagesInternal(rows, false, false, 0, false, ChatMode.MODE_DEFAULT, 0, pageTops);
+            if (!corrections.isEmpty()) AndroidUtilities.runOnUIThread(() -> {
+                if (!owner.isCurrent()) return;
+                TopicsController controller = getMessagesController().getTopicsController();
+                for (ForumPageTopic item : corrections) {
+                    controller.reconcileForumPage(-dialogId, item.source, item.copy, item.topContentRead, item.incomplete);
+                }
+            });
+        });
+    }
+
+    private boolean saveTopicsInternal(long dialogId, List<TLRPC.TL_forumTopic> topics, boolean replace, boolean inTransaction, int date) {
+        return saveTopicsInternal(dialogId, topics, replace, inTransaction, date, null);
+    }
+
+    private boolean saveTopicsInternal(long dialogId, List<TLRPC.TL_forumTopic> topics, boolean replace, boolean inTransaction,
+                                       int date, Map<Long, ForumPageTopic> page) {
         SQLitePreparedStatement state = null;
         try {
             HashMap<Long, Integer> pinnedValues = new HashMap<>();
             boolean mono = isMonoForum(dialogId);
             for (TLRPC.TL_forumTopic topic : topics) {
                 long topicId = mono ? DialogObject.getPeerDialogId(topic.from_id) : topic.id;
-                SQLiteCursor cursor = database.queryFinalized("SELECT pinned, max_read_id FROM topics WHERE did = ? AND topic_id = ?", dialogId, topicId);
+                ForumPageTopic item = page == null ? null : page.get(topicId);
+                SQLiteCursor cursor = database.queryFinalized("SELECT pinned, max_read_id, top_message, unread_mentions FROM topics WHERE did = ? AND topic_id = ?", dialogId, topicId);
                 try {
                     if (cursor.next()) {
                         pinnedValues.put(topicId, cursor.intValue(0));
                         rememberCursor(readKey(dialogId, topicId), cursor.intValue(1));
+                        if (item != null && cursor.intValue(2) > topic.top_message) {
+                            // A live delivery reached storage first. Its top and counters own this row.
+                            item.superseded = true;
+                            replace = false;
+                        } else if (item != null) {
+                            item.reconcileMentions(cursor.intValue(2), cursor.intValue(3));
+                        }
                     }
                 } finally {
                     cursor.dispose();
@@ -2471,12 +2683,15 @@ public class MessagesStorage extends BaseController {
             state = database.executeFast("REPLACE INTO topics VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
             for (TLRPC.TL_forumTopic topic : topics) {
                 long topicId = mono ? DialogObject.getPeerDialogId(topic.from_id) : topic.id;
+                ForumPageTopic item = page == null ? null : page.get(topicId);
+                if (item != null && item.superseded) continue;
                 boolean exist = pinnedValues.containsKey(topicId);
                 String key = readKey(dialogId, topicId);
                 rememberCursor(key, topic.read_inbox_max_id);
                 Integer known = historyCursors.get(key);
                 int readMax = known == null ? 0 : known;
                 if (readMax > 0) advanceCursor(key, readMax);
+                if (item != null && readMax > topic.read_inbox_max_id) reconcileForumRead(dialogId, item, readMax);
                 boolean cleared = isCleared(dialogId, topic.top_message) || isDeleted(dialogId < 0 ? dialogId : 0, topic.top_message);
                 boolean covered = topic.top_message > 0 && topic.top_message <= readMax;
 
@@ -2492,7 +2707,11 @@ public class MessagesStorage extends BaseController {
                 NativeByteBuffer messageData = new NativeByteBuffer(topic.topicStartMessage.getObjectSize());
                 topic.topicStartMessage.serializeToStream(messageData);
                 state.bindByteBuffer(5, messageData);
-                state.bindInteger(6, cleared || covered ? 0 : topic.unread_count);
+                int unread = topic.unread_count;
+                if (!mono && readMax > topic.read_inbox_max_id && topic.top_message > readMax) {
+                    unread = Math.min(unread, topic.top_message - readMax);
+                }
+                state.bindInteger(6, cleared || covered ? 0 : unread);
                 state.bindInteger(7, readMax);
                 state.bindInteger(8, cleared ? 0 : topic.unread_mentions_count);
                 state.bindInteger(9, topic.unread_reactions_count);
@@ -2529,9 +2748,11 @@ public class MessagesStorage extends BaseController {
                 }
             }
             resetAllUnreadCounters(false);
+            return true;
 
         } catch (Exception e) {
             checkSQLException(e);
+            return false;
 
         } finally {
             if (state != null) {
@@ -2692,7 +2913,7 @@ public class MessagesStorage extends BaseController {
 
 
                 if (topics != null && !topics.isEmpty()) {
-                    SQLiteCursor cursor2 = database.queryFinalized("SELECT mid, data, replydata FROM messages_v2 WHERE uid = " + dialogId + " AND mid IN (" + TextUtils.join(",", topMessageIds) + ")");
+                    SQLiteCursor cursor2 = database.queryFinalized("SELECT mid, data, replydata, read_state FROM messages_v2 WHERE uid = " + dialogId + " AND mid IN (" + TextUtils.join(",", topMessageIds) + ")");
                     while (cursor2.next()) {
                         int messageId = cursor2.intValue(0);
                         NativeByteBuffer data = cursor2.byteBufferValue(1);
@@ -2700,6 +2921,7 @@ public class MessagesStorage extends BaseController {
                             TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
                             if (message != null) {
                                 message.readAttachPath(data, UserConfig.getInstance(currentAccount).clientUserId);
+                                MessageObject.setUnreadFlags(message, cursor2.intValue(3));
                             }
                             data.reuse();
 
@@ -2738,7 +2960,7 @@ public class MessagesStorage extends BaseController {
 
                     cursor2.dispose();
                     if (!topMessageIds.isEmpty()) {
-                        cursor2 = database.queryFinalized("SELECT mid, data FROM messages_topics WHERE uid = " + dialogId + " AND mid IN (" + TextUtils.join(",", topMessageIds) + ")");
+                        cursor2 = database.queryFinalized("SELECT mid, data, read_state FROM messages_topics WHERE uid = " + dialogId + " AND mid IN (" + TextUtils.join(",", topMessageIds) + ")");
                         try {
                             while (cursor2.next()) {
                                 int messageId = cursor2.intValue(0);
@@ -2747,6 +2969,7 @@ public class MessagesStorage extends BaseController {
                                     TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
                                     if (message != null) {
                                         message.readAttachPath(data, UserConfig.getInstance(currentAccount).clientUserId);
+                                        MessageObject.setUnreadFlags(message, cursor2.intValue(2));
                                     }
                                     data.reuse();
 
@@ -12828,8 +13051,7 @@ public class MessagesStorage extends BaseController {
 
     private void updateRepliesMaxReadIdInternal(final long dialogId, long mid, int readMaxId, int unreadCount) {
         if (dialogId == 0 || mid == 0 || readMaxId <= 0) return;
-        final long userId = getUserConfig().getClientUserId();
-        final int loginTime = getUserConfig().loginTime;
+        final UserConfig.Login owner = getUserConfig().captureLogin();
         SQLitePreparedStatement state = null;
         SQLiteCursor cursor = null;
         try {
@@ -12879,7 +13101,7 @@ public class MessagesStorage extends BaseController {
                 if (topId > readMaxId && (newer == 0 || database.executeInt("SELECT 1 FROM messages_holes_topics WHERE uid = ? AND topic_id = ? AND end > ? LIMIT 1", dialogId, mid, readMaxId) != null)) {
                     int changed = unindexed.changed + database.executeInt("SELECT COUNT(*) FROM messages_topics" + unreadTopicsIndexedBy +
                             " WHERE uid = ? AND topic_id = ? AND mid > ? AND mid <= ? AND read_state IN(0,2) AND out = 0", dialogId, mid, oldMaxId, readMaxId);
-                    newer = Math.max(newer, oldUnread - changed);
+                    newer = Math.max(newer, Math.min(topId - readMaxId, oldUnread - changed));
                 }
                 unreadCount = Math.max(newer, unreadCount);
             }
@@ -12890,14 +13112,14 @@ public class MessagesStorage extends BaseController {
                 database.executeFast(String.format(Locale.ENGLISH, "UPDATE topics SET max_read_id = %d, unread_count = %d WHERE did = %d AND topic_id = %d", readMaxId, unreadCount, dialogId, mid)).stepThis().dispose();
                 int finalUnreadCount = unreadCount;
                 AndroidUtilities.runOnUIThread(() -> {
-                    if (getUserConfig().getClientUserId() != userId || getUserConfig().loginTime != loginTime) return;
-                    getMessagesController().getTopicsController().updateMaxReadId(-dialogId, mid, readMaxId, finalUnreadCount, -1);
+                    if (!owner.isCurrent()) return;
+                    getMessagesController().getTopicsController().updateMaxReadId(-dialogId, mid, readMaxId, finalUnreadCount, -1, topId);
                 });
 
                 resetForumBadgeIfNeed(dialogId);
             }
             AndroidUtilities.runOnUIThread(() -> {
-                if (getUserConfig().getClientUserId() != userId || getUserConfig().loginTime != loginTime) return;
+                if (!owner.isCurrent()) return;
                 getNotificationsController().removeReadNotifications(dialogId, mid, readMaxId, -1);
             });
         } catch (Exception e) {
@@ -13054,7 +13276,13 @@ public class MessagesStorage extends BaseController {
 
     }
 
-    private void putMessagesInternal(ArrayList<TLRPC.Message> messages, boolean withTransaction, boolean doNotUpdateDialogDate, int downloadMask, boolean ifNoLastMessage, int mode, long threadMessageId) {
+    private static boolean countedByForumPage(Map<TopicKey, Integer> pageTops, long did, long topicId, int mid) {
+        if (pageTops == null || topicId == 0 || mid <= 0) return false;
+        Integer top = pageTops.get(TopicKey.of(did, topicId));
+        return top != null && mid <= top;
+    }
+
+    private void putMessagesInternal(ArrayList<TLRPC.Message> messages, boolean withTransaction, boolean doNotUpdateDialogDate, int downloadMask, boolean ifNoLastMessage, int mode, long threadMessageId, Map<TopicKey, Integer> pageTops) {
         if (messages != null) {
             ArrayList<TL_ephemeral.EphemeralMessage> ephemeralMessages = null;
             for (TLRPC.Message message : messages) {
@@ -13395,8 +13623,16 @@ public class MessagesStorage extends BaseController {
                     int messageId = message.id;
                     MessageObject.getDialogId(message);
                     long topicId = storedTopic(message.dialog_id, message);
+                    boolean counted = countedByForumPage(pageTops, message.dialog_id, topicId, messageId);
 
-                    if (message.mentioned && message.media_unread) {
+                    // A replay of a consumed forum mention must not arm another content receipt.
+                    // New live deliveries still go through the ordinary delta and duplicate checks below.
+                    if (!counted && topicId > 0 && messageId > 0 && message.mentioned && message.media_unread &&
+                            !message.out && !message.from_scheduled && isForum(message.dialog_id, FORUM_TYPE_CHAT) &&
+                            forumContentRead(message.dialog_id, topicId, messageId, true)) {
+                        message.media_unread = false;
+                    }
+                    if (!counted && message.mentioned && message.media_unread) {
                         ArrayList<Integer> ids = dialogMentionsIdsMap.get(message.dialog_id);
                         if (ids == null) {
                             ids = new ArrayList<>();
@@ -13438,7 +13674,7 @@ public class MessagesStorage extends BaseController {
                         boolean covered = message.id > 0 && !message.out && !message.from_scheduled &&
                                 (message.id <= currentMaxId || key != null && message.id <= topicsReadMax.get(key));
                         if (covered) message.unread = false;
-                        if (!covered && (message.id < 0 || currentMaxId < message.id)) {
+                        if (!counted && !covered && (message.id < 0 || currentMaxId < message.id)) {
                             StringBuilder messageIds = messageIdsMap.get(message.dialog_id);
                             if (messageIds == null) {
                                 messageIds = new StringBuilder();
@@ -13809,13 +14045,14 @@ public class MessagesStorage extends BaseController {
 //                        cursor = null;
                     }
 
-                    if (message.action instanceof TLRPC.TL_messageActionTopicCreate && !MessageObject.isOut(message)) {
+                    boolean counted = countedByForumPage(pageTops, message.dialog_id, topicId, messageId);
+                    if (!counted && message.action instanceof TLRPC.TL_messageActionTopicCreate && !MessageObject.isOut(message)) {
                         if (createNewTopics == null) {
                             createNewTopics = new ArrayList<>();
                         }
                         createNewTopics.add(message);
                     }
-                    if (message.action instanceof TLRPC.TL_messageActionTopicEdit) {
+                    if (!counted && message.action instanceof TLRPC.TL_messageActionTopicEdit) {
                         if (createNewTopics == null) {
                             createNewTopics = new ArrayList<>();
                         }
@@ -13827,7 +14064,7 @@ public class MessagesStorage extends BaseController {
                         if (lastMessage == null || message.date > lastMessage.date || lastMessage.id > 0 && message.id > lastMessage.id || lastMessage.id < 0 && message.id < lastMessage.id) {
                             messagesMap.put(message.dialog_id, message);
                         }
-                        if (topicId != 0 && message.dialog_id != selfId) {
+                        if (topicId != 0 && message.dialog_id != selfId && !counted) {
                             TopicKey topicKey = TopicKey.of(message.dialog_id, topicId);
                             lastMessage = topicMessagesMap.get(topicKey);
                             if (lastMessage == null || message.date > lastMessage.date || lastMessage.id > 0 && message.id > lastMessage.id || lastMessage.id < 0 && message.id < lastMessage.id) {
@@ -14556,9 +14793,9 @@ public class MessagesStorage extends BaseController {
             return;
         }
         if (useQueue) {
-            postForCurrentLogin(() -> putMessagesInternal(messages, withTransaction, doNotUpdateDialogDate, downloadMask, ifNoLastMessage, mode, threadMessageId));
+            postForCurrentLogin(() -> putMessagesInternal(messages, withTransaction, doNotUpdateDialogDate, downloadMask, ifNoLastMessage, mode, threadMessageId, null));
         } else {
-            putMessagesInternal(messages, withTransaction, doNotUpdateDialogDate, downloadMask, ifNoLastMessage, mode, threadMessageId);
+            putMessagesInternal(messages, withTransaction, doNotUpdateDialogDate, downloadMask, ifNoLastMessage, mode, threadMessageId, null);
         }
     }
 
@@ -15504,11 +15741,13 @@ public class MessagesStorage extends BaseController {
     }
 
     private void consumeTopicMentions(long did, String ids) throws SQLiteException {
-        HashMap<Long, Integer> changes = new HashMap<>();
+        UserConfig.Login owner = getUserConfig().captureLogin();
+        HashMap<Long, HashSet<Integer>> changes = new HashMap<>();
         // A dialog reset may evict only the main copy. Prefer the topic index when present.
-        SQLiteCursor rows = database.queryFinalized("SELECT topic_id, NULL FROM messages_topics WHERE uid = ?1 AND mid IN (" + ids + ") " +
-                "AND mention = 1 AND out = 0 AND read_state IN (0,1) UNION ALL " +
-                "SELECT 0, m.data FROM messages_v2 m WHERE m.uid = ?1 AND m.mid IN (" + ids + ") " +
+        SQLiteCursor rows = database.queryFinalized("SELECT topic_id, NULL, mid FROM messages_topics t WHERE uid = ?1 AND mid IN (" + ids + ") " +
+                "AND mention = 1 AND out = 0 AND read_state IN (0,1) AND NOT EXISTS " +
+                "(SELECT 1 FROM messages_v2 m WHERE m.uid = t.uid AND m.mid = t.mid AND m.mention = 1 AND m.read_state IN (2,3)) UNION ALL " +
+                "SELECT 0, m.data, m.mid FROM messages_v2 m WHERE m.uid = ?1 AND m.mid IN (" + ids + ") " +
                 "AND m.mention = 1 AND m.out = 0 AND m.read_state IN (0,1) AND NOT EXISTS " +
                 "(SELECT 1 FROM messages_topics t WHERE t.uid = m.uid AND t.mid = m.mid)", did);
         try {
@@ -15519,17 +15758,33 @@ public class MessagesStorage extends BaseController {
                     if (message == null || message.peer_id == null) continue;
                     topic = storedTopic(did, message);
                 }
-                if (topic != 0) changes.put(topic, Utilities.getOrDefault(changes, topic, 0) + 1);
+                if (topic == 0) continue;
+                HashSet<Integer> consumed = changes.get(topic);
+                if (consumed == null) changes.put(topic, consumed = new HashSet<>());
+                consumed.add(rows.intValue(2));
             }
         } finally {
             rows.dispose();
         }
-        for (Map.Entry<Long, Integer> change : changes.entrySet()) {
+        for (Map.Entry<Long, HashSet<Integer>> change : changes.entrySet()) {
+            if (!owner.isCurrent()) return;
             long topic = change.getKey();
-            database.executeFast("UPDATE topics SET unread_mentions = MAX(0, unread_mentions - " + change.getValue() +
+            HashSet<Integer> consumed = change.getValue();
+            database.executeFast("UPDATE topics SET unread_mentions = MAX(0, unread_mentions - " + consumed.size() +
                     ") WHERE did = " + did + " AND topic_id = " + topic).stepThis().dispose();
-            Integer left = database.executeInt("SELECT unread_mentions FROM topics WHERE did = ? AND topic_id = ?", did, topic);
-            if (left != null) getMessagesController().getTopicsController().updateMentionsUnread(did, topic, left);
+            for (ForumPageReceipts request : forumPageReceipts.keySet()) {
+                if (request.dialogId != did || !request.owner.isCurrent()) continue;
+                HashSet<Integer> mids = request.byTopic.get(topic);
+                if (mids == null) request.byTopic.put(topic, mids = new HashSet<>());
+                mids.addAll(consumed);
+            }
+            SQLiteCursor counts = database.queryFinalized("SELECT unread_mentions, top_message FROM topics WHERE did = ? AND topic_id = ?", did, topic);
+            try {
+                if (counts.next()) getMessagesController().getTopicsController().updateMentionsUnread(
+                        did, topic, counts.intValue(0), counts.intValue(1), consumed, owner);
+            } finally {
+                counts.dispose();
+            }
         }
     }
 

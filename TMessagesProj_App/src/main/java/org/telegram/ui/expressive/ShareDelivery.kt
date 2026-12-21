@@ -5,11 +5,34 @@ import kotlinx.coroutines.*
 import org.telegram.messenger.*
 import java.io.File
 import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 internal val ChatSelection.shareKey get() = ChatKey(account, dialogId, initialTopicId)
 
 internal enum class ShareStatus { Submitted, Failed, Uncertain }
 internal data class ShareResult(val status: ShareStatus, val reason: String = "")
+
+/** The sheet validates and submits in separate callbacks. The target can disappear between the two. */
+internal class ShareTargetFiles(val owner: ChatKey) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<ShareTargetFiles>
+
+    val copies = mutableListOf<DraftAttachment>()
+    val uploads = UploadPhotoFiles()
+    private var pending = true
+
+    fun handOff() {
+        check(pending) { "分享已取消或提交，请核对原消息状态。" }
+        pending = false
+    }
+
+    suspend fun releaseIfUnsent() {
+        if (!pending) return
+        pending = false
+        if (copies.isNotEmpty()) releaseDraftAttachmentFiles(copies)
+        uploads.release()
+    }
+}
 
 /** Lives exactly as long as its navigation entry. Never restore the ability to send by remounting the sheet. */
 internal class ShareSession(pending: ExpressivePendingShare, val owner: DialogAccount? = null) {
@@ -54,8 +77,9 @@ internal class ShareSession(pending: ExpressivePendingShare, val owner: DialogAc
                 if (!current()) return false
                 val key = target.shareKey
                 var started = false
+                val files = ShareTargetFiles(key)
                 try {
-                    validate(target)
+                    withContext(files) { validate(target) }
                     currentCoroutineContext().ensureActive()
                     if (!current()) return false
                     started = true
@@ -67,6 +91,8 @@ internal class ShareSession(pending: ExpressivePendingShare, val owner: DialogAc
                 } catch (failure: Exception) {
                     results[key] = ShareResult(if (started) ShareStatus.Uncertain else ShareStatus.Failed,
                         failure.message ?: "请检查目标和附件")
+                } finally {
+                    files.releaseIfUnsent()
                 }
             }
             return targets.isNotEmpty() && targets.all { results[it.shareKey]?.status == ShareStatus.Submitted }
@@ -93,10 +119,11 @@ internal suspend fun copyShareFilesForTarget(
     if (files.isEmpty()) return emptyList()
     validateStagedFiles(files, maxBytes)
     check(directory.mkdirs() || directory.isDirectory) { "无法创建独立发送副本。" }
-    val created = mutableListOf<File>()
+    val created = ArrayList<File>(files.size)
     return try {
         files.map { item ->
             val copy = File(directory, UUID.randomUUID().toString())
+            check(copy.createNewFile()) { "无法创建独立发送副本。" }
             created += copy
             File(item.path).inputStream().use { input ->
                 copy.outputStream().use { output ->
@@ -136,7 +163,13 @@ internal suspend fun prepareShareTarget(
     val key = target.shareKey
     checkShareOwner(key, account)
     val metadata = PermissionMetadata()
-    val loaded = withTimeoutOrNull(20_000) { loadPermissionMetadata(key, metadata); true } ?: false
+    val permissionTarget = PermissionTarget(key, MessagesController.getInstance(account.slot).permissionLoginGeneration)
+    val loaded = withTimeoutOrNull(20_000) {
+        verifyIndependentPermissions(permissionTarget, { current() && permissionTarget.isCurrent() }) { force, ticket ->
+            loadPermissionMetadata(key, metadata, forceRefresh = force, ticket = ticket, stillCurrent = current)
+        }
+        true
+    } ?: false
     check(loaded) { "权限核对超时。" }
     return prepareShareMessages(context, key, caption, files, metadata, current)
 }
@@ -160,14 +193,16 @@ internal suspend fun prepareShareMessages(
     val separate = files.isNotEmpty() && text.length > 1024
     val top = resolveForwardTopMessage(controller, account.slot, ForwardTarget(key.dialogId, "", topicId = key.topicId))?.messageOwner
     val token = UUID.randomUUID().toString()
-    val copies = mutableListOf<DraftAttachment>()
+    val targetFiles = currentCoroutineContext()[ShareTargetFiles] ?: ShareTargetFiles(key)
+    check(targetFiles.owner == key && targetFiles.copies.isEmpty()) { "分享目标已变化，请重新确认。" }
+    val copies = targetFiles.copies
     try {
         withContext(Dispatchers.IO) {
             copies += copyShareFilesForTarget(files, attachmentDirectory(context, key), maxAttachmentBytesForAccount(account.slot))
         }
         val options = SendOptions(keepDraft = true)
         val media = if (copies.isEmpty()) emptyList() else prepareOutgoingMedia(context, key,
-            LocalChatDraft(if (separate) "" else text).withAttachments(copies), token, null, top, options, allowFiles)
+            LocalChatDraft(if (separate) "" else text).withAttachments(copies), token, null, top, options, allowFiles, targetFiles.uploads)
         val plain = if (copies.isEmpty() || separate) textSendParams(key, LocalChatDraft(text), null, top,
             UUID.randomUUID().toString(), options) else null
         validate()
@@ -183,30 +218,38 @@ internal suspend fun prepareShareMessages(
             val group = messages.first().params["groupId"]
             check(group != null && messages.all { it.params["groupId"] == group }) { "慢速模式下一次只能分享一条消息或一组相册。" }
         }
-        return PreparedShare(key, media, plain, metadata)
+        currentCoroutineContext().ensureActive()
+        return PreparedShare(key, media, plain, metadata, targetFiles)
     } catch (failure: Throwable) {
-        releaseDraftAttachmentFiles(copies)
+        targetFiles.releaseIfUnsent()
         throw failure
     }
 }
 
 internal class PreparedShare(
     private val owner: ChatKey, val media: List<SendMessagesHelper.SendMessageParams>,
-    val plain: SendMessagesHelper.SendMessageParams?, private val metadata: PermissionMetadata
+    val plain: SendMessagesHelper.SendMessageParams?, private val metadata: PermissionMetadata,
+    private val files: ShareTargetFiles
 ) {
     suspend fun submit(key: ChatKey, current: () -> Boolean): Boolean {
-        check(owner == key && current())
-        if (media.isNotEmpty() && !awaitSharedRows(key, media)) return false
-        // A separate description must never precede the durable handoff of every attachment.
-        val message = plain ?: return true
-        check(current())
-        checkShareOwner(key, owner.account)
-        nativeSendRestriction(key, metadata = metadata)?.let { error(it) }
-        return awaitSharedRows(key, listOf(message))
+        try {
+            check(owner == key && current())
+            if (media.isNotEmpty() && !awaitSharedRows(key, media, files)) return false
+            // A separate description must never precede the durable handoff of every attachment.
+            val message = plain ?: return true
+            check(current())
+            checkShareOwner(key, owner.account)
+            nativeSendRestriction(key, metadata = metadata)?.let { error(it) }
+            return awaitSharedRows(key, listOf(message), files.takeIf { media.isEmpty() })
+        } finally {
+            files.releaseIfUnsent()
+        }
     }
 }
 
-private suspend fun awaitSharedRows(key: ChatKey, messages: List<SendMessagesHelper.SendMessageParams>): Boolean {
+private suspend fun awaitSharedRows(
+    key: ChatKey, messages: List<SendMessagesHelper.SendMessageParams>, files: ShareTargetFiles?
+): Boolean {
     val token = checkNotNull(messages.first().params["expressive_submission"])
     val handoff = DraftHandoff(token, messages.size)
     val center = NotificationCenter.getInstance(key.account.slot)
@@ -221,6 +264,8 @@ private suspend fun awaitSharedRows(key: ChatKey, messages: List<SendMessagesHel
     events.forEach { center.addObserver(observer, it) }
     return try {
         val helper = SendMessagesHelper.getInstance(key.account.slot)
+        currentCoroutineContext().ensureActive()
+        files?.handOff()
         if (!helper.sendPreparedMessages(messages)) return false
         withTimeoutOrNull(15_000) {
             for (ignored in changes) {

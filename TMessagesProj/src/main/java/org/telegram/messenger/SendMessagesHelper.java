@@ -577,6 +577,98 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     private static DispatchQueue2 mediaSendQueue = new DispatchQueue2("mediaSendQueue");
+    private static final Object mediaCacheFileLock = new Object();
+    private static final java.util.concurrent.atomic.AtomicInteger mediaPreparations = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicLong mediaPreparationRevision = new java.util.concurrent.atomic.AtomicLong();
+
+    /** A cache scan begun before a new preparation cannot use its earlier snapshot of queued paths. */
+    public static long mediaPreparationRevision() {
+        return mediaPreparationRevision.get();
+    }
+
+    public static boolean isPreparingMedia() {
+        return mediaPreparations.get() != 0;
+    }
+
+    /** True for a deleted or skipped file. Only this one final check and unlink exclude registration. */
+    public static boolean deleteUnusedMediaCacheFile(File file, Utilities.CallbackReturn<File, Boolean> inUse) throws IOException {
+        synchronized (mediaCacheFileLock) {
+            return !file.isFile() || !file.equals(file.getCanonicalFile()) || inUse.run(file) || file.delete();
+        }
+    }
+
+    // Reserve before posting, without holding the cache lock across queue or storage calls.
+    static void postMediaPreparation(DispatchQueue2 queue, AccountInstance account, Runnable prepare) {
+        synchronized (mediaCacheFileLock) {
+            mediaPreparations.incrementAndGet();
+            mediaPreparationRevision.incrementAndGet();
+        }
+        boolean posted = false;
+        try {
+            posted = queue.postRunnable(() -> {
+                try {
+                    prepare.run();
+                } finally {
+                    // Release after the UI handoff and its outgoing writes.
+                    AndroidUtilities.runOnUIThread(() -> account.getMessagesStorage().getStorageQueue()
+                            .postRunnable(mediaPreparations::decrementAndGet));
+                }
+            });
+        } finally {
+            if (!posted) {
+                mediaPreparations.decrementAndGet();
+            }
+        }
+    }
+
+    private static boolean hasMediaSource(String path, Uri uri) {
+        if (TextUtils.isEmpty(path) && uri != null) {
+            if (!"file".equals(uri.getScheme())) {
+                return true; // Leave content providers to the existing permission and copy logic.
+            }
+            path = uri.getPath();
+        }
+        if (TextUtils.isEmpty(path)) {
+            return false;
+        }
+        File source = new File(path);
+        return source.isFile() && source.length() > 0;
+    }
+
+    // A deletion may have won the lock before registration. Check the whole batch on its worker
+    // before creating thumbnails, reusing sent files or handing any member to the sender.
+    static boolean mediaSourcesAvailable(List<String> paths, List<Uri> uris, List<SendingMediaInfo> media) {
+        try {
+            if (paths != null) {
+                for (String path : paths) {
+                    if (!hasMediaSource(path, null)) return false;
+                }
+            }
+            if (uris != null) {
+                for (Uri uri : uris) {
+                    if (!hasMediaSource(null, uri)) return false;
+                }
+            }
+            if (media != null) {
+                for (SendingMediaInfo info : media) {
+                    if (info.searchImage != null) continue;
+                    String path = info.isLivePhoto && info.discardLivePhoto && !TextUtils.isEmpty(info.imagePath)
+                            ? info.imagePath : info.path;
+                    if (!hasMediaSource(path, info.uri)) return false;
+                }
+            }
+            return true;
+        } catch (SecurityException unavailable) {
+            return false;
+        }
+    }
+
+    private static void rejectMissingMediaSource(AccountInstance account, InputContentInfoCompat inputContent) {
+        if (inputContent != null) {
+            inputContent.releasePermission();
+        }
+        handleError(ERROR_TYPE_UNSUPPORTED, account);
+    }
     private static ThreadPoolExecutor mediaSendThreadPool;
 
     static {
@@ -2001,6 +2093,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         }
     }
 
+    /** Keep the copy's source and generated images covered until the UI handoff, just like prepareSendingMedia. */
+    public void postForwardPhotoPreparation(Runnable prepare) {
+        postMediaPreparation(mediaSendQueue, getAccountInstance(), prepare);
+    }
+
     public void processForwardFromMyName(MessageObject messageObject, long did, long payStars, long monoForumPeerId, MessageSuggestionParams suggestionParams) {
         processForwardFromMyName(messageObject, did, payStars, monoForumPeerId, suggestionParams, true, 0, 0);
     }
@@ -2410,13 +2507,30 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public void sendSticker(TLRPC.Document document, String query, long peer, CharSequence caption, VideoEditedInfo videoEditedInfo, MessageObject replyToMsg, MessageObject replyToTopMsg, TL_stories.StoryItem storyItem, ReplyQuote quote, MessageObject.SendAnimationData sendAnimationData, boolean notify, int scheduleDate, int scheduleRepeatPeriod, boolean updateStickersOrder, Object parentObject, SendMessageChatArguments sendMessageChatArguments, long stars, long monoForumPeerId, MessageSuggestionParams suggestionParams, boolean invertMedia) {
+        sendSticker(document, query, peer, caption, videoEditedInfo, replyToMsg, replyToTopMsg, storyItem, quote, sendAnimationData, notify, scheduleDate, scheduleRepeatPeriod, updateStickersOrder, parentObject, sendMessageChatArguments, stars, monoForumPeerId, suggestionParams, invertMedia, null);
+    }
+
+    /** Expressive panel. A GIF may wait for thumbnail work before it reaches the outgoing queue. */
+    public void sendPanelDocument(TLRPC.Document document, long peer, MessageObject reply, MessageObject top,
+                                  SendMessageChatArguments arguments, Utilities.Callback<Boolean> onQueued) {
+        sendSticker(document, null, peer, null, null, reply, top, null, null, null, true, 0, 0, true, null, arguments, 0, 0, null, false, onQueued);
+    }
+
+    private void enqueueSticker(SendMessageParams params, Utilities.Callback<Boolean> onQueued) {
+        sendMessage(params);
+        if (onQueued != null) onQueued.run(params.queued && !params.rejected);
+    }
+
+    private void sendSticker(TLRPC.Document document, String query, long peer, CharSequence caption, VideoEditedInfo videoEditedInfo, MessageObject replyToMsg, MessageObject replyToTopMsg, TL_stories.StoryItem storyItem, ReplyQuote quote, MessageObject.SendAnimationData sendAnimationData, boolean notify, int scheduleDate, int scheduleRepeatPeriod, boolean updateStickersOrder, Object parentObject, SendMessageChatArguments sendMessageChatArguments, long stars, long monoForumPeerId, MessageSuggestionParams suggestionParams, boolean invertMedia, Utilities.Callback<Boolean> onQueued) {
         if (document == null) {
+            if (onQueued != null) onQueued.run(false);
             return;
         }
         if (DialogObject.isEncryptedDialog(peer)) {
             int encryptedId = DialogObject.getEncryptedChatId(peer);
             TLRPC.EncryptedChat encryptedChat = getMessagesController().getEncryptedChat(encryptedId);
             if (encryptedChat == null) {
+                if (onQueued != null) onQueued.run(false);
                 return;
             }
             TLRPC.TL_document_layer82 newDocument = new TLRPC.TL_document_layer82();
@@ -2495,7 +2609,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         }
         TLRPC.Document finalDocument = document;
         if (MessageObject.isGifDocument(document)) {
-            mediaSendQueue.postRunnable(() -> {
+            boolean scheduled = mediaSendQueue.postRunnable(() -> {
                 final Bitmap[] bitmapFinal = new Bitmap[1];
                 final String[] keyFinal = new String[1];
 
@@ -2532,9 +2646,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                     sendMessageParams.suggestionParams = suggestionParams;
                     sendMessageParams.caption = caption != null ? caption.toString() : null;
                     sendMessageParams.invert_media = invertMedia;
-                    sendMessage(sendMessageParams);
+                    enqueueSticker(sendMessageParams, onQueued);
                 });
             });
+            if (!scheduled && onQueued != null) onQueued.run(false);
         } else {
             HashMap<String, String> params;
             if (!TextUtils.isEmpty(query)) {
@@ -2551,7 +2666,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             sendMessageParams.monoForumPeer = monoForumPeerId;
             sendMessageParams.suggestionParams = suggestionParams;
             sendMessageParams.invert_media = invertMedia;
-            sendMessage(sendMessageParams);
+            enqueueSticker(sendMessageParams, onQueued);
         }
     }
 
@@ -5320,6 +5435,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                     return;
                 }
                 MessagesStorage.getInstance(currentAccount).putMessages(arr, false, true, false, 0, mode, threadMessageId);
+                sendMessageParams.queued = true;
                 MessagesController.getInstance(currentAccount).updateInterfaceWithMessages(peer, objArr, mode);
                 if (scheduleDate == 0) {
                     NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
@@ -7659,6 +7775,12 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         return sendingMessagesIdDialogs.get(did, 0) > 0;
     }
 
+    /** UI thread only. Includes albums between upload completion and dispatch. */
+    public boolean hasPendingMedia() {
+        return isPreparingMedia() || uploadAttempts.size() != 0 || !preparingAlbums.isEmpty() || !pendingRequests.isEmpty()
+                || uploadMessages.size() != 0 || uploadingMessagesIdDialogs.size() != 0;
+    }
+
     public boolean isUploadingMessageIdDialog(long did) {
         return uploadingMessagesIdDialogs.get(did, 0) > 0;
     }
@@ -9374,11 +9496,34 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         return generatePhotoSizes(null, path, imageUri, false);
     }
 
-    public TLRPC.TL_photo generatePhotoSizes(TLRPC.TL_photo photo, String path, Uri imageUri, boolean highQuality) {
+    private static Bitmap loadPhotoBitmap(String path, Uri imageUri, boolean highQuality) {
         Bitmap bitmap = ImageLoader.loadBitmap(path, imageUri, AndroidUtilities.getPhotoSize(highQuality), AndroidUtilities.getPhotoSize(highQuality), true);
         if (bitmap == null) {
             bitmap = ImageLoader.loadBitmap(path, imageUri, 800, 800, true);
         }
+        return bitmap;
+    }
+
+    protected boolean compressUploadJpeg(Bitmap bitmap, int quality, FileOutputStream output) throws IOException {
+        return bitmap.compress(Bitmap.CompressFormat.JPEG, quality, output);
+    }
+
+    /** The caller owns newly created files until dispatch, even if finishing the TL photo fails. */
+    public TLRPC.TL_photo generatePhotoSizesForUpload(String path, boolean highQuality, ArrayList<File> created) throws IOException {
+        Bitmap bitmap = loadPhotoBitmap(path, null, highQuality);
+        if (bitmap == null) {
+            return null;
+        }
+        try {
+            return finishPhotoSizes(null, ImageLoader.scaleAndSaveUploadPhoto(bitmap,
+                    AndroidUtilities.getPhotoSize(highQuality), highQuality ? 99 : 80, created, this::compressUploadJpeg));
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    public TLRPC.TL_photo generatePhotoSizes(TLRPC.TL_photo photo, String path, Uri imageUri, boolean highQuality) {
+        Bitmap bitmap = loadPhotoBitmap(path, imageUri, highQuality);
         ArrayList<TLRPC.PhotoSize> sizes = new ArrayList<>();
         TLRPC.PhotoSize size = ImageLoader.scaleAndSaveImage(bitmap, 90, 90, 55, true);
         if (size != null) {
@@ -9395,6 +9540,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (bitmap != null) {
             bitmap.recycle();
         }
+        return finishPhotoSizes(photo, sizes);
+    }
+
+    private TLRPC.TL_photo finishPhotoSizes(TLRPC.TL_photo photo, ArrayList<TLRPC.PhotoSize> sizes) {
         if (sizes.isEmpty()) {
             return null;
         } else {
@@ -10096,7 +10245,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (paths == null && originalPaths == null && uris == null || paths != null && originalPaths != null && paths.size() != originalPaths.size()) {
             return;
         }
-        Utilities.globalQueue.postRunnable(() -> {
+        postMediaPreparation(Utilities.globalQueue, accountInstance, () -> {
+            if (!mediaSourcesAvailable(paths, uris, null)) {
+                rejectMissingMediaSource(accountInstance, inputContent);
+                return;
+            }
             int error = 0;
             long[] groupId = new long[1];
             int mediaCount = 0;
@@ -10869,7 +11022,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             }
         }
         final boolean groupMediaFinal = groupMedia;
-        mediaSendQueue.postRunnable(() -> {
+        postMediaPreparation(mediaSendQueue, accountInstance, () -> {
+            if (!mediaSourcesAvailable(null, null, media)) {
+                rejectMissingMediaSource(accountInstance, inputContent);
+                return;
+            }
             long beginTime = System.currentTimeMillis();
             HashMap<SendingMediaInfo, MediaSendPrepareWorker> workers;
             int count = media.size();
@@ -12173,6 +12330,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         // Never persist this permission in message.params, where a retry or a copy would inherit it.
         public boolean consumeMatchingDraft;
         private boolean rejected;
+        private boolean queued;
         /** Persist the ids of an entire dispatch unit before queueing any member. Never serialized. */
         public Utilities.CallbackReturn<List<TLRPC.Message>, Boolean> beforeEnqueue;
 

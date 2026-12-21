@@ -3926,41 +3926,165 @@ public class ImageLoader {
         }
     }
 
-    private static TLRPC.PhotoSize scaleAndSaveImageInternal(TLRPC.PhotoSize photoSize, Bitmap bitmap, Bitmap.CompressFormat compressFormat, boolean progressive, int w, int h, float photoW, float photoH, float scaleFactor, int quality, boolean cache, boolean scaleAnyway, boolean forceCacheDir) throws Exception {
-        Bitmap scaledBitmap;
-        if (scaleFactor > 1 || scaleAnyway) {
-            scaledBitmap = Bitmap.createScaledBitmap(bitmap, w, h, true);
-        } else {
-            scaledBitmap = bitmap;
+    private static Bitmap scaleBitmapForSave(Bitmap bitmap, float maxWidth, float maxHeight, int minWidth, int minHeight) {
+        if (bitmap == null) {
+            return null;
         }
-
-        boolean check = photoSize != null;
-        TLRPC.TL_fileLocationToBeDeprecated location;
-        if (photoSize == null || !(photoSize.location instanceof TLRPC.TL_fileLocationToBeDeprecated)) {
-            location = new TLRPC.TL_fileLocationToBeDeprecated();
-            location.volume_id = Integer.MIN_VALUE;
-            location.dc_id = Integer.MIN_VALUE;
-            location.local_id = SharedConfig.getLastLocalId();
-            location.file_reference = new byte[0];
-
-            photoSize = new TLRPC.TL_photoSize_layer127();
-            photoSize.location = location;
-            photoSize.w = scaledBitmap.getWidth();
-            photoSize.h = scaledBitmap.getHeight();
-            if (photoSize.w <= 100 && photoSize.h <= 100) {
-                photoSize.type = "s";
-            } else if (photoSize.w <= 320 && photoSize.h <= 320) {
-                photoSize.type = "m";
-            } else if (photoSize.w <= 800 && photoSize.h <= 800) {
-                photoSize.type = "x";
-            } else if (photoSize.w <= 1280 && photoSize.h <= 1280) {
-                photoSize.type = "y";
+        float photoW = bitmap.getWidth();
+        float photoH = bitmap.getHeight();
+        if (photoW == 0 || photoH == 0) {
+            return null;
+        }
+        boolean scaleAnyway = false;
+        float scaleFactor = Math.max(photoW / maxWidth, photoH / maxHeight);
+        if (minWidth != 0 && minHeight != 0 && (photoW < minWidth || photoH < minHeight)) {
+            if (photoW < minWidth && photoH > minHeight) {
+                scaleFactor = photoW / minWidth;
+            } else if (photoW > minWidth && photoH < minHeight) {
+                scaleFactor = photoH / minHeight;
             } else {
-                photoSize.type = "w";
+                scaleFactor = Math.max(photoW / minWidth, photoH / minHeight);
             }
-        } else {
-            location = (TLRPC.TL_fileLocationToBeDeprecated) photoSize.location;
+            scaleAnyway = true;
         }
+        int w = (int) (photoW / scaleFactor);
+        int h = (int) (photoH / scaleFactor);
+        if (h == 0 || w == 0) {
+            return null;
+        }
+
+        return scaleFactor > 1 || scaleAnyway ? Bitmap.createScaledBitmap(bitmap, w, h, true) : bitmap;
+    }
+
+    private static TLRPC.PhotoSize newLocalPhotoSize(Bitmap scaledBitmap) {
+        TLRPC.TL_fileLocationToBeDeprecated location = new TLRPC.TL_fileLocationToBeDeprecated();
+        location.volume_id = Integer.MIN_VALUE;
+        location.dc_id = Integer.MIN_VALUE;
+        location.local_id = SharedConfig.getLastLocalId();
+        location.file_reference = new byte[0];
+
+        TLRPC.PhotoSize photoSize = new TLRPC.TL_photoSize_layer127();
+        photoSize.location = location;
+        photoSize.w = scaledBitmap.getWidth();
+        photoSize.h = scaledBitmap.getHeight();
+        if (photoSize.w <= 100 && photoSize.h <= 100) {
+            photoSize.type = "s";
+        } else if (photoSize.w <= 320 && photoSize.h <= 320) {
+            photoSize.type = "m";
+        } else if (photoSize.w <= 800 && photoSize.h <= 800) {
+            photoSize.type = "x";
+        } else if (photoSize.w <= 1280 && photoSize.h <= 1280) {
+            photoSize.type = "y";
+        } else {
+            photoSize.type = "w";
+        }
+        return photoSize;
+    }
+
+    interface UploadJpegEncoder {
+        boolean compress(Bitmap bitmap, int quality, FileOutputStream output) throws java.io.IOException;
+    }
+
+    // Secret chats read the first size as the inline thumbnail. Uploads always use the last size.
+    static ArrayList<TLRPC.PhotoSize> scaleAndSaveUploadPhoto(Bitmap bitmap, int maxSide, int quality,
+                                                            ArrayList<File> created, UploadJpegEncoder encoder) throws java.io.IOException {
+        File directory = FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE);
+        if (directory == null) {
+            throw new java.io.IOException("Photo cache unavailable");
+        }
+        // Register both paths in the caller's batch at createNewFile(), before any suspension can discard the result.
+        int first = created.size();
+        created.ensureCapacity(first + 2);
+        boolean complete = false;
+        try {
+            ArrayList<TLRPC.PhotoSize> sizes = new ArrayList<>(2);
+            sizes.add(saveUploadSize(bitmap, 90, 55, true, directory, created, encoder));
+            sizes.add(saveUploadSize(bitmap, maxSide, quality, false, directory, created, encoder));
+            complete = true;
+            return sizes;
+        } finally {
+            if (!complete) {
+                while (created.size() > first) {
+                    created.remove(created.size() - 1).delete();
+                }
+            }
+        }
+    }
+
+    private static TLRPC.PhotoSize saveUploadSize(Bitmap bitmap, int side, int quality, boolean thumbnail,
+                                                  File directory, ArrayList<File> created, UploadJpegEncoder encoder) throws java.io.IOException {
+        int minSide = thumbnail ? 0 : 101;
+        Bitmap scaled = scaleBitmapForSave(bitmap, side, side, minSide, minSide);
+        if (scaled == null) {
+            throw new java.io.IOException("Invalid upload dimensions");
+        }
+        try {
+            TLRPC.PhotoSize size = newLocalPhotoSize(scaled);
+            File file = new File(directory, size.location.volume_id + "_" + size.location.local_id + ".jpg");
+            // Only roll back cache files we created. Never overwrite an existing photo on an id collision.
+            if (!file.createNewFile()) {
+                throw new java.io.IOException("Photo cache file already exists");
+            }
+            created.add(file);
+            long written;
+            try (FileOutputStream output = new FileOutputStream(file)) {
+                if (!encoder.compress(scaled, quality, output)) {
+                    throw new java.io.IOException("JPEG compression failed");
+                }
+                written = output.getChannel().position();
+                output.getFD().sync();
+            }
+            verifyUploadJpeg(file, written, size, thumbnail);
+            return size;
+        } finally {
+            if (scaled != bitmap) {
+                scaled.recycle();
+            }
+        }
+    }
+
+    private static void verifyUploadJpeg(File file, long written, TLRPC.PhotoSize size, boolean thumbnail) throws java.io.IOException {
+        // BitmapFactory may accept truncated JPEGs. Check both ends and the closed file's length too.
+        try (RandomAccessFile input = new RandomAccessFile(file, "r")) {
+            if (written < 4 || written > Integer.MAX_VALUE || input.length() != written || input.readUnsignedShort() != 0xffd8) {
+                throw new java.io.IOException("Invalid JPEG output");
+            }
+            input.seek(written - 2);
+            if (input.readUnsignedShort() != 0xffd9) {
+                throw new java.io.IOException("Incomplete JPEG output");
+            }
+            if (thumbnail) {
+                input.seek(0);
+                size.bytes = new byte[(int) written];
+                input.readFully(size.bytes);
+            }
+        }
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+        if (bounds.outWidth != size.w || bounds.outHeight != size.h) {
+            throw new java.io.IOException("Unexpected JPEG dimensions");
+        }
+        // Decode the scan data as well, without allocating a second full-resolution bitmap.
+        bounds.inJustDecodeBounds = false;
+        bounds.inSampleSize = 8;
+        Bitmap sample = BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+        if (sample == null) {
+            throw new java.io.IOException("Unreadable JPEG output");
+        }
+        sample.recycle();
+        size.size = (int) written;
+    }
+
+    private static TLRPC.PhotoSize scaleAndSaveImageInternal(TLRPC.PhotoSize photoSize, Bitmap bitmap, Bitmap.CompressFormat compressFormat, boolean progressive, float maxWidth, float maxHeight, int quality, boolean cache, int minWidth, int minHeight, boolean forceCacheDir) throws Exception {
+        Bitmap scaledBitmap = scaleBitmapForSave(bitmap, maxWidth, maxHeight, minWidth, minHeight);
+        if (scaledBitmap == null) {
+            return null;
+        }
+        if (photoSize == null || !(photoSize.location instanceof TLRPC.TL_fileLocationToBeDeprecated)) {
+            photoSize = newLocalPhotoSize(scaledBitmap);
+        }
+        TLRPC.TL_fileLocationToBeDeprecated location = (TLRPC.TL_fileLocationToBeDeprecated) photoSize.location;
 
         String external = ".jpg";
         switch (compressFormat) {
@@ -4024,40 +4148,14 @@ public class ImageLoader {
     }
 
     public static TLRPC.PhotoSize scaleAndSaveImage(TLRPC.PhotoSize photoSize, Bitmap bitmap, Bitmap.CompressFormat compressFormat, boolean progressive, float maxWidth, float maxHeight, int quality, boolean cache, int minWidth, int minHeight, boolean forceCacheDir) {
-        if (bitmap == null) {
-            return null;
-        }
-        float photoW = bitmap.getWidth();
-        float photoH = bitmap.getHeight();
-        if (photoW == 0 || photoH == 0) {
-            return null;
-        }
-        boolean scaleAnyway = false;
-        float scaleFactor = Math.max(photoW / maxWidth, photoH / maxHeight);
-        if (minWidth != 0 && minHeight != 0 && (photoW < minWidth || photoH < minHeight)) {
-            if (photoW < minWidth && photoH > minHeight) {
-                scaleFactor = photoW / minWidth;
-            } else if (photoW > minWidth && photoH < minHeight) {
-                scaleFactor = photoH / minHeight;
-            } else {
-                scaleFactor = Math.max(photoW / minWidth, photoH / minHeight);
-            }
-            scaleAnyway = true;
-        }
-        int w = (int) (photoW / scaleFactor);
-        int h = (int) (photoH / scaleFactor);
-        if (h == 0 || w == 0) {
-            return null;
-        }
-
         try {
-            return scaleAndSaveImageInternal(photoSize, bitmap, compressFormat, progressive, w, h, photoW, photoH, scaleFactor, quality, cache, scaleAnyway, forceCacheDir);
+            return scaleAndSaveImageInternal(photoSize, bitmap, compressFormat, progressive, maxWidth, maxHeight, quality, cache, minWidth, minHeight, forceCacheDir);
         } catch (Throwable e) {
             FileLog.e(e);
             ImageLoader.getInstance().clearMemory();
             System.gc();
             try {
-                return scaleAndSaveImageInternal(photoSize, bitmap, compressFormat, progressive, w, h, photoW, photoH, scaleFactor, quality, cache, scaleAnyway, forceCacheDir);
+                return scaleAndSaveImageInternal(photoSize, bitmap, compressFormat, progressive, maxWidth, maxHeight, quality, cache, minWidth, minHeight, forceCacheDir);
             } catch (Throwable e2) {
                 FileLog.e(e2);
                 return null;

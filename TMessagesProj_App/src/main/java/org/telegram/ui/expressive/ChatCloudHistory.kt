@@ -95,17 +95,35 @@ internal class CloudHistoryLoader(
     }
 }
 
-/**
- * P1-2: makes sure [msgId] is in the local cache, fetching the page around it from the server when needed.
- * Returns false when the message no longer exists (deleted / inaccessible).
- */
-internal suspend fun ensureMessageCached(key: ChatKey, msgId: Int): Boolean {
-    if (msgId <= 0) return false
-    suspend fun cached() = loadCachedMessage(key, msgId) != null
-    if (cached()) return true
-    if (!permissionIdentityValid(key)) return false
-    runCatching { fetchNativeCloudHistory(key, msgId, 40, HistoryPage.Around) }
-    return runCatching { cached() }.getOrDefault(false)
+/** The lookup before and after getReplies must use the same thread, even if the dialog contains other replies. */
+internal suspend fun locateChatOrigin(
+    key: ChatKey,
+    msgId: Int,
+    current: () -> Boolean,
+    cached: suspend (ChatKey, Int) -> Boolean,
+    fetch: suspend (ChatKey, Int) -> Unit
+): Boolean {
+    currentCoroutineContext().ensureActive()
+    if (msgId == 0 || !current()) return false
+    val found = cached(key, msgId)
+    currentCoroutineContext().ensureActive()
+    if (!current()) return false
+    if (found) return true
+    if (msgId < 0 || isSecretDialog(key.dialogId)) return false
+    fetch(key, msgId)
+    currentCoroutineContext().ensureActive()
+    if (!current()) return false
+    val available = cached(key, msgId)
+    currentCoroutineContext().ensureActive()
+    return available && current()
+}
+
+internal suspend fun ensureMessageCached(key: ChatKey, msgId: Int): Boolean = withTimeout(10_000) {
+    locateChatOrigin(key, msgId,
+        current = { permissionIdentityValid(key) && key.account.slot == UserConfig.selectedAccount },
+        cached = { target, id -> loadCachedMessage(target, id)?.source != null },
+        fetch = { target, id -> fetchNativeCloudHistory(target, id, 40, HistoryPage.Around) }
+    )
 }
 
 /** How many of the messages [HistoryPage.Around] one come from before it, or are the message itself. */
@@ -196,6 +214,11 @@ internal suspend fun storeHistoryPage(key: ChatKey, response: TLRPC.messages_Mes
     val storage = MessagesStorage.getInstance(key.account.slot)
     val newest = page == HistoryPage.Latest || page == HistoryPage.Older && from <= 0
     storage.storageQueue.postRunnable {
+        if (!continuation.isActive) return@postRunnable
+        if (!key.account.isCurrent()) {
+            continuation.cancel()
+            return@postRunnable
+        }
         runCatching { markUnread(storage.database, key, response.messages) }.onFailure { FileLog.e(it) }
         val originals = runCatching { fetchedOriginals(storage.database, key.dialogId, response.messages) }.onFailure { FileLog.e(it) }.getOrDefault(emptyList())
         val type = when {
@@ -275,13 +298,25 @@ private const val SYNC_RETRY_MS = 5_000L
  * cached, and again and again while a channel or group is open that was not joined.
  */
 @Composable
-internal fun SyncHistoryEffect(key: ChatKey, history: CachedHistory, position: androidx.compose.foundation.lazy.LazyListState, active: Boolean) {
+internal fun SyncHistoryEffect(
+    key: ChatKey,
+    history: CachedHistory,
+    position: androidx.compose.foundation.lazy.LazyListState,
+    active: Boolean,
+    opening: ChatOpening = ChatOpening()
+) {
     LaunchedEffect(history, active) {
         if (!active || isSecretDialog(key.dialogId)) return@LaunchedEffect
         snapshotFlow { history.initialized }.first { it }
         if (history.messages.isNotEmpty() && !readStorage(key, false) { missesUpdates(it, key) }) return@LaunchedEffect
         while (true) {
-            val answered = history.sync { position.firstVisibleItemIndex == 0 }
+            // Index zero can also be the start of a window around an old link with no newer rows cached.
+            val first = history.messages.firstOrNull()?.id
+            val anchor = opening.restored?.messageId ?: opening.anchorId
+            val answered = history.sync {
+                history.messages.firstOrNull()?.id == first && (anchor == 0 || first != anchor) &&
+                    position.firstVisibleItemIndex == 0 && position.firstVisibleItemScrollOffset == 0
+            }
             val chat = MessagesController.getInstance(key.account.slot).getChat(-key.dialogId)
             if (answered && (chat == null || !ChatObject.isNotInChat(chat))) break
             delay(if (answered) SYNC_INTERVAL_MS else SYNC_RETRY_MS)

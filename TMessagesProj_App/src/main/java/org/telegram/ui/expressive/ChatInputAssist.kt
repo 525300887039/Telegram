@@ -308,6 +308,7 @@ internal data class BotCommandCandidate(
 
 internal data class InlineAssistResultItem(
     val queryId: Long,
+    val kind: MediaKind?,
     val id: String,
     val title: String,
     val description: String
@@ -449,6 +450,7 @@ internal suspend fun loadInlineBotResults(
     return res.results.orEmpty().take(15).map { r ->
         InlineAssistResultItem(
             queryId = res.query_id,
+            kind = inlineResultSendKind(r),
             id = r.id.orEmpty(),
             title = r.title.orEmpty().ifBlank { r.type.orEmpty().ifBlank { "行内结果" } },
             description = r.description.orEmpty()
@@ -463,6 +465,7 @@ internal fun LocalChatDraft.mayClearInlineQuery(original: LocalChatDraft, cursor
 internal suspend fun sendInlineAssistResult(
     key: ChatKey,
     item: InlineAssistResultItem,
+    business: ChatBusiness,
     replyToId: Int
 ) {
     check(!isSecretDialog(key.dialogId)) { "私密聊天不支持在线行内查询。" }
@@ -485,8 +488,9 @@ internal suspend fun sendInlineAssistResult(
             reply_to = it
         }
     }
+    business.requireSendPermission(item.kind)
     val updates = sendExpressiveRpc(key.account.slot, req) as? TLRPC.Updates
-    if (updates != null) {
+    if (updates != null && permissionIdentityValid(key) && UserConfig.selectedAccount == key.account.slot) {
         controller.processUpdates(updates, false)
     }
 }
@@ -494,6 +498,7 @@ internal suspend fun sendInlineAssistResult(
 @Composable
 internal fun ChatInputAssistStrip(
     key: ChatKey,
+    business: ChatBusiness,
     text: String,
     cursor: Int,
     replyToId: Int,
@@ -517,7 +522,7 @@ internal fun ChatInputAssistStrip(
         inlineSending = true
         scope.launch {
             try {
-                sendInlineAssistResult(key, item, replyToId)
+                sendInlineAssistResult(key, item, business, replyToId)
                 onInlineSent()
             } catch (cancelled: CancellationException) {
                 throw cancelled

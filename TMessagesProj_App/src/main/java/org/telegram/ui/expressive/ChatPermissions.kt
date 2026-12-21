@@ -16,74 +16,427 @@ import org.telegram.tgnet.tl.TL_forum
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-/** One chat lifetime. Cancellation/identity checks precede both shared writes and UI delivery. */
+// Updating means the transport is connected while Telegram applies account updates.
+internal fun permissionConnectionReady(state: Int): Boolean =
+    state == ConnectionsManager.ConnectionStateConnected || state == ConnectionsManager.ConnectionStateUpdating
+
+internal const val CHAT_PERMISSION_WAITING = "等待连接，可继续输入。恢复后请手动发送。"
+internal const val CHAT_PERMISSION_CHECKING = "正在核对发送权限…"
+
+/** The generation also separates logins to the same slot and user within a single second. */
+internal data class PermissionTarget(val key: ChatKey, val loginGeneration: Long) {
+    fun isCurrent(): Boolean = key.account.userId > 0 && permissionIdentityValid(key) &&
+        UserConfig.selectedAccount == key.account.slot &&
+        MessagesController.getInstance(key.account.slot).permissionLoginGeneration == loginGeneration
+}
+
+/** UI thread only. Retain just an outstanding check's identity, never peer data or a screen callback. */
+internal class PendingPermissionChecks {
+    private val pending = mutableStateMapOf<PermissionTarget, Any>()
+    private val retry = Any()
+
+    // A cancelled or failed share can leave the same chat visible in another pane.
+    fun fail(target: PermissionTarget, ticket: Any) {
+        if (pending[target] === ticket) pending[target] = retry
+    }
+
+    fun needsRetry(target: PermissionTarget?) = this[target] === retry
+
+    fun forgetPreviousLogin(target: PermissionTarget) {
+        val account = target.key.account
+        pending.keys.filter {
+            it.key.account.slot == account.slot && (it.key.account != account || it.loginGeneration != target.loginGeneration)
+        }.forEach { pending.remove(it) }
+    }
+
+    operator fun get(target: PermissionTarget?): Any? = target?.let { pending[it] }
+
+    fun invalidate(target: PermissionTarget?): Any? = target?.let { key ->
+        Any().also { pending[key] = it }
+    }
+
+    fun complete(target: PermissionTarget?, ticket: Any?): Boolean {
+        if (target == null) return true
+        if (ticket == null || ticket === retry || pending[target] !== ticket) return false
+        pending.remove(target)
+        return true
+    }
+}
+
+private val pendingPermissionChecks = PendingPermissionChecks()
+
+/** A share or profile may outlive the chat that left a pending check. Only its own fresh result can clear it. */
+internal suspend fun verifyIndependentPermissions(
+    target: PermissionTarget, current: () -> Boolean,
+    checks: PendingPermissionChecks = pendingPermissionChecks,
+    unblock: (suspend () -> Unit)? = null,
+    fetch: suspend (forceRefresh: Boolean, ticket: Any) -> Unit
+) {
+    currentCoroutineContext().ensureActive()
+    check(current()) { "账号、锁定状态或目标已变化，请重新确认。" }
+    checks.forgetPreviousLogin(target)
+    val force = unblock != null || checks[target] != null
+    val ticket = checkNotNull(checks.invalidate(target))
+    try {
+        if (unblock != null) {
+            unblock()
+            currentCoroutineContext().ensureActive()
+            check(current() && checks[target] === ticket) { "解除屏蔽结果尚未确认，请重新核对。" }
+        }
+        fetch(force, ticket)
+        currentCoroutineContext().ensureActive()
+        check(current() && checks.complete(target, ticket)) { "权限资料已变化，请重新核对。" }
+    } catch (failure: Throwable) {
+        checks.fail(target, ticket)
+        throw failure
+    }
+}
+
+/** Only an active chat may start a request. Reconnecting never queues a send. */
 internal class ChatPermissions(
     private val current: () -> Boolean,
     initialReady: Boolean = false,
-    private val fetch: suspend () -> Unit
+    initiallyConnected: Boolean = true,
+    private val target: PermissionTarget? = null,
+    private val checks: PendingPermissionChecks = pendingPermissionChecks,
+    private val connectedNow: () -> Boolean = { true },
+    private val metadataAvailable: () -> Boolean = { true },
+    private val disconnectGeneration: () -> Long = { 0L },
+    private val fetch: suspend (forceRefresh: Boolean) -> Unit
 ) {
     var loading by mutableStateOf(false); private set
-    var error by mutableStateOf<String?>(null); private set
-    var ready by mutableStateOf(initialReady); private set
-    private var closed = false
-    suspend fun load(timeoutMillis: Long = 20_000) {
-        if (closed || loading || !current()) return
-        loading = true; error = null
-        try {
-            withTimeout(timeoutMillis) { fetch() }
-            currentCoroutineContext().ensureActive()
-            if (!closed && current()) ready = true
-        } catch (timeout: TimeoutCancellationException) {
-            if (!closed && current()) error = "权限资料加载超时，请检查网络后重试。"
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (failure: Exception) {
-            if (!closed && current()) error = failure.message ?: "权限资料加载失败，请重试。"
-        } finally { loading = false }
+    private var loadError by mutableStateOf<String?>(null)
+    var error: String?
+        get() = loadError ?: if (active == true && !waitingForConnection && !loading && checks.needsRetry(target))
+            "权限核对未完成，请重试。" else null
+        private set(value) { loadError = value }
+    var waitingForConnection by mutableStateOf(!initiallyConnected); private set
+    var revision by mutableIntStateOf(0); private set
+    var refreshRequest by mutableIntStateOf(0); private set
+    private var verified by mutableStateOf(initialReady && initiallyConnected && checks[target] == null)
+    private var active by mutableStateOf<Boolean?>(null)
+    private var closed by mutableStateOf(false)
+    private var verifiedConnection = disconnectGeneration()
+    private val verifiedTarget: Boolean get() = verified && checks[target] == null && verifiedConnection == disconnectGeneration()
+    val ready: Boolean get() = !closed && active != false && verifiedTarget
+
+    /** Already confirmed only. The caller also checks nativeSendRestriction for the actual payload kind. */
+    val readyForSubmission: Boolean get() = verifiedTarget && !waitingForConnection && current() &&
+        connectedNow() && metadataAvailable()
+    private var refreshRequired = !initiallyConnected || checks[target] != null
+    private var generation = 0L
+    private var request: Job? = null
+
+    init {
+        // A partial load can populate the controller before it fails or is cancelled.
+        if (!initiallyConnected || !initialReady && checks[target] == null) checks.invalidate(target)
     }
-    suspend fun reload(timeoutMillis: Long = 20_000) {
-        if (!closed && current()) {
-            ready = false
+
+    fun sendRestriction(): String? {
+        if (closed || !current()) return "账号或锁定状态已变化，请重新打开会话。"
+        // A tap can precede the connection notification. Record the missed transition now.
+        if (!waitingForConnection && !connectedNow()) onConnection(active != false, connected = false)
+        if (ready && !metadataAvailable()) requestRefresh()
+        return when {
+            waitingForConnection -> CHAT_PERMISSION_WAITING
+            active == false -> "请返回当前会话后再发送。"
+            !ready -> error ?: CHAT_PERMISSION_CHECKING
+            else -> null
         }
+    }
+
+    /** Record every transition, even in the background. Only a visible chat starts a request. */
+    fun onConnection(active: Boolean, connected: Boolean): Boolean {
+        if (closed) return false
+        val waiting = !connected
+        val changed = this.active != active || waitingForConnection != waiting
+        this.active = active
+        if (waiting && !waitingForConnection) checks.invalidate(target)
+        waitingForConnection = waiting
+        if (waiting) {
+            refreshRequired = true
+            verified = false
+            error = null
+        }
+        if (!active || waiting || !current()) {
+            cancelLoad()
+            return false
+        }
+        return changed && !ready && !loading
+    }
+
+    private fun cancelLoad() {
+        generation++
+        val previous = request
+        request = null
+        loading = false
+        previous?.cancel()
+    }
+
+    suspend fun load(timeoutMillis: Long = 20_000) {
+        if (closed || active == false || waitingForConnection || loading || ready || !current()) return
+        if (!connectedNow()) {
+            onConnection(active != false, connected = false)
+            return
+        }
+        val attempt = ++generation
+        val connection = disconnectGeneration()
+        val force = refreshRequired || checks[target] != null || verifiedConnection != connection
+        val ticket = checks.invalidate(target)
+        verified = false
+        refreshRequired = true
+        loading = true
+        error = null
+        try {
+            val completed = withTimeoutOrNull(timeoutMillis) {
+                // Cancel only this check, never the caller (e.g. joining a group).
+                request = currentCoroutineContext()[Job]
+                fetch(force)
+                true
+            }
+            currentCoroutineContext().ensureActive()
+            if (attempt != generation || !current()) return
+            when {
+                !connectedNow() -> onConnection(active != false, connected = false)
+                connection != disconnectGeneration() -> error = "网络已重新连接，请重新核对权限。"
+                completed != true -> error = "权限资料加载超时，请检查网络后重试。"
+                !metadataAvailable() -> error = "发送权限资料尚未加载完整，请重试。"
+                !checks.complete(target, ticket) -> error = "权限资料已变化，请重试。"
+                else -> {
+                    refreshRequired = false
+                    verifiedConnection = connection
+                    verified = true
+                    revision++
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            if (attempt == generation) throw cancelled
+            currentCoroutineContext().ensureActive()
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (attempt == generation && current()) {
+                if (!connectedNow()) onConnection(active != false, connected = false)
+                else error = failure.message ?: "权限资料加载失败，请重试。"
+            }
+        } finally {
+            if (attempt == generation) {
+                request = null
+                loading = false
+            }
+        }
+    }
+
+    private fun invalidate() {
+        cancelLoad()
+        checks.invalidate(target)
+        refreshRequired = true
+        verified = false
+        error = null
+    }
+
+    suspend fun reload(timeoutMillis: Long = 20_000) {
+        if (closed || !current()) return
+        invalidate()
         load(timeoutMillis)
     }
-    fun close() { closed = true }
+
+    fun requestRefresh() {
+        if (closed || !current()) return
+        invalidate()
+        refreshRequest++
+    }
+
+    fun pause() { onConnection(active = false, connected = !waitingForConnection && connectedNow()) }
+    fun close() { pause(); closed = true }
+}
+
+@Composable
+internal fun rememberChatPermissions(key: ChatKey, metadata: PermissionMetadata): ChatPermissions = remember(key, metadata) {
+    val slot = key.account.slot
+    val controller = MessagesController.getInstance(slot)
+    val target = PermissionTarget(key, controller.permissionLoginGeneration)
+    if (key.account.isCurrent()) pendingPermissionChecks.forgetPreviousLogin(target)
+    metadata.bind(target)
+    val connected = { permissionConnectionReady(ConnectionsManager.getInstance(slot).connectionState) }
+    ChatPermissions(
+        current = { metadata.target == target && target.isCurrent() },
+        initialReady = isPermissionMetadataCached(key),
+        initiallyConnected = connected(),
+        target = target,
+        connectedNow = connected,
+        metadataAvailable = { isPermissionMetadataCached(key) },
+        disconnectGeneration = { ConnectionsManager.getInstance(slot).disconnectGeneration }
+    ) { refresh -> loadPermissionMetadata(key, metadata, forceRefresh = refresh, ticket = pendingPermissionChecks[target]) }
+}
+
+@Composable
+internal fun ChatPermissionEffect(key: ChatKey, permissions: ChatPermissions, active: Boolean) {
+    val slot = key.account.slot
+    val manager = ConnectionsManager.getInstance(slot)
+    ChatPermissionEffect(key, permissions, active, NotificationCenter.getInstance(slot)) { manager.connectionState }
+}
+
+@Composable
+internal fun ChatPermissionEffect(
+    key: ChatKey, permissions: ChatPermissions, active: Boolean,
+    center: NotificationCenter, connectionState: () -> Int
+) {
+    val scope = rememberCoroutineScope()
+    val currentState by rememberUpdatedState(connectionState)
+    DisposableEffect(key, permissions, active, center, permissions.refreshRequest) {
+        val slot = key.account.slot
+        fun update() {
+            if (permissions.onConnection(active, permissionConnectionReady(currentState()))) {
+                scope.launch(start = CoroutineStart.UNDISPATCHED) { permissions.load() }
+            }
+        }
+        // A disconnect and reconnect can arrive before the next composition. Invalidate immediately.
+        val observer = NotificationCenter.NotificationCenterDelegate { _, account, _ ->
+            if (account == slot) update()
+        }
+        center.addObserver(observer, NotificationCenter.didUpdateConnectionState)
+        update()
+        onDispose {
+            center.removeObserver(observer, NotificationCenter.didUpdateConnectionState)
+            permissions.pause()
+        }
+    }
 }
 
 internal class PermissionMetadata {
-    // UserFull has no side-effect-free controller setter. Keep this fallback scoped to the selected login/chat.
+    // Only standalone preparations can supply a fallback. A bound chat always reads the live controller.
     var userFull: TLRPC.UserFull? = null
+    var target: PermissionTarget? = null
+        private set
+
+    fun bind(value: PermissionTarget) {
+        check(target == null || target == value) { "账号或会话已变化，请重新打开。" }
+        target = value
+        userFull = null
+    }
+
+    fun fullFor(userId: Long, current: TLRPC.UserFull?): TLRPC.UserFull? =
+        (if (target == null) userFull ?: current else current)?.takeIf { it.id == userId }
+}
+
+internal fun needsPermissionCheck(target: PermissionTarget): Boolean = pendingPermissionChecks[target] != null
+
+/** Compare both replacement and in-place changes while users.getFullUser is in flight. */
+internal class UserPermissionSnapshot(
+    user: TLRPC.User, private val full: TLRPC.UserFull?, private val peerBlocked: Boolean
+) {
+    private val userId = user.id
+    private val deleted = user.deleted
+    private val premium = user.contact_require_premium
+    private val stars = user.send_paid_messages_stars
+    private val fullBlocked = full?.blocked
+    private val fullPremium = full?.contact_require_premium
+    private val fullStars = full?.send_paid_messages_stars
+
+    fun matches(user: TLRPC.User?, current: TLRPC.UserFull?, blocked: Boolean): Boolean =
+        user != null && user !is TLRPC.TL_userEmpty && user.id == userId && user.deleted == deleted &&
+            user.contact_require_premium == premium && user.send_paid_messages_stars == stars &&
+            current === full && current?.blocked == fullBlocked && current?.contact_require_premium == fullPremium &&
+            current?.send_paid_messages_stars == fullStars && blocked == peerBlocked
+}
+
+/** Only permission and routing fields matter here. Read counters may advance during either request. */
+internal class GroupPermissionSnapshot(
+    private val chat: TLRPC.Chat, private val full: TLRPC.ChatFull?,
+    private val topic: TLRPC.TL_forumTopic?, private val blocked: Boolean
+) {
+    private val admin = chat.admin_rights
+    private val personal = chat.banned_rights
+    private val defaults = chat.default_banned_rights
+    private val sender = full?.default_send_as
+
+    // The native controller also edits these objects in place, sometimes before recomputing flags.
+    private fun TLRPC.TL_chatBannedRights.sendFields() = listOf<Any>(
+        flags, until_date, view_messages, send_messages, send_media, send_plain, send_stickers, send_gifs,
+        send_games, send_inline, embed_links, send_polls, send_photos, send_videos, send_roundvideos,
+        send_audios, send_voices, send_docs, manage_topics
+    )
+
+    private fun fields() = listOf<Any?>(
+        chat.id, chat.version, chat.access_hash, chat.min, chat.creator, chat.left, chat.kicked, chat.deactivated,
+        chat.join_to_send, chat.join_request, chat.broadcast, chat.megagroup, chat.gigagroup, chat.forum,
+        chat.restricted, chat.until_date, chat.signatures, chat.signature_profiles,
+        chat.monoforum, chat.slowmode_enabled, chat.noforwards, chat.send_paid_messages_stars,
+        admin?.flags, admin?.post_messages, admin?.anonymous, admin?.manage_topics, admin?.manage_direct_messages,
+        personal?.sendFields(), defaults?.sendFields(), full?.id, full?.blocked, full?.slowmode_seconds,
+        full?.slowmode_next_send_date, full?.send_paid_messages_stars, full?.boosts_applied, full?.boosts_unrestrict,
+        sender?.user_id, sender?.chat_id, sender?.channel_id, topic?.id, topic?.closed, topic?.hidden, topic?.title
+    )
+
+    private val before = fields()
+    fun matches(
+        current: TLRPC.Chat?, currentFull: TLRPC.ChatFull?, currentTopic: TLRPC.TL_forumTopic?, peerBlocked: Boolean
+    ): Boolean = current === chat && currentFull === full && currentTopic === topic && peerBlocked == blocked &&
+        chat.admin_rights === admin && chat.banned_rights === personal && chat.default_banned_rights === defaults &&
+        full?.default_send_as === sender && fields() == before
 }
 
 internal fun permissionIdentityValid(key: ChatKey) = key.account.isCurrent() &&
     !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter && !AndroidUtilities.needShowPasscode(false)
 
-internal fun isPermissionMetadataCached(key: ChatKey, metadata: PermissionMetadata): Boolean {
+internal fun isPermissionMetadataCached(key: ChatKey): Boolean {
     if (!permissionIdentityValid(key)) return false
     val controller = MessagesController.getInstance(key.account.slot)
     // P2-B6: secret chats need only the local encrypted-chat record.
     if (isSecretDialog(key.dialogId)) return secretChatOf(key.account.slot, key.dialogId) != null
     if (key.dialogId > 0L) {
-        if (key.dialogId == key.account.userId) return true
         controller.getUser(key.dialogId) ?: return false
-        val full = controller.getUserFull(key.dialogId) ?: return false
-        metadata.userFull = full
-        return true
+        if (key.dialogId == key.account.userId) return true
+        return controller.getUserFull(key.dialogId)?.id == key.dialogId
     }
     val chat = controller.getChat(-key.dialogId) ?: return false
-    if (chat is TLRPC.TL_community) return false
-    if (ChatObject.isChannel(chat) && chat.left && !chat.kicked && !chat.deactivated) return true
-    controller.getChatFull(chat.id) ?: return false
+    if (chat is TLRPC.TL_community || chat.id != -key.dialogId) return false
+    if (!key.isCommentThread && key.topicId != 0L && !ChatObject.isForum(chat) && !ChatObject.isMonoForum(chat)) return false
+    if (!key.isCommentThread && ChatObject.isChannel(chat) && chat.left && !chat.kicked && !chat.deactivated) return true
+    if (controller.getChatFull(chat.id)?.id != chat.id) return false
     if (ChatObject.isForum(chat) && !ChatObject.isMonoForum(chat) && !key.isCommentThread) {
         val topics = controller.topicsController
-        return if (key.topicId != 0L) topics.findTopic(chat.id, key.topicId) != null
+        return if (key.topicId != 0L) topics.findTopic(chat.id, key.topicId)?.id?.toLong() == key.topicId
         else !topics.getTopics(chat.id).isNullOrEmpty()
     }
     return true
 }
 
+/** Invalidate before the native optimistic removal. Its callback fires even on RPC errors. */
+internal suspend fun unblockAndVerifyPeer(target: PermissionTarget) {
+    val key = target.key
+    check(target.isCurrent() && !isSecretDialog(key.dialogId)) { "账号或锁定状态已变化，请重新打开。" }
+    val slot = key.account.slot
+    val controller = MessagesController.getInstance(slot)
+    check(if (key.dialogId > 0) controller.getUser(key.dialogId) != null else controller.getChat(-key.dialogId) != null) {
+        "会话资料尚未加载，请刷新后重试。"
+    }
+    check(permissionConnectionReady(ConnectionsManager.getInstance(slot).connectionState)) { "请连接网络后再解除屏蔽。" }
+    val metadata = PermissionMetadata()
+    metadata.bind(target)
+    val verified = withTimeoutOrNull(20_000) {
+        verifyIndependentPermissions(target, target::isCurrent, unblock = {
+            suspendCancellableCoroutine<Unit> { continuation ->
+                controller.unblockPeer(key.dialogId) {
+                    if (continuation.isActive) continuation.resume(Unit)
+                }
+            }
+        }) { force, ticket ->
+            // Keep the old denial until the server publishes a new Full for this login and peer.
+            loadPermissionMetadata(key, metadata, forceRefresh = force, ticket = ticket)
+        }
+        true
+    }
+    check(verified == true) { "解除屏蔽结果尚未确认，请刷新后重试。" }
+    val blocked = if (key.dialogId > 0) controller.getUserFull(key.dialogId)?.blocked
+        else controller.getChatFull(-key.dialogId)?.blocked
+    check(blocked == false && controller.blockePeers.indexOfKey(key.dialogId) < 0) { "此会话仍被屏蔽，请稍后重试。" }
+}
+
 /** A chat that was not joined opens without its ChatFull. What it allows, such as which reactions, is only in there. */
 internal suspend fun loadMissingChatFull(key: ChatKey) {
-    if (key.dialogId >= 0 || !permissionIdentityValid(key)) return
+    if (key.dialogId >= 0 || !permissionIdentityValid(key) ||
+        !permissionConnectionReady(ConnectionsManager.getInstance(key.account.slot).connectionState)) return
     val controller = MessagesController.getInstance(key.account.slot)
     val chat = controller.getChat(-key.dialogId) ?: return
     if (chat is TLRPC.TL_community || controller.getChatFull(chat.id) != null) return
@@ -107,18 +460,33 @@ internal suspend fun permissionRequest(key: ChatKey, request: TLObject): TLObjec
 }
 
 /** The native full-peer loaders also sync read counters/stickers/stories; request metadata only here. */
-internal suspend fun loadPermissionMetadata(key: ChatKey, metadata: PermissionMetadata) {
+internal suspend fun loadPermissionMetadata(
+    key: ChatKey, metadata: PermissionMetadata, forceRefresh: Boolean = false, ticket: Any? = null,
+    stillCurrent: () -> Boolean = { true }
+) {
     val controller = MessagesController.getInstance(key.account.slot)
-    fun checkCurrent() { check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" } }
+    val target = PermissionTarget(key, controller.permissionLoginGeneration)
+    metadata.bind(target)
+    val connection = ConnectionsManager.getInstance(key.account.slot).disconnectGeneration
+    fun checkCurrent() {
+        check(connection == ConnectionsManager.getInstance(key.account.slot).disconnectGeneration) { "网络已重新连接，请重新核对权限。" }
+        check(stillCurrent() && metadata.target == target && target.isCurrent()) { "账号、锁定状态或目标已变化，请重新确认。" }
+        check(pendingPermissionChecks[target] === ticket) { "权限资料已变化，请重新核对。" }
+        check(permissionConnectionReady(ConnectionsManager.getInstance(key.account.slot).connectionState)) { CHAT_PERMISSION_WAITING }
+    }
     suspend fun request(value: TLObject): TLObject {
+        currentCoroutineContext().ensureActive()
+        checkCurrent()
         val result = permissionRequest(key, value)
         currentCoroutineContext().ensureActive(); checkCurrent()
         return result
     }
-    fun putPeers(users: ArrayList<TLRPC.User>, chats: ArrayList<TLRPC.Chat>) {
-        controller.putUsers(users, false)
-        // putChat(TL_community) starts the broad native full loader; keep that unrelated path out.
-        controller.putChats(ArrayList(chats.filter { it !is TLRPC.TL_community }), false)
+    fun putPeers(users: ArrayList<TLRPC.User>, chats: ArrayList<TLRPC.Chat>, checkedChat: Long? = null) {
+        // Incidental peers (including the chat copy in a topics reply) have no permission snapshot.
+        controller.putUsers(ArrayList(users.filter { it.id == key.dialogId || controller.getUser(it.id) == null }), false)
+        controller.putChats(ArrayList(chats.filter {
+            it !is TLRPC.TL_community && (it.id == checkedChat || controller.getChat(it.id) == null)
+        }), false)
     }
     checkCurrent()
     if (isSecretDialog(key.dialogId)) {
@@ -132,41 +500,74 @@ internal suspend fun loadPermissionMetadata(key: ChatKey, metadata: PermissionMe
         return
     }
     if (key.dialogId > 0) {
-        if (key.dialogId != key.account.userId && controller.getUserFull(key.dialogId) == null) {
+        if (key.dialogId != key.account.userId && (forceRefresh || controller.getUserFull(key.dialogId) == null)) {
             val user = controller.getUser(key.dialogId) ?: error("会话地址尚未就绪，请返回列表后重试。")
+            fun blocked() = controller.blockePeers.indexOfKey(key.dialogId) >= 0
+            val before = UserPermissionSnapshot(user, controller.getUserFull(key.dialogId), blocked())
+            val contact = controller.isUserContactBlocked(key.dialogId, true)
             val response = request(TLRPC.TL_users_getFullUser().apply { id = controller.getInputUser(user) }) as? TLRPC.TL_users_userFull
                 ?: error("权限资料格式异常，请重试。")
-            check(response.full_user.id == key.dialogId) { "权限资料与会话不匹配。" }
+            val full = checkNotNull(response.full_user) { "用户权限资料缺失，请重试。" }
+            check(full.id == key.dialogId && response.users.any { it.id == key.dialogId && !it.min && it !is TLRPC.TL_userEmpty }) {
+                "用户权限资料缺失或与会话不匹配，请重试。"
+            }
+            check(before.matches(controller.getUser(key.dialogId), controller.getUserFull(key.dialogId), blocked()) &&
+                UserObject.eq(contact, controller.isUserContactBlocked(key.dialogId, true))) {
+                "用户权限已变化，请重新核对。"
+            }
             putPeers(response.users, response.chats)
-            metadata.userFull = response.full_user
-            // P1-6: publish the UserFull so bot command lists (loadBotCommandCandidates) are non-empty in 1v1 bot chats.
-            runCatching {
-                MessagesStorage.getInstance(key.account.slot).updateUserInfo(response.full_user, false)
-                controller.processUserInfo(user, response.full_user, false, false, 0, null, null, 0, false)
+            checkCurrent()
+            // Publish synchronously. A delayed processUserInfo callback could survive a logout or retain an old block/price.
+            check(controller.publishCheckedUserFull(full, key.account.userId, key.account.loginTime, target.loginGeneration)) {
+                "用户权限资料已变化，请重试。"
             }
         }
     } else {
         val chat = controller.getChat(-key.dialogId) ?: error("会话地址尚未就绪，请返回列表后重试。")
         check(chat !is TLRPC.TL_community) { "当前客户端暂不支持在此类特殊社区发言。" }
-        if (controller.getChatFull(chat.id) == null) {
+        val chatId = -key.dialogId
+        val topics = controller.topicsController
+        fun liveTopic() = if (!key.isCommentThread && key.topicId != 0L) topics.findTopic(chatId, key.topicId) else null
+        fun blocked() = controller.blockePeers.indexOfKey(key.dialogId) >= 0
+        suspend fun groupRequest(value: TLObject): TLObject {
+            val live = checkNotNull(controller.getChat(chatId)) { "群组资料已变化，请重新核对。" }
+            val before = GroupPermissionSnapshot(live, controller.getChatFull(chatId), liveTopic(), blocked())
+            val result = request(value)
+            check(before.matches(controller.getChat(chatId), controller.getChatFull(chatId), liveTopic(), blocked())) {
+                "群组或话题权限已变化，请重新核对。"
+            }
+            return result
+        }
+        if (forceRefresh || controller.getChatFull(chat.id) == null) {
             val query = if (ChatObject.isChannel(chat)) TLRPC.TL_channels_getFullChannel().apply { channel = controller.getInputChannel(chat.id) }
                 else TLRPC.TL_messages_getFullChat().apply { chat_id = chat.id }
-            val response = request(query) as? TLRPC.TL_messages_chatFull ?: error("权限资料格式异常，请重试。")
-            check(response.full_chat.id == chat.id) { "权限资料与会话不匹配。" }
-            putPeers(response.users, response.chats)
+            val response = groupRequest(query) as? TLRPC.TL_messages_chatFull ?: error("权限资料格式异常，请重试。")
+            check(response.full_chat?.id == chat.id && response.chats.any {
+                it.id == chat.id && !it.min && it !is TLRPC.TL_community
+            }) { "群组权限资料缺失或与会话不匹配，请重试。" }
+            putPeers(response.users, response.chats, checkedChat = chatId)
             controller.putChatFull(response.full_chat)
             NotificationCenter.getInstance(key.account.slot).postNotificationName(NotificationCenter.chatInfoDidLoad, response.full_chat, 0, false, false)
         }
         val currentChat = controller.getChat(chat.id)
         if (ChatObject.isForum(currentChat) && !ChatObject.isMonoForum(currentChat) && !key.isCommentThread) {
-            val topics = controller.topicsController
-            if (key.topicId != 0L || topics.getTopics(chat.id).isNullOrEmpty()) {
+            if (key.topicId != 0L || topics.getTopics(chatId).isNullOrEmpty()) {
                 val query = if (key.topicId != 0L) TL_forum.TL_messages_getForumTopicsByID().apply {
                     peer = controller.getInputPeer(key.dialogId); this.topics.add(key.topicId.toInt())
                 } else TL_forum.TL_messages_getForumTopics().apply {
                     peer = controller.getInputPeer(key.dialogId); limit = 100
                 }
-                val response = request(query) as? TLRPC.TL_messages_forumTopics ?: error("话题资料格式异常，请重试。")
+                val response = groupRequest(query) as? TLRPC.TL_messages_forumTopics ?: error("话题资料格式异常，请重试。")
+                if (key.topicId != 0L) {
+                    check(response.topics.any { it.id.toLong() == key.topicId && it !is TLRPC.TL_forumTopicDeleted }) {
+                        "话题已删除或不可访问。"
+                    }
+                } else {
+                    // This request only starts with an empty topic list. A concurrent page owns its new entries.
+                    check(topics.getTopics(chatId).isNullOrEmpty() && response.topics.none {
+                        topics.findTopic(chatId, it.id.toLong()) != null
+                    }) { "话题资料已变化，请重新核对。" }
+                }
                 putPeers(response.users, response.chats)
                 // Ignore response.messages. Routing needs only the topic id, as in native processTopics.
                 response.topics.filter { it !is TLRPC.TL_forumTopicDeleted }.forEach { topic ->
@@ -182,19 +583,23 @@ internal suspend fun loadPermissionMetadata(key: ChatKey, metadata: PermissionMe
                     }
                 }
                 NotificationCenter.getInstance(key.account.slot).postNotificationName(NotificationCenter.topicsDidLoaded, chat.id, true)
-                if (key.topicId != 0L) check(response.topics.any { it.id.toLong() == key.topicId && it !is TLRPC.TL_forumTopicDeleted }) { "话题已删除或不可访问。" }
             }
         }
     }
+    checkCurrent()
+    check(isPermissionMetadataCached(key)) { "发送权限资料尚未加载完整，请重试。" }
 }
 
 @Composable internal fun PermissionStatus(permissions: ChatPermissions) {
     val scope = rememberCoroutineScope()
-    if (permissions.loading) {
+    if (permissions.waitingForConnection || permissions.loading) {
         Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
             Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-                Text("正在加载发送权限…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!permissions.waitingForConnection) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                Text(
+                    if (permissions.waitingForConnection) CHAT_PERMISSION_WAITING else CHAT_PERMISSION_CHECKING,
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }

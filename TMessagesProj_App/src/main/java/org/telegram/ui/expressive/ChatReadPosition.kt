@@ -62,7 +62,12 @@ internal fun opensAtUnread(state: ChatReadState, anchor: Int, marksRead: Boolean
 }
 
 /** How a visit began: the last message that was read before it, if others were waiting, and whether the list starts behind that one. */
-internal data class ChatOpening(val unreadAfter: Int? = null, val atUnread: Boolean = false)
+internal data class ChatOpening(
+    val unreadAfter: Int? = null,
+    val atUnread: Boolean = false,
+    val restored: ChatReadingPlace? = null,
+    val anchorId: Int = 0
+)
 
 /** Opens at the first unread message, or at [anchor], where the chat was left. */
 internal suspend fun CachedHistory.openChat(state: ChatReadState, anchor: Int, marksRead: Boolean, secret: Boolean): ChatOpening {

@@ -21,6 +21,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
@@ -965,7 +966,12 @@ internal fun ExpressivePrivacySettingsScreen(
     val scope = rememberCoroutineScope()
     var revision by remember { mutableIntStateOf(0) }
     var savingRuleType by remember { mutableStateOf<Int?>(null) }
-    var unblockingId by remember { mutableStateOf<Long?>(null) }
+    val blockOwner = remember(accountSlot) {
+        UserConfig.getInstance(accountSlot).let { DialogAccount(accountSlot, it.clientUserId, it.loginTime) }
+    }
+    val blockGeneration = remember(accountSlot) { MessagesController.getInstance(accountSlot).permissionLoginGeneration }
+    var unblockingId by remember(accountSlot) { mutableStateOf<Long?>(null) }
+    var unblockError by remember(accountSlot) { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var passcodeModal by remember { mutableStateOf<PasscodeModal?>(null) }
 
@@ -1173,6 +1179,7 @@ internal fun ExpressivePrivacySettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                unblockError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
         }
         items(blockedIds, key = { "blocked-$it" }) { peerId ->
@@ -1200,9 +1207,18 @@ internal fun ExpressivePrivacySettingsScreen(
                     TextButton(
                         enabled = unblockingId == null,
                         onClick = {
+                            val target = PermissionTarget(ChatKey(blockOwner, peerId), blockGeneration)
                             unblockingId = peerId
-                            messagesController.unblockPeer(peerId) {
-                                AndroidUtilities.runOnUIThread {
+                            unblockError = null
+                            scope.launch {
+                                try {
+                                    unblockAndVerifyPeer(target)
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (failure: Exception) {
+                                    unblockError = failure.message ?: "解除屏蔽结果尚未确认，请刷新后重试。"
+                                    if (target.isCurrent()) messagesController.getBlockedPeers(true)
+                                } finally {
                                     unblockingId = null
                                     revision++
                                 }

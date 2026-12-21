@@ -15,6 +15,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLObject
@@ -23,7 +26,6 @@ import org.telegram.tgnet.TLRPC
 /** The two kinds of unread content that have a button of their own in an open chat. */
 internal enum class UnreadJump(val sign: String, val title: String) { Mention("@", "提到你的消息"), Reaction("❤", "新回应") }
 
-/** A message to go to. [message] is there if the server sent it along. */
 internal data class UnreadJumpTarget(val id: Int, val message: CachedMessage? = null)
 
 /** Where the unread mentions and reactions of one chat or topic are. */
@@ -111,19 +113,21 @@ internal fun nativeUnreadJumps(key: ChatKey): UnreadJumps {
                 val cached = nextUnreadJump(cachedUnread(key, kind), visited.getValue(kind)) ?: throw failure
                 return@next UnreadJumpTarget(cached)
             }
+            currentCoroutineContext().ensureActive()
             check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
             controller.putUsers(page.users, false)
             controller.putChats(page.chats, false)
-            val id = nextUnreadJump(page.messages.map { it.id }, visited.getValue(kind))
+            val scoped = page.messages.filter { inChatSearchScope(key, it) }
+            val id = nextUnreadJump(scoped.map { it.id }, visited.getValue(kind))
             if (id == null) {
                 check(page.count == 0) { "暂时取不到这条消息，请稍后重试。" }
                 // They were read elsewhere, and only the count is still here.
                 clearMentionAndReactionBadges(slot, key.dialogId, key.topicId, kind)
                 return@next null
             }
-            val message = page.messages.first { it.id == id }
             // The copy on this device may have been read already.
             if (kind == UnreadJump.Mention) MessagesStorage.getInstance(slot).markMessageAsMention(key.dialogId, id)
+            val message = scoped.first { it.id == id }
             UnreadJumpTarget(id, cachedMessage(message, id, message.date, message.out, message.ttl_period))
         },
         clear = { kind ->
@@ -134,18 +138,19 @@ internal fun nativeUnreadJumps(key: ChatKey): UnreadJumps {
 
 /**
  * Buttons that lead through the unread mentions and reactions of an open chat, the oldest first. Holding one marks all of
- * its kind as read. [onSeen] hears of every message gone to, and is null where nothing is marked as read by itself.
+ * its kind as read. Only SeenContentEffect reports a target that actually stayed in the viewport.
  */
 @Composable
 internal fun UnreadJumpButtons(
     key: ChatKey,
-    onSeen: ((messages: List<CachedMessage>, opened: Boolean) -> Unit)?,
+    screen: ChatScreenState,
+    onStart: () -> Unit,
     onFeedback: (String) -> Unit,
     jumps: UnreadJumps = remember(key) { nativeUnreadJumps(key) },
-    onJump: (Int) -> Unit
+    onJump: (UnreadJumpTarget) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var busy by remember(key) { mutableStateOf(false) }
+    val deliver by rememberUpdatedState(onJump)
     val revision = rememberNotificationRevision(
         key.account.slot, NotificationCenter.updateInterfaces, NotificationCenter.dialogsNeedReload, NotificationCenter.topicsDidLoaded,
         NotificationCenter.updateMentionsCount, NotificationCenter.dialogsUnreadReactionsCounterChanged
@@ -160,26 +165,34 @@ internal fun UnreadJumpButtons(
             kind = kind,
             count = count,
             onClick = {
-                if (!busy) {
-                    busy = true
-                    scope.launch {
+                if (!screen.resolvingUnread) {
+                    onStart()
+                    val lookup = ChatJump(null, fromSearch = false)
+                    screen.replaceJump(lookup)
+                    lookup.loading = scope.launch {
                         try {
                             val target = jumps.next(kind)
-                            if (target != null) {
-                                onJump(target.id)
-                                target.message?.let { onSeen?.invoke(listOf(it), false) }
+                            if (isActive && screen.jump === lookup && target != null) {
+                                lookup.loading = null
+                                deliver(target)
                             }
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
-                            onFeedback(formatExpressiveRpcError(failure, "没有找到这条消息"))
+                            if (isActive && screen.jump === lookup) onFeedback(formatExpressiveRpcError(failure, "没有找到这条消息"))
                         } finally {
-                            busy = false
+                            if (screen.jump === lookup) {
+                                lookup.loading = null
+                                screen.replaceJump()
+                            }
                         }
                     }
                 }
             },
-            onClear = { jumps.clear(kind) }
+            onClear = {
+                if (screen.resolvingUnread) screen.replaceJump()
+                jumps.clear(kind)
+            }
         )
     }
 }

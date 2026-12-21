@@ -35,13 +35,20 @@ internal fun CachedMessage.unseenReactions(): String? {
 }
 
 /** What is still unseen, by list item key and then by name, [topicEnds] being messages that close an unread topic. Empty for nearly every chat. */
-internal fun unseenContent(items: List<ChatDisplayItem>, topicEnds: Set<Int> = emptySet()): Map<Any, Map<String, CachedMessage>> {
+internal fun unseenContent(
+    items: List<ChatDisplayItem>, topicEnds: Set<Int> = emptySet(), unreadFromJump: CachedMessage? = null
+): Map<Any, Map<String, CachedMessage>> {
     val out = HashMap<Any, Map<String, CachedMessage>>()
     for (item in items) {
         val names = LinkedHashMap<String, CachedMessage>()
         for (row in if (item is ChatDisplayItem.Album) item.items else listOf(item.lead)) {
-            row.unseenMention()?.let { names[it] = row }
-            row.unseenReactions()?.let { names[it] = row }
+            // A cached copy can predate a server mention or reaction. Bind evidence to this exact row,
+            // never a replacement for a missing, deleted or merely requested message.
+            val evidence = unreadFromJump?.takeIf {
+                it.id == row.id && !row.antiDeleted && (it.unseenMention() != null || it.unseenReactions() != null)
+            } ?: row
+            evidence.unseenMention()?.let { names[it] = evidence }
+            evidence.unseenReactions()?.let { names[it] = evidence }
             if (row.id in topicEnds) names["topic:${row.id}"] = row
         }
         if (names.isNotEmpty()) out[item.key] = names
@@ -75,9 +82,12 @@ internal suspend fun <T> collectDwelled(visible: Flow<Set<T>>, dwellMs: Long, on
 
 /** Hands messages with unseen mentions or reactions, and in a forum those that end a topic, to [onSeen] once they have been on screen for a moment. */
 @Composable
-internal fun SeenContentEffect(items: List<ChatDisplayItem>, position: LazyListState, active: Boolean, key: ChatKey? = null, onSeen: (List<CachedMessage>) -> Unit) {
+internal fun SeenContentEffect(
+    items: List<ChatDisplayItem>, position: LazyListState, active: Boolean, key: ChatKey? = null,
+    unreadFromJump: CachedMessage? = null, onSeen: (List<CachedMessage>) -> Unit
+) {
     val topicEnds = rememberUnreadTopicEnds(key)
-    val unseen by rememberUpdatedState(remember(items, topicEnds) { unseenContent(items, topicEnds) })
+    val unseen by rememberUpdatedState(remember(items, topicEnds, unreadFromJump) { unseenContent(items, topicEnds, unreadFromJump) })
     val latestOnSeen by rememberUpdatedState(onSeen)
     LaunchedEffect(position, active) {
         if (!active) return@LaunchedEffect

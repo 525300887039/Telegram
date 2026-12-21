@@ -14,6 +14,12 @@ import java.io.File
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+/** A single character, including a supplementary Han character, stays on the device. */
+internal fun cloudDialogQueryAllowed(query: String): Boolean = query.trim().let { Character.codePointCount(it, 0, it.length) >= 2 }
+
+internal fun activeDialogSearchAccount(account: DialogAccount): Boolean =
+    UserConfig.selectedAccount == account.slot && dialogAccountIdentityValid(account)
+
 internal enum class GlobalSearchTab(val label: String) {
     Messages("消息"),
     Media("媒体"),
@@ -78,7 +84,7 @@ internal class GlobalSearchProvider(
 )
 
 private suspend fun sendGlobalSearchRequest(account: DialogAccount, request: TLObject, timeoutMillis: Long = 20_000): TLObject =
-    sendGuardedRpc(account.slot, request, "云端搜索失败", "账号或锁定状态已变化，请重新搜索。", { dialogAccountIdentityValid(account) }, timeoutMillis)
+    sendGuardedRpc(account.slot, request, "云端搜索失败", "账号或锁定状态已变化，请重新搜索。", { activeDialogSearchAccount(account) }, timeoutMillis)
 
 internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchProvider {
     val controller = MessagesController.getInstance(account.slot)
@@ -88,7 +94,7 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
     }
     return GlobalSearchProvider(
         isOnline = {
-            if (!dialogAccountIdentityValid(account)) false
+            if (!activeDialogSearchAccount(account)) false
             else {
                 val state = ConnectionsManager.getInstance(account.slot).connectionState
                 state != ConnectionsManager.ConnectionStateWaitingForNetwork
@@ -96,7 +102,7 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
         },
         searchPeers = { rawQuery ->
             val q = rawQuery.trim()
-            if (q.length < 2) return@GlobalSearchProvider emptyList()
+            if (!cloudDialogQueryAllowed(q)) return@GlobalSearchProvider emptyList()
             val req = TLRPC.TL_contacts_search().apply {
                 this.q = q
                 this.limit = 20
@@ -110,7 +116,7 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
                 throw cancelled
             }
             currentCoroutineContext().ensureActive()
-            check(dialogAccountIdentityValid(account)) { "账号或锁定状态已变化。" }
+            check(activeDialogSearchAccount(account)) { "账号或锁定状态已变化。" }
             putSafePeers(response.users, response.chats)
             val seen = HashSet<Long>()
             val peers = (response.my_results + response.results)
@@ -147,7 +153,7 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
         },
         searchMessages = { rawQuery, tab, cursor ->
             val q = rawQuery.trim()
-            if (q.length < 2) return@GlobalSearchProvider GlobalMessagesPage()
+            if (!cloudDialogQueryAllowed(q)) return@GlobalSearchProvider GlobalMessagesPage()
             val req = TLRPC.TL_messages_searchGlobal().apply {
                 this.q = q
                 this.limit = 20
@@ -169,7 +175,7 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
                 throw cancelled
             }
             currentCoroutineContext().ensureActive()
-            check(dialogAccountIdentityValid(account)) { "账号或锁定状态已变化。" }
+            check(activeDialogSearchAccount(account)) { "账号或锁定状态已变化。" }
             putSafePeers(response.users, response.chats)
             val ignoredRestrictions = ignoredRestrictionReasonsForAccount(account.slot)
             val items = response.messages.mapNotNull { msg ->

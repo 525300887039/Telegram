@@ -2,6 +2,8 @@ package org.telegram.ui.expressive
 
 import androidx.compose.runtime.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -466,11 +468,14 @@ internal class CachedHistory(
     private val mutex = Mutex()
     private var retryAction: (suspend () -> Unit)? = null
     private var paging = false
-    private var openings = 0
+    // Only a committed replacement supersedes an opening or sync waiting for the network or mutex.
+    @Volatile private var windowGeneration = 0L
     /** The cache goes on behind the last row; otherwise only the server can tell whether the chat does. */
     private var cachedOlder = false
     private var startReached = false
-    private suspend fun update(action: suspend () -> Unit) = mutex.withLock {
+    private suspend fun update(expectedWindow: Long? = null, action: suspend () -> Unit) = mutex.withLock {
+        currentCoroutineContext().ensureActive()
+        if (expectedWindow != null && expectedWindow != windowGeneration) return@withLock
         loading = true; failure = null; retryAction = action
         try { action() } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { failure = error }
@@ -491,34 +496,51 @@ internal class CachedHistory(
         paging = true
         try { action() } finally { paging = false }
     }
-    private suspend fun showFrom(anchorId: Int) {
+    private fun commitWindow(rows: List<CachedMessage>, older: Boolean, newer: Boolean) {
+        show(rows, older, newer)
+        initialized = true
+        windowGeneration++
+    }
+    private suspend fun showFrom(anchorId: Int, exact: Boolean = false, canCommit: () -> Boolean = { true }) {
         val rows = read(CacheQuery(anchorId = anchorId, limit = 101))
         val newer = rows.firstOrNull()?.let { read(CacheQuery(after = it.cursor, limit = 1)).isNotEmpty() } ?: false
         val shown = rows.take(100).let { if (fill == null) it else it.untilGap() }
-        show(shown, older = rows.size > shown.size, newer = newer)
-        initialized = true
+        currentCoroutineContext().ensureActive()
+        if (exact) check(shown.any { it.id == anchorId }) { "未找到目标消息。" }
+        if (canCommit()) commitWindow(shown, older = rows.size > shown.size, newer = newer)
+    }
+    /** Failed or cancelled search windows must never become the general refresh button's retry target. */
+    suspend fun openForJump(anchorId: Int) {
+        mutex.withLock {
+            // Until a first window exists, rememberChatOpening still needs to schedule its own initialization.
+            loading = initialized
+            try {
+                showFrom(anchorId, exact = true)
+                failure = null
+                retryAction = null
+            } finally { loading = false }
+        }
     }
     suspend fun open(anchorId: Int = 0) {
-        openings++
-        update { showFrom(anchorId) }
+        val initialWindow = windowGeneration.takeUnless { initialized }
+        update(initialWindow) { showFrom(anchorId) }
     }
     /** Opens at the first message after [readUpTo], with a page of those before it. Without one it opens at the newest. */
     suspend fun openAfter(readUpTo: Int) {
-        val opening = ++openings
+        val opening = windowGeneration
         if (fill != null) {
             var missing = false
-            update { missing = read(CacheQuery(newerThan = readUpTo, ascending = true, limit = 1)).firstOrNull()?.olderGap != false }
+            update(opening) { missing = read(CacheQuery(newerThan = readUpTo, ascending = true, limit = 1)).firstOrNull()?.olderGap != false }
             if (missing) ask(readUpTo, HistoryPage.Around)
-            if (opening != openings) return
         }
-        update {
+        update(opening) {
             val rows = read(CacheQuery(newerThan = readUpTo, ascending = true, limit = 101))
             val unread = rows.take(100).let { if (fill == null) it else it.beforeGap(skip = 1) }
             val first = unread.firstOrNull() ?: return@update showFrom(0)
             val before = read(CacheQuery(before = first.cursor, limit = 101))
             val context = if (fill == null) before.take(100) else if (first.olderGap) emptyList() else before.take(100).untilGap()
-            show(unread.asReversed() + context, older = before.size > context.size, newer = rows.size > unread.size)
-            initialized = true
+            currentCoroutineContext().ensureActive()
+            commitWindow(unread.asReversed() + context, older = before.size > context.size, newer = rows.size > unread.size)
         }
     }
     /**
@@ -528,11 +550,17 @@ internal class CachedHistory(
     suspend fun sync(follows: () -> Boolean): Boolean {
         var answered = false
         page {
+            val window = windowGeneration
             answered = ask(0, if (messages.isEmpty()) HistoryPage.Older else HistoryPage.Latest)
             if (!answered) return@page
-            val follow = !hasNewer && follows()
-            refresh()
-            if (follow && hasNewer) open()
+            update(window) {
+                // Retry a failed read without replaying a previous decision to follow the end.
+                retryAction = ::refreshLocked
+                val follow = !hasNewer && follows()
+                refreshLocked()
+                // The list can scroll even while we hold the mutex through the last cache read.
+                if (follow && hasNewer) showFrom(0, canCommit = { window == windowGeneration && follows() })
+            }
         }
         return answered
     }
@@ -568,26 +596,26 @@ internal class CachedHistory(
             show((page.asReversed() + messages).distinctBy { it.id }, older = cachedOlder, newer = rows.size > page.size)
         }
     }
-    suspend fun refresh() {
-        if (!initialized || messages.isEmpty()) { open(); return }
-        update {
-            // Re-read the loaded interval so edits/deletions are reconciled, including older pages.
-            // ponytail: keep the user-loaded interval in memory; use an evicting window if profiling requires it.
-            val first = messages.first()
-            var rows = read(CacheQuery(before = if (hasNewer) first.cursor else null,
-                after = messages.last().cursor, inclusive = true, limit = null))
-            if (fill != null && !hasNewer) {
-                // What came since then belongs to the window only if nothing is missing in between.
-                val known = rows.indexOfFirst { it.id == first.id || it.date < first.date }.let { if (it < 0) rows.size else it }
-                rows = rows.drop(rows.take(known).indexOfLast { it.olderGap } + 1)
-            }
-            if (rows.isEmpty()) { showFrom(0); return@update }
-            val older = read(CacheQuery(before = rows.last().cursor, limit = 1)).isNotEmpty()
-            val newer = read(CacheQuery(after = rows.first().cursor, limit = 1)).isNotEmpty()
-            show(rows, older, newer)
+    suspend fun refresh() = update { refreshLocked() }
+    private suspend fun refreshLocked() {
+        if (!initialized || messages.isEmpty()) return showFrom(0)
+        // Re-read the loaded interval so edits/deletions are reconciled, including older pages.
+        // ponytail: keep the user-loaded interval in memory; use an evicting window if profiling requires it.
+        val first = messages.first()
+        var rows = read(CacheQuery(before = if (hasNewer) first.cursor else null,
+            after = messages.last().cursor, inclusive = true, limit = null))
+        if (fill != null && !hasNewer) {
+            // What came since then belongs to the window only if nothing is missing in between.
+            val known = rows.indexOfFirst { it.id == first.id || it.date < first.date }.let { if (it < 0) rows.size else it }
+            rows = rows.drop(rows.take(known).indexOfLast { it.olderGap } + 1)
         }
+        if (rows.isEmpty()) return showFrom(0)
+        val older = read(CacheQuery(before = rows.last().cursor, limit = 1)).isNotEmpty()
+        val newer = read(CacheQuery(after = rows.first().cursor, limit = 1)).isNotEmpty()
+        currentCoroutineContext().ensureActive()
+        show(rows, older, newer)
     }
-    suspend fun retry() { retryAction?.let { if (!loading) update(it) } }
+    suspend fun retry() { retryAction?.let { if (!loading) update(windowGeneration, it) } }
 
     /** P2-A1: re-resolves downloaded media for the loaded window on a background thread (no SQL). */
     suspend fun remapMedia(account: Int) {

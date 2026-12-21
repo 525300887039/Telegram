@@ -219,21 +219,91 @@ internal fun canSendProtectedCopy(slot: Int, source: TLRPC.Message, chat: TLRPC.
     }.getOrDefault(false)
 }
 
-/**
- * P1-3: sends a header-less copy instead of messages.forwardMessages (which the server rejects with
- * CHAT_FORWARDS_RESTRICTED): text + entities as a new message, downloaded media re-uploaded from disk.
- */
-internal fun sendProtectedCopy(
-    slot: Int,
-    source: TLRPC.Message,
-    targetDialogId: Long,
-    replyTop: MessageObject?,
-    notify: Boolean = true
+private fun sendForwardComment(
+    helper: SendMessagesHelper, comment: String, targetDialogId: Long, replyTop: MessageObject?, notify: Boolean
+) {
+    if (comment.isEmpty()) return
+    helper.sendMessage(SendMessagesHelper.SendMessageParams.of(comment, targetDialogId).also {
+        it.replyToTopMsg = replyTop
+        it.replyToMsg = replyTop
+        it.notify = notify
+    })
+}
+
+private fun prepareForwardPhoto(helper: SendMessagesHelper, file: File, created: ArrayList<File>): TLRPC.TL_photo {
+    return try {
+        helper.generatePhotoSizesForUpload(file.absolutePath, false, created)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: OutOfMemoryError) {
+        throw IllegalStateException("内存不足，未转发，原图已保留。请稍后重试。", failure)
+    } catch (failure: Exception) {
+        val reason = if (AndroidUtilities.isENOSPC(failure)) "设备存储空间不足" else "无法保存图片"
+        throw IllegalStateException("$reason，未转发，原图已保留。请检查存储空间后重试。", failure)
+    } ?: error("无法解码图片，未转发，原图已保留。请重新下载后重试。")
+}
+
+/** Prepare the entire selection before handing off even the comment. The sender takes ownership one photo at a time. */
+internal suspend fun sendProtectedCopies(
+    slot: Int, helper: SendMessagesHelper, sources: List<TLRPC.Message>, targetDialogId: Long,
+    comment: String, notify: Boolean, checkedReplyTop: () -> MessageObject?
+) {
+    check(Looper.myLooper() == Looper.getMainLooper())
+    val files = sources.map { protectedCopyFile(slot, it) }
+    val photoIndices = sources.indices.filter { sources[it].media is TLRPC.TL_messageMediaPhoto }
+    val pending = mutableMapOf<Int, TLRPC.TL_photo>()
+    val owned = mutableMapOf<Int, ArrayList<File>>()
+    fun discard(batches: Collection<List<File>>) {
+        for (batch in batches) for (file in batch) runCatching { file.delete() }
+    }
+    try {
+        if (photoIndices.isNotEmpty()) {
+            // The media queue can reject a post. A late result after cancellation/timeout only releases its files.
+            kotlinx.coroutines.withTimeoutOrNull(120_000L) {
+                suspendCancellableCoroutine<Unit> { waiting ->
+                    helper.postForwardPhotoPreparation {
+                        val generated = mutableMapOf<Int, TLRPC.TL_photo>()
+                        val created = mutableMapOf<Int, ArrayList<File>>()
+                        val result = runCatching {
+                            for (index in photoIndices) {
+                                waiting.context.ensureActive()
+                                val photo = prepareForwardPhoto(helper, checkNotNull(files[index]), created.getOrPut(index) { ArrayList(2) })
+                                generated[index] = photo
+                                check(photo.sizes.size >= 2 && photo.sizes.last().size > 0) {
+                                    "主图保存失败，未转发，原图已保留。"
+                                }
+                            }
+                        }
+                        AndroidUtilities.runOnUIThread {
+                            if (waiting.isActive) {
+                                owned.putAll(created)
+                                pending.putAll(generated)
+                                waiting.resumeWith(result)
+                            } else discard(created.values)
+                        }
+                    }
+                }
+            } ?: error("图片准备超时，未转发，原图已保留。请稍后重试。")
+        }
+        currentCoroutineContext().ensureActive()
+        val replyTop = checkedReplyTop()
+        currentCoroutineContext().ensureActive()
+        sendForwardComment(helper, comment, targetDialogId, replyTop, notify)
+        sources.forEachIndexed { index, source ->
+            owned.remove(index) // Dispatch may have accepted the photo even if it later reports an error.
+            sendProtectedCopy(slot, helper, source, files[index], pending[index], targetDialogId, replyTop, notify)
+        }
+    } finally {
+        discard(owned.values)
+    }
+}
+
+private fun sendProtectedCopy(
+    slot: Int, helper: SendMessagesHelper, source: TLRPC.Message, local: File?, photo: TLRPC.TL_photo?,
+    targetDialogId: Long, replyTop: MessageObject?, notify: Boolean
 ) {
     val text = source.message.orEmpty()
     val media = source.media
-    val helper = SendMessagesHelper.getInstance(slot)
-    val local = protectedCopyFile(slot, source)
     if (local == null) {
         val params = SendMessagesHelper.SendMessageParams.of(text, targetDialogId).apply {
             if (!source.entities.isNullOrEmpty()) entities = ArrayList(source.entities)
@@ -245,13 +315,17 @@ internal fun sendProtectedCopy(
         return
     }
     val caption = text.takeIf { it.isNotBlank() }
-    val isPhoto = media is TLRPC.TL_messageMediaPhoto
-    val isVideo = !isPhoto && MessageObject.isVideoMessage(source)
-    if (isPhoto || isVideo) {
+    if (media is TLRPC.TL_messageMediaPhoto) {
+        val params = SendMessagesHelper.SendMessageParams.of(
+            checkNotNull(photo), null, targetDialogId, replyTop, replyTop, caption,
+            source.entities?.let { ArrayList(it) }, null, hashMapOf("expressive_keep_draft" to "1"),
+            notify, 0, 0, 0, null, false, media.spoiler
+        )
+        check(helper.sendPreparedMessages(listOf(params))) { "转发中断，请先在目标会话核对已发消息。" }
+    } else if (MessageObject.isVideoMessage(source)) {
         val info = SendMessagesHelper.SendingMediaInfo().apply {
             path = local.absolutePath
-            this.isVideo = isVideo
-            forceImage = isPhoto
+            this.isVideo = true
             this.caption = caption
             if (!source.entities.isNullOrEmpty()) entities = ArrayList(source.entities)
         }
@@ -558,7 +632,6 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             checkActiveAccount()
             val restriction = nativeForwardRestriction(key.account, target.dialogId, target.topicId)
             check(restriction == null) { restriction.orEmpty() }
-            val chat = currentChat()
             val sorted = messages.sortedWith(compareBy<CachedMessage> { it.date }.thenBy { it.id })
             val sources = ArrayList<TLRPC.Message>(sorted.size)
             for (msg in sorted) {
@@ -567,31 +640,34 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 sources += fresh?.source ?: error("部分消息已不可用，请刷新后重试。")
             }
             check(sources.isNotEmpty()) { "没有可转发的消息。" }
-            val protectedCopies = chat?.noforwards == true || sources.any { it.noforwards }
-            if (protectedCopies) {
-                check(sources.all { canSendProtectedCopy(key.account.slot, it, chat) }) { "当前会话受转发保护限制。" }
-                sources.forEach { protectedCopyFile(key.account.slot, it) }
-            } else {
-                check(sources.all { MessageObject(key.account.slot, it, false, false).canForwardMessage() }) { "部分所选消息不允许转发。" }
-            }
+            val protectedCopies = currentChat()?.noforwards == true || sources.any { it.noforwards }
             val comment = options.comment.trim()
-            // Before anything leaves: a second attempt would send the comment, and what the chat did take, once more.
-            sources.firstNotNullOfOrNull { forwardKindRestriction(key.account.slot, target.dialogId, it) }?.let { error(it) }
-            check(comment.isEmpty() || target.dialogId > 0 || controller.getChat(-target.dialogId).let { it == null || ChatObject.canSendPlain(it) }) {
-                "该会话不允许发送文字，请去掉附加留言。"
+            fun checkForward() {
+                checkActiveAccount()
+                nativeForwardRestriction(key.account, target.dialogId, target.topicId)?.let { error(it) }
+                if (protectedCopies) {
+                    val chat = currentChat()
+                    check(!isSecretDialog(key.dialogId) && sources.all { canSendProtectedCopy(key.account.slot, it, chat) }) {
+                        "当前会话受转发保护限制。"
+                    }
+                } else {
+                    check(sources.all { MessageObject(key.account.slot, it, false, false).canForwardMessage() }) { "部分所选消息不允许转发。" }
+                }
+                sources.firstNotNullOfOrNull { forwardKindRestriction(key.account.slot, target.dialogId, it) }?.let { error(it) }
+                check(comment.isEmpty() || target.dialogId > 0 || controller.getChat(-target.dialogId).let { it == null || ChatObject.canSendPlain(it) }) {
+                    "该会话不允许发送文字，请去掉附加留言。"
+                }
             }
-            val replyTop = resolveForwardTopMessage(controller, key.account.slot, target)
+            checkForward()
             val helper = SendMessagesHelper.getInstance(key.account.slot)
-            if (comment.isNotEmpty()) {
-                helper.sendMessage(SendMessagesHelper.SendMessageParams.of(comment, target.dialogId).apply {
-                    replyToTopMsg = replyTop
-                    replyToMsg = replyTop
-                    notify = !options.silent
-                })
-            }
             if (protectedCopies) {
-                sources.forEach { sendProtectedCopy(key.account.slot, it, target.dialogId, replyTop, notify = !options.silent) }
+                sendProtectedCopies(key.account.slot, helper, sources, target.dialogId, comment, !options.silent) {
+                    checkForward()
+                    resolveForwardTopMessage(controller, key.account.slot, target)
+                }
             } else {
+                val replyTop = resolveForwardTopMessage(controller, key.account.slot, target)
+                sendForwardComment(helper, comment, target.dialogId, replyTop, !options.silent)
                 val objs = ArrayList(sources.map { MessageObject(key.account.slot, it, false, false) })
                 val refused = helper.sendMessage(objs, target.dialogId, options.hideSender || options.hideCaptions, options.hideCaptions, !options.silent, 0, replyTop, -1, 0L)
                 check(refused == 0) { "该会话没有接收全部所选消息，请打开会话核对。" }

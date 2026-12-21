@@ -29,6 +29,9 @@ internal sealed interface ChatDisplayItem {
     val messages: List<CachedMessage>
     val oldestGap: Boolean
 
+    fun containsMessage(id: Int?): Boolean = id != null &&
+        (lead.id == id || this is Album && items.any { it.id == id })
+
     @Immutable
     data class Single(val message: CachedMessage) : ChatDisplayItem {
         override val key: Any get() = message.id
@@ -60,21 +63,23 @@ internal fun List<CachedMessage>.reactionHost(): CachedMessage = firstOrNull { i
  */
 internal fun buildChatDisplayItems(messages: List<CachedMessage>): List<ChatDisplayItem> {
     if (messages.isEmpty()) return emptyList()
+    fun albumMedia(row: CachedMessage) = !row.service && when (row.media?.kind) {
+        MediaKind.Photo, MediaKind.Video -> true
+        else -> false
+    }
     val out = ArrayList<ChatDisplayItem>(messages.size)
     var i = 0
     while (i < messages.size) {
         val current = messages[i]
         val gid = current.source?.grouped_id ?: 0L
-        val albumMedia = current.media?.kind in listOf(MediaKind.Photo, MediaKind.Video) && !current.service
-        if (gid != 0L && albumMedia) {
+        if (gid != 0L && albumMedia(current)) {
             val run = ArrayList<CachedMessage>(4)
             run.add(current)
             var j = i + 1
             while (j < messages.size) {
                 val next = messages[j]
                 val nextGid = next.source?.grouped_id ?: 0L
-                val nextAlbumMedia = next.media?.kind in listOf(MediaKind.Photo, MediaKind.Video) && !next.service
-                if (nextGid == gid && nextAlbumMedia && next.mine == current.mine) {
+                if (nextGid == gid && next.mine == current.mine && albumMedia(next)) {
                     run.add(next)
                     j++
                 } else break

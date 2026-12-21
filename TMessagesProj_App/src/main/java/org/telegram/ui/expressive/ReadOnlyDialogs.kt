@@ -37,6 +37,8 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
@@ -116,6 +118,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
 ) {
     var generation by remember { mutableIntStateOf(0) }
     var avatarEpoch by remember { mutableIntStateOf(0) }
+    var searchRevision by remember { mutableIntStateOf(0) }
     val pulse = remember { Channel<Int>(Channel.CONFLATED) }
     val avatarDirty = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     LaunchedEffect(pulse) {
@@ -127,7 +130,8 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
         }
     }
     DisposableEffect(Unit) {
-        val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
+        val observer = NotificationCenter.NotificationCenterDelegate { id, slot, args ->
+            if (invalidatesOfflineDialogs(id, slot, UserConfig.selectedAccount, args)) searchRevision++
             if (id == NotificationCenter.appDidLogout || id == NotificationCenter.onDatabaseReset) {
                 bootstrappedDialogAccounts.clear()
                 ChatAutoDownloadCoordinator.clear()
@@ -137,22 +141,11 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             }
             pulse.trySend(id)
         }
-        val events = intArrayOf(
-            NotificationCenter.dialogsNeedReload,
+        val events = OFFLINE_DIALOG_EVENTS + intArrayOf(
             NotificationCenter.updateInterfaces,
             NotificationCenter.mainUserInfoChanged,
-            NotificationCenter.appDidLogout,
-            NotificationCenter.dialogFiltersUpdated,
             NotificationCenter.fileLoaded,
-            NotificationCenter.onDatabaseReset,
-            NotificationCenter.contentSettingsLoaded,
-            // P1-11: mute icon follows notification settings changes from anywhere.
-            NotificationCenter.notificationsSettingsUpdated,
-            // P2-B7: draft indicator.
-            NotificationCenter.newDraftReceived,
-            NotificationCenter.dialogsUnreadReactionsCounterChanged,
-            // The badge of a forum is made of its topics.
-            NotificationCenter.topicsDidLoaded
+            NotificationCenter.newDraftReceived
         )
         for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) for (e in events) NotificationCenter.getInstance(a).addObserver(observer, e)
         val global = NotificationCenter.getGlobalInstance()
@@ -209,23 +202,22 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
         val archivedDialogs = remember(selected, generation) {
             controller.getDialogs(1).filter { isSupportedDialogId(it.id) }
         }
-        val folders = remember(selected, generation) {
+        val evidence = rememberForumEvidence(selected, mainDialogs, archivedDialogs)
+        val listBadges = remember(selected, generation, evidence) { DialogListBadges(accountInstance, evidence) }
+        val folders = remember(selected, generation, listBadges) {
             buildList {
-                val allUnread = mainDialogs.count { controller.isDialogUnreadForList(it) }
+                val allUnread = listBadges.count(mainDialogs)
                 add(DialogFolder(0, "全部", allUnread))
                 val combined = (mainDialogs + archivedDialogs).distinctBy { it.id }
                 controller.dialogFilters
                     .filter { !it.isDefault() && !it.name.isNullOrBlank() }
                     .sortedBy { it.order }
                     .forEach { filter ->
-                        val count = combined.count { d ->
-                            controller.isDialogUnreadForList(d) &&
-                                runCatching { filter.includesDialog(accountInstance, d.id, d) }.getOrDefault(false)
-                        }
+                        val count = listBadges.count(combined, filter)
                         add(DialogFolder(filter.id, filter.name.orEmpty(), count, locked = filter.locked))
                     }
                 if (archivedDialogs.isNotEmpty()) {
-                    val archiveUnread = archivedDialogs.count { controller.isDialogUnreadForList(it) }
+                    val archiveUnread = listBadges.count(archivedDialogs)
                     add(DialogFolder(ARCHIVE_FOLDER_ID, "归档", archiveUnread, isArchive = true))
                 }
             }
@@ -241,7 +233,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             val sp = activeFilter?.pinnedDialogs
             if (sp == null) emptyMap() else (0 until sp.size()).associate { sp.keyAt(it) to sp.valueAt(it) }
         }
-        val rows = remember(selected, generation, activeFolderId, avatarEpoch) {
+        val rows = remember(selected, generation, activeFolderId, avatarEpoch, listBadges) {
             val sourceDialogs = when (activeFolderId) {
                 0 -> mainDialogs
                 ARCHIVE_FOLDER_ID -> archivedDialogs
@@ -249,7 +241,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                     val filter = activeFilter
                     if (filter == null) mainDialogs else {
                         val matched = (mainDialogs + archivedDialogs).distinctBy { it.id }.filter { d ->
-                            runCatching { filter.includesDialog(accountInstance, d.id, d) }.getOrDefault(false)
+                            runCatching { listBadges.includes(filter, d) }.getOrDefault(false)
                         }
                         val byId = matched.associateBy { it.id }
                         orderFolderDialogIds(matched.map { it.id to it.last_message_date }, folderPinnedRank).mapNotNull { byId[it] }
@@ -275,12 +267,8 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                 }
                 val latestObject = controller.dialogMessage.get(d.id)?.firstOrNull()
                 val latest = latestObject?.messageOwner
-                val preview = when {
-                    latest == null -> ""
-                    latest is TLRPC.TL_messageService -> serviceMessageText(selected.slot, latest, latestObject).replace('\n', ' ').trim()
-                    else -> formatDialogPreview(latest, ignoredRestrictions)
-                }
-                val badges = dialogBadges(selected.slot, d, chat)
+                val preview = currentDialogPreview(selected.slot, latestObject, ignoredRestrictions)
+                val badges = listBadges.badges(d, chat)
                 // P2-B7: draft, typing, mentions / reactions, sender name, ticks and online dot.
                 val draft = runCatching { MediaDataController.getInstance(selected.slot).getDraft(d.id, 0) }.getOrNull()
                     .let { shownDraft(it, latest?.date ?: d.last_message_date, badges.unread, chat) }
@@ -313,17 +301,26 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                     senderPrefix = senderPrefix,
                     outState = outState,
                     online = online,
-                    forum = chat?.forum == true
+                    badgeUnit = badges.unit
                 )
             }
         }
         val dialogActions = remember(selected, activeFolderId) { nativeDialogListActions(selected, activeFolderId) }
         val position = listPositions.getOrPut("${selected.key}/$activeFolderId") { LazyListState() }
-        val forums = remember(rows) { rows.mapNotNullTo(HashSet()) { row -> row.id.takeIf { row.forum } } }
-        LaunchedEffect(selected, position, forums) {
-            if (forums.isNotEmpty()) {
-                snapshotFlow { position.layoutInfo.visibleItemsInfo.mapNotNull { item -> (item.key as? Long)?.takeIf { it in forums } } }
-                    .collect { shown -> shown.forEach { preloadForumTopics(selected.slot, it) } }
+        val pendingForums by rememberUpdatedState(remember(rows) {
+            rows.mapNotNullTo(HashSet<Long>()) { row -> row.id.takeIf { row.pendingForum } }
+        })
+        val waitingForNetwork = rememberWaitingForNetwork(selected.slot)
+        LaunchedEffect(selected, position, waitingForNetwork) {
+            var previous = emptySet<Long>()
+            snapshotFlow {
+                val pending = pendingForums
+                if (pending.isEmpty()) emptySet<Long>() else position.layoutInfo.visibleItemsInfo.mapNotNullTo(HashSet<Long>()) { item ->
+                    (item.key as? Long)?.takeIf { it in pending }
+                }
+            }.collect { shown ->
+                for (id in shown) if (id !in previous) preloadForumBadge(selected, id, waitingForNetwork)
+                previous = shown
             }
         }
         var paginationEpoch by remember(selected) { mutableIntStateOf(0) }
@@ -338,6 +335,9 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             generation++
         }
         val globalSearch = remember(selected) { nativeGlobalSearchProvider(selected) }
+        // Reject a click or a late page as soon as the notification arrives, even before recomposition.
+        val revision = searchRevision
+        val offlineSearch = remember(selected, revision) { nativeOfflineDialogSearch(selected) { searchRevision == revision } }
         val targetFolderId = if (activeFolderId == ARCHIVE_FOLDER_ID) 1 else 0
         val includeArchived = activeFilter?.let { (it.flags and MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED) == 0 } == true
         val isLoadingDialogs = controller.isLoadingDialogs(targetFolderId) ||
@@ -389,10 +389,11 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             folders = folders,
             selectedFolderId = activeFolderId,
             onSelectFolder = { view.folderId = it },
-            onOpen = onOpen?.let { open -> { row -> open(selected, row) } },
+            onOpen = onOpen?.let { open -> { row -> if (view.query.isBlank() || activeDialogSearchAccount(selected)) open(selected, row) } },
             actions = dialogActions,
             globalSearch = globalSearch,
-            onOpenGlobalMessage = onOpenWithAnchor?.let { openAnchor -> { row, msgId -> openAnchor(selected, row, msgId) } },
+            offlineSearch = offlineSearch,
+            onOpenGlobalMessage = onOpenWithAnchor?.let { openAnchor -> { row, msgId -> if (activeDialogSearchAccount(selected)) openAnchor(selected, row, msgId) } },
             onMultiSelectChanged = onMultiSelectChanged,
             activeDialogId = activeDialogId,
             onRefresh = {
@@ -482,6 +483,13 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
     holder.SaveableStateProvider(selected.key) { content(selected) }
 }
 
+internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRestrictions: Set<String>): String =
+    when (val latest = message?.messageOwner) {
+        null -> ""
+        is TLRPC.TL_messageService -> serviceMessageText(slot, latest, message).replace('\n', ' ').trim()
+        else -> formatDialogPreview(latest, ignoredRestrictions)
+    }
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun ReadOnlyDialogRows(
     rows: List<DialogRow>,
@@ -500,6 +508,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
     isLoading: Boolean = false,
     hasMore: Boolean = false,
     onLoadMore: () -> Unit = {},
+    offlineSearch: OfflineDialogSearch? = null,
     /** P2-B7: pull-to-refresh reloads the first dialog page from the server. */
     onPullRefresh: (suspend () -> Unit)? = null
 ) {
@@ -517,14 +526,21 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
 
     // Global cloud search state
     var searchTab by view::searchTab
-    val globalPeers = view.found?.peers.orEmpty()
-    val globalMessages = view.found?.messages.orEmpty()
-    val globalNextCursor = view.found?.nextCursor
-    val globalReachedEnd = view.found?.reachedEnd != false
-    var globalLoading by remember { mutableStateOf(false) }
-    var globalLoadingMore by remember { mutableStateOf(false) }
-    var globalError by remember { mutableStateOf<String?>(null) }
-    var globalOffline by remember { mutableStateOf(false) }
+    val trimmedQuery = query.trim()
+    val tab = searchTab
+    val cloud = view.found?.takeIf { it.isFor(trimmedQuery, tab) }
+    val globalPeers = cloud?.peers.orEmpty()
+    val globalMessages = cloud?.messages.orEmpty()
+    val globalNextCursor = cloud?.nextCursor
+    val globalReachedEnd = cloud?.reachedEnd != false
+    val cloudRequest = remember(view, globalSearch, trimmedQuery, tab) { Any() }
+    val cloudScope = key(cloudRequest) { rememberCoroutineScope() }
+    var globalLoading by remember(cloudRequest) {
+        mutableStateOf(globalSearch != null && cloud == null && cloudDialogQueryAllowed(trimmedQuery))
+    }
+    var globalLoadingMore by remember(cloudRequest) { mutableStateOf(false) }
+    var globalError by remember(cloudRequest) { mutableStateOf<String?>(null) }
+    var globalOffline by remember(cloudRequest) { mutableStateOf(false) }
     var globalSearchEpoch by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(selectedFolderId) {
@@ -543,17 +559,17 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
         onDispose { onMultiSelectChanged?.invoke(false) }
     }
 
-    val trimmedQuery = query.trim()
-    LaunchedEffect(trimmedQuery, searchTab, globalSearch, globalSearchEpoch) {
+    LaunchedEffect(cloudRequest, globalSearchEpoch) {
         // Coming back from a chat that was opened out of these results must not search for them again.
-        val known = view.found?.isFor(trimmedQuery, searchTab) == true
-        if (globalSearch == null || trimmedQuery.length < 2 || known) {
+        val known = cloud != null
+        if (globalSearch == null || !cloudDialogQueryAllowed(trimmedQuery) || known) {
             if (!known) view.found = null
             globalLoading = false
             globalError = null
             globalOffline = false
             return@LaunchedEffect
         }
+        view.found = null
         delay(350)
         if (!globalSearch.isOnline()) {
             globalOffline = true
@@ -567,8 +583,12 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
         globalError = null
         try {
             val peers = globalSearch.searchPeers(trimmedQuery)
-            val page = globalSearch.searchMessages(trimmedQuery, searchTab, null)
-            view.found = CloudSearchResults(trimmedQuery, searchTab, peers, page.items, page.nextCursor, page.reachedEnd)
+            currentCoroutineContext().ensureActive()
+            if (view.query.trim() != trimmedQuery || view.searchTab != tab) return@LaunchedEffect
+            val page = globalSearch.searchMessages(trimmedQuery, tab, null)
+            currentCoroutineContext().ensureActive()
+            if (view.query.trim() != trimmedQuery || view.searchTab != tab) return@LaunchedEffect
+            view.found = CloudSearchResults(trimmedQuery, tab, peers, page.items, page.nextCursor, page.reachedEnd)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -855,6 +875,26 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             }
         }
     }
+    val loadedIds = remember(rows, trimmedQuery.isNotEmpty()) {
+        if (trimmedQuery.isEmpty()) emptySet<Long>() else rows.mapTo(HashSet()) { it.id }
+    }
+    val offline = rememberOfflineDialogs(offlineSearch, view, selectedFolderId, loadedIds)
+    val latestOffline by rememberUpdatedState(offline)
+    val latestOnOpen by rememberUpdatedState(onOpen)
+    val offlineOpenScope = key(offline, activeDialogId, multiSelectMode, tab) { rememberCoroutineScope() }
+    fun openRow(row: DialogRow) {
+        if (latestOffline !== offline || view.query.trim() != trimmedQuery || onOpen == null) return
+        if (trimmedQuery.isEmpty() || offlineSearch == null) {
+            latestOnOpen?.invoke(row)
+        } else {
+            offline.open(offlineOpenScope, offlineSearch, view, row, onError = { actionError = it }) {
+                latestOnOpen?.invoke(it)
+            }
+        }
+    }
+    val filtered = remember(rows, unread, trimmedQuery, offline.rows, multiSelectMode) {
+        matchingDialogRows(rows, offline.rows, trimmedQuery, unread, multiSelectMode)
+    }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -870,18 +910,12 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
         Spacer(Modifier.weight(1f))
         val unreadTotal = remember(rows) { rows.count { it.hasUnread } }
         Text(
-            if (unread) "未读 · $unreadTotal" else "会话 · ${rows.size}",
+            if (trimmedQuery.isNotEmpty()) "本机 · ${filtered.size}" else if (unread) "未读 · $unreadTotal" else "会话 · ${rows.size}",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-    }
-    val filtered = remember(rows, unread, trimmedQuery) {
-        rows.filter {
-            (!unread || it.hasUnread) &&
-                (trimmedQuery.isEmpty() || it.name.contains(trimmedQuery, ignoreCase = true) || it.preview.contains(trimmedQuery, ignoreCase = true))
-        }
     }
     var autoPagesUsed by remember(selectedFolderId, unread) { mutableIntStateOf(0) }
     LaunchedEffect(filtered.isEmpty(), hasMore, isLoading, selectedFolderId, unread, trimmedQuery) {
@@ -900,7 +934,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                 }
         }
     }
-    val showGlobalSection = globalSearch != null && trimmedQuery.length >= 2
+    val showGlobalSection = globalSearch != null && cloudDialogQueryAllowed(trimmedQuery)
     // Only the "pulling or not" edge recomposes this list; the indicator lambda reads the fraction itself.
     val pulling by remember(pullState) { derivedStateOf { pullState.distanceFraction > 0f } }
     if (pullRefreshing) {
@@ -942,7 +976,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                 )
             }
         }
-        if (filtered.isEmpty() && !showGlobalSection) item("empty") {
+        if (filtered.isEmpty() && !showGlobalSection && !offline.loading && !offline.failed) item("empty") {
             Column(
                 Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 32.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -956,6 +990,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                 )
                 Text(
                     when {
+                        trimmedQuery.isNotEmpty() -> "没有匹配会话"
                         rows.isEmpty() && isLoading -> "正在加载会话列表…"
                         rows.isEmpty() -> "暂无会话，点击右下角开始聊天"
                         else -> "没有匹配会话"
@@ -966,6 +1001,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             }
         }
         items(filtered, key = { it.id }, contentType = { "dialog" }) { row ->
+            val storedOnly = trimmedQuery.isNotEmpty() && row.id !in loadedIds
             val isSelected = row.id in selectedIds
             val isActiveDetail = activeDialogId != null && activeDialogId == row.id
             val cardColor = when {
@@ -974,7 +1010,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                 row.pinned -> MaterialTheme.colorScheme.surfaceContainer
                 else -> MaterialTheme.colorScheme.surfaceContainerLow
             }
-            val clickModifier = if (actions != null) {
+            val clickModifier = if (actions != null && !storedOnly) {
                 Modifier.combinedClickable(
                     onClickLabel = if (multiSelectMode) "切换选中" else "阅读本机缓存",
                     onLongClickLabel = "多选会话",
@@ -985,15 +1021,15 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                         if (multiSelectMode) {
                             selectedIds = if (isSelected) selectedIds - row.id else selectedIds + row.id
                         } else {
-                            onOpen?.invoke(row)
+                            openRow(row)
                         }
                     }
                 )
             } else if (onOpen != null) {
-                Modifier.clickable(onClickLabel = "阅读本机缓存") { onOpen(row) }
+                Modifier.clickable(onClickLabel = "阅读本机缓存") { openRow(row) }
             } else Modifier
-            val a11yActions = remember(row, actions) {
-                if (actions == null) emptyList()
+            val a11yActions = remember(row, actions, storedOnly) {
+                if (actions == null || storedOnly) emptyList()
                 else listOf(
                     CustomAccessibilityAction(if (row.pinned) "取消置顶会话" else "置顶会话") {
                         scope.launch { runCatching { actions.pin(row.id, !row.pinned) }.onSuccess { onRefresh() }.onFailure { actionError = it.message } }
@@ -1093,23 +1129,38 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                     }
                     if (row.unreadReactions > 0) {
                         Badge(containerColor = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.semantics { contentDescription = if (row.forum) "${row.unreadReactions} 个话题有新回应" else "${row.unreadReactions} 个未读回应" }) { Text("❤") }
+                            modifier = Modifier.semantics { contentDescription = row.reactionBadgeDescription }) { Text("❤") }
                     }
                     if (row.mentions > 0) {
                         Badge(containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.semantics { contentDescription = if (row.forum) "${row.mentions} 个话题提到你" else "${row.mentions} 条提及" }) { Text("@", fontWeight = FontWeight.Bold) }
+                            modifier = Modifier.semantics { contentDescription = row.mentionBadgeDescription }) { Text("@", fontWeight = FontWeight.Bold) }
                     }
                     if (row.count > 0) {
                         Badge(
                             containerColor = if (row.muted) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.primary,
                             contentColor = if (row.muted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.semantics { contentDescription = if (row.forum) "${row.count} 个话题未读" else "${row.count} 条未读" }
-                        ) { Text(row.count.toString(), fontWeight = FontWeight.SemiBold) }
+                            modifier = Modifier.semantics { contentDescription = row.unreadBadgeDescription }
+                        ) { Text(row.unreadBadgeText, fontWeight = FontWeight.SemiBold) }
                     } else if (row.marked) {
                         Badge(
                             containerColor = if (row.muted) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.primary,
                             modifier = Modifier.semantics { contentDescription = "已标为未读" }
                         )
+                    }
+                }
+            }
+        }
+        if (!multiSelectMode && (offline.loading || offline.failed || offline.next != null)) {
+            item("offline-search-more") {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                    when {
+                        offline.loading -> Text("正在查找本机会话…", style = MaterialTheme.typography.bodySmall)
+                        offline.failed -> {
+                            Text("本机会话查找失败", style = MaterialTheme.typography.bodySmall)
+                            TextButton(onClick = offline::more) { Text(Ex.retry) }
+                        }
+                        else -> TextButton(onClick = offline::more) { Text("加载更多本机会话") }
                     }
                 }
             }
@@ -1201,7 +1252,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                             shape = RoundedCornerShape(20.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
                             modifier = Modifier.fillMaxWidth().clickable {
-                                onOpen?.invoke(peer.toDialogRow())
+                                if (view.found === cloud && cloud?.isFor(view.query.trim(), view.searchTab) == true) onOpen?.invoke(peer.toDialogRow())
                             }
                         ) {
                             Row(
@@ -1258,6 +1309,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                         shape = RoundedCornerShape(20.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier.fillMaxWidth().clickable {
+                            if (view.found !== cloud || cloud?.isFor(view.query.trim(), view.searchTab) != true) return@clickable
                             val row = hit.toDialogRow()
                             if (onOpenGlobalMessage != null) onOpenGlobalMessage(row, hit.messageId)
                             else onOpen?.invoke(row)
@@ -1288,11 +1340,13 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                                 enabled = !globalLoadingMore,
                                 onClick = {
                                     val cursor = globalNextCursor ?: return@FilledTonalButton
+                                    if (view.found !== cloud || cloud?.isFor(view.query.trim(), view.searchTab) != true) return@FilledTonalButton
                                     globalLoadingMore = true
-                                    scope.launch {
+                                    cloudScope.launch {
                                         try {
-                                            val page = globalSearch.searchMessages(trimmedQuery, searchTab, cursor)
-                                            view.found?.takeIf { it.isFor(trimmedQuery, searchTab) && it.nextCursor == cursor }?.let {
+                                            val page = globalSearch.searchMessages(trimmedQuery, tab, cursor)
+                                            currentCoroutineContext().ensureActive()
+                                            view.found?.takeIf { it === cloud && it.isFor(view.query.trim(), view.searchTab) && it.nextCursor == cursor }?.let {
                                                 view.found = it.copy(
                                                     messages = (it.messages + page.items).distinctBy { hit -> hit.dialogId to hit.messageId },
                                                     nextCursor = page.nextCursor,

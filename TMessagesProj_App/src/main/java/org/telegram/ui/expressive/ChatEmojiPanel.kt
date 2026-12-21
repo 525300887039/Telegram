@@ -20,9 +20,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
@@ -287,7 +291,36 @@ internal fun fileRefParentForPanelDocument(slot: Int, doc: TLRPC.Document): Any 
     return if (MessageObject.isGifDocument(doc) || MessageObject.isVideoDocument(doc)) "gif" else "recent"
 }
 
-internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
+/** Reply lookup may suspend. GIF thumbnail preparation can defer the native handoff once more. */
+internal suspend fun <T> sendPanelDocument(
+    kind: MediaKind, restriction: (MediaKind) -> String?,
+    resolveReply: suspend () -> T, submit: suspend (T, () -> Boolean) -> Unit
+) {
+    val reply = resolveReply()
+    currentCoroutineContext().ensureActive()
+    restriction(kind)?.let { throw NotSubmitted(it) }
+    submit(reply) { restriction(kind) == null }
+}
+
+/** Never announce submission on thumbnail scheduling. Revoke any callback still pending at timeout. */
+internal suspend fun awaitPanelEnqueue(
+    allowed: () -> Boolean,
+    submit: (current: () -> Boolean, queued: (Boolean) -> Unit) -> Unit
+) {
+    val result = CompletableDeferred<Boolean>()
+    try {
+        submit({ result.isActive && allowed() }, { result.complete(it) })
+        when (withTimeoutOrNull(30_000L) { result.await() }) {
+            true -> Unit
+            false -> throw NotSubmitted("未能加入发送队列，请核对账号、发言身份和权限。")
+            null -> error("未能确认提交结果，请先核对聊天记录。")
+        }
+    } finally {
+        result.cancel()
+    }
+}
+
+internal fun nativeStickerPanelProvider(key: ChatKey, restriction: (MediaKind) -> String?): StickerPanelProvider {
     val controller = MessagesController.getInstance(key.account.slot)
     val mediaData = MediaDataController.getInstance(key.account.slot)
 
@@ -305,9 +338,11 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
 
     suspend fun resolveReplyObject(replyId: Int): MessageObject? {
         if (replyId <= 0) return null
-        val cached = runCatching {
+        val cached = try {
             loadCachedMessage(key, replyId)?.source
-        }.getOrNull()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { null }
         val msg = cached ?: TLRPC.TL_message().apply {
             id = replyId
             peer_id = controller.getPeer(key.dialogId)
@@ -316,13 +351,21 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
         return MessageObject(key.account.slot, msg, false, false)
     }
 
-    suspend fun sendDocument(doc: TLRPC.Document, replyId: Int, top: MessageObject?) {
-        val arguments = key.outgoingArguments()
-        val reply = resolveReplyObject(replyId) ?: top
-        check(arguments.confirmedSenderId == key.outgoingArguments().confirmedSenderId) { "发言身份已变化，请重新核对。" }
-        SendMessagesHelper.getInstance(key.account.slot).sendSticker(
-            doc, null, key.dialogId, reply, top, null, null, null, true, 0, 0, true, null, arguments, 0L, 0L, null
-        )
+    suspend fun sendDocument(doc: TLRPC.Document, replyId: Int, kind: MediaKind) {
+        val sender = key.outgoingArguments().confirmedSenderId
+        sendPanelDocument(kind, restriction, { resolveReplyObject(replyId) }) { reply, stillAllowed ->
+            val top = resolveTopMsg()
+            check(key.topicId == 0L || top != null) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
+            awaitPanelEnqueue(stillAllowed) { current, queued ->
+                val arguments = key.outgoingArguments {
+                    runCatching { current() && key.outgoingArguments().confirmedSenderId == sender }.getOrDefault(false)
+                }
+                check(sender == arguments.confirmedSenderId) { "发言身份已变化，请重新核对。" }
+                SendMessagesHelper.getInstance(key.account.slot).sendPanelDocument(
+                    doc, key.dialogId, reply ?: top, top, arguments
+                ) { queued(it) }
+            }
+        }
     }
 
     return StickerPanelProvider(
@@ -396,7 +439,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                 check(chat != null && ChatObject.canSendStickers(chat)) { "当前群组不允许发送贴纸。" }
             }
             val doc = choice.document ?: error("贴纸文件不可用。")
-            sendDocument(doc, replyId, resolveTopMsg())
+            sendDocument(doc, replyId, MediaKind.Sticker)
         },
         canSendGifs = {
             if (!permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) false
@@ -421,7 +464,6 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                 val chat = controller.getChat(-key.dialogId)
                 check(chat != null && ChatObject.canSendStickers(chat)) { "当前群组不允许发送 GIF。" }
             }
-            val top = resolveTopMsg()
             if (choice.inlineQueryId != 0L && choice.inlineResultId.isNotBlank()) {
                 check(!isSecretDialog(key.dialogId)) { "私密聊天不支持在线 GIF。" }
                 val req = TLRPC.TL_messages_sendInlineBotResult().apply {
@@ -439,13 +481,14 @@ internal fun nativeStickerPanelProvider(key: ChatKey): StickerPanelProvider {
                         send_as = it
                     }
                 }
-                val updates = sendExpressiveRpc(key.account.slot, req) as? TLRPC.Updates
-                if (updates != null) {
-                    controller.processUpdates(updates, false)
-                }
+                currentCoroutineContext().ensureActive()
+                restriction(MediaKind.Gif)?.let { throw NotSubmitted(it) }
+                val updates = sendTimedExpressiveRpc(key.account.slot, req, "GIF 发送结果尚未确认，请先核对聊天记录。")
+                    as? TLRPC.Updates ?: error("GIF 发送结果尚未确认，请先核对聊天记录。")
+                if (key.account.isCurrent()) controller.processUpdates(updates, false)
             } else {
                 val doc = choice.document ?: error("GIF 文件不可用。")
-                sendDocument(doc, replyId, top)
+                sendDocument(doc, replyId, MediaKind.Gif)
             }
         },
         searchOnlineGifs = if (isSecretDialog(key.dialogId)) null else { queryText ->
@@ -510,7 +553,8 @@ internal fun ChatEmojiStickerPanel(
     var sending by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var mediaRevision by remember { mutableIntStateOf(0) }
-    val scope = rememberCoroutineScope()
+    // Confirmed sends outlive panel dismissal, just like a confirmed composer submission.
+    val scope = submissionScope
 
     val slot = provider.accountSlot
     val pulse = remember(slot) { Channel<Unit>(Channel.CONFLATED) }
@@ -612,7 +656,7 @@ internal fun ChatEmojiStickerPanel(
             scope.launch {
                 try {
                     provider.sendSticker(chosen, replyToId)
-                    onStickerSent("已发送贴纸 ${chosen.emoji}")
+                    onStickerSent("已提交贴纸 ${chosen.emoji}")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -633,7 +677,7 @@ internal fun ChatEmojiStickerPanel(
             scope.launch {
                 try {
                     provider.sendGif(chosen, replyToId)
-                    onStickerSent("已发送 GIF 动图")
+                    onStickerSent("已提交 GIF 动图，请在聊天记录中核对。")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -905,7 +949,7 @@ internal fun ChatEmojiStickerPanel(
                                 provider.sendSticker(chosen, replyToId)
                                 sending = false
                                 previewSticker = null
-                                onStickerSent("已发送贴纸 ${chosen.emoji}")
+                                onStickerSent("已提交贴纸 ${chosen.emoji}")
                             } catch (cancelled: CancellationException) {
                                 sending = false; throw cancelled
                             } catch (failure: Exception) {
@@ -946,7 +990,7 @@ internal fun ChatEmojiStickerPanel(
                                 provider.sendGif(chosen, replyToId)
                                 sending = false
                                 previewGif = null
-                                onStickerSent("已发送 GIF 动图")
+                                onStickerSent("已提交 GIF 动图，请在聊天记录中核对。")
                             } catch (cancelled: CancellationException) {
                                 sending = false; throw cancelled
                             } catch (failure: Exception) {

@@ -2,7 +2,7 @@
 
 2026-12-20 盘点基线 · 第一阶段候选提交 `28bef2b513e7783af36b7249430e5cfea9976d47` · Telegram Android 客户端 13.4.4（74079）
 
-**建议先用它读频道、试用普通聊天，重要通知保留一个可靠的接收端。** 第一阶段已经完成草稿、分享、评论确认和本机交接保护，并在未登录隔离设备上完成复验。作为唯一主力客户端之前，仍需用获授权的收件端及第二台设备核对真实送达、跨设备草稿和后台通知。
+**建议先用它读频道、试用普通聊天，重要通知保留一个可靠的接收端。** 第一阶段已复验草稿、分享、评论确认和本机交接保护。第二阶段的[第二阶段通知复验记录](evidence/telegram-tablet-tb321fu/13.4.4-a7-05f82a7.md)补充了已读范围、推送注册归属和后台限制的本机证据。作为唯一主力客户端之前，仍需用获授权的收件端及第二台设备核对真实送达、跨设备草稿和后台通知。
 
 这里按中文用户日常在手机和平板之间切换、处理私聊、群组和频道的场景排序。若日常工作依赖通话，来电与蓝牙验收应与收发验收一起进行。文中的优先级和试用门槛是本轮建议，历史验收只适用于其标明的版本。
 
@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | 看频道、翻历史、从搜索或引用回到原文 | 优先试用 | 已有首条未读、历史补页、位置恢复和图片查看器。聊天内云端搜索只取首批结果，评论区返回原消息的能力较少 |
 | 私聊、群聊、收藏消息、照片与语音 | 用可核对结果的会话试用 | 有发送状态、取消和失败重试。真实断网重连、相册部分成功和跨端草稿尚缺接收端记录 |
-| 从系统分享、通知快捷回复、频道发评论 | 优先修复 | 这些入口与聊天输入框的草稿保护、附件检查和发送确认存在差异 |
+| 从系统分享、通知快捷回复、频道发评论 | 可在测试会话试用 | 本机草稿保护和失败保留已测，仍需收件端核对发言身份、话题、附件和实际发送次数 |
 | 依赖锁屏通知、多账号提醒、通话 | 暂时保留备用客户端 | 设备权限、FCM 令牌、账号注册和真实投递是四件事。现有测试没有覆盖从服务端发出到接听或回复的全过程 |
 | 私密聊天、限时内容 | 先明确本机数据保留规则 | 发送后的本机提交副本有独立生命周期。清理媒体缓存、删除聊天消息和清理副本是不同操作 |
 | 对外分发 | 暂缓 | 当前包用示例证书，应用标签仍为 `Telegram`。独立品牌、更新兼容性、API 与推送配置、远程构建和设备验收要单独完成 |
@@ -20,7 +20,7 @@
 ### 现在试用时，哪些设置最有用
 
 - 在[设置 → 聊天与媒体体验](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveSettings.kt#L247)可以调整三个[默认值](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressivePreferences.kt#L14)。发送前二次确认默认关闭，自动标为已读、自动下载可见媒体与头像默认开启。常切号时可开启发送确认，公开评论仍需自己核对身份与帖子，见 A4。
-- 普通消息按[可见停留 300 毫秒](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatReadPosition.kt#L18)推进已读位置，提及和回应另有[600 毫秒规则](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatSeenContent.kt#L14)。关闭自动已读后，仍可手动标记。打开聊天时[移除系统通知](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt#L134)是另一项行为。
+- 普通消息按[可见停留 300 毫秒](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatReadPosition.kt#L18)推进已读位置，提及和回应另有[600 毫秒规则](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatSeenContent.kt#L14)。关闭自动已读后，仍可手动标记。进入聊天不再直接清掉整个会话的通知。普通消息、内容和回应按各自的已读范围处理。
 - 发送结果不明时先核对聊天记录与另一端。聊天工具中的“提交副本”只能帮助找回文字和附件名称，无法证明发送成功。对明确标为失败的消息，优先从原消息重试。
 
 ## 2. 版本、构建和设备证据
@@ -77,7 +77,7 @@
 | F13 隐私与安全 | 应用锁、生物识别、登录会话、隐私例外、黑名单、私密聊天与自毁计时 | 提交副本保留范围和删除语义要收紧。需核对锁屏通知、切号、密聊双端删除和计时到期后的本机内容 |
 | F14 Premium、Stars、礼物与商业功能 | 识别部分付费内容、账单及会员限制，依据账号调整附件上限 | [付费消息确认](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt#L306)与付费转发未接入，未找到完整购买、礼物、商业管理流程 |
 | F15 分支扩展 | [频道回应排行](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveReactionRank.kt)、未读与日期范围、原文定位、下载与本地归档等选项 | 复核统计范围、空结果、过期原文和扩展设置的隐私说明。扩展功能独立于消息可靠性验收 |
-| F16 系统入口 | 通知定位、快捷回复、标已读、系统分享、多目标、邀请、用户名、帖子、贴纸与代理链接 | 分享过程缺少逐目标结果和话题选择。需核对冷启动、后台回收、锁定、多账号、多次点击和过期操作 |
+| F16 系统入口 | 通知定位、快捷回复、标已读、系统分享、多目标、邀请、用户名、帖子、贴纸与代理链接 | 分享已按目标分别处理，需在收件端核对话题、逐项结果，以及冷启动、后台回收、锁定、多账号、多次点击和过期操作 |
 
 ### 最近 33 个提交改变了什么
 
@@ -88,7 +88,7 @@
 
 ## 4. 最值得先修的日常问题
 
-以下将证据分为 **JVM 复现**、**代码可确认** 和 **待实测**。JVM 复现只指实际运行过的导航或数据处理逻辑。代码可确认指入口和分支可从源码核对。用户最终收到几条、哪台设备显示了什么，仍需在获授权的会话上核实。
+以下保留最初盘点发现的问题。A1–A5、A8 的后续处理见[第一阶段复验](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)，A6 和 A7 按本次复验更新。证据分为 **JVM 复现**、**代码可确认** 和 **待实测**。JVM 复现只指实际运行过的导航或数据处理逻辑。代码可确认指入口和分支可从源码核对。用户最终收到几条、哪台设备显示了什么，仍需在获授权的会话上核实。
 
 ### P0 · 防止丢内容、误发和重复发送
 
@@ -111,18 +111,19 @@
 
 #### A6　消息最终结果和本地副本
 
-[提交检查](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt#L618)发现本机已有匹配的发送中或已发送记录后，就允许提交下一条。收件端何时收到仍需单独核对。记录未出现时有[核对提示](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatComposerParts.kt#L114)，[重试](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt#L489)会重新检查原消息。还需实测已接管但上传失败、进程被回收、重连晚到回执，以及相册部分成功后再次提交。建议在正文之外明确显示等待网络、上传、服务端确认、失败或待核对。只有确认失败的项才提供重试，状态未知先核对记录。
+[交接检查](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt)收到发送状态变化后，继续[核对 SQLite 中的出站记录](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/SubmissionStorage.kt)。清除输入框说明本机队列已接管。服务端是否确认、何时送到收件端、对端看到几份，需要分别记录。重点复测切网、上传失败、系统回收、重连晚到回执和相册部分成功，避免再次提交结果未知的项。
 
-[草稿存储](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatDraftStore.kt#L184)在正常接管和手动保留时都复制整份草稿 JSON，可能包含下一条正在输入的文字。副本随登录身份保存，[七天清理](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatDraftStore.kt#L234)针对无引用附件文件。[副本窗口](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatComposerParts.kt#L212)会一次展示该会话全部副本。没有查到按消息删除、按期限清理文本或私密聊天豁免。建议优先排除私密和限时内容，保留恢复所需的最少记录，提供可见的清理入口。迁移时保护未决提交，不能直接清掉待发草稿。用合成数据验证删除、清历史、到期和退出登录后的实际保留范围。
+[本机副本](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatDraftStore.kt)在正常交接时不保留整份草稿。手动保留时仅记录原文、附件名称和时间，密聊和限时内容排除在外。保留期限和数量受限，清理副本时保留当前草稿、未决提交和未发录音。隔离验证见[第一阶段复验](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)。
 
-**话题草稿还有一个需要双端核对的场景。** 在同一群的两个普通话题分别写一段文字，都不引用消息。[输入框同步](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt#L513)传入了话题 ID，[原生保存逻辑](../../TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java#L7804)在本机按话题保存，但构造云端请求时没有看到在这种情况下设置话题目标的步骤。用另一端检查两份草稿能否独立出现，清空一个后另一个仍在。还没有确认服务器上的行为。
+普通论坛话题无引用时，[原生保存逻辑](../../TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java)通过 `forumDraftReply` 设置请求中的话题目标。在同一群的两个话题分别写入无引用草稿，需用另一台设备核对两份草稿，再清空其中一份并核对另一份保持不变。该场景仍待真实双端验收。
 
 #### A7　通知投递、跳转和已读范围
 
-[通知设置](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveSettingsAccountPrivacy.kt#L171)有 Google Play 服务且有设备令牌就显示已就绪，无 GMS 时直接说正在保活。[账号注册](../../TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java#L13812)另有结果，[保活启停](../../TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java#L364)也有自己的开关。建议分开展示系统权限、当前账号注册、保活设置、后台限制及未验证投递状态，避免误判。
+[通知设置](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveSettingsAccountPrivacy.kt)分别展示系统权限、推送服务、令牌、当前账号注册和后台限制。保活服务与后台网络可以分别设置。即使令牌已获取、账号注册已确认，也需在息屏和后台实测投递。
 
-- [通知标已读](../../TMessagesProj/src/main/java/org/telegram/messenger/AutoMessageHeardReceiver.java#L30)为消息传入 `maxId`，随后[按整个会话或话题清回应](../../TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java#L19198)。[通知快捷回复](../../TMessagesProj/src/main/java/org/telegram/messenger/WearReplyReceiver.java#L108)只在非话题分支显式标记消息已读。建议用旧通知、新回应、新消息和相邻话题做对照，核对本机及另一端。历史测试覆盖新消息保留，尚未证明新回应也保留。
-- 锁定后的通知回复走[原生草稿](../../TMessagesProj/src/main/java/org/telegram/messenger/WearReplyReceiver.java#L118)，普通聊天可触发[云端草稿保存](../../TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java#L7902)。现有[隔离用例](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/PushStorageCheck.kt#L54)直接使用本机密聊草稿测试保留逻辑。另测普通会话已有带引用草稿、本机附件和待提交内容时的恢复，明确是否仅存本机。
+- [通知标已读](../../TMessagesProj/src/main/java/org/telegram/messenger/AutoMessageHeardReceiver.java)只推进对应范围。相邻话题、更新消息、普通回应和未播放语音各自保留，编辑、历史回填和补差不应将已读消息重新计入。
+- [通知快捷回复](../../TMessagesProj/src/main/java/org/telegram/messenger/WearReplyReceiver.java)仅在本机发送队列接受后标记原范围。拒绝、锁定或资料缺失时单独保留本机记录。已测试登录变化和拒绝路径，未验证真实提交及云端结果。
+- [第二阶段通知复验记录](evidence/telegram-tablet-tb321fu/13.4.4-a7-05f82a7.md)记录了可重现的竞态、修复前后对照和跨进程用例。旧通知点击、双账号双话题的角标同步、息屏 5 分钟与 30 分钟后的提醒数、重复数和延迟留待授权测试账号验收。
 
 #### A8　限制私密聊天的云端搜索入口
 

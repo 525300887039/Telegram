@@ -3,6 +3,7 @@ package org.telegram.debug
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
@@ -11,6 +12,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.messenger.DialogObject
 import org.telegram.tgnet.NativeByteBuffer
@@ -51,7 +53,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
         check(store.read(key).text == "下一条" && store.submittedCopies(key).isEmpty())
         for (target in listOf(secret, other, key)) {
             store.write(target, pending.copy(noHistory = target == other))
-            check(store.nextDraft(target, "token", now).text == "下一条")
+            check(store.nextDraft(target, "token", now, confirmedDiscard = store.read(target)).text == "下一条")
             check(store.submittedCopies(target, now).isEmpty() == (target != key))
         }
         val copy = checkNotNull(prefs.getString("${key.storageKey}:sent:token", null))
@@ -59,15 +61,15 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
         store.write(key, pending)
         check(store.submittedCopies(key, now + COPY_LIFETIME_MS).isEmpty())
         store.write(other, pending)
-        store.nextDraft(other, "token")
+        store.nextDraft(other, "token", confirmedDiscard = pending)
         store.clearSubmittedCopies(key)
         check(store.submittedCopies(other).isNotEmpty())
         store.clearSubmittedCopies(key, allTopics = true)
         check(store.submittedCopies(other).isEmpty() && store.read(key) == pending && store.keptRecording(key) != null)
         progress("durable message rows, remapped ids and queued upload ownership")
         checkSubmissionRows(folder, key, store)
-        progress("mixed batch receipts, interruption before the queue and next composer text")
-        checkDraftRecovery(key, store, attachment)
+        progress("mixed batch receipts, stale handoff, damaged journal and next composer text")
+        checkDraftRecovery(key, store, attachment, prefs)
         progress("two shared files with a bad second item cannot turn into a text message")
         fun uri(name: String) = Uri.Builder().scheme("content").authority(targetContext.packageName + ".provider")
             .appendPath("cache").appendPath(folder.name).appendPath(name).build()
@@ -225,7 +227,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
     }
 }
 
-private fun checkDraftRecovery(key: ChatKey, store: ChatDraftStore, file: DraftAttachment) {
+private fun checkDraftRecovery(key: ChatKey, store: ChatDraftStore, file: DraftAttachment, prefs: SharedPreferences) {
     val first = file.copy(name = "A.gif", kind = MediaKind.Gif)
     val second = file.copy(name = "B.png", kind = MediaKind.Photo)
     val original = LocalChatDraft("相册说明", replyId = 7, entitySpans = listOf(ComposerEntitySpan(0, 2, ComposerFormatStyle.Bold)))
@@ -238,9 +240,55 @@ private fun checkDraftRecovery(key: ChatKey, store: ChatDraftStore, file: DraftA
         out = true
         params = hashMapOf("expressive_submission" to token, "expressive_album_index" to index.toString())
     }
+    fun locked(token: String) {
+        val pending = store.read(key)
+        val review = store.recovery(key, token)
+        check(!review.canRestore && review.hint()?.contains("重试") != true)
+        check(runCatching { store.restoreUnsubmitted(key, token) }.isFailure)
+        check(!store.endSubmission(key, token, failed = true) && store.read(key) == pending)
+    }
     begin("before")
+    check(store.recovery(key, "before").canRestore)
+    locked("stale")
     store.restoreUnsubmitted(key, "before")
     check(store.read(key) == original.copy(text = "相册说明\n下一条"))
+    fun keepPending(token: String) {
+        val previous = store.read(key)
+        val before = prefs.all.toMap()
+        check(runCatching { store.nextDraft(key, token) }.isFailure && prefs.all == before &&
+            ChatDraftStore(prefs).read(key) == previous && previous.allAttachments == original.allAttachments) {
+            "Uncertain $token lost its submission lock or attachments without explicit confirmation"
+        }
+    }
+    begin("stale-marker")
+    check(store.checkpoint(key, "stale-marker", listOf(row("stale-marker", 0))))
+    check(prefs.edit().putString("${key.storageKey}:handoff", "earlier").commit())
+    locked("stale-marker")
+    keepPending("stale-marker")
+    val snapshot = store.read(key)
+    check(runCatching { store.nextDraft(key, "stale-marker", confirmedDiscard = snapshot.copy(nextText = "过期")) }.isFailure)
+    check(store.read(key) == snapshot)
+    check(prefs.edit().remove("${key.storageKey}:handoff").commit())
+    check(runCatching { store.nextDraft(key, "stale-marker", confirmedDiscard = snapshot) }.isFailure)
+    check(store.nextDraft(key, "stale-marker") == LocalChatDraft("下一条", attachment = second))
+    begin("observed")
+    store.noteHandoff(key, "observed")
+    locked("observed")
+    keepPending("observed")
+    check(store.nextDraft(key, "observed", confirmedDiscard = store.read(key)) == LocalChatDraft("下一条"))
+
+    begin("damaged")
+    val journal = "${key.storageKey}:dispatch"
+    val raw = checkNotNull(prefs.getString(journal, null))
+    fun damaged(change: JSONObject.() -> Unit) = JSONObject(raw).apply {
+        getJSONArray("entries").getJSONObject(0).change()
+    }.toString()
+    for (broken in listOf(null, "{", damaged { remove("local") }, damaged { put("local", "0") },
+            damaged { put("random", 7) }, damaged { put("server", 31) }, damaged { put("index", 1) })) {
+        check(prefs.edit().putString(journal, broken).commit())
+        locked("damaged")
+        keepPending("damaged")
+    }
     for (ack in listOf(false, true)) {
         val token = "partial-$ack"
         begin(token)
@@ -249,8 +297,8 @@ private fun checkDraftRecovery(key: ChatKey, store: ChatDraftStore, file: DraftA
         store.recordReceipt(key, token, arrayOf(-44, 31, a, key.dialogId - 1, 0L, 0, false))
         check(store.dispatchEntries(key, token).first().serverId == 0)
         if (ack) store.recordReceipt(key, token, arrayOf(-44, 31, a, key.dialogId, 0L, 0, false))
-        check(runCatching { store.restoreUnsubmitted(key, token) }.isFailure)
-        check(!store.endSubmission(key, token, failed = true))
+        locked(token)
+        check(store.recovery(key, token).attempted == 1)
         val remaining = store.nextDraft(key, token)
         check(remaining == LocalChatDraft("下一条", attachment = second) && store.read(key) == remaining) { "Only B and the next text should survive" }
     }
@@ -280,6 +328,8 @@ private fun checkSubmissionRows(folder: File, key: ChatKey, store: ChatDraftStor
                 message = "test"
                 out = true
                 peer_id = TLRPC.TL_peerChannel().apply { channel_id = -key.dialogId }
+                flags = flags or TLRPC.MESSAGE_FLAG_REPLY
+                reply_to = TLRPC.TL_messageReplyHeader().apply { flags = 16; forum_topic = true; reply_to_msg_id = key.topicId.toInt() }
                 send_state = state
                 random_id = if (id == 31) 5678L else id.toLong()
                 attachPath = paths[index].path
@@ -307,6 +357,32 @@ private fun checkSubmissionRows(folder: File, key: ChatKey, store: ChatDraftStor
         put(-2, 1, 1, scheduled = true)
         put(-3, 2, 2)
         check(stored(-2, 1) && !stored(-3, 2))
+        val failedRow = DispatchEntry(2, localId = -3, randomId = -3L)
+        fun failed(entry: DispatchEntry = failedRow, target: ChatKey = key, token: String = "one") =
+            submissionFailure(db, target, token, entry) != null
+        check(failed() && !failed(token = "other") && !failed(target = key.copy(dialogId = -9412)) && !failed(target = key.copy(topicId = 13)))
+        check(!failed(failedRow.copy(index = 1)) && !failed(failedRow.copy(randomId = 33L)) && !failed(failedRow.copy(serverId = 31)))
+        db.executeFast("INSERT INTO randoms_v2 VALUES(-4, -4, ${key.dialogId})").stepThis().dispose()
+        check(!failed(DispatchEntry(0, localId = -1, randomId = -1L)) && !failed(DispatchEntry(3, localId = -4, randomId = -4L)))
+        check(runBlocking { submissionFailures(key, "one", listOf(failedRow)) }.isEmpty()) // Signed out, even with a matching fixture row.
+        val scheduled = DispatchEntry(1, localId = -2, randomId = -2L)
+        check(!failed(scheduled))
+        db.executeFast("UPDATE scheduled_messages_v2 SET send_state = 2 WHERE mid = -2").stepThis().dispose()
+        val scheduledFailure = checkNotNull(submissionFailure(db, key, "one", scheduled))
+        val ordinaryFailure = checkNotNull(submissionFailure(db, key, "one", failedRow))
+        check(scheduledFailure == SubmissionFailure.Scheduled && ordinaryFailure == SubmissionFailure.Ordinary)
+        val review = SubmissionReview(listOf(scheduled, failedRow))
+        val hint = checkNotNull(review.hint(listOf(scheduledFailure)))
+        check("定时提交失败" in hint && "请从原消息重试" !in hint)
+        val mixedHint = checkNotNull(review.hint(listOf(scheduledFailure, ordinaryFailure)))
+        check("1 项定时提交失败" in mixedHint && "1 项发送失败，请从原消息重试" in mixedHint)
+        db.executeFast("UPDATE scheduled_messages_v2 SET send_state = 1 WHERE mid = -2").stepThis().dispose()
+        db.executeFast("INSERT INTO randoms_v2 VALUES(-3, 31, ${key.dialogId})").stepThis().dispose()
+        check(!failed()) // An error blob can outlive the remapping.
+        db.executeFast("DELETE FROM randoms_v2 WHERE random_id = -3 AND mid = 31").stepThis().dispose()
+        put(-3, 2, 1, scheduled = true)
+        check(!failed()) // A second, in-flight row takes precedence.
+        db.executeFast("DELETE FROM scheduled_messages_v2 WHERE mid = -3").stepThis().dispose()
         put(31, 3, 0)
         check(stored(-4, 3) && stored(-4, 3, serverId = 31))
         // Ordinary album responses replace the blob but can leave the random mapping at the negative id.
@@ -355,8 +431,13 @@ private fun checkSubmissionRows(folder: File, key: ChatKey, store: ChatDraftStor
         val secretDraft = LocalChatDraft(text.message, submission = "secret", noHistory = true)
         store.beginSubmission(secret, secretDraft)
         check(store.checkpoint(secret, "secret", listOf(text)))
+        val entry = store.dispatchEntries(secret, "secret").single()
+        db.executeFast("UPDATE messages_v2 SET send_state = 2 WHERE mid = -51").stepThis().dispose()
+        check(failed(entry, secret, "secret"))
+        check(store.recovery(secret, "secret").hint(listOf(SubmissionFailure.Ordinary))?.contains("请从原消息重试") == true && store.read(secret) == secretDraft)
         text.send_state = 0
         putSecret()
+        check(!failed(entry, secret, "secret"))
         store.recordReceipt(secret, "secret", arrayOf(-51, -51, text, secret.dialogId, 0L, 0, false))
         check(store.dispatchEntries(secret, "secret").single().serverId == -51)
         check(hasStoredSubmission(db, secret, "secret", -51, -1, 785L, -51))

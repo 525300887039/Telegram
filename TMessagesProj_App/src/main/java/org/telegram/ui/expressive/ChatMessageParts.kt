@@ -101,6 +101,7 @@ internal fun ReplyBar(text: String, onOpen: (() -> Unit)?, onLongPress: (() -> U
 @Composable
 internal fun MessageFooter(
     message: CachedMessage,
+    members: List<CachedMessage>,
     account: DialogAccount,
     reactions: List<MessageReactionChip>,
     time: String,
@@ -114,7 +115,7 @@ internal fun MessageFooter(
     onReply: () -> Unit,
     onActions: (() -> Unit)?,
     onComments: (() -> Unit)?,
-    onRetry: (() -> Unit)?
+    onRetry: ((CachedMessage) -> Unit)?
 ) {
     val wide = if (bare) Modifier else Modifier.fillMaxWidth()
     if (reactions.isNotEmpty()) MessageReactionRow(account, reactions, onReact, wide)
@@ -123,7 +124,7 @@ internal fun MessageFooter(
         horizontalArrangement = if (bare) Arrangement.spacedBy(6.dp) else Arrangement.SpaceBetween,
         verticalArrangement = Arrangement.Center
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(verticalArrangement = Arrangement.Center, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             if (!bare) {
                 Text(
                     time +
@@ -138,13 +139,14 @@ internal fun MessageFooter(
                 )
             }
             if (message.mine) {
-                val failed = message.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR
+                val failed = members.any { it.sendState == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR }
+                val offline = members.any { it.sendState == MessageObject.MESSAGE_SEND_STATE_SENDING } &&
+                    rememberWaitingForNetwork(account.slot)
                 Text(
-                    formatOutgoingStatus(message.sendState, message.id, message.unread, encrypted = secret),
+                    outgoingLabel(members, secret, offline),
                     style = MaterialTheme.typography.labelSmall,
                     color = if (failed) MaterialTheme.colorScheme.error else ink.copy(alpha = 0.72f),
-                    fontWeight = if (failed) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1
+                    fontWeight = if (failed) FontWeight.SemiBold else FontWeight.Medium
                 )
             }
         }
@@ -188,16 +190,17 @@ internal fun MessageFooter(
             )
         }
     }
-    if (onRetry != null) {
+    if (onRetry != null) members.forEachIndexed { index, member ->
+        if (!member.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) return@forEachIndexed
         FilledTonalButton(
             enabled = retryEnabled,
-            onClick = onRetry,
+            onClick = { onRetry(member) },
             shape = RoundedCornerShape(14.dp),
             colors = ButtonDefaults.filledTonalButtonColors(
                 containerColor = MaterialTheme.colorScheme.errorContainer,
                 contentColor = MaterialTheme.colorScheme.onErrorContainer
             ),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-        ) { Text(if (message.source?.grouped_id != 0L) "逐条重试" else "重试原消息") }
+        ) { Text(if (members.size > 1) "单独重试第 ${index + 1} 项" else "重试原消息") }
     }
 }

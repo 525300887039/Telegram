@@ -740,10 +740,6 @@ internal fun CachedMessage.isOutgoingSubmission(state: Int): Boolean = mine && !
 /** It waits to be sent, or could not be sent. In a secret chat, what has arrived has a negative id as well. */
 internal val CachedMessage.unsent: Boolean get() = mine && id < 0 && sendState != MessageObject.MESSAGE_SEND_STATE_SENT
 
-/** Sends what failed in a [row] again, in the order in which it was written. What was an album arrives as single messages. */
-internal suspend fun ChatBusiness.retryRow(row: List<CachedMessage>) =
-    row.filter { it.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) }.sortedByDescending { it.id }.forEach { retry(it) }
-
 internal fun sameOutgoingSubmission(original: CachedMessage, fresh: CachedMessage, requiredState: Int): Boolean {
     val source = original.source ?: return false
     val current = fresh.source ?: return false
@@ -1100,12 +1096,12 @@ private data class SendReview(val native: NativeDraft, val draft: LocalChatDraft
 
     if (sending && uncertain && !busy && draft.submission !in preparingSubmissions) {
         UnconfirmedSendCard(
-            text = draft.text,
-            recovery = store.recovery(key, draft),
+            key = key, draft = draft, store = store,
             allowCopy = !draft.noHistory && !isSecretDialog(key.dialogId) && business.mayKeepCopy(),
-            onKeepCopy = {
-                runCatching { store.nextDraft(key, draft.submission, allowHistory = business.mayKeepCopy()) }
-                    .onSuccess(onDraft).onFailure { error = it.message }
+            onKeepCopy = { confirmedDiscard ->
+                runCatching {
+                    store.nextDraft(key, draft.submission, allowHistory = business.mayKeepCopy(), confirmedDiscard = confirmedDiscard)
+                }.onSuccess(onDraft).onFailure { error = it.message }
             },
             onReturnText = {
                 runCatching { store.restoreUnsubmitted(key, draft.submission); store.read(key) }.onSuccess {

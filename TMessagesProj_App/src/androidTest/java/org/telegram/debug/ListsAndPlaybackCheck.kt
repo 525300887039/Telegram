@@ -179,6 +179,17 @@ internal fun ReadOnlyDialogsCheck.checkRecordingIsKept(activity: Activity, folde
     fun start() = runOnMainSync { checkNotNull(controller).requestAndStartRecording() }
     fun record() { start(); await("recording") { says("录音中") } }
     fun files() = folder.walkTopDown().filter { it.name.startsWith("voice_") }.toList()
+    fun verifyAttachment(count: Int) {
+        // onVoiceReady publishes the attachment before addVoice clears the preview on the same main-thread turn.
+        runOnMainSync {
+            check(attached.size == count) { "Expected $count voice attachments, got ${attached.size}" }
+            check(store.keptRecording(key) == null) { "Attached voice still has a saved preview" }
+            check(checkNotNull(controller).recorded == null) { "Attached voice still has an in-memory preview" }
+        }
+        val voice = File(attached[count - 1].path)
+        check(voice.isFile && voice.length() > 0L) { "Attached voice file is missing or empty" }
+        check(voice.delete()) { "Could not remove the checked voice file" }
+    }
     settle()
 
     record()
@@ -190,7 +201,7 @@ internal fun ReadOnlyDialogsCheck.checkRecordingIsKept(activity: Activity, folde
     await("there again") { says("语音试听") }
     press("加入语音草稿")
     await("attached") { attached.size == 1 }
-    check(store.keptRecording(key) == null && File(attached.single().path).delete()) { "It is kept twice, or not at all" }
+    verifyAttachment(1)
 
     record()
     runOnMainSync { owner.registry.currentState = Lifecycle.State.STARTED }
@@ -212,7 +223,7 @@ internal fun ReadOnlyDialogsCheck.checkRecordingIsKept(activity: Activity, folde
     settle()
     checkNotNull(slowStart).countDown()
     await("slow recorder stopped and attached once") { attached.size == 2 && !player.isRecordingAudio }
-    check(store.keptRecording(key) == null && File(attached.last().path).delete())
+    verifyAttachment(2)
 
     // The chat is left while the recorder is still on its way.
     slowStart = CountDownLatch(1)

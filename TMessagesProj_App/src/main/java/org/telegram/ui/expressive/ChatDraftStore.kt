@@ -158,8 +158,38 @@ internal data class DispatchEntry(
     fun json() = JSONObject().put("index", index).put("path", path).put("name", name)
         .put("local", localId).put("random", randomId).put("server", serverId)
     companion object {
-        fun from(json: JSONObject) = DispatchEntry(json.optInt("index"), json.optString("path"), json.optString("name"),
-            json.optInt("local"), json.optLong("random"), json.optInt("server"))
+        // Missing or coerced IDs are not evidence that an item was never attempted.
+        fun from(json: JSONObject): DispatchEntry {
+            val random = json.get("random")
+            require(random is Int || random is Long)
+            return DispatchEntry(json.get("index") as Int, json.get("path") as String, json.get("name") as String,
+                json.get("local") as Int, (random as Number).toLong(), json.get("server") as Int)
+        }
+    }
+}
+
+internal data class SubmissionReview(val entries: List<DispatchEntry> = emptyList(), val handoff: Boolean = false) {
+    val attempted = entries.count { it.attempted }
+    val canRestore = entries.isNotEmpty() && attempted == 0 && !handoff
+
+    // A missing journal or an unindexed handoff cannot identify the unsent files.
+    fun needsDiscardConfirmation(draft: LocalChatDraft) = draft.hasAttachments &&
+        (entries.isEmpty() || handoff && attempted == 0)
+
+    fun hint(failures: List<SubmissionFailure> = emptyList()): String? {
+        if (entries.isEmpty()) return "提交记录缺失或异常，请核对会话，避免重复发送。"
+        if (canRestore) return null
+        if (attempted == 0) return "已记录交接，请核对原消息，避免重复发送。"
+        val remaining = entries.size - attempted
+        val scheduled = failures.count { it == SubmissionFailure.Scheduled }
+        val ordinary = failures.size - scheduled
+        return buildString {
+            append("已有 $attempted 项尝试提交，")
+            if (failures.isEmpty()) append("请核对原消息，避免重复发送。")
+            if (ordinary > 0) append("其中 $ordinary 项发送失败，请从原消息重试。")
+            if (scheduled > 0) append("$scheduled 项定时提交失败。本机失败项无法直接重试。请核对会话，如有定时列表也请一并核对，避免重复发送。")
+            if (remaining > 0) append("写新草稿时将保留其余 $remaining 个附件。")
+        }
     }
 }
 
@@ -260,7 +290,10 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     private fun commitDraft(key: ChatKey, editor: SharedPreferences.Editor, extra: String? = null): Boolean {
         val original = listOfNotNull(key.storageKey, dispatchKey(key), "${key.storageKey}:handoff", extra)
             .associateWith { prefs.getString(it, null) }
-        if (editor.commit()) return true
+        if (editor.commit()) {
+            dispatchRevision++
+            return true
+        }
         val restore = prefs.edit()
         original.forEach { (name, value) -> restore.putString(name, value) }
         restore.commit()
@@ -285,11 +318,17 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         val arr = json.getJSONArray("entries")
         val entries = List(arr.length()) { DispatchEntry.from(arr.getJSONObject(it)) }
         val files = draft.allAttachments
-        check(json.getString("token") == token && entries.size == files.size.coerceAtLeast(1) &&
+        val attempted = entries.takeWhile { it.attempted }
+        check(json.get("token") == token && entries.size == files.size.coerceAtLeast(1) &&
             entries.withIndex().all { (i, item) ->
-                if (files.isEmpty()) item.index == -1
+                if (files.isEmpty()) item.index == -1 && item.path.isEmpty() && item.name.isEmpty()
                 else item.index == i && item.path == files[i].path && item.name == files[i].name
-            }) { "提交记录与草稿不一致，请保留原稿并核对。" }
+            } && attempted.all {
+                it.localId < 0 && it.randomId != 0L && (it.serverId == 0 ||
+                    if (isSecretDialog(key.dialogId)) it.serverId == it.localId else it.serverId > 0)
+            } && attempted.distinctBy { it.localId }.size == attempted.size &&
+            attempted.distinctBy { it.randomId }.size == attempted.size &&
+            entries.drop(attempted.size).all { !it.attempted && it.randomId == 0L && it.serverId == 0 }) { "提交记录与草稿不一致，请保留原稿并核对。" }
         return entries
     }
 
@@ -311,7 +350,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
 
     fun recordReceipt(key: ChatKey, token: String, args: Array<out Any?>) {
         if (args.getOrNull(3) != key.dialogId) return
-        val entries = dispatchEntries(key, token).toMutableList()
+        val entries = runCatching { dispatchEntries(key, token) }.getOrNull()?.toMutableList() ?: return
         val index = entries.indexOfFirst { it.localId == args.firstOrNull() }
         val entry = entries.getOrNull(index) ?: return
         if (entry.serverId != 0) return
@@ -320,37 +359,40 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         commitDraft(key, prefs.edit().putString(dispatchKey(key), encodeDispatch(token, entries)))
     }
 
-    fun recovery(key: ChatKey, draft: LocalChatDraft): String? {
-        val entries = runCatching { dispatchEntries(key, draft.submission) }.getOrElse { return "提交记录异常，请保留原稿并核对。" }
-        val attempted = entries.count { it.attempted }
-        if (attempted == 0) return null
-        val remaining = entries.size - attempted
-        return "已有 $attempted 项尝试提交，请在原消息上核对或重试。" +
-            if (remaining > 0) "写新草稿时将保留其余 $remaining 个附件。" else ""
-    }
+    fun recovery(key: ChatKey, token: String): SubmissionReview = runCatching {
+        val marker = prefs.getString("${key.storageKey}:handoff", null)
+        check(marker == null || marker == token)
+        SubmissionReview(dispatchEntries(key, token), marker != null)
+    }.getOrElse { SubmissionReview() }
 
     fun noteHandoff(key: ChatKey, token: String) {
         val marker = "${key.storageKey}:handoff"
-        if (prefs.getString(marker, null) != token && read(key).submission == token) {
+        // A conflicting marker is evidence of an inconsistent handoff. Keep it for manual review.
+        if (!prefs.contains(marker) && read(key).submission == token) {
             if (!prefs.edit().putString(marker, token).commit()) writeFailed = true
+            dispatchRevision++
         }
     }
 
-    private fun hasDispatchRisk(key: ChatKey, token: String) =
-        prefs.getString("${key.storageKey}:handoff", null) == token || dispatchEntries(key, token).any { it.attempted }
-
     fun restoreUnsubmitted(key: ChatKey, token: String) {
         check(token !in preparingSubmissions) { "消息仍在准备，请稍后核对。" }
-        check(!hasDispatchRisk(key, token)) { "已有消息尝试提交，请在原消息上核对或重试，避免重复发送。" }
-        check(endSubmission(key, token, failed = true)) { "提交已变化，请刷新核对。" }
+        check(endSubmission(key, token, failed = true)) { "无法确认消息尚未提交，请核对原消息，避免重复发送。" }
     }
 
     /** Called only by the explicit action on an uncertain handoff. */
-    fun nextDraft(key: ChatKey, expectedSubmission: String, now: Long = System.currentTimeMillis(), allowHistory: Boolean = true): LocalChatDraft {
+    fun nextDraft(
+        key: ChatKey, expectedSubmission: String, now: Long = System.currentTimeMillis(), allowHistory: Boolean = true,
+        confirmedDiscard: LocalChatDraft? = null
+    ): LocalChatDraft {
         val previous = read(key)
         check(expectedSubmission.isNotEmpty() && previous.submission == expectedSubmission) { "提交记录已变化，请刷新核对。" }
         check(expectedSubmission !in preparingSubmissions) { "消息仍在准备，请稍后核对。" }
-        val next = previous.afterDispatchReview(dispatchEntries(key, expectedSubmission))
+        val review = recovery(key, expectedSubmission)
+        val uncertain = review.needsDiscardConfirmation(previous)
+        check(if (uncertain) confirmedDiscard?.sameContent(previous) == true else confirmedDiscard == null) {
+            "附件提交状态不明或已变化，请重新核对。原稿已保留。"
+        }
+        val next = if (uncertain) previous.resetAfterSubmission() else previous.afterDispatchReview(review.entries)
         val editor = prefs.edit().putString(key.storageKey, encode(next)).remove("${key.storageKey}:handoff").remove(dispatchKey(key))
         val copyKey = "${key.storageKey}:sent:$expectedSubmission"
         if (allowHistory && !previous.noHistory && !isSecretDialog(key.dialogId)) {
@@ -368,7 +410,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     fun endSubmission(key: ChatKey, submission: String, failed: Boolean): Boolean {
         val current = read(key)
         if (submission.isEmpty() || current.submission != submission) return false
-        if (failed && hasDispatchRisk(key, submission)) return false
+        if (failed && !recovery(key, submission).canRestore) return false
         val next = if (failed) current.resumeAfterFailure() else current.resetAfterSubmission()
         val editor = prefs.edit().putString(key.storageKey, encode(next)).remove("${key.storageKey}:handoff").remove(dispatchKey(key))
         check(commitDraft(key, editor)) { "草稿保存失败，原提交仍待核对。" }
@@ -381,6 +423,10 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             context.getSharedPreferences("expressive_chat_drafts", Context.MODE_PRIVATE),
             File(context.filesDir, "expressive-attachments")
         )
+
+        /** A late checkpoint, receipt or handoff can change a review card that is already open. */
+        var dispatchRevision by mutableIntStateOf(0)
+            private set
 
         /** Changes when a submission ended. Its chat may have been left and opened again since it began. */
         var submissionsEnded by mutableIntStateOf(0)

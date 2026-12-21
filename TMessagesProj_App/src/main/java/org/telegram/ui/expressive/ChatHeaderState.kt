@@ -64,6 +64,14 @@ internal fun connectionNote(state: Int): String? = when (state) {
     else -> null
 }
 
+@Composable
+internal fun rememberWaitingForNetwork(slot: Int): Boolean {
+    val revision = rememberNotificationRevision(slot, NotificationCenter.didUpdateConnectionState)
+    return remember(slot, revision) {
+        ConnectionsManager.getInstance(slot).connectionState == ConnectionsManager.ConnectionStateWaitingForNetwork
+    }
+}
+
 /** How long the app has to be without a connection before it says so. Most gaps are over sooner. */
 private const val CONNECTION_NOTE_DELAY_MS = 800L
 

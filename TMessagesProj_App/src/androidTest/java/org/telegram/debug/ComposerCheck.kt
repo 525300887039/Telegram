@@ -29,15 +29,23 @@ private class FixtureComposer(id: Int, val store: ChatDraftStore) {
     val sent: MutableList<Submitted> = Collections.synchronizedList(ArrayList())
     var gate = CompletableDeferred(Unit)
     var refusal: String? = null
+    var checkpointBeforeRefusal = false
     val business = ChatBusiness(
         { cloud }, { null }, { _, _, _ -> error("expected the variant with options") }, {},
         syncNativeDraft = { text, replyId -> uploads.add(text); cloud = NativeDraft(text, replyId, "upload ${uploads.size}") },
         sendWithOptions = { draft, token, expected, options ->
             gate.await()
+            if (checkpointBeforeRefusal) {
+                val row = TLRPC.TL_message().apply {
+                    this.id = -55; random_id = 55L; out = true; dialog_id = key.dialogId
+                    params = hashMapOf("expressive_submission" to token)
+                }
+                check(options.beforeEnqueue?.invoke(listOf(row)) == true)
+            }
             refusal?.let { throw NotSubmitted(it) }
             sent.add(Submitted(draft, token, expected, options))
         },
-        notifications = events, verifyHandoff = { _, proof -> proof.complete }
+        notifications = events, verifyHandoff = { _, proof -> proof.complete && sent.any { it.token == proof.token } }
     )
     private val rows = listOf(CachedMessage(1, "消息 1", 1_700_000_000, false, true))
 
@@ -115,6 +123,17 @@ internal fun ReadOnlyDialogsCheck.checkComposerWhileSending(activity: Activity, 
     tap("没有发出，放回输入框")
     await("back in the composer") { typingInto("第二条\n第三条") && !has("没有发出，放回输入框") }
     check(chat.sent.size == 2 && chat.draft.submission.isEmpty())
+
+    chat.refusal = "交接结果未知"
+    chat.checkpointBeforeRefusal = true
+    send()
+    await("refused after checkpoint") { has("交接结果未知") && chat.draft.submission.isNotEmpty() }
+    search("下一条")
+    await("only manual review is offered for an attempted row") { has("已有 1 项尝试提交，请核对原消息，避免重复发送。") }
+    check(!has("没有发出，放回输入框") && chat.draft.text == "第二条\n第三条" && chat.draft.nextText == "下一条")
+    tap("保留提交副本，写新草稿")
+    await("review keeps the next text without another send") { chat.draft.submission.isEmpty() && searchText() == "下一条" }
+    check(chat.sent.size == 2 && store.submittedCopies(chat.key).contains("第二条\n第三条"))
 }
 
 internal fun ReadOnlyDialogsCheck.checkSendingAfterLeaving(activity: Activity, store: ChatDraftStore) {
@@ -135,6 +154,10 @@ internal fun ReadOnlyDialogsCheck.checkSendingAfterLeaving(activity: Activity, s
     runOnMainSync { chat.gate.complete(Unit) }
     await("the message goes out") { chat.sent.size == 1 }
     open(activity, chat)
+    await("review before handoff") { has("没有发出，放回输入框") }
+    runOnMainSync { store.noteHandoff(chat.key, chat.draft.submission) }
+    await("late handoff updates the open card") { has("已记录交接，请核对原消息，避免重复发送。") && !has("没有发出，放回输入框") }
+    check(chat.draft.submission.isNotEmpty() && chat.sent.size == 1)
     runOnMainSync { chat.accept() }
     await("nothing is left to send") { chat.draft.let { it.submission.isEmpty() && it.text.isEmpty() } && searchText().isEmpty() }
 

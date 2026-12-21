@@ -40,6 +40,42 @@ class ExpressiveMessageParityTest {
     }
 
     @Test
+    fun outgoingStatusRequiresARecognizedStateAndTheRightIdSpace() {
+        fun status(state: Int, id: Int, unread: Boolean = false, secret: Boolean = false) =
+            CachedMessage(id, "", 1, true, true, sendState = state, unread = unread).outgoingStatus(secret)
+        assertEquals(OutgoingStatus.Read, status(0, 1))
+        assertEquals(OutgoingStatus.Sent, status(0, 1, unread = true))
+        assertEquals(OutgoingStatus.Read, status(0, -1, secret = true))
+        assertEquals(OutgoingStatus.Sent, status(0, -1, unread = true, secret = true))
+        assertEquals(OutgoingStatus.Pending, status(0, -1))
+        assertEquals(OutgoingStatus.Pending, status(0, 1, secret = true))
+        assertEquals(OutgoingStatus.Pending, status(0, 0))
+        assertEquals(OutgoingStatus.Pending, status(99, 9))
+        assertEquals(OutgoingStatus.Editing, status(3, 9))
+        assertEquals(OutgoingStatus.Sending, status(1, -1))
+        assertEquals(OutgoingStatus.Failed, status(2, -1))
+    }
+
+    @Test
+    fun albumStatusIncludesFailuresAndUnresolvedMembersRegardlessOfCaption() {
+        val lead = CachedMessage(12, "caption", 1, true, true)
+        val failed = lead.copy(id = -22, sendState = 2)
+        val sending = lead.copy(id = -23, sendState = 1)
+        val pending = lead.copy(id = -24, sendState = 99)
+        fun label(vararg rows: CachedMessage) = outgoingLabel(rows.toList(), false, false)
+        assertEquals("2 项失败", label(lead, failed, failed.copy(id = -25)))
+        assertEquals("1 项失败 · 1 项待核对 · 1 项发送中", label(sending, pending, lead, failed))
+        assertEquals("已发送 ✓", label(lead, lead.copy(id = 13, unread = true)))
+        assertEquals("已读 ✓✓", label(lead, lead.copy(id = 13)))
+        assertEquals("等待网络", outgoingLabel(listOf(sending), false, true))
+        assertEquals("1 项等待网络", outgoingLabel(listOf(lead, sending), false, true))
+        assertEquals("等待上传进度", transferLabel(true, null))
+        assertEquals("上传中 60%", transferLabel(true, .6f))
+        assertEquals("等待上传进度", transferLabel(true, 0f))
+        assertEquals("等待上传确认", transferLabel(true, 1f))
+    }
+
+    @Test
     fun cachedAlbumRequiresDistinctSuccessfulRowsFromThisSubmission() {
         val photo = DraftAttachment("a", "a.jpg", "image/jpeg", MediaKind.Photo, 1)
         val pending = LocalChatDraft(submission = "batch", attachments = listOf(photo, photo.copy(path = "b")))

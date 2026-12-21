@@ -186,7 +186,7 @@ internal data class CachedMessage(val id: Int, val text: String, val date: Int, 
     val hasTextSpoiler: Boolean = false,
     val hasMediaSpoiler: Boolean = false,
     val inlineKeyboard: List<List<InlineKeyboardButtonItem>> = emptyList(),
-    /** P1-1: own sent message not yet read by the peer (✓ delivered vs ✓✓ read). */
+    /** Outbox read state. An unread row does not establish delivery to a recipient device. */
     val unread: Boolean = false,
     /** The formatting of [text] when that was put together from the blocks of a rich message. */
     val richEntities: List<TLRPC.MessageEntity>? = null) {
@@ -200,15 +200,42 @@ internal fun isOutgoingMessageRead(id: Int, readState: Int, outboxMaxId: Int, en
     if (encrypted) id < 0 && (readState and 1) != 0
     else id > 0 && ((readState and 1) != 0 || (outboxMaxId > 0 && id <= outboxMaxId))
 
-internal fun formatOutgoingStatus(sendState: Int, id: Int, unread: Boolean, encrypted: Boolean = false): String = when (sendState) {
-    org.telegram.messenger.MessageObject.MESSAGE_SEND_STATE_SENDING -> "发送中"
-    org.telegram.messenger.MessageObject.MESSAGE_SEND_STATE_SEND_ERROR -> "发送失败"
-    else -> when {
-        id == 0 || (!encrypted && id < 0) -> "等待发送状态"
-        unread -> "已送达 ✓"
-        else -> "已读 ✓✓"
+internal enum class OutgoingStatus(val label: String) {
+    Pending("待核对"), Sending("发送中"), Editing("编辑中"), Failed("发送失败"), Sent("已发送 ✓"), Read("已读 ✓✓")
+}
+
+internal fun CachedMessage.outgoingStatus(secret: Boolean): OutgoingStatus = when (sendState) {
+    MessageObject.MESSAGE_SEND_STATE_SENDING -> OutgoingStatus.Sending
+    MessageObject.MESSAGE_SEND_STATE_SEND_ERROR -> OutgoingStatus.Failed
+    MessageObject.MESSAGE_SEND_STATE_EDITING -> OutgoingStatus.Editing
+    MessageObject.MESSAGE_SEND_STATE_SENT -> when {
+        id == 0 || (id < 0) != secret -> OutgoingStatus.Pending
+        unread -> OutgoingStatus.Sent
+        else -> OutgoingStatus.Read
+    }
+    else -> OutgoingStatus.Pending
+}
+
+/** The caption carrier can be the only successful member of a partially failed album. */
+internal fun outgoingLabel(rows: List<CachedMessage>, secret: Boolean, waitingForNetwork: Boolean): String {
+    val states = rows.map { it.outgoingStatus(secret) }
+    if (states.size == 1) {
+        return if (waitingForNetwork && states.first() == OutgoingStatus.Sending) "等待网络" else states.first().label
+    }
+    val parts = listOfNotNull(
+        states.count { it == OutgoingStatus.Failed }.takeIf { it > 0 }?.let { "$it 项失败" },
+        states.count { it == OutgoingStatus.Pending }.takeIf { it > 0 }?.let { "$it 项待核对" },
+        states.count { it == OutgoingStatus.Sending }.takeIf { it > 0 }?.let { if (waitingForNetwork) "$it 项等待网络" else "$it 项发送中" },
+        states.count { it == OutgoingStatus.Editing }.takeIf { it > 0 }?.let { "$it 项编辑中" }
+    )
+    return when {
+        parts.isNotEmpty() -> parts.joinToString(" · ")
+        states.isEmpty() -> OutgoingStatus.Pending.label
+        OutgoingStatus.Sent in states -> OutgoingStatus.Sent.label
+        else -> OutgoingStatus.Read.label
     }
 }
+
 @Immutable
 internal data class CachedMedia(val kind: MediaKind, val title: String, val detail: String = "", val file: File? = null, val image: File? = null,
     val imageStamp: Long = image?.lastModified() ?: 0, val waveform: ByteArray? = null,

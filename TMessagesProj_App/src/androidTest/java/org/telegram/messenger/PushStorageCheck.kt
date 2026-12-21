@@ -10,6 +10,8 @@ import androidx.collection.LongSparseArray
 import org.json.JSONObject
 import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.SQLite.SQLiteException
+import org.telegram.tgnet.SerializedData
+import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 import org.telegram.ui.expressive.*
 import java.io.File
@@ -54,11 +56,133 @@ internal fun checkPushIdentity(context: Context) {
     }
 }
 
+/** The text overload sends an RPC. Exercise its topic helper and the actual TL encoding separately. */
+private fun checkForumDraftRequest(
+    messages: MessagesController, did: Long, topic: Int, text: String, reply: TLRPC.InputReplyTo? = null
+) {
+    val expectedFlags = (reply?.flags ?: 0) or TLObject.FLAG_0
+    val expectedId = reply?.reply_to_msg_id ?: topic
+    val expectedQuote = reply?.quote_text
+    val expectedOffset = reply?.quote_offset ?: 0
+    val request = TLRPC.TL_messages_saveDraft().apply {
+        peer = messages.getInputPeer(did)
+        message = text
+        reply_to = MediaDataController.forumDraftReply(topic, reply)
+    }
+    val output = SerializedData()
+    val input = try {
+        request.serializeToStream(output)
+        SerializedData(output.toByteArray())
+    } finally {
+        output.cleanup()
+    }
+    try {
+        check(input.readInt32(true) == TLRPC.TL_messages_saveDraft.constructor && input.readInt32(true) == TLObject.FLAG_4)
+        val scope = TLRPC.InputReplyTo.TLdeserialize(input, input.readInt32(true), true)
+        check(scope is TLRPC.TL_inputReplyToMessage && scope.flags == expectedFlags && scope.top_msg_id == topic) {
+            "Wrong forum target for ${if (text.isEmpty()) "clearing" else "saving"} topic $topic"
+        }
+        check(scope.reply_to_msg_id == expectedId && scope.quote_text == expectedQuote && scope.quote_offset == expectedOffset) {
+            "Reply or quote changed in topic $topic"
+        }
+        val peer = TLRPC.InputPeer.TLdeserialize(input, input.readInt32(true), true)
+        check(peer is TLRPC.TL_inputPeerChannel && peer.channel_id == -did)
+        check(input.readString(true) == text && input.remaining() == 0)
+    } finally {
+        input.cleanup()
+    }
+}
+
+/** Reuse the signed-out notification fixture's controller. A fresh one starts unrelated network loads. */
+private fun checkForumDrafts(context: Context, messages: MessagesController, drafts: MediaDataController) {
+    val did = -95301L
+    val forum = TLRPC.TL_channel().apply { id = -did; megagroup = true; this.forum = true }
+    // A dialog with history keeps draft saves and clears out of the global dialog lists.
+    val dialog = TLRPC.TL_dialog().apply { id = did; top_message = 90 }
+    val prefs = context.getSharedPreferences("drafts", Context.MODE_PRIVATE)
+    fun key(topic: Int) = if (topic == 0) "$did" else "t_${did}_$topic"
+    fun replyKey(topic: Int) = if (topic == 0) "r_$did" else "rt_${did}_$topic"
+    val threads = listOf(0, 4, 5)
+    val keys = threads.flatMap { listOf(key(it), replyKey(it)) }
+    check(messages.dialogs_dict[did] == null && drafts.getDrafts()[did] == null && keys.none(prefs::contains))
+    check(threads.all { drafts.getDraftMessage(did, it.toLong()) == null })
+
+    fun write(topic: Int, text: String) {
+        val draft = if (text.isEmpty()) TLRPC.TL_draftMessageEmpty() else TLRPC.TL_draftMessage()
+        draft.message = text
+        drafts.saveDraft(did, topic.toLong(), draft, null, false)
+        check(draft.reply_to == null)
+        if (topic != 0) checkForumDraftRequest(messages, did, topic, text)
+    }
+    fun expect(topic: Int, text: String?) {
+        val current = drafts.getDraft(did, topic.toLong())
+        val stored = prefs.getString(key(topic), null)
+        check(drafts.getDraftMessage(did, topic.toLong()) == null && !prefs.contains(replyKey(topic)))
+        if (text == null) {
+            check(current == null && stored == null) { "Cleared draft survived in topic $topic" }
+            return
+        }
+        val data = SerializedData(Utilities.hexToBytes(checkNotNull(stored)))
+        try {
+            val restored = TLRPC.DraftMessage.TLdeserialize(data, data.readInt32(true), true)
+            check(current is TLRPC.TL_draftMessage && current.reply_to == null && restored.reply_to == null)
+            val snapshot = nativeDraftSnapshot(current)
+            check(snapshot.matches(LocalChatDraft(text)) && nativeDraftSnapshot(restored) == snapshot) {
+                "Wrong draft or synthetic reply in topic $topic"
+            }
+        } finally {
+            data.cleanup()
+        }
+    }
+    check(messages.getChats().putIfAbsent(forum.id, forum) == null)
+    try {
+        messages.dialogs_dict.put(did, dialog)
+        check(messages.isForum(did) && !messages.isMonoForum(did))
+        write(0, "主会话")
+        write(4, "话题甲")
+        write(5, "话题乙")
+        expect(0, "主会话")
+        expect(4, "话题甲")
+        expect(5, "话题乙")
+        write(4, "")
+        expect(4, null)
+        expect(5, "话题乙")
+        expect(0, "主会话")
+        write(4, "甲的新稿")
+        write(5, "")
+        expect(5, null)
+        expect(4, "甲的新稿")
+        expect(0, "主会话")
+        checkForumDraftRequest(messages, did, 4, "带引用", TLRPC.TL_inputReplyToMessage().apply {
+            flags = TLObject.FLAG_2 or TLObject.FLAG_4
+            reply_to_msg_id = 40
+            quote_text = "原文"
+            quote_offset = 2
+        })
+    } finally {
+        drafts.getDrafts().remove(did)
+        messages.dialogs_dict.remove(did)
+        messages.getChats().remove(forum.id, forum)
+        val cleanup = prefs.edit()
+        keys.forEach { cleanup.remove(it) }
+        check(cleanup.commit())
+    }
+}
+
 /** What becomes of a reply that was written into a notification of an app that is locked by now. */
 internal fun Instrumentation.checkReplyKept(await: (String, () -> Boolean) -> Unit) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return // Nobody can look at the notifications there.
+    check(targetContext.packageName == "org.telegram.messenger.beta")
+    check((0 until UserConfig.MAX_ACCOUNT_COUNT).all {
+        val config = UserConfig.getInstance(it)
+        !config.isClientActivated && config.clientUserId == 0L
+    })
     val account = AccountInstance.getInstance(0)
     val drafts = account.mediaDataController
+    var result: Result<Unit>? = null
+    runOnMainSync { result = runCatching { checkForumDrafts(targetContext, account.messagesController, drafts) } }
+    checkNotNull(result).getOrThrow()
+    sendStatus(0, android.os.Bundle().apply { putString("stream", "Navigation: ordinary forum drafts isolated across two topics and their parent\n") })
     val chat = -9315L
     val tag = NotificationsController.replyKeptTag(0, chat)
     val manager = targetContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -71,12 +195,6 @@ internal fun Instrumentation.checkReplyKept(await: (String, () -> Boolean) -> Un
     val bot = key.copy(dialogId = 9316, topicId = 0)
     fun keep(text: String, messageId: Int) = runOnMainSync { WearReplyReceiver.keepAsDraft(account, text, chat, 4, messageId) }
     try {
-        for (topic in listOf(4, 5)) {
-            val scope = MediaDataController.forumDraftReply(topic, null)
-            check(scope.reply_to_msg_id == topic && scope.top_msg_id == topic && scope.flags and 1 != 0)
-            val reply = MediaDataController.forumDraftReply(topic, TLRPC.TL_inputReplyToMessage().apply { reply_to_msg_id = 40 })
-            check(reply.reply_to_msg_id == 40 && reply.top_msg_id == topic && reply.flags and 1 != 0)
-        }
         runOnMainSync { WearReplyReceiver.keepAsDraft(account, "原话题", bot.dialogId, 17, 21) }
         val saved = store.lockedReplies(bot, allTopics = true).single()
         check(saved.topicId == 17L && saved.text == "原话题" && store.lockedReplies(bot).isEmpty())

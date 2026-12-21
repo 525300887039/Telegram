@@ -4,6 +4,8 @@ import org.telegram.SQLite.SQLiteCursor
 import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.messenger.DialogObject
 import org.telegram.messenger.MessageObject
+import org.telegram.messenger.MessagesStorage
+import org.telegram.messenger.SendMessagesHelper
 import org.telegram.messenger.UserConfig
 import org.telegram.tgnet.TLRPC
 
@@ -53,6 +55,52 @@ internal fun hasStoredSubmission(
         } finally { cursor.dispose() }
     }
     return false
+}
+
+internal enum class SubmissionFailure { Ordinary, Scheduled }
+
+/** Only ordinary failures have a local row in the conversation that can be retried. */
+internal fun submissionFailure(db: SQLiteDatabase, key: ChatKey, token: String, entry: DispatchEntry): SubmissionFailure? {
+    if (token.isBlank() || entry.localId >= 0 || entry.randomId == 0L || entry.serverId != 0 || entry.index < -1) return null
+    // A receipt can move the random ID before either copy of the message has been removed.
+    val links = db.queryFinalized("SELECT random_id, mid FROM randoms_v2 WHERE uid = ? AND (random_id = ? OR mid = ?)",
+        key.dialogId, entry.randomId, entry.localId)
+    try {
+        if (!links.next() || links.longValue(0) != entry.randomId || links.intValue(1) != entry.localId || links.next()) return null
+    } finally { links.dispose() }
+
+    var failed: SubmissionFailure? = null
+    for (table in outgoingTables) {
+        val cursor = db.queryFinalized("SELECT send_state, data FROM $table WHERE uid = ? AND mid = ?", key.dialogId, entry.localId)
+        try {
+            if (!cursor.next()) continue
+            if (failed != null || cursor.intValue(0) != MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) return null
+            val row = cursor.outgoingMessage(1, key.account.userId)
+            if (!row.out || row.id != entry.localId || row.random_id != 0L && row.random_id != entry.randomId ||
+                !isSecretDialog(key.dialogId) && MessageObject.getDialogId(row) != key.dialogId ||
+                row.params?.get("expressive_submission") != token ||
+                row.params?.get("expressive_album_index") != entry.index.takeIf { it >= 0 }?.toString()) return null
+            if (key.isCommentThread) {
+                val reply = row.reply_to ?: return null
+                if (reply.forum_topic || (reply.reply_to_top_id.takeIf { it != 0 } ?: reply.reply_to_msg_id).toLong() != key.topicId) return null
+            } else if (key.topicId != 0L || row.reply_to?.forum_topic == true) {
+                if (MessageObject.getTopicId(key.account.slot, row, MessagesStorage.FORUM_TYPE_CHAT) != key.topicId) return null
+            }
+            failed = if (table == "scheduled_messages_v2") SubmissionFailure.Scheduled else SubmissionFailure.Ordinary
+        } finally { cursor.dispose() }
+    }
+    return failed
+}
+
+/** Read-only. A draft checkpoint or handoff by itself says nothing about delivery. */
+internal suspend fun submissionFailures(key: ChatKey, token: String, entries: List<DispatchEntry>): List<SubmissionFailure> {
+    if (key.account.userId == 0L || !key.account.isCurrent()) return emptyList()
+    val failed = readStorage(key, emptyList<Pair<Int, SubmissionFailure>>()) { db ->
+        entries.mapNotNull { entry -> submissionFailure(db, key, token, entry)?.let { entry.localId to it } }
+    }
+    if (failed.isEmpty() || !key.account.isCurrent()) return emptyList()
+    val sender = SendMessagesHelper.getInstance(key.account.slot)
+    return failed.mapNotNull { (id, failure) -> failure.takeUnless { sender.isSendingMessage(id) } }
 }
 
 /** A queued upload or failed, retryable message still owns its recording or document. */

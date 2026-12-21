@@ -9810,8 +9810,9 @@ public class MessagesStorage extends BaseController {
         });
     }
 
-    public void getUnsentMessages(int count) {
+    void getUnsentMessages(int count, long revision, UserConfig.Login login) {
         storageQueue.postRunnable(() -> {
+            if (!login.isCurrent()) return;
             SQLiteCursor cursor = null;
             SQLiteCursor cursor2 = null;
             try {
@@ -10010,7 +10011,7 @@ public class MessagesStorage extends BaseController {
                     getChatsInternal(stringToLoad.toString(), chats);
                 }
 
-                getSendMessagesHelper().processUnsentMessages(messages, scheduledMessages, users, chats, encryptedChats);
+                getSendMessagesHelper().processUnsentMessages(messages, scheduledMessages, users, chats, encryptedChats, revision, login);
             } catch (Exception e) {
                 checkSQLException(e);
             } finally {

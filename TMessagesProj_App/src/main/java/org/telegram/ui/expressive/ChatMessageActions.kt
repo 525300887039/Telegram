@@ -21,6 +21,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -338,6 +339,26 @@ internal fun secretDeleteRandomIds(sources: List<TLRPC.Message>): ArrayList<Long
     sources.filter { it.random_id != 0L && (it.action == null || it.action is TLRPC.TL_messageActionEmpty) }
         .mapTo(ArrayList()) { it.random_id }
 
+private const val DELETE_STATE_CHANGED = "发送状态已变化，消息可能已发送，请刷新后核对。"
+
+/** Secret chats also use negative ids for delivered messages. Never switch deletion paths on reload. */
+private fun sameLocalDeleteTarget(original: CachedMessage, fresh: CachedMessage): Boolean {
+    val before = original.source ?: return false
+    val now = fresh.source ?: return false
+    if (original.mine != fresh.mine || original.service != fresh.service || before.random_id != now.random_id ||
+        original.sendState != fresh.sendState || before.send_state != original.sendState || now.send_state != fresh.sendState) return false
+    return when (original.sendState) {
+        MessageObject.MESSAGE_SEND_STATE_SENT -> isSecretDialog(now.dialog_id)
+        MessageObject.MESSAGE_SEND_STATE_SENDING -> sameOutgoingSubmission(original, fresh, original.sendState)
+        // A failed local record can lack a random id. Match the stored item even when it cannot be retried.
+        MessageObject.MESSAGE_SEND_STATE_SEND_ERROR -> original.mine && original.date == fresh.date &&
+            before.params == now.params && before.grouped_id == now.grouped_id && before.message == now.message &&
+            before.attachPath == now.attachPath && before.media?.document?.id == now.media?.document?.id &&
+            before.media?.photo?.id == now.media?.photo?.id
+        else -> false
+    }
+}
+
 internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessageActions {
     val controller = MessagesController.getInstance(key.account.slot)
     fun currentChat(): TLRPC.Chat? = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
@@ -348,11 +369,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
     }
     fun reactionsFor(message: CachedMessage): List<ReactionOption> =
         reactionChoices(nativeAvailableReactions(key), message, controller.getChatMaxUniqReactions(key.dialogId))
-    fun deleteSources(sources: List<TLRPC.Message>, forAll: Boolean) {
-        // What has not left this device is taken out of the queue, and its upload stops. Nobody else has to be told.
-        val (unsent, sent) = sources.partition { it.id < 0 && it.send_state != MessageObject.MESSAGE_SEND_STATE_SENT }
-        if (unsent.isNotEmpty()) SendMessagesHelper.getInstance(key.account.slot)
-            .cancelSendingMessage(unsent.mapTo(ArrayList()) { MessageObject(key.account.slot, it, false, false) })
+    fun deleteSent(sent: List<TLRPC.Message>, forAll: Boolean) {
         if (sent.isEmpty()) return
         val chat = currentChat()
         // The server keeps no copy of a secret chat. The other device deletes only what it is told to over the encrypted chat.
@@ -360,6 +377,44 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         val randomIds = if (secretChat != null) secretDeleteRandomIds(sent) else null
         val revoke = if (chat != null && ChatObject.isChannel(chat)) true else forAll
         controller.deleteMessages(sent.mapTo(ArrayList()) { it.id }, randomIds, secretChat, key.dialogId, key.topicId.toInt(), revoke, CHAT_MODE_DEFAULT)
+    }
+    suspend fun deleteSelected(messages: List<CachedMessage>, forAll: Boolean) {
+        checkActiveAccount()
+        currentCoroutineContext().ensureActive()
+        check(messages.isNotEmpty()) { "没有可删除的消息。" }
+        val pending = ArrayList<TLRPC.Message>()
+        for (msg in messages) {
+            val source = msg.source ?: error(DELETE_STATE_CHANGED)
+            check(msg.id != 0 && source.id == msg.id && source.dialog_id == key.dialogId) { DELETE_STATE_CHANGED }
+            if (msg.unsent) {
+                check(source.out && source.send_state == msg.sendState) { DELETE_STATE_CHANGED }
+                pending.add(source)
+            }
+        }
+        // A predecessor can release a waiting album as soon as the first storage read suspends.
+        val sender = SendMessagesHelper.getInstance(key.account.slot)
+        val release = if (pending.isEmpty()) null else checkNotNull(sender.holdForDeletion(pending)) { DELETE_STATE_CHANGED }
+        try {
+            val unsent = ArrayList<MessageObject>(pending.size)
+            val sent = ArrayList<TLRPC.Message>()
+            val verified = messages.map { msg ->
+                val fresh = loadCachedMessage(key, msg.id)
+                checkActiveAccount()
+                val source = fresh?.source ?: error(if (msg.id < 0) DELETE_STATE_CHANGED else "原消息已不在缓存中，请刷新。")
+                check(source.id == msg.id && source.dialog_id == key.dialogId &&
+                    (msg.id > 0 || sameLocalDeleteTarget(msg, fresh))) { DELETE_STATE_CHANGED }
+                val obj = MessageObject(key.account.slot, source, false, false)
+                if (msg.unsent) unsent.add(obj) else sent.add(source)
+                obj
+            }
+            val chat = currentChat()
+            check(verified.all { it.canDeleteMessage(false, chat) }) { "当前没有删除所选消息的权限。" }
+            currentCoroutineContext().ensureActive()
+            if (unsent.isNotEmpty()) check(sender.cancelBeforeDispatch(unsent)) { DELETE_STATE_CHANGED }
+            deleteSent(sent, forAll)
+        } finally {
+            release?.run()
+        }
     }
     return ChatMessageActions(
         canEdit = { message ->
@@ -449,15 +504,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             }
             sendMessageUpdateRequest(key, req, "编辑失败", ::checkActiveAccount)
         },
-        deleteMessage = { message, forAll ->
-            checkActiveAccount()
-            val fresh = loadCachedMessage(key, message.id)
-            checkActiveAccount()
-            val source = fresh?.source ?: error("原消息已不在缓存中，请刷新。")
-            val chat = currentChat()
-            check(MessageObject(key.account.slot, source, false, false).canDeleteMessage(false, chat)) { "当前没有删除该消息的权限。" }
-            deleteSources(listOf(source), forAll)
-        },
+        deleteMessage = { message, forAll -> deleteSelected(listOf(message), forAll) },
         forwardTargets = {
             if (!key.account.isCurrent()) emptyList() else {
                 val mapped = controller.getDialogs(0).flatMap { nativeForwardTargets(key.account, it.id) }
@@ -584,20 +631,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             check(parts.isNotEmpty()) { "所选消息没有可复制的文字或受转发保护限制。" }
             copyTextToClipboard(context, parts.joinToString("\n"))
         },
-        deleteBatch = { messages, forAll ->
-            checkActiveAccount()
-            val chat = currentChat()
-            val sources = ArrayList<TLRPC.Message>(messages.size)
-            for (msg in messages) {
-                val fresh = loadCachedMessage(key, msg.id)
-                checkActiveAccount()
-                val source = fresh?.source ?: error("部分消息已不在缓存中，请刷新。")
-                check(MessageObject(key.account.slot, source, false, false).canDeleteMessage(false, chat)) { "部分消息没有删除权限。" }
-                sources.add(source)
-            }
-            check(sources.isNotEmpty()) { "没有可删除的消息。" }
-            deleteSources(sources, forAll)
-        },
+        deleteBatch = ::deleteSelected,
         votePoll = { message, optionBytes ->
             checkActiveAccount()
             val fresh = loadCachedMessage(key, message.id)
@@ -640,7 +674,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
 private sealed interface MessageActionModal {
     data class Menu(val message: CachedMessage) : MessageActionModal
     data class Edit(val message: CachedMessage) : MessageActionModal
-    data class Delete(val message: CachedMessage) : MessageActionModal
+    data class Delete(val message: CachedMessage, val row: List<CachedMessage>) : MessageActionModal
     data class Forward(val message: CachedMessage) : MessageActionModal
     data class Quote(val message: CachedMessage) : MessageActionModal
     data class PinOptions(val message: CachedMessage) : MessageActionModal
@@ -833,7 +867,7 @@ internal fun MessageActionDialogs(
                         if (deletable) {
                             ActionSheetItem(ExpressiveIcons.Delete, "删除消息", tint = MaterialTheme.colorScheme.error) {
                                 dialogError = null
-                                modal = MessageActionModal.Delete(msg)
+                                modal = MessageActionModal.Delete(msg, row.map { if (it.id == msg.id) msg else it })
                             }
                         }
                         dialogError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
@@ -903,9 +937,9 @@ internal fun MessageActionDialogs(
                 dismissButton = { TextButton(enabled = !busy, onClick = ::closeAll) { Text(Ex.cancel) } }
             )
         }
-        is MessageActionModal.Delete -> if (row.size > 1) {
+        is MessageActionModal.Delete -> if (current.row.size > 1) {
             BatchDeleteDialog(
-                messages = row,
+                messages = current.row,
                 actions = actions,
                 onFeedback = onFeedback,
                 onDone = { modal = null; onDismiss(); onRefresh() },
@@ -936,7 +970,7 @@ internal fun MessageActionDialogs(
                                 Text("同时为对方删除", style = MaterialTheme.typography.bodyMedium)
                             }
                         } else if (msg.unsent) {
-                            Text("这条消息还没有发出，删除后不会再发送。", style = MaterialTheme.typography.bodyMedium)
+                            Text("将尝试取消发送并删除这条消息。若已提交发送，请刷新后核对。", style = MaterialTheme.typography.bodyMedium)
                         } else if (actions.alwaysDeletesForPeer()) {
                             Text("这是私密聊天，对方设备上的这条消息也会一并删除。", style = MaterialTheme.typography.bodyMedium)
                         }
@@ -952,8 +986,9 @@ internal fun MessageActionDialogs(
                             contentColor = MaterialTheme.colorScheme.onError
                         ),
                         onClick = {
+                            if (busy) return@Button
                             busy = true; dialogError = null
-                            scope.launch {
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                 try {
                                     actions.deleteMessage(msg, forAll)
                                     onFeedback("已删除消息")
@@ -1075,18 +1110,20 @@ internal fun BatchDeleteDialog(
     onDone: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val allowForAll = remember(messages) { messages.isNotEmpty() && messages.all { actions.canDeleteForAll(it) } }
-    var forAll by remember(messages) { mutableStateOf(allowForAll) }
-    var busy by remember(messages) { mutableStateOf(false) }
-    var dialogError by remember(messages) { mutableStateOf<String?>(null) }
+    // Keep the confirmed selection and error visible across cache refreshes.
+    val selection = remember(actions) { messages.toList() }
+    val allowForAll = remember(selection) { selection.isNotEmpty() && selection.all { actions.canDeleteForAll(it) } }
+    var forAll by remember(selection) { mutableStateOf(allowForAll) }
+    var busy by remember(selection) { mutableStateOf(false) }
+    var dialogError by remember(selection) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         shape = RoundedCornerShape(28.dp),
-        title = { Text("批量删除 ${messages.size} 条消息？", style = MaterialTheme.typography.titleLarge) },
+        title = { Text("批量删除 ${selection.size} 条消息？", style = MaterialTheme.typography.titleLarge) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("确认删除选中的 ${messages.size} 条消息？此操作不可撤销。", style = MaterialTheme.typography.bodyMedium)
+                Text("确认删除选中的 ${selection.size} 条消息？此操作不可撤销。", style = MaterialTheme.typography.bodyMedium)
                 if (allowForAll) {
                     Row(
                         Modifier.fillMaxWidth().clickable(enabled = !busy) { forAll = !forAll }.padding(vertical = 4.dp),
@@ -1096,8 +1133,8 @@ internal fun BatchDeleteDialog(
                         Checkbox(checked = forAll, onCheckedChange = { if (!busy) forAll = it })
                         Text("同时为对方删除", style = MaterialTheme.typography.bodyMedium)
                     }
-                } else if (messages.all { it.unsent }) {
-                    Text("这些消息还没有发出，删除后不会再发送。", style = MaterialTheme.typography.bodyMedium)
+                } else if (selection.any { it.unsent }) {
+                    Text("将尝试取消所选消息中尚未完成的发送。若已提交发送，请刷新后核对。", style = MaterialTheme.typography.bodyMedium)
                 } else if (actions.alwaysDeletesForPeer()) {
                     Text("这是私密聊天，对方设备上的这些消息也会一并删除。", style = MaterialTheme.typography.bodyMedium)
                 }
@@ -1113,11 +1150,12 @@ internal fun BatchDeleteDialog(
                     contentColor = MaterialTheme.colorScheme.onError
                 ),
                 onClick = {
+                    if (busy) return@Button
                     busy = true; dialogError = null
-                    scope.launch {
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         try {
-                            actions.deleteBatch(messages, forAll)
-                            onFeedback("已批量删除 ${messages.size} 条消息")
+                            actions.deleteBatch(selection, forAll)
+                            onFeedback("已批量删除 ${selection.size} 条消息")
                             busy = false
                             onDone()
                         } catch (cancelled: CancellationException) {

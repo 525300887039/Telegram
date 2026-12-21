@@ -161,9 +161,9 @@ public class FileLoader extends BaseController {
     public interface FileLoaderDelegate {
         void fileUploadProgressChanged(FileUploadOperation operation, String location, long uploadedSize, long totalSize, boolean isEncrypted);
 
-        void fileDidUploaded(String location, TLRPC.InputFile inputFile, TLRPC.InputEncryptedFile inputEncryptedFile, byte[] key, byte[] iv, long totalFileSize);
+        void fileDidUploaded(String location, TLRPC.InputFile inputFile, TLRPC.InputEncryptedFile inputEncryptedFile, byte[] key, byte[] iv, long totalFileSize, UploadTicket ticket);
 
-        void fileDidFailedUpload(String location, boolean isEncrypted);
+        void fileDidFailedUpload(String location, boolean isEncrypted, UploadTicket ticket);
 
         void fileDidLoaded(String location, File finalFile, Object parentObject, int type);
 
@@ -205,17 +205,46 @@ public class FileLoader extends BaseController {
     private volatile static DispatchQueue2 fileLoaderQueue = new DispatchQueue2("fileUploadQueue");
     private final FilePathDatabase filePathDatabase;
 
-    private final LinkedList<FileUploadOperation> uploadOperationQueue = new LinkedList<>();
-    private final LinkedList<FileUploadOperation> uploadSmallOperationQueue = new LinkedList<>();
+    // Only the head owns a slot. A cancelled waiter can leave without advancing the queue.
+    static final class UploadQueue<T> {
+        private final LinkedList<T> operations = new LinkedList<>();
+        private final Utilities.Callback<T> start;
+
+        UploadQueue(Utilities.Callback<T> start) {
+            this.start = start;
+        }
+
+        void add(T operation) {
+            operations.add(operation);
+            if (operations.size() == 1) {
+                start.run(operation);
+            }
+        }
+
+        boolean finish(ConcurrentHashMap<String, T> paths, String location, T operation) {
+            boolean active = operations.peek() == operation;
+            if (!operations.remove(operation)) {
+                return false;
+            }
+            // A retry can own the path already. The first terminal callback still belongs
+            // to this operation and must reach its waiters exactly once.
+            paths.remove(location, operation);
+            if (active && !operations.isEmpty()) {
+                start.run(operations.getFirst());
+            }
+            return true;
+        }
+    }
+
+    private final UploadQueue<FileUploadOperation> uploadOperationQueue = new UploadQueue<>(FileUploadOperation::start);
+    private final UploadQueue<FileUploadOperation> uploadSmallOperationQueue = new UploadQueue<>(FileUploadOperation::start);
     private final ConcurrentHashMap<String, FileUploadOperation> uploadOperationPaths = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, FileUploadOperation> uploadOperationPathsEnc = new ConcurrentHashMap<>();
-    private int currentUploadOperationsCount = 0;
-    private int currentUploadSmallOperationsCount = 0;
-
 
     private final ConcurrentHashMap<String, FileLoadOperation> loadOperationPaths = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, LoadOperationUIObject> loadOperationPathsUI = new ConcurrentHashMap<>(10, 1, 2);
     private final HashMap<String, Long> uploadSizes = new HashMap<>();
+    private final HashMap<String, Long> uploadSizesEnc = new HashMap<>();
 
     private final HashMap<String, Boolean> loadingVideos = new HashMap<>();
 
@@ -344,21 +373,19 @@ public class FileLoader extends BaseController {
     }
 
     public void cancelFileUpload(final String location, final boolean enc) {
+        cancelFileUpload(location, enc, null);
+    }
+
+    void cancelFileUpload(String location, boolean enc, UploadTicket ticket) {
         if (location == null) {
             return;
         }
         fileLoaderQueue.postRunnable(() -> {
-            FileUploadOperation operation;
-            if (!enc) {
-                operation = uploadOperationPaths.get(location);
-            } else {
-                operation = uploadOperationPathsEnc.get(location);
-            }
-            uploadSizes.remove(location);
+            FileUploadOperation operation = (enc ? uploadOperationPathsEnc : uploadOperationPaths).get(location);
+            if (ticket != null && (operation == null || !ticket.releaseLast(operation.ticket))) return;
+            (enc ? uploadSizesEnc : uploadSizes).remove(location);
             if (operation != null) {
-                uploadOperationPathsEnc.remove(location);
-                uploadOperationQueue.remove(operation);
-                uploadSmallOperationQueue.remove(operation);
+                // Keep ownership until the callback unless a retry replaces this attempt first.
                 operation.cancel();
             }
         });
@@ -379,7 +406,7 @@ public class FileLoader extends BaseController {
             if (operation != null) {
                 operation.checkNewDataAvailable(newAvailableSize, finalSize, progress);
             } else if (finalSize != 0) {
-                uploadSizes.put(location, finalSize);
+                (encrypted ? uploadSizesEnc : uploadSizes).put(location, finalSize);
             }
         });
     }
@@ -400,35 +427,76 @@ public class FileLoader extends BaseController {
     }
 
     public void uploadFile(final String location, final boolean encrypted, final boolean small, final long estimatedSize, final int type, boolean forceSmallFile) {
-        if (location == null) {
-            return;
+        requestUpload(location, encrypted, small, estimatedSize, type, forceSmallFile);
+    }
+
+    // The caller registers synchronously. A duplicate joins the running operation on fileLoaderQueue.
+    // A ticket never retains the operation, its stream, or the cryptographic material it used.
+    public static final class UploadTicket {
+        final boolean encrypted;
+        private volatile UploadTicket owner = this;
+
+        // Only fileLoaderQueue joins or releases consumers. UI notifications read owner.
+        private int consumers;
+        private boolean released;
+        private ArrayList<Utilities.Callback<TLRPC.InputFile>> callbacks;
+
+        public UploadTicket(boolean encrypted) { this.encrypted = encrypted; }
+
+        void join(UploadTicket current, Utilities.Callback<TLRPC.InputFile> done) {
+            owner = current.owner;
+            owner.consumers++;
+            if (done != null) {
+                if (owner.callbacks == null) owner.callbacks = new ArrayList<>();
+                owner.callbacks.add(done);
+            }
         }
+
+        // Drain the operation's callbacks on fileLoaderQueue, even if a retry owns its path.
+        void complete(TLRPC.InputFile file) {
+            if (callbacks == null) return;
+            ArrayList<Utilities.Callback<TLRPC.InputFile>> pending = callbacks;
+            callbacks = null;
+            for (Utilities.Callback<TLRPC.InputFile> done : pending) done.run(file);
+        }
+
+        boolean releaseLast(UploadTicket active) {
+            if (released || !accepts(active) || owner.consumers == 0) return false;
+            released = true;
+            return --owner.consumers == 0;
+        }
+
+        boolean accepts(UploadTicket event) { return event != null && encrypted == event.encrypted && owner == event.owner; }
+    }
+
+    UploadTicket requestUpload(String location, boolean encrypted, boolean small, long estimatedSize, int type, boolean forceSmallFile) {
+        return requestUpload(location, encrypted, small, estimatedSize, type, forceSmallFile, null);
+    }
+
+    private UploadTicket requestUpload(String location, boolean encrypted, boolean small, long estimatedSize, int type,
+                                       boolean forceSmallFile, Utilities.Callback<TLRPC.InputFile> done) {
+        if (location == null) {
+            if (done != null) done.run(null);
+            return null;
+        }
+        UploadTicket ticket = new UploadTicket(encrypted);
         fileLoaderQueue.postRunnable(() -> {
-            if (encrypted) {
-                if (uploadOperationPathsEnc.containsKey(location)) {
-                    return;
-                }
-            } else {
-                if (uploadOperationPaths.containsKey(location)) {
-                    return;
-                }
+            ConcurrentHashMap<String, FileUploadOperation> paths = encrypted ? uploadOperationPathsEnc : uploadOperationPaths;
+            FileUploadOperation previous = paths.get(location);
+            if (previous != null && !previous.hasFailed()) {
+                ticket.join(previous.ticket, done);
+                return;
             }
-            long esimated = estimatedSize;
-            if (esimated != 0) {
-                Long finalSize = uploadSizes.get(location);
-                if (finalSize != null) {
-                    esimated = 0;
-                    uploadSizes.remove(location);
-                }
+            UploadQueue<FileUploadOperation> queue = small ? uploadSmallOperationQueue : uploadOperationQueue;
+            long estimate = estimatedSize;
+            if (estimate != 0 && (encrypted ? uploadSizesEnc : uploadSizes).remove(location) != null) {
+                estimate = 0;
             }
-            FileUploadOperation operation = new FileUploadOperation(currentAccount, location, encrypted, esimated, type);
+            FileUploadOperation operation = new FileUploadOperation(currentAccount, location, encrypted, estimate, type);
+            ticket.join(operation.ticket, done);
+            paths.put(location, operation);
             if (delegate != null && estimatedSize != 0) {
                 delegate.fileUploadProgressChanged(operation, location, 0, estimatedSize, encrypted);
-            }
-            if (encrypted) {
-                uploadOperationPathsEnc.put(location, operation);
-            } else {
-                uploadOperationPaths.put(location, operation);
             }
             if (forceSmallFile) {
                 operation.setForceSmallFile();
@@ -437,32 +505,10 @@ public class FileLoader extends BaseController {
                 @Override
                 public void didFinishUploadingFile(final FileUploadOperation operation, final TLRPC.InputFile inputFile, final TLRPC.InputEncryptedFile inputEncryptedFile, final byte[] key, final byte[] iv) {
                     fileLoaderQueue.postRunnable(() -> {
-                        if (encrypted) {
-                            uploadOperationPathsEnc.remove(location);
-                        } else {
-                            uploadOperationPaths.remove(location);
-                        }
-                        if (small) {
-                            currentUploadSmallOperationsCount--;
-                            if (currentUploadSmallOperationsCount < 1) {
-                                FileUploadOperation operation12 = uploadSmallOperationQueue.poll();
-                                if (operation12 != null) {
-                                    currentUploadSmallOperationsCount++;
-                                    operation12.start();
-                                }
-                            }
-                        } else {
-                            currentUploadOperationsCount--;
-                            if (currentUploadOperationsCount < 1) {
-                                FileUploadOperation operation12 = uploadOperationQueue.poll();
-                                if (operation12 != null) {
-                                    currentUploadOperationsCount++;
-                                    operation12.start();
-                                }
-                            }
-                        }
+                        if (!queue.finish(paths, location, operation)) return;
+                        operation.ticket.complete(inputFile);
                         if (delegate != null) {
-                            delegate.fileDidUploaded(location, inputFile, inputEncryptedFile, key, iv, operation.getTotalFileSize());
+                            delegate.fileDidUploaded(location, inputFile, inputEncryptedFile, key, iv, operation.getTotalFileSize(), operation.ticket);
                         }
                     });
                 }
@@ -470,59 +516,31 @@ public class FileLoader extends BaseController {
                 @Override
                 public void didFailedUploadingFile(final FileUploadOperation operation) {
                     fileLoaderQueue.postRunnable(() -> {
-                        if (encrypted) {
-                            uploadOperationPathsEnc.remove(location);
-                        } else {
-                            uploadOperationPaths.remove(location);
-                        }
-                        if (delegate != null) {
-                            delegate.fileDidFailedUpload(location, encrypted);
-                        }
-                        if (small) {
-                            currentUploadSmallOperationsCount--;
-                            if (currentUploadSmallOperationsCount < 1) {
-                                FileUploadOperation operation1 = uploadSmallOperationQueue.poll();
-                                if (operation1 != null) {
-                                    currentUploadSmallOperationsCount++;
-                                    operation1.start();
-                                }
-                            }
-                        } else {
-                            currentUploadOperationsCount--;
-                            if (currentUploadOperationsCount < 1) {
-                                FileUploadOperation operation1 = uploadOperationQueue.poll();
-                                if (operation1 != null) {
-                                    currentUploadOperationsCount++;
-                                    operation1.start();
-                                }
-                            }
+                        boolean current = paths.get(location) == operation;
+                        if (!queue.finish(paths, location, operation)) return;
+                        operation.ticket.complete(null);
+                        if (!current) {
+                            // Legacy listeners only match the path. Only the original ticket's
+                            // consumers should receive a superseded failure.
+                            AndroidUtilities.runOnUIThread(() -> getSendMessagesHelper().onMessageUploadFailed(location, encrypted, operation.ticket));
+                        } else if (delegate != null) {
+                            delegate.fileDidFailedUpload(location, encrypted, operation.ticket);
                         }
                     });
                 }
 
                 @Override
                 public void didChangedUploadProgress(FileUploadOperation operation, long uploadedSize, long totalSize) {
-                    if (delegate != null) {
-                        delegate.fileUploadProgressChanged(operation, location, uploadedSize, totalSize, encrypted);
-                    }
+                    fileLoaderQueue.postRunnable(() -> {
+                        if (paths.get(location) == operation && !operation.hasFailed() && delegate != null) {
+                            delegate.fileUploadProgressChanged(operation, location, uploadedSize, totalSize, encrypted);
+                        }
+                    });
                 }
             });
-            if (small) {
-                if (currentUploadSmallOperationsCount < 1) {
-                    currentUploadSmallOperationsCount++;
-                    operation.start();
-                } else {
-                    uploadSmallOperationQueue.add(operation);
-                }
-            } else {
-                if (currentUploadOperationsCount < 1) {
-                    currentUploadOperationsCount++;
-                    operation.start();
-                } else {
-                    uploadOperationQueue.add(operation);
-                }
-            }
+            queue.add(operation);
         });
+        return ticket;
     }
 
     public void setForceStreamLoadingFile(TLRPC.FileLocation location, String ext) {
@@ -1948,26 +1966,7 @@ public class FileLoader extends BaseController {
     }
 
     public void uploadFile(final String path, Utilities.Callback<TLRPC.InputFile> done) {
-        NotificationCenter.NotificationCenterDelegate[] observer = new NotificationCenter.NotificationCenterDelegate[1];
-        final Runnable unlisten = () -> {
-            getNotificationCenter().removeObserver(observer[0], NotificationCenter.fileUploaded);
-            getNotificationCenter().removeObserver(observer[0], NotificationCenter.fileUploadFailed);
-        };
-        observer[0] = (id, account, args) -> {
-            if (id == NotificationCenter.fileUploaded) {
-                if (args[0] == path) {
-                    done.run((TLRPC.InputFile) args[1]);
-                    unlisten.run();
-                }
-            } else if (id == NotificationCenter.fileUploadFailed) {
-                if (args[0] == path) {
-                    done.run(null);
-                    unlisten.run();
-                }
-            }
-        };
-        getNotificationCenter().addObserver(observer[0], NotificationCenter.fileUploaded);
-        getNotificationCenter().addObserver(observer[0], NotificationCenter.fileUploadFailed);
-        uploadFile(path, false, false, ConnectionsManager.FileTypeFile);
+        requestUpload(path, false, false, 0, ConnectionsManager.FileTypeFile, false,
+                file -> AndroidUtilities.runOnUIThread(() -> done.run(file)));
     }
 }

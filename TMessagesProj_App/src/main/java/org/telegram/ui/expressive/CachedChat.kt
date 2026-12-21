@@ -615,16 +615,17 @@ private class FollowState {
         runCatching {
             if (store.read(target).submission == token) {
                 val proof = handoff?.takeIf { it.token == token && it.complete } ?: draft.cachedHandoff(messages).also {
-                    if (!it.complete) it.restore(store.dispatchEntries(target, token))
+                    // Restoring a checkpoint only proves that an item was attempted.
+                    if (it.seen) store.noteHandoff(target, token)
+                    if (!it.complete) it.restore(store.recovery(target, token).entries)
                 }
-                if (proof.seen) store.noteHandoff(target, token)
                 if (!proof.complete || !business.verifyHandoff(target, proof) || !proof.complete) return@LaunchedEffect
                 finishSubmission(target, token, store, business)
             }
             val next = store.read(target)
             if (next.composerText != draft.composerText) composerCursor.pendingSelection = TextRange(next.composerText.length)
             draft = next
-        }.onFailure { screen.actionError = it.message }
+        }.onFailure { screen.actionError = "未能核对本机提交记录。请保留原稿并查看会话。" }
     }
 
     // A jump target that never shows up (deleted / inaccessible) must not stay pending forever.
@@ -1460,6 +1461,7 @@ private class FollowState {
                     val footer: @Composable (bare: Boolean) -> Unit = { bare ->
                         MessageFooter(
                             message = message,
+                            members = item.messages,
                             account = target.account,
                             reactions = ownReactions.chips(reactionHost),
                             time = timeLabel,
@@ -1476,13 +1478,17 @@ private class FollowState {
                             onReply = { save(draft.withReply(message.id)) },
                             onActions = if (messageActions != null && !message.service) ({ screen.actionTarget = message }) else null,
                             onComments = if (message.hasComments && onOpenComments != null && !message.service) ({ onOpenComments(message) }) else null,
-                            onRetry = if (business != null && item.messages.any { it.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) }) ({
-                                screen.retrying = message.id
-                                scope.launch {
-                                    runCatching { business.retryRow(item.messages) }.onFailure { screen.actionError = it.message }
-                                    screen.retrying = null; onRefresh()
+                            onRetry = if (business == null) null else { failed ->
+                                if (screen.retrying == null && failed.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) {
+                                    screen.retrying = failed.id
+                                    scope.launch {
+                                        try { business.retry(failed) }
+                                        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                                        catch (failure: Exception) { screen.actionError = failure.message ?: "重试失败，请核对原消息。" }
+                                        finally { screen.retrying = null; onRefresh() }
+                                    }
                                 }
-                            }) else null
+                            }
                         )
                     }
                     Column(
@@ -1940,7 +1946,10 @@ private class FollowState {
                 val activeLimit = composerTextLimit(target.account.slot, draft.hasAttachments)
                 Text("草稿最多 $activeLimit 字符，原内容已保留", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
-            screen.actionError?.let { Text(it, Modifier.padding(horizontal = 12.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            screen.actionError?.let {
+                Text(it, Modifier.padding(horizontal = 12.dp, vertical = 2.dp), maxLines = 3, overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
             if (business != null) {
                 NativeChatActions(
                     key = target,

@@ -10,6 +10,11 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -25,6 +30,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.telegram.messenger.NotificationCenter
 
 // Parts of NativeChatActions. They are functions of their own because a composable of that size runs into the limit of
 // 256 registers: D8 then mixes up its last parameters, and ART refuses the whole class when the first chat opens.
@@ -109,27 +115,68 @@ internal fun ComposerField(
     )
 }
 
-/** Shown for a message that was handed over, but has not appeared in the chat since. */
 @Composable
-internal fun UnconfirmedSendCard(text: String, recovery: String?, allowCopy: Boolean, onKeepCopy: () -> Unit, onReturnText: () -> Unit) {
+private fun confirmedFailures(key: ChatKey, token: String, review: SubmissionReview): List<SubmissionFailure> {
+    if (review.attempted == 0 || key.account.userId == 0L || !key.account.isCurrent()) return emptyList()
+    val revision = rememberNotificationRevision(key.account.slot, *HANDOFF_EVENTS, NotificationCenter.sendingMessagesChanged) { id, args ->
+        id == NotificationCenter.sendingMessagesChanged || classifyChatEvent(id, args, key.dialogId) == ChatEventKind.Reload
+    }
+    var failed by remember(key, token, review, revision) { mutableStateOf(emptyList<SubmissionFailure>()) }
+    LaunchedEffect(key, token, review, revision) {
+        failed = submissionFailures(key, token, review.entries)
+    }
+    return failed
+}
+
+/** A review never sends, retries or ends a submission by itself. */
+@Composable
+internal fun UnconfirmedSendCard(
+    key: ChatKey, draft: LocalChatDraft, store: ChatDraftStore, allowCopy: Boolean,
+    onKeepCopy: (confirmedDiscard: LocalChatDraft?) -> Unit, onReturnText: () -> Unit
+) {
+    val review = remember(key, draft.submission, store, ChatDraftStore.dispatchRevision) { store.recovery(key, draft.submission) }
+    val failed = confirmedFailures(key, draft.submission, review)
+    val uncertainFiles = review.needsDiscardConfirmation(draft)
+    var confirming by remember(key, draft, review, allowCopy) { mutableStateOf(false) }
+    if (confirming) AlertDialog(
+        onDismissRequest = { confirming = false },
+        title = { Text("放弃这 ${draft.allAttachments.size} 个待核对附件？") },
+        text = {
+            Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                Text("无法确定哪些附件已经发出。写新草稿会移除以下附件，未发送的文件可能无法找回。")
+                Text(if (allowCopy) "提交副本只保留文字和文件名，不包含文件。" else "本次不保留提交副本。")
+                draft.allAttachments.forEachIndexed { index, file -> Text("${index + 1}. ${file.name}") }
+            }
+        },
+        dismissButton = { TextButton(onClick = { confirming = false }) { Text("保留原稿") } },
+        confirmButton = { TextButton(onClick = { confirming = false; onKeepCopy(draft) }) {
+            Text("放弃附件，写新草稿", color = MaterialTheme.colorScheme.error)
+        } }
+    )
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-            Text("这条消息不确定有没有发出，请先看看会话里有没有它：", style = MaterialTheme.typography.bodySmall)
-            recovery?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-            if (text.isNotBlank()) {
-                Text(text, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+            Text(if (failed.isNotEmpty()) "请核对本次提交的消息。" else "这条消息不确定有没有发出，请先看看会话里有没有它。", style = MaterialTheme.typography.bodySmall)
+            review.hint(failed)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+            if (draft.text.isNotBlank()) {
+                Text(draft.text, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
             }
             val padding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
             @OptIn(ExperimentalLayoutApi::class)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onKeepCopy, contentPadding = padding) {
-                    Text(if (allowCopy) "保留提交副本，写新草稿" else "已核对，不留副本，写新草稿")
+                TextButton(onClick = { if (uncertainFiles) confirming = true else onKeepCopy(null) }, contentPadding = padding) {
+                    Text(when {
+                        uncertainFiles -> "核对附件，写新草稿"
+                        allowCopy -> "保留提交副本，写新草稿"
+                        else -> "已核对，不留副本，写新草稿"
+                    })
                 }
-                TextButton(onClick = onReturnText, contentPadding = padding) { Text("没有发出，放回输入框") }
+                if (review.canRestore) {
+                    TextButton(onClick = onReturnText, contentPadding = padding) { Text("没有发出，放回输入框") }
+                }
             }
         }
     }

@@ -86,6 +86,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -102,10 +103,18 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     public static final int MEDIA_TYPE_STORY = 12;
     public static final int MEDIA_TYPE_RICH = 13;
     private final HashMap<String, ArrayList<DelayedMessage>> delayedMessages = new HashMap<>();
+    // A predecessor can leave delayedMessages before its upload callback drains the queue.
+    private final HashSet<DelayedMessageSendAfterRequest> pendingRequests = new HashSet<>();
+    // A group can have no remaining file paths while uploadMedia is still in flight.
+    private final LinkedHashSet<DelayedMessage> preparingAlbums = new LinkedHashSet<>();
+    private final SparseArray<TLRPC.Message> deletionHolds = new SparseArray<>();
+    private final DelayedMessage deletionWaiters = new DelayedMessage(0);
     private final SparseArray<MessageObject> unsentMessages = new SparseArray<>();
+    private volatile long outboxRevision;
     private final SparseArray<TLRPC.Message> sendingMessages = new SparseArray<>();
     private final SparseArray<TLRPC.Message> editingMessages = new SparseArray<>();
     private final SparseArray<TLRPC.Message> uploadMessages = new SparseArray<>();
+    private final SparseArray<UploadAttempt> uploadAttempts = new SparseArray<>();
     private final SparseArray<DownloadController.FileDownloadProgressListener> protectedCopyDownloadObservers = new SparseArray<>();
     private final LongSparseArray<Integer> sendingMessagesIdDialogs = new LongSparseArray<>();
     private final LongSparseArray<Integer> uploadingMessagesIdDialogs = new LongSparseArray<>();
@@ -750,6 +759,92 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         }
     }
 
+    // Only an operation that is still in a local queue can promise to stop before dispatch.
+    private TLRPC.Message deletionOwner(TLRPC.Message row) {
+        if (row == null || row.id >= 0 || !row.out) return null;
+        TLRPC.Message target = null;
+        for (DelayedMessageSendAfterRequest request : pendingRequests) {
+            if (request.scheduled) continue;
+            if (request.msgObj != null && request.msgObj.getId() == row.id) target = request.msgObj.messageOwner;
+            if (request.msgObjs != null) {
+                for (MessageObject item : request.msgObjs) {
+                    if (item.getId() == row.id) target = item.messageOwner;
+                }
+            }
+        }
+        for (DelayedMessage album : preparingAlbums) {
+            if (album.scheduled || album.paidMedia) continue;
+            for (TLRPC.Message item : album.messages) if (item.id == row.id) target = item;
+        }
+        TLRPC.Message uploading = uploadMessages.get(row.id);
+        TLRPC.Message sending = sendingMessages.get(row.id);
+        if (row.send_state == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) {
+            return target == null && sending == null && uploading == null ? row : null;
+        }
+        if (target == null && uploading != null && !DialogObject.isEncryptedDialog(MessageObject.getDialogId(row))) {
+            // A single upload can finish while storage is being read. Its final request is held below.
+            for (ArrayList<DelayedMessage> tasks : delayedMessages.values()) {
+                for (DelayedMessage task : tasks) {
+                    if (task.type != 4 && task.obj != null && task.obj.messageOwner == uploading) target = uploading;
+                }
+            }
+        }
+        if (row.send_state != MessageObject.MESSAGE_SEND_STATE_SENDING || row.random_id == 0 ||
+                target == null || target.send_state != row.send_state || target.random_id != row.random_id ||
+                MessageObject.getDialogId(target) != MessageObject.getDialogId(row) ||
+                sending != null && target != sending || uploading != null && target != uploading) return null;
+        return target;
+    }
+
+    /** Acquire synchronously before the first storage read. Always release on the main thread in finally. */
+    @UiThread
+    public Runnable holdForDeletion(List<TLRPC.Message> rows) {
+        SparseArray<TLRPC.Message> held = new SparseArray<>();
+        for (TLRPC.Message row : rows) {
+            TLRPC.Message owner = deletionOwner(row);
+            if (owner == null || deletionHolds.get(row.id) != null || held.get(row.id) != null) return null;
+            held.put(row.id, owner);
+        }
+        for (int i = 0; i < held.size(); i++) deletionHolds.put(held.keyAt(i), held.valueAt(i));
+        UserConfig.Login login = getUserConfig().captureLogin();
+        return () -> {
+            if (held.size() == 0) return;
+            for (int i = 0; i < held.size(); i++) {
+                int id = held.keyAt(i);
+                if (deletionHolds.get(id) == held.valueAt(i)) deletionHolds.remove(id);
+            }
+            held.clear();
+            if (!login.isCurrent()) return;
+            deletionWaiters.sendDelayedRequests();
+            for (DelayedMessage group : new ArrayList<>(preparingAlbums)) {
+                if (group.waitingForDeletion) sendReadyToSendGroup(group, false, true);
+            }
+        };
+    }
+
+    @UiThread
+    public boolean cancelBeforeDispatch(ArrayList<MessageObject> rows) {
+        for (MessageObject row : rows) {
+            TLRPC.Message held = deletionHolds.get(row.getId());
+            TLRPC.Message fresh = row.messageOwner;
+            if (held == null || held.random_id != fresh.random_id || held.send_state != fresh.send_state ||
+                    MessageObject.getDialogId(held) != row.getDialogId()) return false;
+            TLRPC.Message owner = deletionOwner(fresh);
+            if (owner == null || fresh.send_state == MessageObject.MESSAGE_SEND_STATE_SENDING && held != owner) return false;
+        }
+        cancelSendingMessage(rows);
+        return true;
+    }
+
+    private boolean heldForDeletion(MessageObject row) {
+        return deletionHolds.get(row.getId()) == row.messageOwner;
+    }
+
+    private boolean heldForDeletion(ArrayList<MessageObject> rows) {
+        for (MessageObject row : rows) if (heldForDeletion(row)) return true;
+        return false;
+    }
+
     protected class DelayedMessageSendAfterRequest {
         public TLObject request;
         public MessageObject msgObj;
@@ -760,12 +855,63 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         public DelayedMessage delayedMessage;
         public Object parentObject;
         public boolean scheduled;
+
+        private final HashSet<MessageObject> tracked = new HashSet<>();
+
+        private boolean exclude(MessageObject row, ArrayList<MessageObject> cancelled) {
+            if (cancelled != null) {
+                // Deletion reloads the message from storage, so the wrapper can be different.
+                for (MessageObject item : cancelled) {
+                    if (samePendingMessage(row, item)) return true;
+                }
+                return false;
+            }
+            TLRPC.Message owner = sendingMessages.get(row.getId());
+            if (owner == null) owner = uploadMessages.get(row.getId());
+            return row.deleted || !row.isSending() || (owner != null || tracked.contains(row)) && owner != row.messageOwner;
+        }
+
+        private boolean retainPending(ArrayList<MessageObject> cancelled) {
+            if (delayedMessage != null && delayedMessage.groupFailed) return false;
+            if (msgObj != null) return !exclude(msgObj, cancelled);
+            for (int i = msgObjs.size() - 1; i >= 0; i--) {
+                if (!exclude(msgObjs.get(i), cancelled)) continue;
+                if (delayedMessage.paidMedia) {
+                    // A paid album has only one visible message.
+                    if (cancelled != null) {
+                        for (MessageObject row : msgObjs) {
+                            if (!exclude(row, cancelled)) cancelled.add(row);
+                        }
+                    }
+                    return false;
+                }
+                delayedMessage.removeGroupItem(i);
+            }
+            return !msgObjs.isEmpty();
+        }
+    }
+
+    // Invalidate the entire batch before any removal can notify observers or release a successor.
+    protected ArrayList<DelayedMessage> cancelPendingRequests(ArrayList<MessageObject> objects) {
+        ArrayList<DelayedMessage> changedFinals = new ArrayList<>();
+        for (DelayedMessageSendAfterRequest request : new ArrayList<>(pendingRequests)) {
+            DelayedMessage group = request.delayedMessage;
+            int last = group == null ? 0 : group.finalGroupMessage;
+            if (!request.retainPending(objects)) {
+                pendingRequests.remove(request);
+            } else if (group != null && group.finalGroupMessage != last) {
+                changedFinals.add(group);
+            }
+        }
+        return changedFinals;
     }
 
     protected class DelayedMessage {
 
         public long peer;
         ArrayList<DelayedMessageSendAfterRequest> requests;
+        private boolean queued;
+        private boolean waitingForDeletion;
 
         public TLObject sendRequest;
         public TLObject sendEncryptedRequest;
@@ -783,6 +929,31 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         public boolean performMediaUpload;
         public boolean performCoverUpload;
         public boolean forceReupload;
+
+        private boolean groupFailed;
+        public final HashMap<String, FileLoader.UploadTicket> uploads = new HashMap<>();
+
+        private void uploadFile(String path, boolean encrypted, boolean small, int type) {
+            uploadFile(path, encrypted, small, 0, type, false);
+        }
+
+        private void uploadFile(String path, boolean encrypted, boolean small, long estimate, int type, boolean forceSmall) {
+            FileLoader.UploadTicket ticket = getFileLoader().requestUpload(path, encrypted, small, estimate, type, forceSmall);
+            FileLoader.UploadTicket previous = uploads.put(path, ticket);
+            // Register a replacement before releasing the old consumer of the same path.
+            if (previous != null) cancelUpload(path, previous);
+        }
+
+        private boolean ownsUpload(String path, FileLoader.UploadTicket event) {
+            FileLoader.UploadTicket ticket = uploads.get(path);
+            return ticket != null && ticket.accepts(event);
+        }
+
+        private void stopUpload(String path) {
+            FileLoader.UploadTicket ticket = uploads.remove(path);
+            // Other requests may still be waiting for fileLoaderQueue to assign their operation.
+            if (ticket != null) cancelUpload(path, ticket);
+        }
 
         private boolean retriedToSend;
         public boolean[] retriedToSendArray;
@@ -844,6 +1015,52 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             livePhotoIndexes = new ArrayList<>();
         }
 
+        private void removeGroupItem(int index) {
+            if (messageObjects.remove(index) == obj) obj = null;
+            TLRPC.Message removed = messages.remove(index);
+            originalPaths.remove(index);
+            // The file-reference retry path addresses all of these lists by the same index.
+            if (!parentObjects.isEmpty()) parentObjects.remove(index);
+            if (!inputMedias.isEmpty()) inputMedias.remove(index);
+            if (!locations.isEmpty()) locations.remove(index);
+            if (!videoEditedInfos.isEmpty()) videoEditedInfos.remove(index);
+            if (!httpLocations.isEmpty()) httpLocations.remove(index);
+            if (!livePhotoIndexes.isEmpty()) livePhotoIndexes.remove(index);
+            if (retriedToSendArray != null) {
+                System.arraycopy(retriedToSendArray, index + 1, retriedToSendArray, index, messageObjects.size() - index);
+                retriedToSendArray = Arrays.copyOf(retriedToSendArray, messageObjects.size());
+            }
+            if (sendRequest instanceof TLRPC.TL_messages_sendMultiMedia) {
+                TLRPC.TL_messages_sendMultiMedia request = (TLRPC.TL_messages_sendMultiMedia) sendRequest;
+                request.multi_media.remove(index);
+                if (request.allow_paid_stars > 0) {
+                    request.allow_paid_stars = Math.max(0L, request.allow_paid_stars - removed.paid_message_stars);
+                    if (request.allow_paid_stars == 0) request.flags &= ~2097152;
+                }
+            } else if (sendRequest instanceof TLRPC.TL_messages_sendMedia && ((TLRPC.TL_messages_sendMedia) sendRequest).media instanceof TLRPC.TL_inputMediaPaidMedia) {
+                TLRPC.TL_messages_sendMedia request = (TLRPC.TL_messages_sendMedia) sendRequest;
+                ((TLRPC.TL_inputMediaPaidMedia) request.media).extended_media.remove(index);
+            } else if (sendRequest instanceof TL_ephemeral.TL_sendMessage && ((TL_ephemeral.TL_sendMessage) sendRequest).media instanceof TLRPC.TL_inputMediaPaidMedia) {
+                TL_ephemeral.TL_sendMessage request = (TL_ephemeral.TL_sendMessage) sendRequest;
+                ((TLRPC.TL_inputMediaPaidMedia) request.media).extended_media.remove(index);
+            } else {
+                TLRPC.TL_messages_sendEncryptedMultiMedia request = (TLRPC.TL_messages_sendEncryptedMultiMedia) sendEncryptedRequest;
+                request.messages.remove(index);
+                request.files.remove(index);
+            }
+            if (removed.id == finalGroupMessage && !messages.isEmpty()) {
+                TLRPC.Message last = messages.get(messages.size() - 1);
+                finalGroupMessage = last.id;
+                if (last.params != null) last.params.put("final", "1");
+            }
+        }
+
+        private void saveFinalGroupMessage() {
+            TLRPC.TL_messages_messages messagesRes = new TLRPC.TL_messages_messages();
+            messagesRes.messages.add(messages.get(messages.size() - 1));
+            getMessagesStorage().putMessages(messagesRes, peer, -2, 0, false, scheduled ? 1 : 0, 0);
+        }
+
         public void addDelayedRequest(final TLObject req, final MessageObject msgObj, final String originalPath, Object parentObject, DelayedMessage delayedMessage, boolean scheduled) {
             DelayedMessageSendAfterRequest request = new DelayedMessageSendAfterRequest();
             request.request = req;
@@ -852,13 +1069,13 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             request.delayedMessage = delayedMessage;
             request.parentObject = parentObject;
             request.scheduled = scheduled;
-            if (requests == null) {
-                requests = new ArrayList<>();
-            }
-            requests.add(request);
+            enqueue(request);
         }
 
         public void addDelayedRequest(final TLObject req, final ArrayList<MessageObject> msgObjs, final ArrayList<String> originalPaths, ArrayList<Object> parentObjects, DelayedMessage delayedMessage, boolean scheduled) {
+            if (delayedMessage.queued) return;
+            preparingAlbums.remove(delayedMessage);
+            delayedMessage.queued = true;
             DelayedMessageSendAfterRequest request = new DelayedMessageSendAfterRequest();
             request.request = req;
             request.msgObjs = msgObjs;
@@ -866,47 +1083,82 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             request.delayedMessage = delayedMessage;
             request.parentObjects = parentObjects;
             request.scheduled = scheduled;
+            enqueue(request);
+        }
+
+        private void enqueue(DelayedMessageSendAfterRequest request) {
             if (requests == null) {
                 requests = new ArrayList<>();
             }
+            // A cached photo may be queued before it ever enters either sending map.
+            List<MessageObject> rows = request.msgObjs != null ? request.msgObjs : Collections.singletonList(request.msgObj);
+            for (MessageObject row : rows) {
+                if (isSendingMessage(row.getId())) request.tracked.add(row);
+            }
             requests.add(request);
+            pendingRequests.add(request);
         }
 
         public void sendDelayedRequests() {
             if (requests == null || type != 4 && type != 0) {
                 return;
             }
-            int size = requests.size();
-            for (int a = 0; a < size; a++) {
-                DelayedMessageSendAfterRequest request = requests.get(a);
+            ArrayList<DelayedMessageSendAfterRequest> pending = requests;
+            requests = null;
+            for (DelayedMessageSendAfterRequest request : pending) {
+                // Moved requests keep their identity. A cancellation can also arrive during this drain.
+                if (!pendingRequests.contains(request)) continue;
+                if (request.msgObjs != null ? heldForDeletion(request.msgObjs) : heldForDeletion(request.msgObj)) {
+                    if (deletionWaiters.requests == null) deletionWaiters.requests = new ArrayList<>();
+                    deletionWaiters.requests.add(request);
+                    continue;
+                }
+                pendingRequests.remove(request);
+                if (!request.retainPending(null)) continue;
+                if (request.msgObjs != null) request.delayedMessage.queued = false;
                 if (request.request instanceof TLRPC.TL_messages_sendEncryptedMultiMedia) {
-                    getSecretChatHelper().performSendEncryptedRequest((TLRPC.TL_messages_sendEncryptedMultiMedia) request.request, this);
-                } else if (request.request instanceof TLRPC.TL_messages_sendMultiMedia) {
-                    performSendMessageRequestMulti((TLRPC.TL_messages_sendMultiMedia) request.request, request.msgObjs, request.originalPaths, request.parentObjects, request.delayedMessage, request.scheduled);
-                } else if (request.request instanceof TLRPC.TL_messages_sendMedia && ((TLRPC.TL_messages_sendMedia) request.request).media instanceof TLRPC.TL_inputMediaPaidMedia) {
-                    performSendMessageRequestMulti((TLRPC.TL_messages_sendMedia) request.request, request.msgObjs, request.originalPaths, request.parentObjects, request.delayedMessage, request.scheduled);
-                } else if (request.request instanceof TLRPC.TL_messages_sendMedia && ((TLRPC.TL_messages_sendMedia) request.request).media instanceof TLRPC.TL_inputMediaPoll) {
-                    performSendMessageRequestMulti((TLRPC.TL_messages_sendMedia) request.request, request.msgObjs, request.originalPaths, request.parentObjects, request.delayedMessage, request.scheduled);
+                    getSecretChatHelper().performSendEncryptedRequest((TLRPC.TL_messages_sendEncryptedMultiMedia) request.request, request.delayedMessage);
+                } else if (request.msgObjs != null) {
+                    performSendMessageRequestMulti(request.request, request.msgObjs, request.originalPaths, request.parentObjects, request.delayedMessage, request.scheduled);
                 } else {
                     performSendMessageRequest(request.request, request.msgObj, request.originalPath, request.delayedMessage, request.parentObject, null, request.scheduled);
                 }
             }
-            requests = null;
         }
 
         public void markAsError() {
             if (type == 4) {
-                for (int a = 0; a < messageObjects.size(); a++) {
-                    MessageObject obj = messageObjects.get(a);
-                    getMessagesStorage().markMessageAsSendError(obj.messageOwner, obj.scheduled ? 1 : 0);
-                    obj.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
-                    obj.messageOwner.errorAllowedPriceStars = 0;
-                    obj.messageOwner.errorNewPriceStars = 0;
-                    getNotificationCenter().postNotificationName(NotificationCenter.messageSendError, obj.getId());
-                    processSentMessage(obj.getId());
-                    removeFromUploadingMessages(obj.getId(), scheduled);
+                // A manual retry can reuse both the local ID and the message object.
+                if (groupFailed) return;
+                groupFailed = true;
+                preparingAlbums.remove(this);
+
+                // A failed album must no longer hold up later sends on any of its paths.
+                for (String path : new ArrayList<>(delayedMessages.keySet())) {
+                    ArrayList<DelayedMessage> entries = delayedMessages.get(path);
+                    if (!entries.removeAll(Collections.singleton(this))) continue;
+                    if (entries.isEmpty()) delayedMessages.remove(path);
+                    stopUpload(path);
                 }
-                delayedMessages.remove( "group_" + groupId);
+                for (MessageObject row : messageObjects) {
+                    TLRPC.Message owner = row.messageOwner;
+                    int mid = row.getId();
+                    boolean uploading = uploadMessages.get(mid) == owner;
+                    if ((mid > 0 ? editingMessages : sendingMessages).get(mid) == owner) {
+                        removeFromSendingMessages(mid, scheduled);
+                    }
+                    if (uploading && uploadMessages.get(mid) == owner) {
+                        removeFromUploadingMessages(mid, row.scheduled);
+                    }
+                    // Removal can synchronously notify observers. Leave a replacement alone.
+                    if (isSendingMessage(mid)) continue;
+                    getMessagesStorage().markMessageAsSendError(owner, row.scheduled ? 1 : 0);
+                    owner.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+                    owner.errorAllowedPriceStars = 0;
+                    owner.errorNewPriceStars = 0;
+                    processSentMessage(mid);
+                    getNotificationCenter().postNotificationName(NotificationCenter.messageSendError, mid);
+                }
             } else {
                 getMessagesStorage().markMessageAsSendError(obj.messageOwner, obj.scheduled ? 1 : 0);
                 obj.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
@@ -952,12 +1204,21 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public void cleanup() {
+        for (HashMap.Entry<String, ArrayList<DelayedMessage>> entry : delayedMessages.entrySet()) {
+            for (DelayedMessage waiter : entry.getValue()) waiter.stopUpload(entry.getKey());
+        }
         delayedMessages.clear();
+        pendingRequests.clear();
+        for (DelayedMessage album : preparingAlbums) album.groupFailed = true;
+        preparingAlbums.clear();
+        deletionHolds.clear();
+        deletionWaiters.requests = null;
         unsentMessages.clear();
         sendingMessages.clear();
         editingMessages.clear();
         sendingMessagesIdDialogs.clear();
         uploadMessages.clear();
+        uploadAttempts.clear();
         uploadingMessagesIdDialogs.clear();
         waitingForLocation.clear();
         waitingForCallback.clear();
@@ -973,6 +1234,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     public void didReceivedNotification(int id, int account, final Object... args) {
         if (id == NotificationCenter.fileUploadProgressChanged) {
             String fileName = (String) args[0];
+            long loaded = (Long) args[1], total = (Long) args[2];
+            // uploadMultiMedia also sends (-1, -1) while preparing the final request.
+            if (loaded >= 0 && total > 0) {
+                updateUpload(fileName, (Boolean) args[3], id, Math.min(1f, loaded / (float) total), uploadTicket(args));
+            }
             ImportingHistory importingHistory = importingHistoryFiles.get(fileName);
             if (importingHistory != null) {
                 Long loadedSize = (Long) args[1];
@@ -990,6 +1256,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             final String location = (String) args[0];
             final TLRPC.InputFile file = (TLRPC.InputFile) args[1];
             final TLRPC.InputEncryptedFile encryptedFile = (TLRPC.InputEncryptedFile) args[2];
+            final FileLoader.UploadTicket ticket = uploadTicket(args);
+            if (file != null || encryptedFile != null) {
+                updateUpload(location, encryptedFile != null, id, 1f, ticket);
+            }
 
             ImportingHistory importingHistory = importingHistoryFiles.get(location);
             if (importingHistory != null) {
@@ -1009,6 +1279,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             if (arr != null) {
                 for (int a = 0; a < arr.size(); a++) {
                     DelayedMessage message = arr.get(a);
+                    if (!message.ownsUpload(location, ticket)) continue;
                     TLRPC.InputMedia media = null;
                     if (message.sendRequest instanceof TLRPC.TL_messages_sendMedia) {
                         media = ((TLRPC.TL_messages_sendMedia) message.sendRequest).media;
@@ -1188,6 +1459,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         } else if (id == NotificationCenter.fileUploadFailed) {
             final String location = (String) args[0];
             final boolean enc = (Boolean) args[1];
+            final FileLoader.UploadTicket ticket = uploadTicket(args);
+            onMessageUploadFailed(location, enc, ticket);
 
             ImportingHistory importingHistory = importingHistoryFiles.get(location);
             if (importingHistory != null) {
@@ -1197,21 +1470,6 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             ImportingStickers importingStickers = importingStickersFiles.get(location);
             if (importingStickers != null) {
                 importingStickers.onFileFailedToUpload(location);
-            }
-
-            ArrayList<DelayedMessage> arr = delayedMessages.get(location);
-            if (arr != null) {
-                for (int a = 0; a < arr.size(); a++) {
-                    DelayedMessage obj = arr.get(a);
-                    if (enc && obj.sendEncryptedRequest != null || !enc && obj.sendRequest != null) {
-                        obj.markAsError();
-                        arr.remove(a);
-                        a--;
-                    }
-                }
-                if (arr.isEmpty()) {
-                    delayedMessages.remove(location);
-                }
             }
         } else if (id == NotificationCenter.filePreparingStarted) {
             MessageObject messageObject = (MessageObject) args[0];
@@ -1324,24 +1582,15 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
 
             ArrayList<DelayedMessage> arr = delayedMessages.get(finalPath);
             if (arr != null) {
-                for (int a = 0; a < arr.size(); a++) {
-                    DelayedMessage message = arr.get(a);
-                    if (message.type == 4) {
-                        for (int b = 0; b < message.messages.size(); b++) {
-                            if (message.messageObjects.get(b) == messageObject) {
-                                message.markAsError();
-                                arr.remove(a);
-                                a--;
-                                break;
-                            }
-                        }
-                    } else if (message.obj == messageObject) {
+                for (DelayedMessage message : new ArrayList<>(arr)) {
+                    boolean matches = message.type == 4 ? message.messageObjects.contains(messageObject) : message.obj == messageObject;
+                    if (matches && arr.remove(message)) {
+                        // An encoder that fails after its first chunk never publishes the final size.
+                        message.stopUpload(finalPath);
                         message.markAsError();
-                        arr.remove(a);
-                        a--;
                     }
                 }
-                if (arr.isEmpty()) {
+                if (arr.isEmpty() && delayedMessages.get(finalPath) == arr) {
                     delayedMessages.remove(finalPath);
                 }
             }
@@ -1375,6 +1624,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         Utilities.globalQueue.postRunnable(() -> {
                             final TLRPC.TL_photo photo = generatePhotoSizes(cacheFile.toString(), null);
                             AndroidUtilities.runOnUIThread(() -> {
+                                if (message.groupFailed || message.type == 4 && !message.messageObjects.contains(messageObject)) return;
                                 if (photo != null) {
                                     messageObject.messageOwner.media.photo = photo;
                                     messageObject.messageOwner.attachPath = cacheFile.toString();
@@ -1403,7 +1653,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         String md5 = Utilities.MD5(path) + ".gif";
                         final File cacheFile = new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE), md5);
                         Utilities.globalQueue.postRunnable(() -> {
-                            final TLRPC.Document document = message.obj.getDocument();
+                            final TLRPC.Document document = messageObject.getDocument();
                             if (document.thumbs.isEmpty() || document.thumbs.get(0).location instanceof TLRPC.TL_fileLocationUnavailable) {
                                 try {
                                     Bitmap bitmap = ImageLoader.loadBitmap(cacheFile.getAbsolutePath(), null, 90, 90, true);
@@ -1418,8 +1668,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 }
                             }
                             AndroidUtilities.runOnUIThread(() -> {
+                                if (message.groupFailed || message.type == 4 && !message.messageObjects.contains(messageObject)) return;
                                 message.httpLocation = null;
-                                message.obj.messageOwner.attachPath = cacheFile.toString();
+                                messageObject.messageOwner.attachPath = cacheFile.toString();
                                 if (!document.thumbs.isEmpty()) {
                                     final TLRPC.PhotoSize photoSize = document.thumbs.get(0);
                                     if (!(photoSize instanceof TLRPC.TL_photoStrippedSize)) {
@@ -1431,8 +1682,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 messages.add(messageObject.messageOwner);
                                 getMessagesStorage().putMessages(messages, false, true, false, 0, messageObject.scheduled ? 1 : 0, 0);
                                 message.performMediaUpload = true;
-                                performSendDelayedMessage(message);
-                                getNotificationCenter().postNotificationName(NotificationCenter.updateMessageMedia, message.obj.messageOwner);
+                                performSendDelayedMessage(message, message.type == 4 ? message.messageObjects.indexOf(messageObject) : -1);
+                                getNotificationCenter().postNotificationName(NotificationCenter.updateMessageMedia, messageObject.messageOwner);
                             });
                         });
                     }
@@ -1450,12 +1701,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         } else if (id == NotificationCenter.httpFileDidFailedLoad || id == NotificationCenter.fileLoadFailed) {
             String path = (String) args[0];
 
-            ArrayList<DelayedMessage> arr = delayedMessages.get(path);
+            ArrayList<DelayedMessage> arr = delayedMessages.remove(path);
             if (arr != null) {
-                for (int a = 0; a < arr.size(); a++) {
-                    arr.get(a).markAsError();
+                for (DelayedMessage message : arr) {
+                    message.markAsError();
                 }
-                delayedMessages.remove(path);
             }
         }
     }
@@ -1503,6 +1753,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         arrayList.add(object);
         if (object != null && object.type == MessageObject.TYPE_PAID_MEDIA) {
             DelayedMessage msg = null;
+            for (DelayedMessage group : preparingAlbums) {
+                for (MessageObject member : group.messageObjects) {
+                    if (samePendingMessage(member, object)) msg = group;
+                }
+            }
             for (HashMap.Entry<String, ArrayList<DelayedMessage>> entry : delayedMessages.entrySet()) {
                 ArrayList<DelayedMessage> messages = entry.getValue();
                 for (int a = 0; a < messages.size(); a++) {
@@ -1529,117 +1784,117 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         cancelSendingMessage(arrayList);
     }
 
+    private static boolean samePendingMessage(MessageObject row, MessageObject item) {
+        return item.getId() == row.getId() && item.getDialogId() == row.getDialogId() && item.scheduled == row.scheduled &&
+                (item.messageOwner.random_id == 0 || item.messageOwner.random_id == row.messageOwner.random_id);
+    }
+
+    protected void detachUpload(String path, DelayedMessage task) {
+        ArrayList<DelayedMessage> waiters = delayedMessages.get(path);
+        if (waiters == null || !waiters.removeAll(Collections.singleton(task))) return;
+        if (waiters.isEmpty()) {
+            delayedMessages.remove(path);
+            if (path.startsWith("http")) ImageLoader.getInstance().cancelLoadHttpFile(path);
+        }
+        task.stopUpload(path);
+    }
+
+    private boolean requestHasOtherMembers(int requestId, ArrayList<MessageObject> cancelled) {
+        for (int i = 0; i < sendingMessages.size(); i++) {
+            TLRPC.Message other = sendingMessages.valueAt(i);
+            if (other.reqId != requestId) continue;
+            boolean removing = false;
+            for (MessageObject row : cancelled) {
+                if (row.getId() == other.id && row.getDialogId() == MessageObject.getDialogId(other)) { removing = true; break; }
+            }
+            if (!removing) return true;
+        }
+        return false;
+    }
+
+    protected void cancelPreparingAlbums(ArrayList<MessageObject> objects) {
+        ArrayList<DelayedMessage> changed = new ArrayList<>();
+        ArrayList<Pair<String, DelayedMessage>> detached = new ArrayList<>();
+        ArrayList<MessageObject> conversions = new ArrayList<>();
+        for (DelayedMessage group : new ArrayList<>(preparingAlbums)) {
+            int before = group.messageObjects.size();
+            int last = group.finalGroupMessage;
+            for (int i = before - 1; i >= 0; i--) {
+                MessageObject member = group.messageObjects.get(i);
+                boolean remove = false;
+                for (MessageObject object : objects) {
+                    if (samePendingMessage(member, object)) { remove = true; break; }
+                }
+                if (!remove) continue;
+                String path = (String) group.extraHashMap.remove(member);
+                if (path != null) detached.add(new Pair<>(path, group));
+                if (member.videoEditedInfo != null) conversions.add(member);
+                group.removeGroupItem(i);
+            }
+            if (before == group.messageObjects.size()) continue;
+            if (group.messageObjects.isEmpty()) {
+                group.groupFailed = true;
+                preparingAlbums.remove(group);
+            } else if (last != group.finalGroupMessage) {
+                group.saveFinalGroupMessage();
+            }
+            changed.add(group);
+        }
+        for (MessageObject item : conversions) MediaController.getInstance().cancelVideoConvert(item);
+        for (Pair<String, DelayedMessage> item : detached) {
+            boolean shared = false;
+            for (MessageObject remaining : item.second.messageObjects) {
+                if (item.first.equals(item.second.extraHashMap.get(remaining))) { shared = true; break; }
+            }
+            if (!shared) detachUpload(item.first, item.second);
+        }
+        for (DelayedMessage group : changed) {
+            if (group.groupFailed) {
+                for (String path : new ArrayList<>(delayedMessages.keySet())) detachUpload(path, group);
+                group.sendDelayedRequests();
+            } else {
+                sendReadyToSendGroup(group, false, true);
+            }
+        }
+    }
+
     public void cancelSendingMessage(ArrayList<MessageObject> objects) {
-        ArrayList<String> keysToRemove = new ArrayList<>();
-        ArrayList<DelayedMessage> checkReadyToSendGroups = new ArrayList<>();
+        if (!pendingRequests.isEmpty()) {
+            objects = new ArrayList<>(objects);
+            for (DelayedMessage group : cancelPendingRequests(objects)) group.saveFinalGroupMessage();
+        }
+        // Trim all affected albums before removal notifications can release another ready request.
+        cancelPreparingAlbums(objects);
+        ArrayList<Pair<String, DelayedMessage>> detached = new ArrayList<>();
+        ArrayList<DelayedMessage> release = new ArrayList<>();
         ArrayList<Integer> messageIds = new ArrayList<>();
-        boolean enc = false;
         boolean scheduled = false;
         long dialogId = 0;
         int topicId = 0;
-        for (int c = 0; c < objects.size(); c++) {
-            MessageObject object = objects.get(c);
-            if (object.scheduled) {
-                scheduled = true;
-            }
+        HashSet<Integer> cancelledRequests = new HashSet<>();
+        for (MessageObject object : objects) {
+            if (object.scheduled) scheduled = true;
             dialogId = object.getDialogId();
             messageIds.add(object.getId());
-            if (object.isQuickReply()) {
-                topicId = object.getQuickReplyId();
-            }
+            if (object.isQuickReply()) topicId = object.getQuickReplyId();
+            removeFromUploadingMessages(object.getId(), object.scheduled);
             TLRPC.Message sendingMessage = removeFromSendingMessages(object.getId(), object.scheduled);
-            if (sendingMessage != null) {
+            if (sendingMessage != null && sendingMessage.reqId != 0 && cancelledRequests.add(sendingMessage.reqId) &&
+                    !requestHasOtherMembers(sendingMessage.reqId, objects)) {
                 getConnectionsManager().cancelRequest(sendingMessage.reqId, true);
             }
-
             for (HashMap.Entry<String, ArrayList<DelayedMessage>> entry : delayedMessages.entrySet()) {
-                ArrayList<DelayedMessage> messages = entry.getValue();
-                for (int a = 0; a < messages.size(); a++) {
-                    DelayedMessage message = messages.get(a);
-                    if (message.type == 4) {
-                        int index = -1;
-                        MessageObject messageObject = null;
-                        for (int b = 0; b < message.messageObjects.size(); b++) {
-                            messageObject = message.messageObjects.get(b);
-                            if (messageObject.getId() == object.getId()) {
-                                index = b;
-                                removeFromUploadingMessages(object.getId(), object.scheduled);
-                                break;
-                            }
-                        }
-                        if (index >= 0) {
-                            message.messageObjects.remove(index);
-                            message.messages.remove(index);
-                            message.originalPaths.remove(index);
-                            if (!message.parentObjects.isEmpty()) {
-                                message.parentObjects.remove(index);
-                            }
-                            if (message.sendRequest instanceof TLRPC.TL_messages_sendMultiMedia) {
-                                TLRPC.TL_messages_sendMultiMedia request = (TLRPC.TL_messages_sendMultiMedia) message.sendRequest;
-                                request.multi_media.remove(index);
-                            } else if (message.sendRequest instanceof TLRPC.TL_messages_sendMedia && ((TLRPC.TL_messages_sendMedia) message.sendRequest).media instanceof TLRPC.TL_inputMediaPaidMedia) {
-                                TLRPC.TL_messages_sendMedia request = (TLRPC.TL_messages_sendMedia) message.sendRequest;
-                                ((TLRPC.TL_inputMediaPaidMedia) request.media).extended_media.remove(index);
-                            } else if (message.sendRequest instanceof TL_ephemeral.TL_sendMessage && ((TL_ephemeral.TL_sendMessage) message.sendRequest).media instanceof TLRPC.TL_inputMediaPaidMedia) {
-                                TL_ephemeral.TL_sendMessage request = (TL_ephemeral.TL_sendMessage) message.sendRequest;
-                                ((TLRPC.TL_inputMediaPaidMedia) request.media).extended_media.remove(index);
-                            } else {
-                                TLRPC.TL_messages_sendEncryptedMultiMedia request = (TLRPC.TL_messages_sendEncryptedMultiMedia) message.sendEncryptedRequest;
-                                request.messages.remove(index);
-                                request.files.remove(index);
-                            }
-                            MediaController.getInstance().cancelVideoConvert(object);
-
-                            String keyToRemove = (String) message.extraHashMap.get(messageObject);
-                            if (keyToRemove != null) {
-                                keysToRemove.add(keyToRemove);
-                            }
-                            if (message.messageObjects.isEmpty()) {
-                                message.sendDelayedRequests();
-                            } else {
-                                if (message.finalGroupMessage == object.getId()) {
-                                    MessageObject prevMessage = message.messageObjects.get(message.messageObjects.size() - 1);
-                                    message.finalGroupMessage = prevMessage.getId();
-                                    prevMessage.messageOwner.params.put("final", "1");
-
-                                    TLRPC.TL_messages_messages messagesRes = new TLRPC.TL_messages_messages();
-                                    messagesRes.messages.add(prevMessage.messageOwner);
-                                    getMessagesStorage().putMessages(messagesRes, message.peer, -2, 0, false, scheduled ? 1 : 0, 0);
-                                }
-                                if (!checkReadyToSendGroups.contains(message)) {
-                                    checkReadyToSendGroups.add(message);
-                                }
-                            }
-                        }
-                        break;
-                    } else if (message.obj.getId() == object.getId()) {
-                        removeFromUploadingMessages(object.getId(), object.scheduled);
-                        messages.remove(a);
-                        message.sendDelayedRequests();
-                        MediaController.getInstance().cancelVideoConvert(message.obj);
-                        if (messages.size() == 0) {
-                            keysToRemove.add(entry.getKey());
-                            if (message.sendEncryptedRequest != null) {
-                                enc = true;
-                            }
-                        }
-                        break;
+                for (DelayedMessage task : entry.getValue()) {
+                    if (task.type != 4 && task.obj != null && samePendingMessage(task.obj, object)) {
+                        detached.add(new Pair<>(entry.getKey(), task));
+                        release.add(task);
+                        MediaController.getInstance().cancelVideoConvert(task.obj);
                     }
                 }
             }
         }
-        for (int a = 0; a < keysToRemove.size(); a++) {
-            String key = keysToRemove.get(a);
-            if (key.startsWith("http")) {
-                ImageLoader.getInstance().cancelLoadHttpFile(key);
-            } else {
-                getFileLoader().cancelFileUpload(key, enc);
-            }
-            delayedMessages.remove(key);
-        }
-        for (int a = 0, N = checkReadyToSendGroups.size(); a < N; a++) {
-            sendReadyToSendGroup(checkReadyToSendGroups.get(a), false, true);
-        }
+        for (Pair<String, DelayedMessage> item : detached) detachUpload(item.first, item.second);
+        for (DelayedMessage task : release) task.sendDelayedRequests();
         if (objects.size() == 1 && objects.get(0).isEditing() && objects.get(0).previousMedia != null) {
             revertEditingMessageObject(objects.get(0));
         } else if (objects.size() == 1 && objects.get(0).isEditing() && objects.get(0).isPoll()) {
@@ -1655,6 +1910,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             }
             getMessagesController().deleteMessages(messageIds, null, null, dialogId, topicId, false, mode);
         }
+        // The storage deletion must be queued before a cancellation can resume a waiting scan.
+        for (int mid : messageIds) processSentMessage(mid);
     }
 
     public boolean retrySendMessage(MessageObject messageObject, boolean unsent, long payStars) {
@@ -1736,6 +1993,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     protected void processSentMessage(int id) {
+        outboxRevision++;
         int prevSize = unsentMessages.size();
         unsentMessages.remove(id);
         if (prevSize != 0 && unsentMessages.size() == 0) {
@@ -4130,14 +4388,6 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         DelayedMessage group = waiting.get(0);
         if (group.peer != item.peer || group.messages.isEmpty() || group.messages.get(0).params == null ||
                 !item.params.get("expressive_submission").equals(group.messages.get(0).params.get("expressive_submission"))) return;
-        // An unfinished group also occurs under the individual upload paths. Late callbacks must not revive it.
-        for (String path : new ArrayList<>(delayedMessages.keySet())) {
-            ArrayList<DelayedMessage> entries = delayedMessages.get(path);
-            if (!entries.removeAll(java.util.Collections.singleton(group)) || !entries.isEmpty()) continue;
-            delayedMessages.remove(path);
-            if (!path.startsWith("group_")) getFileLoader().cancelFileUpload(path, group.encryptedChat != null);
-        }
-        for (MessageObject row : group.messageObjects) removeFromSendingMessages(row.getId(), row.scheduled);
         group.markAsError();
     }
 
@@ -6290,8 +6540,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 if (message.sendRequest != null) {
                     String location = FileLoader.getInstance(currentAccount).getPathToAttach(message.photoSize).toString();
                     putToDelayedMessages(location, message);
-                    getFileLoader().uploadFile(location, false, true, ConnectionsManager.FileTypePhoto);
-                    putToUploadingMessages(message.obj);
+                    message.uploadFile(location, false, true, ConnectionsManager.FileTypePhoto);
+                    putToUploadingMessages(message.obj, location, message.uploads.get(location));
                 } else {
                     String location = FileLoader.getInstance(currentAccount).getPathToAttach(message.photoSize).toString();
                     if (message.sendEncryptedRequest != null && message.photoSize != null && message.photoSize.location.dc_id != 0) {
@@ -6307,8 +6557,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         }
                     }
                     putToDelayedMessages(location, message);
-                    getFileLoader().uploadFile(location, true, true, ConnectionsManager.FileTypePhoto);
-                    putToUploadingMessages(message.obj);
+                    message.uploadFile(location, true, true, ConnectionsManager.FileTypePhoto);
+                    putToUploadingMessages(message.obj, location, message.uploads.get(location));
                 }
             }
         } else if (message.type == 1) {
@@ -6322,7 +6572,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 if (!message.videoEditedInfo.alreadyScheduledConverting) {
                     MediaController.getInstance().scheduleVideoConvert(message.obj);
                 }
-                putToUploadingMessages(message.obj);
+                putToUploadingMessages(message.obj, location, message.uploads.get(location));
             } else {
                 if (message.videoEditedInfo != null) {
                     if (message.videoEditedInfo.file != null) {
@@ -6384,17 +6634,17 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         putToDelayedMessages(location, message);
                         if (message.obj.videoEditedInfo == null || !message.obj.videoEditedInfo.notReadyYet) {
                             if (message.obj.videoEditedInfo != null && message.obj.videoEditedInfo.needConvert()) {
-                                getFileLoader().uploadFile(location, false, false, document.size, ConnectionsManager.FileTypeVideo, false);
+                                message.uploadFile(location, false, false, document.size, ConnectionsManager.FileTypeVideo, false);
                             } else {
-                                getFileLoader().uploadFile(location, false, false, ConnectionsManager.FileTypeVideo);
+                                message.uploadFile(location, false, false, ConnectionsManager.FileTypeVideo);
                             }
                         }
-                        putToUploadingMessages(message.obj);
+                        putToUploadingMessages(message.obj, location, message.uploads.get(location));
                     } else if (media.video_cover == null && message.coverFile == null && message.coverPhotoSize != null && message.performCoverUpload) {
                         String location = FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE) + "/" + message.coverPhotoSize.location.volume_id + "_" + message.coverPhotoSize.location.local_id + ".jpg";
                         putToDelayedMessages(location, message);
-                        getFileLoader().uploadFile(location, false, true, ConnectionsManager.FileTypePhoto);
-                        putToUploadingMessages(message.obj);
+                        message.uploadFile(location, false, true, ConnectionsManager.FileTypePhoto);
+                        putToUploadingMessages(message.obj, location, message.uploads.get(location));
                     } else if (message.isLivePhoto && media instanceof TLRPC.TL_inputMediaUploadedDocument && media.file != null && message.coverFile != null) {
                         final TLRPC.TL_messages_uploadMedia req = new TLRPC.TL_messages_uploadMedia();
                         req.peer = peer;
@@ -6480,8 +6730,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         }
                         String location = FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE) + "/" + message.photoSize.location.volume_id + "_" + message.photoSize.location.local_id + "." + ext;
                         putToDelayedMessages(location, message);
-                        getFileLoader().uploadFile(location, false, true, ConnectionsManager.FileTypePhoto);
-                        putToUploadingMessages(message.obj);
+                        message.uploadFile(location, false, true, ConnectionsManager.FileTypePhoto);
+                        putToUploadingMessages(message.obj, location, message.uploads.get(location));
                     }
                 } else {
                     String location = message.obj.messageOwner.attachPath;
@@ -6521,12 +6771,12 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                     putToDelayedMessages(location, message);
                     if (message.obj.videoEditedInfo == null || !message.obj.videoEditedInfo.notReadyYet) {
                         if (message.obj.videoEditedInfo != null && message.obj.videoEditedInfo.needConvert()) {
-                            getFileLoader().uploadFile(location, true, false, document.size, ConnectionsManager.FileTypeVideo, false);
+                            message.uploadFile(location, true, false, document.size, ConnectionsManager.FileTypeVideo, false);
                         } else {
-                            getFileLoader().uploadFile(location, true, false, ConnectionsManager.FileTypeVideo);
+                            message.uploadFile(location, true, false, ConnectionsManager.FileTypeVideo);
                         }
                     }
-                    putToUploadingMessages(message.obj);
+                    putToUploadingMessages(message.obj, location, message.uploads.get(location));
                 }
             }
         } else if (message.type == 2) {
@@ -6548,13 +6798,13 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                     if (media.file == null) {
                         String location = message.obj.messageOwner.attachPath;
                         putToDelayedMessages(location, message);
-                        getFileLoader().uploadFile(location, message.sendRequest == null, false, ConnectionsManager.FileTypeFile);
-                        putToUploadingMessages(message.obj);
+                        message.uploadFile(location, message.sendRequest == null, false, ConnectionsManager.FileTypeFile);
+                        putToUploadingMessages(message.obj, location, message.uploads.get(location));
                     } else if (media.thumb == null && message.photoSize != null && !(message.photoSize instanceof TLRPC.TL_photoStrippedSize)) {
                         String location = FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE) + "/" + message.photoSize.location.volume_id + "_" + message.photoSize.location.local_id + ".jpg";
                         putToDelayedMessages(location, message);
-                        getFileLoader().uploadFile(location, false, true, ConnectionsManager.FileTypePhoto);
-                        putToUploadingMessages(message.obj);
+                        message.uploadFile(location, false, true, ConnectionsManager.FileTypePhoto);
+                        putToUploadingMessages(message.obj, location, message.uploads.get(location));
                     }
                 } else {
                     String location = message.obj.messageOwner.attachPath;
@@ -6591,16 +6841,18 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         }
                     }
                     putToDelayedMessages(location, message);
-                    getFileLoader().uploadFile(location, true, false, ConnectionsManager.FileTypeFile);
-                    putToUploadingMessages(message.obj);
+                    message.uploadFile(location, true, false, ConnectionsManager.FileTypeFile);
+                    putToUploadingMessages(message.obj, location, message.uploads.get(location));
                 }
             }
         } else if (message.type == 3) {
             String location = message.obj.messageOwner.attachPath;
             putToDelayedMessages(location, message);
-            getFileLoader().uploadFile(location, message.sendRequest == null, true, ConnectionsManager.FileTypeAudio);
-            putToUploadingMessages(message.obj);
+            message.uploadFile(location, message.sendRequest == null, true, ConnectionsManager.FileTypeAudio);
+            putToUploadingMessages(message.obj, location, message.uploads.get(location));
         } else if (message.type == 4) {
+            if (message.groupFailed || message.queued) return;
+            trackPreparingAlbum(message);
             boolean add = index < 0;
             if (message.performMediaUpload || message.performCoverUpload) {
                 if (index < 0) {
@@ -6633,7 +6885,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             MediaController.getInstance().scheduleVideoConvert(messageObject);
                         }
                         message.obj = messageObject;
-                        putToUploadingMessages(messageObject);
+                        putToUploadingMessages(messageObject, location, message.uploads.get(location));
                     } else {
                         String documentLocation = messageObject.messageOwner.attachPath;
                         if (documentLocation == null) {
@@ -6673,11 +6925,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                     message.extraHashMap.put(photoLocation + "_doc", documentLocation);
                                 }
                                 if (messageObject.videoEditedInfo != null && messageObject.videoEditedInfo.needConvert()) {
-                                    getFileLoader().uploadFile(documentLocation, false, false, document.size, ConnectionsManager.FileTypeVideo, false);
+                                    message.uploadFile(documentLocation, false, false, document.size, ConnectionsManager.FileTypeVideo, false);
                                 } else {
-                                    getFileLoader().uploadFile(documentLocation, false, false, ConnectionsManager.FileTypeVideo);
+                                    message.uploadFile(documentLocation, false, false, ConnectionsManager.FileTypeVideo);
                                 }
-                                putToUploadingMessages(messageObject);
+                                putToUploadingMessages(messageObject, documentLocation, message.uploads.get(documentLocation));
                             } else if (message.coverPhotoSize != null && message.coverFile == null && media != null && media.video_cover == null) {
                                 String location = FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE) + "/" + message.coverPhotoSize.location.volume_id + "_" + message.coverPhotoSize.location.local_id + ".jpg";
                                 putToDelayedMessages(location, message);
@@ -6690,8 +6942,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 message.extraHashMap.put(documentLocation + "_i", messageObject);
                                 message.extraHashMap.put(messageObject, location);
                                 message.extraHashMap.put(location, media);
-                                getFileLoader().uploadFile(location, false, true, ConnectionsManager.FileTypePhoto);
-                                putToUploadingMessages(messageObject);
+                                message.uploadFile(location, false, true, ConnectionsManager.FileTypePhoto);
+                                putToUploadingMessages(messageObject, location, message.uploads.get(location));
                             } else if (message.coverPhotoSize != null && message.coverFile != null && media != null && media.video_cover == null
                                     && media instanceof TLRPC.TL_inputMediaUploadedDocument && media.file != null
                                     && message.sendRequest instanceof TLRPC.TL_messages_sendMultiMedia
@@ -6700,7 +6952,6 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 final TLRPC.InputMedia finalMedia = media;
                                 final TLRPC.InputFile capturedCoverFile = message.coverFile;
                                 final String videoLocation = documentLocation;
-                                final int finalIndex = index;
 
                                 finalMedia.flags &=~ 64;
                                 finalMedia.video_cover = null;
@@ -6709,6 +6960,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 req.peer = peer;
                                 req.media = finalMedia;
                                 getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+                                    int finalIndex = message.messageObjects.indexOf(messageObject);
+                                    if (!preparingAlbums.contains(message) || finalIndex < 0) return;
                                     if (res instanceof TLRPC.TL_messageMediaDocument) {
                                         final TLRPC.TL_messageMediaDocument mediaDocument = (TLRPC.TL_messageMediaDocument) res;
 
@@ -6752,6 +7005,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 req.media = coverMedia;
                                 final String videoLocation = documentLocation;
                                 getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+                                    if (!preparingAlbums.contains(message) || !message.messageObjects.contains(messageObject)) return;
                                     if (res instanceof TLRPC.TL_messageMediaPhoto) {
                                         final TLRPC.TL_messageMediaPhoto mediaPhoto = (TLRPC.TL_messageMediaPhoto) res;
                                         final TLRPC.Photo photo = mediaPhoto.photo;
@@ -6796,8 +7050,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 message.extraHashMap.put(location + "_o", documentLocation);
                                 message.extraHashMap.put(messageObject, location);
                                 message.extraHashMap.put(location, media);
-                                getFileLoader().uploadFile(location, false, true, ConnectionsManager.FileTypePhoto);
-                                putToUploadingMessages(messageObject);
+                                message.uploadFile(location, false, true, ConnectionsManager.FileTypePhoto);
+                                putToUploadingMessages(messageObject, location, message.uploads.get(location));
                             }
                         } else {
                             TLRPC.TL_messages_sendEncryptedMultiMedia request = (TLRPC.TL_messages_sendEncryptedMultiMedia) message.sendEncryptedRequest;
@@ -6809,11 +7063,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 message.extraHashMap.put(documentLocation + "_t", message.photoSize);
                             }
                             if (messageObject.videoEditedInfo != null && messageObject.videoEditedInfo.needConvert()) {
-                                getFileLoader().uploadFile(documentLocation, true, false, document.size, ConnectionsManager.FileTypeVideo, false);
+                                message.uploadFile(documentLocation, true, false, document.size, ConnectionsManager.FileTypeVideo, false);
                             } else {
-                                getFileLoader().uploadFile(documentLocation, true, false, ConnectionsManager.FileTypeVideo);
+                                message.uploadFile(documentLocation, true, false, ConnectionsManager.FileTypeVideo);
                             }
-                            putToUploadingMessages(messageObject);
+                            putToUploadingMessages(messageObject, documentLocation, message.uploads.get(documentLocation));
                         }
                     }
                     message.videoEditedInfo = null;
@@ -6843,8 +7097,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         putToDelayedMessages(location, message);
                         message.extraHashMap.put(location, inputMedia);
                         message.extraHashMap.put(messageObject, location);
-                        getFileLoader().uploadFile(location, message.sendEncryptedRequest != null, true, ConnectionsManager.FileTypePhoto);
-                        putToUploadingMessages(messageObject);
+                        message.uploadFile(location, message.sendEncryptedRequest != null, true, ConnectionsManager.FileTypePhoto);
+                        putToUploadingMessages(messageObject, location, message.uploads.get(location));
                         message.photoSize = null;
                     }
                 }
@@ -6852,7 +7106,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 message.performMediaUpload = false;
                 message.performCoverUpload = false;
             } else if (!message.messageObjects.isEmpty()) {
-                putToSendingMessages(message.messageObjects.get(message.messageObjects.size() - 1).messageOwner, message.finalGroupMessage != 0);
+                putToSendingMessages(message.messageObjects.get(message.messageObjects.size() - 1).messageOwner, message.scheduled);
             }
             sendReadyToSendGroup(message, add, true);
         } else if (message.type == 5) {
@@ -6884,16 +7138,17 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     private void uploadMultiMedia(final DelayedMessage message, final TLRPC.InputMedia inputMedia, final TLRPC.InputEncryptedFile inputEncryptedFile, String key) {
+        if (message.groupFailed) return;
         if (inputMedia != null) {
             TLRPC.TL_messages_uploadMedia req = new TLRPC.TL_messages_uploadMedia();
             req.media = inputMedia;
+            TLRPC.Message member = null;
             if (message.sendRequest instanceof TLRPC.TL_messages_sendMultiMedia) {
                 TLRPC.TL_messages_sendMultiMedia multiMedia = (TLRPC.TL_messages_sendMultiMedia) message.sendRequest;
                 req.peer = multiMedia.peer;
                 for (int a = 0; a < multiMedia.multi_media.size(); a++) {
                     if (multiMedia.multi_media.get(a).media == inputMedia) {
-                        putToSendingMessages(message.messages.get(a), message.scheduled);
-                        getNotificationCenter().postNotificationName(NotificationCenter.fileUploadProgressChanged, key, -1L, -1L, false);
+                        member = message.messages.get(a);
                         break;
                     }
                 }
@@ -6903,8 +7158,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 TLRPC.TL_inputMediaPaidMedia multiMedia = (TLRPC.TL_inputMediaPaidMedia) sendMedia.media;
                 for (int a = 0; a < multiMedia.extended_media.size(); a++) {
                     if (multiMedia.extended_media.get(a) == inputMedia) {
-                        putToSendingMessages(message.messages.get(a), message.scheduled);
-                        getNotificationCenter().postNotificationName(NotificationCenter.fileUploadProgressChanged, key, -1L, -1L, false);
+                        member = message.messages.get(a);
                         break;
                     }
                 }
@@ -6914,13 +7168,18 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 TLRPC.TL_inputMediaPaidMedia multiMedia = (TLRPC.TL_inputMediaPaidMedia) sendMedia.media;
                 for (int a = 0; a < multiMedia.extended_media.size(); a++) {
                     if (multiMedia.extended_media.get(a) == inputMedia) {
-                        putToSendingMessages(message.messages.get(a), message.scheduled);
-                        getNotificationCenter().postNotificationName(NotificationCenter.fileUploadProgressChanged, key, -1L, -1L, false);
+                        member = message.messages.get(a);
                         break;
                     }
                 }
             }
+            if (member == null) return;
+            final TLRPC.Message owner = member;
+            putToSendingMessages(owner, message.scheduled);
+            getNotificationCenter().postNotificationName(NotificationCenter.fileUploadProgressChanged, key, -1L, -1L, false);
+            if (!ownsAlbumMember(message, owner)) return;
             getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+                if (!ownsAlbumMember(message, owner)) return;
                 TLRPC.InputMedia newInputMedia = null;
                 if (response != null) {
                     final TLRPC.MessageMedia messageMedia = (TLRPC.MessageMedia) response;
@@ -7012,7 +7271,17 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         }
     }
 
-    private void sendReadyToSendGroup(DelayedMessage message, boolean add, boolean check) {
+    protected void trackPreparingAlbum(DelayedMessage group) {
+        if (!group.groupFailed && !group.queued) preparingAlbums.add(group);
+    }
+
+    protected boolean ownsAlbumMember(DelayedMessage group, TLRPC.Message owner) {
+        return preparingAlbums.contains(group) && group.messages.contains(owner) && sendingMessages.get(owner.id) == owner;
+    }
+
+    protected void sendReadyToSendGroup(DelayedMessage message, boolean add, boolean check) {
+        if (message.groupFailed || message.queued) return;
+        if (!preparingAlbums.contains(message)) return;
         if (message.messageObjects.isEmpty()) {
             message.markAsError();
             return;
@@ -7095,6 +7364,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                     maxDelayedMessage.addDelayedRequest(message.sendRequest, message.messageObjects, message.originalPaths, message.parentObjects, message, message.scheduled);
                     if (message.requests != null) {
                         maxDelayedMessage.requests.addAll(message.requests);
+                        message.requests = null;
                     }
                     if (BuildVars.DEBUG_VERSION) {
                         FileLog.d("has maxDelayedMessage, delay");
@@ -7121,6 +7391,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                     maxDelayedMessage.addDelayedRequest(message.sendRequest, message.messageObjects, message.originalPaths, message.parentObjects, message, message.scheduled);
                     if (message.requests != null) {
                         maxDelayedMessage.requests.addAll(message.requests);
+                        message.requests = null;
                     }
                     if (BuildVars.DEBUG_VERSION) {
                         FileLog.d("has maxDelayedMessage, delay");
@@ -7138,6 +7409,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             }
         }
 
+        message.waitingForDeletion = heldForDeletion(message.messageObjects);
+        if (message.waitingForDeletion) return;
+        preparingAlbums.remove(message);
         if (message.sendRequest instanceof TLRPC.TL_messages_sendMultiMedia) {
             performSendMessageRequestMulti((TLRPC.TL_messages_sendMultiMedia) message.sendRequest, message.messageObjects, message.originalPaths, message.parentObjects, message, message.scheduled);
         } else if (message.sendRequest instanceof TLRPC.TL_messages_sendMedia) {
@@ -7165,8 +7439,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             editingMessages.put(message.id, message);
         } else {
             boolean contains = sendingMessages.indexOfKey(message.id) >= 0;
-            removeFromUploadingMessages(message.id, scheduled);
             sendingMessages.put(message.id, message);
+            removeFromUploadingMessages(message.id, scheduled);
             if (!scheduled && !contains && !MessageObject.isEphemeral(message)) {
                 long did = MessageObject.getDialogId(message);
                 sendingMessagesIdDialogs.put(did, sendingMessagesIdDialogs.get(did, 0) + 1);
@@ -7188,7 +7462,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             message = sendingMessages.get(mid);
             if (message != null) {
                 sendingMessages.remove(mid);
-                if (!scheduled) {
+                if (uploadMessages.get(mid) == null) {
+                    uploadAttempts.remove(mid);
+                }
+                if (!scheduled && !MessageObject.isEphemeral(message)) {
                     long did = MessageObject.getDialogId(message);
                     Integer currentCount = sendingMessagesIdDialogs.get(did);
                     if (currentCount != null) {
@@ -7222,12 +7499,99 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         return 0;
     }
 
+    /** Main-thread state of the original file. A thumbnail can still be uploading after this file finishes. */
+    public static final class UploadAttempt {
+        public final String location;
+        private float progress;
+        private boolean uploaded, failed;
+
+        private FileLoader.UploadTicket ticket;
+
+        private UploadAttempt(String location, FileLoader.UploadTicket ticket) {
+            this.location = location;
+            this.ticket = ticket;
+        }
+
+        public float getProgress() { return progress; }
+        public boolean isUploaded() { return uploaded; }
+        public boolean isFailed() { return failed; }
+    }
+
+    protected void onMessageUploadFailed(String location, boolean enc, FileLoader.UploadTicket ticket) {
+        if (ticket == null || ticket.encrypted != enc) return;
+        updateUpload(location, enc, NotificationCenter.fileUploadFailed, 0f, ticket);
+        ArrayList<DelayedMessage> arr = delayedMessages.get(location);
+        if (arr != null) {
+            // A group failure detaches all of its paths, including this one.
+            for (DelayedMessage obj : new ArrayList<>(arr)) {
+                if (obj.ownsUpload(location, ticket) && (enc ? obj.sendEncryptedRequest != null : obj.sendRequest != null) && arr.remove(obj)) {
+                    obj.markAsError();
+                }
+            }
+            if (arr.isEmpty() && delayedMessages.get(location) == arr) {
+                delayedMessages.remove(location);
+            }
+        }
+    }
+
+    protected void cancelUpload(String path, FileLoader.UploadTicket ticket) {
+        getFileLoader().cancelFileUpload(path, ticket.encrypted, ticket);
+    }
+
+    private static FileLoader.UploadTicket uploadTicket(Object[] args) {
+        Object last = args[args.length - 1];
+        return last instanceof FileLoader.UploadTicket ? (FileLoader.UploadTicket) last : null;
+    }
+
+    private void updateUpload(String location, boolean encrypted, int event, float progress, FileLoader.UploadTicket ticket) {
+        for (int i = 0; i < uploadMessages.size(); i++) {
+            UploadAttempt attempt = uploadAttempts.get(uploadMessages.keyAt(i));
+            if (attempt == null || attempt.uploaded || attempt.failed || !attempt.location.equals(location) ||
+                    attempt.ticket == null || !attempt.ticket.accepts(ticket) ||
+                    DialogObject.isEncryptedDialog(MessageObject.getDialogId(uploadMessages.valueAt(i))) != encrypted) {
+                continue;
+            }
+            attempt.progress = progress;
+            attempt.uploaded = event == NotificationCenter.fileUploaded;
+            attempt.failed = event == NotificationCenter.fileUploadFailed;
+        }
+    }
+
+    /** A retry can reuse both IDs. Callers must also compare the returned attempt by identity before cancelling. */
+    public UploadAttempt getUploadAttempt(int mid, long dialogId, long randomId) {
+        TLRPC.Message owner = uploadMessages.get(mid);
+        if (owner == null) owner = sendingMessages.get(mid);
+        if (owner == null || randomId == 0 || owner.random_id != randomId || MessageObject.getDialogId(owner) != dialogId) {
+            return null;
+        }
+        return uploadAttempts.get(mid);
+    }
+
     protected void putToUploadingMessages(MessageObject obj) {
+        putToUploadingMessages(obj, obj == null ? null : obj.messageOwner.attachPath, null);
+    }
+
+    protected void putToUploadingMessages(MessageObject obj, String location, FileLoader.UploadTicket ticket) {
         if (obj == null || obj.getId() > 0 || obj.scheduled) {
             return;
         }
         TLRPC.Message message = obj.messageOwner;
         boolean contains = uploadMessages.indexOfKey(message.id) >= 0;
+        UploadAttempt attempt = uploadAttempts.get(message.id);
+        if (!TextUtils.isEmpty(location)) {
+            if (uploadMessages.get(message.id) != message || attempt == null) {
+                uploadAttempts.put(message.id, new UploadAttempt(location, ticket));
+            } else if (ticket != null && attempt.location.equals(location) && attempt.ticket != ticket) {
+                if (attempt.ticket == null) {
+                    // Video conversion registered the row before its first uploadable chunk.
+                    attempt.ticket = ticket;
+                } else {
+                    // Replacing the same source invalidates a cancellation still awaiting storage.
+                    uploadAttempts.put(message.id, new UploadAttempt(location, ticket));
+                    getNotificationCenter().postNotificationName(NotificationCenter.sendingMessagesChanged);
+                }
+            }
+        }
         uploadMessages.put(message.id, message);
         if (!contains && !MessageObject.isEphemeral(message)) {
             long did = MessageObject.getDialogId(message);
@@ -7243,6 +7607,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         TLRPC.Message message = uploadMessages.get(mid);
         if (message != null) {
             uploadMessages.remove(mid);
+            UploadAttempt attempt = uploadAttempts.get(mid);
+            if (sendingMessages.get(mid) != message || attempt == null || !attempt.uploaded) {
+                uploadAttempts.remove(mid);
+            }
+            if (MessageObject.isEphemeral(message)) return;
             long did = MessageObject.getDialogId(message);
             Integer currentCount = uploadingMessagesIdDialogs.get(did);
             if (currentCount != null) {
@@ -7302,7 +7671,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             return;
         }
 
-        getConnectionsManager().sendRequest(request, (response, error) -> {
+        final int groupRequestId = getConnectionsManager().sendRequest(request, (response, error) -> {
             if (error != null && FileRefController.isFileRefError(error.text)) {
                 final int fileRefIndex = FileRefController.getFileRefErrorIndex(error.text);
                 if (parentObjects != null) {
@@ -7365,6 +7734,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             }
                         }
                         if (!hasEmptyFile) {
+                            preparingAlbums.remove(delayedMessage);
                             for (int i = 0; i < msgObjs.size(); i++) {
                                 TLRPC.Message newMsgObj = msgObjs.get(i).messageOwner;
                                 getMessagesStorage().markMessageAsSendError(newMsgObj, scheduled ? 1 : 0);
@@ -7590,6 +7960,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 }
             });
         }, null, ConnectionsManager.RequestFlagCanCompress | ConnectionsManager.RequestFlagInvokeAfter);
+        // This is a single server request. Its token must never be used to cancel one member.
+        for (MessageObject member : msgObjs) member.messageOwner.reqId = groupRequestId;
     }
 
     private void performSendMessageRequest(final TLObject req, final MessageObject msgObj, final String originalPath, DelayedMessage delayedMessage, Object parentObject, HashMap<String, String> params, boolean scheduled) {
@@ -7604,7 +7976,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             int size = messages.size();
             for (int a = 0; a < size; a++) {
                 DelayedMessage delayedMessage = messages.get(a);
-                if ((delayedMessage.type == 4 || delayedMessage.type == 0) && delayedMessage.peer == dialogId) {
+                if (!delayedMessage.groupFailed && !delayedMessage.queued && (delayedMessage.type == 4 || delayedMessage.type == 0) && delayedMessage.peer == dialogId) {
                     int mid = 0;
                     if (delayedMessage.obj != null) {
                         mid = delayedMessage.obj.getId();
@@ -7672,10 +8044,16 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                     maxDelayedMessage.addDelayedRequest(req, msgObj, originalPath, parentObject, delayedMessage, parentMessage != null ? parentMessage.scheduled : false);
                     if (parentMessage != null && parentMessage.requests != null) {
                         maxDelayedMessage.requests.addAll(parentMessage.requests);
+                        parentMessage.requests = null;
                     }
                     return;
                 }
             }
+        }
+        if (heldForDeletion(msgObj)) {
+            deletionWaiters.addDelayedRequest(req, msgObj, originalPath, parentObject, delayedMessage, scheduled);
+            if (parentMessage != null) parentMessage.sendDelayedRequests();
+            return;
         }
         final TLRPC.Message newMsgObj = msgObj.messageOwner;
         putToSendingMessages(newMsgObj, scheduled);
@@ -8670,7 +9048,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         }
     }
 
-    private void putToDelayedMessages(String location, DelayedMessage message) {
+    protected void putToDelayedMessages(String location, DelayedMessage message) {
         ArrayList<DelayedMessage> arrayList = delayedMessages.get(location);
         if (arrayList == null) {
             arrayList = new ArrayList<>();
@@ -8692,32 +9070,99 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public void checkUnsentMessages() {
-        getMessagesStorage().getUnsentMessages(1000);
+        getMessagesStorage().getUnsentMessages(1000, outboxRevision, getUserConfig().captureLogin());
     }
 
     protected void processUnsentMessages(final ArrayList<TLRPC.Message> messages, final ArrayList<TLRPC.Message> scheduledMessages, final ArrayList<TLRPC.User> users, final ArrayList<TLRPC.Chat> chats, final ArrayList<TLRPC.EncryptedChat> encryptedChats) {
+        processUnsentMessages(messages, scheduledMessages, users, chats, encryptedChats, outboxRevision, getUserConfig().captureLogin());
+    }
+
+    void processUnsentMessages(ArrayList<TLRPC.Message> messages, ArrayList<TLRPC.Message> scheduledMessages,
+            ArrayList<TLRPC.User> users, ArrayList<TLRPC.Chat> chats, ArrayList<TLRPC.EncryptedChat> encryptedChats,
+            long revision, UserConfig.Login login) {
         AndroidUtilities.runOnUIThread(() -> {
+            if (!login.isCurrent()) return;
+            // A completed or cancelled row may still be in a snapshot already on its way to the UI.
+            if (scheduledMessages != null && revision != outboxRevision) {
+                checkUnsentMessages();
+                return;
+            }
             getMessagesController().putUsers(users, true);
             getMessagesController().putChats(chats, true);
             getMessagesController().putEncryptedChats(encryptedChats, true);
-            for (int a = 0, N = messages.size(); a < N; a++) {
-                MessageObject messageObject = new MessageObject(currentAccount, messages.get(a), false, true);
-                long groupId = messageObject.getGroupId();
-                if (groupId != 0 && messageObject.messageOwner.params != null && !messageObject.messageOwner.params.containsKey("final")) {
-                    if (a == N - 1 || messages.get(a + 1).grouped_id != groupId) {
-                        messageObject.messageOwner.params.put("final", "1");
-                    }
-                }
-                retrySendMessage(messageObject, true, 0);
+            // Snapshot waiters before a retry can enqueue the first member of another album.
+            SparseArray<MessageObject> waiting = new SparseArray<>();
+            HashSet<DelayedMessage> pending = new HashSet<>(preparingAlbums);
+            for (ArrayList<DelayedMessage> entries : delayedMessages.values()) {
+                pending.addAll(entries);
             }
-            if (scheduledMessages != null) {
-                for (int a = 0; a < scheduledMessages.size(); a++) {
-                    MessageObject messageObject = new MessageObject(currentAccount, scheduledMessages.get(a), false, true);
-                    messageObject.scheduled = true;
-                    retrySendMessage(messageObject, true, 0);
-                }
+            for (DelayedMessage task : pending) {
+                collectWaitingMessages(waiting, task.obj, task.messageObjects);
             }
+            for (DelayedMessageSendAfterRequest request : pendingRequests) {
+                if (request.delayedMessage != null && request.delayedMessage.groupFailed) continue;
+                collectWaitingMessages(waiting, request.msgObj, request.msgObjs);
+            }
+            restoreUnsentMessages(messages, false, waiting);
+            restoreUnsentMessages(scheduledMessages, true, waiting);
         });
+    }
+
+    private static void collectWaitingMessages(SparseArray<MessageObject> waiting, MessageObject single, ArrayList<MessageObject> album) {
+        if (single != null) waiting.put(single.getId(), single);
+        if (album != null) {
+            for (MessageObject member : album) waiting.put(member.getId(), member);
+        }
+    }
+
+    // The lookup key is the local ID, even after an acknowledgement changes the owner's ID.
+    private static boolean matchesUnsentMessage(TLRPC.Message row, TLRPC.Message owner) {
+        return owner != null && MessageObject.getDialogId(row) == MessageObject.getDialogId(owner) &&
+                (row.random_id == 0 || owner.random_id == 0 || row.random_id == owner.random_id);
+    }
+
+    private static Pair<Long, Long> unsentAlbum(TLRPC.Message row) {
+        if (row.id > 0) return null; // Edits are retried individually.
+        long groupId = row.grouped_id;
+        if (groupId == 0 && row.params != null) groupId = Utilities.parseLong(row.params.get("groupId"));
+        return groupId == 0 ? null : new Pair<>(MessageObject.getDialogId(row), groupId);
+    }
+
+    private void restoreUnsentMessages(ArrayList<TLRPC.Message> rows, boolean scheduled, SparseArray<MessageObject> waiting) {
+        if (rows == null || rows.isEmpty()) return;
+        HashSet<Pair<Long, Long>> activeAlbums = new HashSet<>();
+        HashMap<Pair<Long, Long>, TLRPC.Message> last = new HashMap<>();
+        ArrayList<TLRPC.Message> idle = new ArrayList<>();
+        for (TLRPC.Message row : rows) {
+            Pair<Long, Long> album = unsentAlbum(row);
+            MessageObject restored = unsentMessages.get(row.id);
+            MessageObject queued = waiting.get(row.id);
+            if ((restored != null && restored.scheduled == scheduled && matchesUnsentMessage(row, restored.messageOwner)) ||
+                    (queued != null && queued.scheduled == scheduled && matchesUnsentMessage(row, queued.messageOwner)) ||
+                    (!scheduled && matchesUnsentMessage(row, uploadMessages.get(row.id))) ||
+                    matchesUnsentMessage(row, (row.id > 0 ? editingMessages : sendingMessages).get(row.id))) {
+                if (album != null) activeAlbums.add(album);
+                // Only a live member will call processSentMessage and advance the storage queue.
+                if (row.id < 0 && restored == null) {
+                    MessageObject tracked = new MessageObject(currentAccount, row, false, false);
+                    tracked.scheduled = scheduled;
+                    unsentMessages.put(row.id, tracked);
+                }
+                continue;
+            }
+            if (album != null) last.put(album, row);
+            idle.add(row);
+        }
+        for (TLRPC.Message row : idle) {
+            Pair<Long, Long> album = unsentAlbum(row);
+            if (album != null && activeAlbums.contains(album)) continue;
+            if (album != null && last.get(album) == row && row.params != null && !row.params.containsKey("final")) {
+                row.params.put("final", "1");
+            }
+            MessageObject messageObject = new MessageObject(currentAccount, row, false, true);
+            messageObject.scheduled = scheduled;
+            retrySendMessage(messageObject, true, 0);
+        }
     }
 
     public ImportingStickers getImportingStickers(String shortName) {

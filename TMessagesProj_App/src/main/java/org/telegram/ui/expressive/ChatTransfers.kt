@@ -73,23 +73,20 @@ internal fun downloadAttachment(message: CachedMessage, account: Int = -1): TLOb
         else -> null
     }
 }
-internal data class TransferState(val running: Boolean = false, val fraction: Float? = null, val error: String? = null)
+internal data class TransferState(val running: Boolean = false, val fraction: Float? = null, val error: String? = null, val uploaded: Boolean = false)
 internal class MediaTransfer(val state: () -> TransferState, val start: suspend () -> Unit, val cancel: suspend () -> Unit)
 
 /** Native calls are isolated here; local viewer and media formatting never initiate network traffic. */
-internal fun nativeMediaTransfer(key: ChatKey, message: CachedMessage, upload: Boolean): MediaTransfer? {
-    val attachment = downloadAttachment(message, key.account.slot)
-    val source = message.source ?: return null
-    if (!upload && attachment == null) return null
-    if (upload && (message.media == null || !hasUpload(source) || !message.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SENDING))) return null
+internal fun nativeDownload(key: ChatKey, message: CachedMessage): MediaTransfer? {
+    val attachment = downloadAttachment(message, key.account.slot) ?: return null
     val loader = FileLoader.getInstance(key.account.slot)
-    val name = if (upload) uploadPath(source, key.account.slot) else FileLoader.getAttachFileName(attachment)
+    val name = FileLoader.getAttachFileName(attachment)
     fun checkIdentity() {
         check(UserConfig.selectedAccount == key.account.slot && permissionIdentityValid(key)) { "请先解锁或重新打开账号。" }
     }
     return MediaTransfer(
         state = {
-            val running = if (upload) message.sendState == MessageObject.MESSAGE_SEND_STATE_SENDING else loader.isLoadingFile(name)
+            val running = loader.isLoadingFile(name)
             TransferState(running, if (running) runCatching { ImageLoader.getInstance().getFileProgress(name) }.getOrNull() else null)
         },
         start = {
@@ -108,12 +105,7 @@ internal fun nativeMediaTransfer(key: ChatKey, message: CachedMessage, upload: B
         },
         cancel = {
             checkIdentity()
-            if (upload) {
-                val fresh = loadCachedMessage(key, message.id)
-                checkIdentity()
-                check(fresh != null && sameOutgoingSubmission(message, fresh, MessageObject.MESSAGE_SEND_STATE_SENDING)) { "发送状态已变化，请刷新核对。" }
-                SendMessagesHelper.getInstance(key.account.slot).cancelSendingMessage(MessageObject(key.account.slot, fresh.source, false, false))
-            } else when (attachment) {
+            when (attachment) {
                 is TLRPC.Document -> loader.cancelLoadFile(attachment)
                 is TLRPC.PhotoSize -> loader.cancelLoadFile(attachment)
             }
@@ -124,9 +116,53 @@ internal fun nativeMediaTransfer(key: ChatKey, message: CachedMessage, upload: B
 internal fun hasUpload(message: TLRPC.Message): Boolean = !message.params?.get("expressive_submission").isNullOrBlank() ||
     message.media?.let { it.document?.id == 0L || it.photo?.id == 0L } == true
 
-internal fun uploadPath(message: TLRPC.Message, account: Int): String = if (message.media is TLRPC.TL_messageMediaPhoto)
-    message.media.photo?.sizes?.lastOrNull()?.let { FileLoader.getInstance(account).getPathToAttach(it, true).absolutePath }.orEmpty()
-    else message.attachPath.orEmpty()
+/** A retry reuses the message IDs. A cancellation belongs only to the upload the user saw. */
+internal suspend fun cancelActiveUpload(
+    key: ChatKey, message: CachedMessage, sender: SendMessagesHelper, attempt: SendMessagesHelper.UploadAttempt,
+    reload: suspend () -> CachedMessage?
+) {
+    val fresh = reload()
+    check(fresh != null && sameOutgoingSubmission(message, fresh, MessageObject.MESSAGE_SEND_STATE_SENDING)) {
+        "发送状态已变化，请刷新核对。"
+    }
+    val source = checkNotNull(fresh.source)
+    check(!attempt.isUploaded && !attempt.isFailed && sender.getUploadAttempt(fresh.id, key.dialogId, source.random_id) === attempt) {
+        "本次上传已结束，请核对消息状态。"
+    }
+    sender.cancelSendingMessage(MessageObject(key.account.slot, source, false, false))
+}
+
+@Composable internal fun NativeUploadActions(
+    key: ChatKey, message: CachedMessage, sender: SendMessagesHelper, onRefresh: () -> Unit, badge: TransferBadge? = null
+) {
+    val source = message.source ?: return
+    val attempt = sender.getUploadAttempt(message.id, key.dialogId, source.random_id)
+    val revision = rememberNotificationRevision(key.account.slot, NotificationCenter.sendingMessagesChanged,
+        NotificationCenter.fileUploadProgressChanged, NotificationCenter.fileUploaded, NotificationCenter.fileUploadFailed) { id, args ->
+        id == NotificationCenter.sendingMessagesChanged || args.firstOrNull() == attempt?.location
+    }
+    // A stored SENDING row alone provides neither upload progress nor permission to cancel.
+    if (attempt == null) return
+    val state = remember(attempt, revision) {
+        when {
+            attempt.isUploaded -> TransferState(uploaded = true)
+            attempt.isFailed -> TransferState(error = "上传已停止，请核对原消息的发送状态。")
+            else -> TransferState(true, attempt.progress.takeIf { it > 0f })
+        }
+    }
+    key(attempt) {
+        val transfer = MediaTransfer({ state }, {}, {
+            fun checkIdentity() {
+                check(UserConfig.selectedAccount == key.account.slot && permissionIdentityValid(key)) { "请先解锁或重新打开账号。" }
+            }
+            checkIdentity()
+            cancelActiveUpload(key, message, sender, attempt) {
+                loadCachedMessage(key, message.id).also { checkIdentity() }
+            }
+        })
+        MediaTransferActions(transfer, true, onRefresh, badge)
+    }
+}
 
 /** The size of what a download of the message's file would fetch, in words; empty when there is none. */
 internal fun formattedFileSize(source: TLRPC.Message?): String {
@@ -156,6 +192,14 @@ internal data class TransferBadge(val size: String)
             finally { busy = false; confirm = false; onRefresh() }
         }
     }
+    if (upload && state.uploaded) {
+        // Upload completion has no message receipt yet. This file is no longer cancellable here.
+        Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            Text(if (badge == null) "上传完成，等待确认" else "等待确认", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                style = MaterialTheme.typography.labelMedium)
+        }
+        return
+    }
     if (badge != null) {
         TransferOnPicture(state, badge, upload, failed = (error ?: state.error) != null, enabled = !busy) {
             if (upload) confirm = true else action(cancel = state.running)
@@ -171,7 +215,7 @@ internal data class TransferBadge(val size: String)
                 else LinearProgressIndicator(progress = { state.fraction.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(
-                        (if (upload) "上传中" else "下载中") + (state.fraction?.let { " ${(it * 100).toInt()}%" } ?: " · 等待进度"),
+                        transferLabel(upload, state.fraction),
                         style = MaterialTheme.typography.labelMedium
                     )
                     TextButton(
@@ -195,7 +239,7 @@ internal data class TransferBadge(val size: String)
         }
     }
     if (badge == null) (error ?: state.error)?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-    if (confirm) AlertDialog(onDismissRequest = { if (!busy) confirm = false }, title = { Text("取消本次发送？") }, text = {
+    if (confirm && state.running) AlertDialog(onDismissRequest = { if (!busy) confirm = false }, title = { Text("取消本次发送？") }, text = {
         Text("停止上传并移除待发消息。已交付服务器的消息可能无法取消，请刷新核对。")
     }, confirmButton = { TextButton(enabled = !busy, onClick = { action(true) }) { Text("确认取消发送") } },
         dismissButton = { TextButton(enabled = !busy, onClick = { confirm = false }) { Text("继续发送") } })
@@ -207,14 +251,14 @@ private fun TransferOnPicture(state: TransferState, badge: TransferBadge, upload
     // A picture that loads by itself is usually here before anyone could read this.
     LaunchedEffect(Unit) { delay(300); shown = true }
     if (!shown || (upload && !state.running)) return
-    val percent = state.fraction?.let { "${(it * 100).toInt()}%" }.orEmpty()
+    val percent = state.fraction?.takeUnless { upload && it <= 0f }?.let { "${(it * 100).toInt()}%" }.orEmpty()
     val label = when {
         state.running -> percent
         failed -> "重试"
         else -> badge.size
     }
     val description = when {
-        state.running -> (if (upload) "上传中" else "下载中") + " $percent · 点按取消"
+        state.running -> transferLabel(upload, state.fraction) + " · 点按取消"
         failed -> "下载失败，点按重试"
         else -> "下载 ${badge.size}"
     }.trim()
@@ -239,23 +283,20 @@ private data class ResolvedTransferTarget(
     val filename: String
 )
 
-/** Follows the file [name] on its way to or from the server. */
+/** Download progress is independent of an upload using the same path. */
 @Composable internal fun rememberTransferState(slot: Int, name: String, initial: () -> TransferState): MutableState<TransferState> {
     val state = remember(slot, name) { mutableStateOf(initial()) }
     DisposableEffect(slot, name) {
         val center = NotificationCenter.getInstance(slot)
-        val events = intArrayOf(NotificationCenter.fileUploadProgressChanged, NotificationCenter.fileLoadProgressChanged,
-            NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed, NotificationCenter.fileUploaded, NotificationCenter.fileUploadFailed)
+        val events = intArrayOf(NotificationCenter.fileLoadProgressChanged, NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed)
         val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
             if (args.firstOrNull() == name) state.value = when (id) {
-                NotificationCenter.fileUploadProgressChanged, NotificationCenter.fileLoadProgressChanged -> {
+                NotificationCenter.fileLoadProgressChanged -> {
                     val done = (args.getOrNull(1) as? Number)?.toLong() ?: 0
                     val total = (args.getOrNull(2) as? Number)?.toLong() ?: 0
                     TransferState(true, if (total > 0) (done.toDouble() / total).toFloat().coerceIn(0f, 1f) else null)
                 }
-                NotificationCenter.fileUploadFailed -> TransferState(error = TRANSFER_STOPPED)
-                // 1: it was cancelled.
-                NotificationCenter.fileLoadFailed -> if (args.getOrNull(1) == 1) TransferState() else TransferState(error = TRANSFER_STOPPED)
+                NotificationCenter.fileLoadFailed -> if (args.getOrNull(1) == 1) TransferState() else TransferState(error = "下载已停止，可重试下载。")
                 else -> TransferState()
             }
         }
@@ -265,41 +306,44 @@ private data class ResolvedTransferTarget(
     return state
 }
 
-private const val TRANSFER_STOPPED = "传输已停止；文件和草稿保留，可重试。"
+internal fun transferLabel(upload: Boolean, fraction: Float?): String = when {
+    upload && (fraction == null || fraction <= 0f) -> "等待上传进度"
+    upload && fraction != null && fraction >= 1f -> "等待上传确认"
+    fraction == null -> "下载中 · 等待进度"
+    else -> (if (upload) "上传中" else "下载中") + " ${(fraction * 100).toInt()}%"
+}
 
 @Composable internal fun NativeMessageTransfer(key: ChatKey, message: CachedMessage, onRefresh: () -> Unit, badge: TransferBadge? = null) {
-    val upload = message.mine && message.id < 0 && message.sendState == MessageObject.MESSAGE_SEND_STATE_SENDING
     val source = message.source ?: return
-    val remote = hasRemoteMedia(source)
+    if (message.media != null && hasUpload(source) && message.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SENDING)) {
+        NativeUploadActions(key, message, SendMessagesHelper.getInstance(key.account.slot), onRefresh, badge)
+        return
+    }
+    if (!hasRemoteMedia(source)) return
     // P2-A2: run file-existence/stat checks off the main thread before creating transfer state.
     val resolved by produceState<ResolvedTransferTarget?>(null, key, message.id, message.sendState, message.media?.file, message.media?.imageStamp) {
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            if (!upload && !remote) return@withContext null
-            val attachment = downloadAttachment(message, key.account.slot)
-            val alreadyLocal = if (upload || !remote) false else {
-                attachment?.let {
-                    localAttachment(
-                        key.account.slot,
-                        it,
-                        if (it is TLRPC.PhotoSize) FileLoader.MEDIA_DIR_IMAGE
-                        else if (message.media?.kind == MediaKind.Video) FileLoader.MEDIA_DIR_VIDEO
-                        else if (message.media?.kind == MediaKind.Voice) FileLoader.MEDIA_DIR_AUDIO
-                        else FileLoader.MEDIA_DIR_DOCUMENT
-                    )
-                } != null
-            }
-            if (!upload && alreadyLocal) {
+            val attachment = downloadAttachment(message, key.account.slot) ?: return@withContext null
+            val alreadyLocal = localAttachment(
+                key.account.slot,
+                attachment,
+                if (attachment is TLRPC.PhotoSize) FileLoader.MEDIA_DIR_IMAGE
+                else if (message.media?.kind == MediaKind.Video) FileLoader.MEDIA_DIR_VIDEO
+                else if (message.media?.kind == MediaKind.Voice) FileLoader.MEDIA_DIR_AUDIO
+                else FileLoader.MEDIA_DIR_DOCUMENT
+            ) != null
+            if (alreadyLocal) {
                 ResolvedTransferTarget(alreadyLocal = true, native = null, filename = "")
             } else {
-                val native = nativeMediaTransfer(key, message, upload)
-                val filename = if (upload) uploadPath(source, key.account.slot) else attachment?.let { FileLoader.getAttachFileName(it) }.orEmpty()
+                val native = nativeDownload(key, message)
+                val filename = FileLoader.getAttachFileName(attachment)
                 ResolvedTransferTarget(alreadyLocal = alreadyLocal, native = native, filename = filename)
             }
         }
     }
     val target = resolved ?: return
-    if (!upload && (!remote || target.alreadyLocal)) return
+    if (target.alreadyLocal) return
     val native = target.native ?: return
     var state by rememberTransferState(key.account.slot, target.filename) { native.state() }
-    MediaTransferActions(MediaTransfer({ state }, { native.start(); state = TransferState(true) }, { native.cancel(); state = TransferState() }), upload, onRefresh, badge)
+    MediaTransferActions(MediaTransfer({ state }, { native.start(); state = TransferState(true) }, { native.cancel(); state = TransferState() }), false, onRefresh, badge)
 }

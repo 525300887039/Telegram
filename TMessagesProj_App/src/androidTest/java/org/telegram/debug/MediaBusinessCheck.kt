@@ -156,7 +156,15 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         val album = LocalChatDraft("相册", submission = "scheduled-album").withAttachments(listOf(photo, photo.copy(name = "2.png")))
         store.write(key, album)
         showComposer()
-        await("album lock") { has("保留提交副本，写新草稿") }
+        await("legacy album lock") { has("核对附件，写新草稿") }
+        check(!has("没有发出，放回输入框"))
+        tap("核对附件，写新草稿")
+        await("review the actual files before giving up the draft") {
+            has("放弃这 2 个待核对附件？") && has("2. 2.png") && has("放弃附件，写新草稿")
+        }
+        tap("保留原稿")
+        await("dismissal keeps the pending album") { !has("放弃附件，写新草稿") && has("核对附件，写新草稿") }
+        check(store.read(key).sameContent(album) && store.submittedCopies(key).isEmpty())
         fun queued(id: Int, dialog: Long = key.dialogId, slot: Int = key.account.slot, index: Int = if (id == -55) 0 else 1) = runOnMainSync {
             val message = TLRPC.TL_message().apply {
                 this.id = id; dialog_id = dialog; out = true; send_state = 1; message = "本机入队"
@@ -195,6 +203,37 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         val afterClose = scheduledLoads
         ack(); settle()
         check(scheduledLoads == afterClose)
+        progress("reopen damaged album: long journal and conflicting handoff keep a usable review")
+        runOnMainSync { committed = false; probeRows = emptyList() }
+        val marker = "${key.storageKey}:handoff"
+        val journal = "${key.storageKey}:dispatch"
+        val conflicted = album.copy(submission = "partial", nextText = "下一条")
+        store.beginSubmission(key, conflicted)
+        val attempted = TLRPC.TL_message().apply {
+            id = -58; dialog_id = key.dialogId; out = true; random_id = 58L
+            params = hashMapOf("expressive_submission" to "partial", "expressive_album_index" to "0")
+        }
+        check(store.checkpoint(key, "partial", listOf(attempted)))
+        check(prefs.edit().putString(marker, "previous-token").commit())
+        showComposer()
+        await("stale handoff survives reopen") { has("核对附件，写新草稿") }
+        check(prefs.getString(marker, null) == "previous-token" && store.read(key).sameContent(conflicted))
+        closeComposer(); settle()
+        val damaged = conflicted.copy(submission = "truncated").withAttachments(List(10) {
+            photo.copy(name = "附件$it-" + "长文件名".repeat(40) + ".png")
+        })
+        store.beginSubmission(key, damaged)
+        val truncated = checkNotNull(prefs.getString(journal, null)).dropLast(2)
+        check(prefs.edit().putString(journal, truncated).commit())
+        showComposer()
+        await("truncated journal still permits review") { has("核对附件，写新草稿") }
+        check(nodes().none { it.text?.contains("truncated") == true })
+        tap("核对附件，写新草稿")
+        await("all pending files require confirmation") { has("放弃这 10 个待核对附件？") && has("放弃附件，写新草稿") }
+        tap("放弃附件，写新草稿")
+        await("explicit discard retains later input") { store.read(key).submission.isEmpty() && searchText() == "下一条" }
+        check(store.read(key).allAttachments.isEmpty() && !prefs.contains(journal) && directToken == pending.submission)
+        closeComposer(); settle()
         prefs.edit().clear().commit()
         progress("draft snapshot, conflict, permission, handoff persistence and duplicate prevention")
         val nativeTl = TLRPC.TL_draftMessage().apply { message = "native"; date = 5 }

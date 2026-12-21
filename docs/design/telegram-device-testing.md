@@ -2,7 +2,7 @@
 
 本文是在主力平板上做回归和真实账号验收的固定流程。核心原则：真实账号只读，所有可写的自动化只在未登录的 Debug 隔离包里跑。示例命令按 Windows PowerShell 写，在仓库根目录 `C:\D-backup\code\tg\Telegram` 执行。
 
-本轮候选版的提交、哈希、设备结果及未测项见[第二阶段通知复验记录](evidence/telegram-tablet-tb321fu/13.4.4-a7-05f82a7.md)。
+第二阶段候选版的提交、哈希、设备结果及未测项见[第二阶段发送与恢复复验](evidence/telegram-tablet-tb321fu/13.4.4-a6-5799491.md)和[第二阶段通知复验记录](evidence/telegram-tablet-tb321fu/13.4.4-a7-05f82a7.md)。
 
 第一阶段候选提交 `28bef2b513e7783af36b7249430e5cfea9976d47` 的复验记录见[消息可靠性与交接复验](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)。历史 13.4.4 验收记录包括[稳定性：索引、播放器与群组邀请](evidence/telegram-tablet-tb321fu/13.4.4-d4185c7dd.md)、[复验：升级中断恢复与正式包性能](evidence/telegram-tablet-tb321fu/13.4.4-b1609d16b.md)、[第三阶段：发送中断、媒体与通知恢复](evidence/telegram-tablet-tb321fu/13.4.4-cdf85ff96.md)、[第二阶段：消息与日常体验](evidence/telegram-tablet-tb321fu/13.4.4-46de590fc.md)和[第一阶段：正式包只读与性能](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)。
 
@@ -148,9 +148,10 @@ foreach ($s in $suites) {
 ```
 
 - `navigation` 在独立临时 SQLite 文件中验证[数据库升级和索引恢复](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/DatabaseMigrationCheck.kt)：v177 正常升级、v179 在建完一张或两张组件表后重启，以及替换索引失败、写锁冲突、读游标占用时的回滚与重试。[通知已读回归](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/NotificationReadCheck.kt)使用未登录 Beta 的槽位 3 及保留 ID，替换通知渲染器，调用实际存储、更新和通知队列。它还用合成回调检查补差期间的登录变化。无需登录，不向收件人发消息。
-- A7 候选复验时在 `foreach` 前给常规 13 套追加 `$suites += 'reliability','fixes','notification-seed','notification-restore'`，共 17 套。下文按单项介绍的套件无需重复追加。其中 `notification-seed` 和 `notification-restore` 必须在同一个未登录 Beta 上连续运行，中间不要清数据。核对[跨进程测试](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/NotificationRestartCheck.kt)输出中前后 PID 不同。后者检查频道清理、逐条删除、带符号话题、64 位用户、定时预览和回应。
+- A6 和 A7 候选复验时在 `foreach` 前给常规 13 套追加 `$suites += 'reliability','fixes','notification-seed','notification-restore'`，共 17 套。下文按单项介绍的套件无需重复追加。其中 `notification-seed` 和 `notification-restore` 必须在同一个未登录 Beta 上连续运行，中间不要清数据。核对[跨进程测试](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/NotificationRestartCheck.kt)输出中前后 PID 不同。后者检查频道清理、逐条删除、带符号话题、64 位用户、定时预览和回应。
 - 后台受限检查只用隔离模拟器，记录 Beta 的 `RUN_ANY_IN_BACKGROUND` 初值。确认默认允许后临时设为 `ignore`，运行 `screens`，核对后台限制提示及电池优化白名单各自显示。在退出清理中恢复为 `default` 并重新查询。设备设置往返验证的是界面与开关，真实送达和系统回收需独立实测。
-- `screens` 用私有文件和 Activity 重建检查相机结果，不打开外部相机。群组邀请用合成对象，只构造、解析接听和入会命令，不启动通话服务或请求权限。`transfers` 后应紧接 `transfer-restore`，验证新进程能恢复同一份未完成提交。
+- `screens` 用私有文件和 Activity 重建检查相机结果，不打开外部相机。群组邀请用合成对象，只构造、解析接听和入会命令，不启动通话服务或请求权限。`transfers` 后紧接 `transfer-restore`。核对附件恢复日志引用了前一套的 PID，且两次 PID 不同。检查原文件字节、部分相册和下一条文字，旧版附件未明确确认放弃时应保留原稿。
+- A6 另核对 `business` 中的长日志和交接标记冲突，`transfers` 中的相册失败、单项重试、缩略图迟到、同路径上传的取消和失败回调、删除查库期间前序组失败及媒体确认迟到，以及 `fixes` 中两个普通论坛话题和主会话草稿的隔离。论坛测试使用本地保存和请求序列化，第二台设备仍需单独验收。
 - 可选的 [`stability`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/StabilityCheck.kt) 不计入上面的 13 项。确认没有通话、设备仍满足第 4 节条件后，在 `foreach` 前加一行 `$suites += 'stability'`。同一进程播放本地视频 180 轮，期间重建 Activity 36 次。保留该项的 `$out` 核对 `Soak:` 输出：基线、每 15 轮及请求 GC 后共 14 个样本，都应有 `players=0 videoFds=0`。总 FD 和内存另看趋势。
 - [第一阶段可靠性回归 `reliability`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/DailyDriverCheck.kt) 独立于常规 13 项。执行日常主力候选版验收时，在 `foreach` 前加一行 `$suites += 'reliability'`。使用临时 SQLite 和本机草稿，覆盖部分提交、密聊序列化、回执、附件与评论确认。`transfers` 和 `transfer-restore` 另验证进程重启前后附件与下一条文字的归属。第一阶段候选提交 `28bef2b5` 已在 `emulator-5586` 上完成这三套以及 `business` 的复验，结果见[第一阶段复验记录](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)。
 - 可选的 [`fixes`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/AuditFixesCheck.kt#L68) 也不计入常规 13 项。在 `foreach` 前加一行 `$suites += 'fixes'` 即可执行。`7a374a931` 登记了 54 个分项，覆盖 12 月 15–17 日的外链、键盘、阅读、输入、发送、媒体、通知、登录和频道修复，含最近表情、分享卡片、回复原文、入群和清缓存。第一阶段候选提交已在 `emulator-5586` 上逐项通过 54 项。设备验收时保留分项输出，核对最后的 `PASS cached chat fixes:` 及中途的失败记录。详见[第一阶段复验记录](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)和[日常可用性盘点](daily-use-review-2026-12-20.md)。

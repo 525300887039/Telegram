@@ -2,7 +2,7 @@
 
 2026-12-20 盘点基线 · 第一阶段候选提交 `28bef2b513e7783af36b7249430e5cfea9976d47` · Telegram Android 客户端 13.4.4（74079）
 
-**建议先用它读频道、试用普通聊天，重要通知保留一个可靠的接收端。** 第一阶段已复验草稿、分享、评论确认和本机交接保护。第二阶段的[第二阶段通知复验记录](evidence/telegram-tablet-tb321fu/13.4.4-a7-05f82a7.md)补充了已读范围、推送注册归属和后台限制的本机证据。作为唯一主力客户端之前，仍需用获授权的收件端及第二台设备核对真实送达、跨设备草稿和后台通知。
+**建议先用它读频道、试用普通聊天，重要通知保留一个可靠的接收端。** 第一阶段已复验草稿、分享、评论确认和本机交接保护。[第二阶段发送与恢复复验](evidence/telegram-tablet-tb321fu/13.4.4-a6-5799491.md)覆盖消息状态、重试、未决附件与话题草稿。[第二阶段通知复验记录](evidence/telegram-tablet-tb321fu/13.4.4-a7-05f82a7.md)补充了已读范围、推送注册归属和后台限制的本机证据。作为唯一主力客户端之前，仍需用获授权的收件端及第二台设备核对真实送达、跨设备草稿和后台通知。
 
 这里按中文用户日常在手机和平板之间切换、处理私聊、群组和频道的场景排序。若日常工作依赖通话，来电与蓝牙验收应与收发验收一起进行。文中的优先级和试用门槛是本轮建议，历史验收只适用于其标明的版本。
 
@@ -113,9 +113,11 @@
 
 [交接检查](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt)收到发送状态变化后，继续[核对 SQLite 中的出站记录](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/SubmissionStorage.kt)。清除输入框说明本机队列已接管。服务端是否确认、何时送到收件端、对端看到几份，需要分别记录。重点复测切网、上传失败、系统回收、重连晚到回执和相册部分成功，避免再次提交结果未知的项。
 
-[本机副本](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatDraftStore.kt)在正常交接时不保留整份草稿。手动保留时仅记录原文、附件名称和时间，密聊和限时内容排除在外。保留期限和数量受限，清理副本时保留当前草稿、未决提交和未发录音。隔离验证见[第一阶段复验](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)。
+[消息气泡](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageParts.kt)汇总相册全部成员。明确失败的原消息可按序号逐项重试。上传完成仍要等待消息确认，未知状态显示待核对。本机定时提交失败时先核对会话，如有定时列表也一并检查。当前没有直接重试入口。
 
-普通论坛话题无引用时，[原生保存逻辑](../../TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java)通过 `forumDraftReply` 设置请求中的话题目标。在同一群的两个话题分别写入无引用草稿，需用另一台设备核对两份草稿，再清空其中一份并核对另一份保持不变。该场景仍待真实双端验收。
+[本机副本](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatDraftStore.kt)在正常交接时不保留整份草稿。手动保留时仅记录原文、附件名称和时间，密聊和限时内容排除在外。保留期限和数量受限，清理副本时保留当前草稿、未决提交和未发录音。见[第一阶段复验](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)。部分相册核对后保留尚未尝试的附件和下一条文字。日志损坏或交接标记冲突时保留原稿，只有确认放弃才移除待核对附件。见[第二阶段发送与恢复复验](evidence/telegram-tablet-tb321fu/13.4.4-a6-5799491.md)。
+
+普通论坛话题无引用时，[原生保存逻辑](../../TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java)通过 `forumDraftReply` 设置请求中的话题目标。已验证在同一群的两个话题分别写入和交替清空草稿，另一话题及主会话的本机记录保持不变。保存和清空请求已独立序列化核对。云端保存、冲突处理和第二台设备显示仍待实测。
 
 #### A7　通知投递、跳转和已读范围
 

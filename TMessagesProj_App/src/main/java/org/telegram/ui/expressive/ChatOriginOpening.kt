@@ -17,8 +17,8 @@ import org.telegram.messenger.UserConfig
 internal fun TrackChatReadingPlace(visit: ChatVisit, target: ChatKey, position: LazyListState) {
     DisposableEffect(visit, target, position) {
         val reader: () -> ChatReadingPlace? = {
-            val first = position.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position.firstVisibleItemIndex }
-            (first?.key as? Int)?.let { ChatReadingPlace(target, it, position.firstVisibleItemScrollOffset) }
+            val (key, offset) = position.readingPlace()
+            (key as? Int)?.let { ChatReadingPlace(target, it, offset) }
         }
         visit.selectedKey = target
         visit.reader = reader

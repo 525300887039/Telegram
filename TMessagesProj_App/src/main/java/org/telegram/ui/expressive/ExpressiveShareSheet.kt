@@ -268,14 +268,8 @@ private fun ChatSelection.isForum() = dialogId < 0 &&
 @Composable
 private fun ShareTopicPicker(target: ChatSelection, onSelect: (ChatSelection) -> Unit, onDismiss: () -> Unit) {
     val topics = MessagesController.getInstance(target.account.slot).topicsController
-    var revision by remember(target) { mutableIntStateOf(0) }
-    DisposableEffect(target) {
-        val center = NotificationCenter.getInstance(target.account.slot)
-        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> revision++ }
-        center.addObserver(observer, NotificationCenter.topicsDidLoaded)
-        preloadForumTopics(target.account.slot, target.dialogId)
-        onDispose { center.removeObserver(observer, NotificationCenter.topicsDidLoaded) }
-    }
+    val revision = rememberNotificationRevision(target.account.slot, NotificationCenter.topicsDidLoaded)
+    LaunchedEffect(target) { preloadForumTopics(target.account.slot, target.dialogId) }
     val choices = remember(target, revision) {
         topics.getTopics(-target.dialogId).orEmpty().filter { it.id > 0 && !it.closed && !it.hidden && it !is TLRPC.TL_forumTopicDeleted }
     }

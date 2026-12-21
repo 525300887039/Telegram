@@ -374,6 +374,34 @@ private fun ChatUrlAuthDialog(
     }
 }
 
+/** Asks before the text of a reply keyboard button goes out, where the settings want that. [replyId] is read again at the tap. */
+@Composable
+private fun KeyboardConfirmDialog(
+    screen: ChatScreenState, business: ChatBusiness?, replyId: () -> Int, onSend: (ActiveReplyKeyboard, String) -> Unit
+) {
+    screen.keyboardConfirm?.let { (keyboard, text) ->
+        val destination = remember(keyboard, text) { business?.destination?.invoke() }
+        val reply = remember(keyboard, text) { replyId() }
+        AlertDialog(
+            onDismissRequest = { screen.keyboardConfirm = null },
+            title = { Text("发送到当前会话") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    destination?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    Text(text, maxLines = 6, overflow = TextOverflow.Ellipsis)
+                    if (reply != 0) Text("回复消息 #$reply", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = {
+                screen.keyboardConfirm = null
+                if (reply == replyId() && destination == business?.destination?.invoke()) onSend(keyboard, text)
+                else screen.actionError = "回复目标或发言身份已变化，请重新核对。"
+            }) { Text("确认发送") } },
+            dismissButton = { TextButton(onClick = { screen.keyboardConfirm = null }) { Text(Ex.cancel) } }
+        )
+    }
+}
+
 @Composable
 private fun InlineTargetDialog(screen: ChatScreenState, messageActions: ChatMessageActions?) {
     screen.switchInlinePick?.let { queryText ->
@@ -1017,7 +1045,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         if (idx < 0) return@LaunchedEffect
         jump.scroll = coroutineContext[kotlinx.coroutines.Job]
         try {
-            if (reducedMotion) position.scrollToItem(idx) else position.animateScrollToItem(idx)
+            position.scrollToRow(idx, animate = !reducedMotion)
         } catch (stopped: kotlinx.coroutines.CancellationException) {
             if (!isActive) throw stopped
             // A finger took over the list.
@@ -1113,9 +1141,6 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     }
 
     val bubbleMaxWidth = expressiveBubbleMaxWidth(LocalExpressiveWindowClass.current)
-    suspend fun scrollToIndex(idx: Int) {
-        if (reducedMotion) position.scrollToItem(idx) else position.animateScrollToItem(idx)
-    }
 
     // The list goes on to new messages if its end was in view, but not past the first one that was not seen. Paging toward
     // the present is not a new message, and a gesture or a requested jump is never interrupted. Whoever sends a message
@@ -1143,7 +1168,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         val unseen = if (newest.lead.mine || read == null) -1 else firstUnreadRow(displayItems, read, secretDialog)
         follow.running = true
         try {
-            if (unseen >= 0) position.showFromTop(unseen, animate = !reducedMotion) else scrollToIndex(0)
+            if (unseen >= 0) position.showFromTop(unseen, animate = !reducedMotion) else position.scrollToRow(0, animate = !reducedMotion)
         } catch (stopped: kotlinx.coroutines.CancellationException) {
             if (!isActive) throw stopped // More came in, and the next run goes on from here. Otherwise a finger took over.
         }
@@ -1221,8 +1246,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         if (positionSettled) snapshotFlow {
             // Whoever leaves at the end of the chat comes back to its end, not to the message that was the last one then.
             if (autoMarkReadEnabled && !hasNewer && !position.canScrollBackward) return@snapshotFlow 0 to 0
-            // The message at the lower edge is the place, however little of it is in view: the end of the one above it can be a screen away.
-            position.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position.firstVisibleItemIndex }?.key to position.firstVisibleItemScrollOffset
+            position.readingPlace()
         }.collectLatest { (id, offset) ->
             // P2-A2: scroll position is persisted at most once per 300ms of stillness, not every frame.
             delay(300)
@@ -1261,27 +1285,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         })
     }
     InlineTargetDialog(screen, messageActions)
-    screen.keyboardConfirm?.let { (keyboard, text) ->
-        val destination = remember(keyboard, text) { business?.destination?.invoke() }
-        val reply = remember(keyboard, text) { draft.replyId }
-        AlertDialog(
-            onDismissRequest = { screen.keyboardConfirm = null },
-            title = { Text("发送到当前会话") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    destination?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                    Text(text, maxLines = 6, overflow = TextOverflow.Ellipsis)
-                    if (reply != 0) Text("回复消息 #$reply", style = MaterialTheme.typography.bodySmall)
-                }
-            },
-            confirmButton = { TextButton(onClick = {
-                screen.keyboardConfirm = null
-                if (reply == draft.replyId && destination == business?.destination?.invoke()) sendKeyboardButton(keyboard, text)
-                else screen.actionError = "回复目标或发言身份已变化，请重新核对。"
-            }) { Text("确认发送") } },
-            dismissButton = { TextButton(onClick = { screen.keyboardConfirm = null }) { Text(Ex.cancel) } }
-        )
-    }
+    KeyboardConfirmDialog(screen, business, { draft.replyId }, ::sendKeyboardButton)
     screen.botCallbackAlert?.let { alertMsg ->
         AlertDialog(
             onDismissRequest = { screen.botCallbackAlert = null },
@@ -1655,22 +1659,24 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                         modifier = Modifier.widthIn(max = bubbleMaxWidth),
                         horizontalAlignment = if (message.mine) Alignment.End else Alignment.Start
                     ) {
+                        // Stickers and bubbles answer a swipe alike.
+                        val replyGesture = Modifier
+                            .focusable()
+                            .swipeToReply(
+                                enabled = canReply, consumeOnly = multiSelectMode && selectable,
+                                key = message.id,
+                                onReply = {
+                                    if (draft.submission.isEmpty() && screen.selectedIds.isEmpty() && !screen.sendReviewActive) {
+                                        save(draft.withReply(message.id))
+                                    }
+                                }
+                            )
+                            .semantics(mergeDescendants = false) {
+                                if (bubbleActions.isNotEmpty()) customActions = bubbleActions
+                            }
                         if (isPureSticker) {
                             Column(
-                                modifier = Modifier
-                                    .focusable()
-                                    .swipeToReply(
-                                        enabled = canReply, consumeOnly = multiSelectMode && selectable,
-                                        key = message.id,
-                                        onReply = {
-                                            if (draft.submission.isEmpty() && screen.selectedIds.isEmpty() && !screen.sendReviewActive) {
-                                                save(draft.withReply(message.id))
-                                            }
-                                        }
-                                    )
-                                    .semantics(mergeDescendants = false) {
-                                        if (bubbleActions.isNotEmpty()) customActions = bubbleActions
-                                    },
+                                modifier = replyGesture,
                                 horizontalAlignment = if (message.mine) Alignment.End else Alignment.Start
                             ) {
                                 if (message.sender.isNotEmpty() && !message.mine && !groupedWithAbove) {
@@ -1703,19 +1709,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                             modifier = Modifier
                                 .fillMaxWidth(if (item is ChatDisplayItem.Album || message.media != null) 1f else 0.99f)
                                 .widthIn(max = bubbleMaxWidth)
-                                .focusable()
-                                .swipeToReply(
-                                    enabled = canReply, consumeOnly = multiSelectMode && selectable,
-                                    key = message.id,
-                                    onReply = {
-                                        if (draft.submission.isEmpty() && screen.selectedIds.isEmpty() && !screen.sendReviewActive) {
-                                            save(draft.withReply(message.id))
-                                        }
-                                    }
-                                )
-                                .semantics(mergeDescendants = false) {
-                                    if (bubbleActions.isNotEmpty()) customActions = bubbleActions
-                                }
+                                .then(replyGesture)
                                 .then(
                                 if (selectable) Modifier.combinedClickable(
                                     onClick = {
@@ -1944,7 +1938,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                 val unseen = readMark?.let { firstUnreadRow(displayItems, it, secretDialog) } ?: -1
                                 scope.launch {
                                     if (unseen >= 0 && unseen < position.firstVisibleItemIndex - 1) position.showFromTop(unseen, animate = !reducedMotion)
-                                    else scrollToIndex(0)
+                                    else position.scrollToRow(0, animate = !reducedMotion)
                                 }
                             }
                         },

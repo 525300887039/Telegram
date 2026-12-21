@@ -198,9 +198,21 @@ internal fun NewestSeenEffect(items: List<ChatDisplayItem>, position: LazyListSt
     }
 }
 
+/** Scrolls to row [index], gliding there if [animate]. */
+internal suspend fun LazyListState.scrollToRow(index: Int, animate: Boolean) {
+    if (animate) animateScrollToItem(index) else scrollToItem(index)
+}
+
+/**
+ * Where the reader is: the row at the lower edge, however little of it is in view, since the end of the one above it can be
+ * a screen away. Its key comes with how far it is scrolled.
+ */
+internal fun LazyListState.readingPlace(): Pair<Any?, Int> =
+    layoutInfo.visibleItemsInfo.firstOrNull { it.index == firstVisibleItemIndex }?.key to firstVisibleItemScrollOffset
+
 /** Shows row [index] from its top with the newer ones below it, or the end of the chat if those leave room. */
 internal suspend fun LazyListState.showFromTop(index: Int, animate: Boolean = false) {
-    if (animate) animateScrollToItem(index) else scrollToItem(index)
+    scrollToRow(index, animate)
     val row = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index } ?: return
     val offset = row.size - (layoutInfo.viewportEndOffset - layoutInfo.afterContentPadding)
     if (animate) animateScrollToItem(index, offset) else scrollToItem(index, offset)

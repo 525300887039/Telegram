@@ -1,6 +1,6 @@
 # TG Expressive 日常可用性盘点与迭代计划
 
-2026-12-20 盘点基线 · 第一阶段候选提交 `28bef2b513e7783af36b7249430e5cfea9976d47` · Telegram Android 客户端 13.4.4（74079）
+2026-12-20 盘点基线 · 2026-12-22 更新至第三阶段候选 `6ab4a3f05` · Telegram Android 客户端 13.4.4（74079）
 
 **建议先用它读频道、试用普通聊天，重要通知保留一个可靠的接收端。** 第一阶段已复验草稿、分享、评论确认和本机交接保护。[第二阶段发送与恢复复验](evidence/telegram-tablet-tb321fu/13.4.4-a6-5799491.md)覆盖消息状态、重试、未决附件与话题草稿。[第二阶段通知复验记录](evidence/telegram-tablet-tb321fu/13.4.4-a7-05f82a7.md)补充了已读范围、推送注册归属和后台限制的本机证据。作为唯一主力客户端之前，仍需用获授权的收件端及第二台设备核对真实送达、跨设备草稿和后台通知。
 
@@ -10,7 +10,7 @@
 
 | 使用方式 | 建议 | 主要依据与限制 |
 | --- | --- | --- |
-| 看频道、翻历史、从搜索或引用回到原文 | 优先试用 | 已有首条未读、历史补页、位置恢复和图片查看器。聊天内云端搜索只取首批结果，评论区返回原消息的能力较少 |
+| 看频道、翻历史、从搜索或引用回到原文 | 优先试用 | 已有搜索与置顶分页、历史补页、评论跳转、阅读位置恢复和图片查看器。长列表性能和真实跨会话跳转仍需真机复测 |
 | 私聊、群聊、收藏消息、照片与语音 | 用可核对结果的会话试用 | 有发送状态、取消和失败重试。真实断网重连、相册部分成功和跨端草稿尚缺接收端记录 |
 | 从系统分享、通知快捷回复、频道发评论 | 可在测试会话试用 | 本机草稿保护和失败保留已测，仍需收件端核对发言身份、话题、附件和实际发送次数 |
 | 依赖锁屏通知、多账号提醒、通话 | 暂时保留备用客户端 | 设备权限、FCM 令牌、账号注册和真实投递是四件事。现有测试没有覆盖从服务端发出到接听或回复的全过程 |
@@ -34,7 +34,9 @@
 | 第一阶段本机验证 | Windows、JDK 17、Gradle 9.9.2。arm64、afat 各强制重跑 23 个 JVM 测试类，271/271 通过，失败、错误、跳过均为 0。Debug、AndroidTest 和双 Release 构建及静态检查成功。候选包 revision 为 `28bef2b5`，证据见[第一阶段复验记录](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md) |
 | 第一阶段未做 | 没有操作真实账号。真实服务器送达、跨设备草稿、锁屏推送、系统回收时序、实际付费行为、通话和连续七天稳定性仍待第二阶段。设备结果来自未登录隔离环境 |
 
-### 当前 Release 产物
+### 盘点时的 Release 产物
+
+下列哈希仅供回查 12 月 20 日的构建。最新候选六包、静态检查和性能数据见[第三阶段隔离验收记录](evidence/telegram-tablet-tb321fu/13.4.4-stage3-6ab4a3f.md)。
 
 两包内的 Git revision 均为 `7a374a9316465a4659233ff890ed81f696f2dbfd`。包名均为 `org.telegram.messenger`。Beta 及其测试包分别为 `org.telegram.messenger.beta` 和 `org.telegram.messenger.beta.test`。
 
@@ -54,32 +56,32 @@
 | [`b1609d16b` 平板 Release](evidence/telegram-tablet-tb321fu/13.4.4-b1609d16b.md) | TB321FU、API 36，已登录只看列表和设置。3 次冷启动中位数 243 ms，横屏列表 2,160 帧中 20 帧卡顿，P95 为 6–8 ms，卡顿率 0.93%。当时通知权限未授予 | 当前提交的聊天滚动、中文打字、长时间内存和耗电、实际提醒 |
 | [`d4185c7dd` 平板 Beta](evidence/telegram-tablet-tb321fu/13.4.4-d4185c7dd.md) | 未登录横竖屏各 13/13，另做 180 轮本地播放释放。临时库覆盖迁移和索引中断，群组邀请走到接听命令解析 | 新版实机结果、真实大库升级、播放器数小时稳定性、实际入会 |
 | [12 月 15 日起的 MuMu 记录](implementation/10-daily-driver-audit-fixes-and-completeness.md#L447) | 有官方公开频道只读浏览、外链、播放及部分隔离检查记录。模拟器键盘和音频时钟有限制 | 12 月 17 日最后一批代码完整通过全部套件、第三方拼音输入、真机蓝牙和系统推送 |
-| 当前 [测试入口](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ReadOnlyDialogsCheck.kt#L72) | 常规 13 套外另有 `stability`、`reliability` 和 [`fixes`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/AuditFixesCheck.kt#L68)。第一阶段候选包上的 `reliability`、`transfers`、`transfer-restore`、`business` 和 54 个 `fixes` 分项均已通过 | 这些结果属于未登录隔离环境。真实服务器、跨设备和后台行为仍未验证 |
+| 第一阶段 [测试入口](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ReadOnlyDialogsCheck.kt#L72) | 常规 13 套外另有 `stability`、`reliability` 和 [`fixes`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/AuditFixesCheck.kt#L68)。第一阶段候选包上的 `reliability`、`transfers`、`transfer-restore`、`business` 和 54 个 `fixes` 分项均已通过 | 这些结果属于未登录隔离环境。真实服务器、跨设备和后台行为仍未验证 |
 
 ## 3. 全量功能盘点
 
-沿用[原设计的 F01–F16 范围](expressive-redesign-plan.md#L84)。下表列的是当前独立界面能找到的能力及限制。底层有协议类、卡片能显示摘要、界面能提交、另一端实际生效，分别需要不同证据。
+沿用[原设计的 F01–F16 范围](expressive-redesign-plan.md#L84)。下表沿用 12 月 20 日的盘点范围，已更新前三阶段影响的能力和待验项。底层有协议类、卡片能显示摘要、界面能提交、另一端实际生效，分别需要不同证据。
 
 | 模块 | 已接入的常用能力 | 主要缺口或下一项实测 |
 | --- | --- | --- |
 | F01 登录与账号 | 手机号、验证码、扫码、两步验证与找回、多账号切换、设备会话和新登录确认 | [闪呼与首次绑定登录邮箱](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveAuth.kt#L114)有明确限制。需测代理切换、长时间停留、重登录后旧通知失效 |
-| F02 会话组织 | 收藏消息、未读筛选、归档、文件夹与排序、多选、置顶、静音、草稿摘要、按账号和文件夹保存位置 | [首页本机搜索](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ReadOnlyDialogs.kt#L879)过滤当前列表，云端至少两字符。单个汉字和离线查旧会话容易漏结果 |
-| F03 消息与输入 | 连续输入、格式、引用、编辑、删除、多选转发、回应、投票、静音及定时发送、失败重试 | 输入框提交与其他发送入口的草稿保护不同。相册失败项逐条重试，可能失去原有分组。需核对另一端收到的数量、顺序和归属 |
+| F02 会话组织 | 收藏消息、未读筛选、归档、文件夹与排序、多选、置顶、静音、草稿摘要、按账号和文件夹保存位置 | [首页离线搜索](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/OfflineDialogSearch.kt)可按单字分页查找未加载会话，云端至少两字符。仍需在真实大库中核对别名、归档和文件夹 |
+| F03 消息与输入 | 连续输入、格式、引用、编辑、删除、多选转发、回应、投票、静音及定时发送、失败重试 | 已加入提交交接、重连权限复查和相册单项重试。需核对另一端收到的数量、顺序和归属 |
 | F04 媒体与文件 | [最多 10 项相册](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatAttachments.kt#L142)、拍照录像、文件、长图、GIF、贴纸、录音试听、连续播放、原图缩放、流播放、传输进度与取消 | 相机在外部时进程被回收、低磁盘空间、缓存清理与上传并发、听筒切换需实机。收到位置或联系人后可操作，系统直接分享 vCard 仍不支持 |
 | F05 联系人与资料 | 联系人搜索和添加、编辑资料、共同群组、共享媒体分页、屏蔽与解除、从名字或名片进入资料 | 同名联系人辨别、拒绝权限后的恢复、旧链接和未缓存用户、举报入口完整性仍需检查 |
-| F06 群组与话题 | 建群、邀请与审批、成员搜索和权限、慢速模式、话题切换与管理、提及和回应逐条跳转 | [未读话题处理](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ForumTopicCounts.kt#L36)依赖已加载话题。需测试超过一页、全部消息视图、多端已读和角色变化 |
-| F07 频道与评论 | 加入与退出、阅读、发布、置顶摘要、浏览数、评论和讨论组、回应与投票更新 | 频道评论未继承发送确认，评论内引用跳转与主聊天不一致。[频道私信发送](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt#L290)尚不支持 |
-| F08 搜索与定位 | 全局联系人、消息、媒体、链接，云端消息分页。聊天内搜索、来源定位、引用跳转、从资料返回 | 聊天内云端只查一页 50 条，全部置顶只查一页 100 条。补分页、日期和发送人筛选，避免过期请求把用户带走 |
+| F06 群组与话题 | 建群、邀请与审批、成员搜索和权限、慢速模式、话题切换与管理、提及和回应逐条跳转 | [未读话题处理](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ForumTopicCounts.kt)在资料不齐时保守显示未读。仍要双端验证分页、提及、回应和角色变化 |
+| F07 频道与评论 | 加入与退出、阅读、发布、置顶摘要、浏览数、评论和讨论组、回应与投票更新 | 已接入发送确认、评论和原文往返。需在授权频道核对身份与送达。[频道私信发送](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt#L290)尚不支持 |
+| F08 搜索与定位 | 全局联系人、消息、媒体、链接，云端消息分页。聊天内搜索、来源定位、引用跳转、从资料返回 | 聊天搜索、全部置顶分别按 50 条、100 条分页，支持日期和来源筛选。需实测服务端结果变化和弱网重试 |
 | F09 通话 | [私聊语音与视频](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveCallOverlay.kt#L197)、来电浮层、音频路由、群组邀请接听命令 | 发起呼叫限私聊。未实测来电、锁屏接听、权限拒绝、蓝牙切换、断线恢复、会议入会 |
 | F10 Stories | [消息内故事摘要](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedMessageContent.kt#L751)及部分底层推送处理 | 未找到完整浏览、发布、回复、隐私和归档流程 |
-| F11 Bot 与 Mini Apps | 命令、键盘、回调、行内结果、链接授权等 | 行内查询可能覆盖原草稿。[游戏、购买、部分联系信息及网页按钮](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBotKeyboards.kt#L83)受限，Bot 话题发送和完整 Mini Apps 体验缺失 |
-| F12 设置与个性化 | 主题、动态取色、字号、气泡、通知、代理、自动下载、缓存清理、语言包、手机与平板布局 | 中英文 Expressive 资源各 59 项，仍有直接写在界面中的中文。需复测中文输入、200% 字号、RTL、TalkBack 与窄屏，区分通知权限和投递能力 |
-| F13 隐私与安全 | 应用锁、生物识别、登录会话、隐私例外、黑名单、私密聊天与自毁计时 | 提交副本保留范围和删除语义要收紧。需核对锁屏通知、切号、密聊双端删除和计时到期后的本机内容 |
+| F11 Bot 与 Mini Apps | 命令、键盘、回调、行内结果、链接授权等 | 替换行内查询前会核对原稿。[游戏、购买、部分联系信息及网页按钮](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBotKeyboards.kt#L83)受限，Bot 话题发送和完整 Mini Apps 体验缺失 |
+| F12 设置与个性化 | 主题、动态取色、字号、气泡、通知、代理、自动下载、缓存清理、语言包、手机与平板布局 | 中英文 Expressive 资源各 59 项，仍有直接写在界面中的中文。模拟器已测 200% 字号、RTL、窄屏与系统分屏。仍需真机中文输入与 TalkBack，区分通知权限和投递能力 |
+| F13 隐私与安全 | 应用锁、生物识别、登录会话、隐私例外、黑名单、私密聊天与自毁计时 | 密聊与限时内容不保留提交历史。需核对锁屏通知、切号、密聊双端删除和计时到期后的本机内容 |
 | F14 Premium、Stars、礼物与商业功能 | 识别部分付费内容、账单及会员限制，依据账号调整附件上限 | [付费消息确认](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt#L306)与付费转发未接入，未找到完整购买、礼物、商业管理流程 |
 | F15 分支扩展 | [频道回应排行](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveReactionRank.kt)、未读与日期范围、原文定位、下载与本地归档等选项 | 复核统计范围、空结果、过期原文和扩展设置的隐私说明。扩展功能独立于消息可靠性验收 |
 | F16 系统入口 | 通知定位、快捷回复、标已读、系统分享、多目标、邀请、用户名、帖子、贴纸与代理链接 | 分享已按目标分别处理，需在收件端核对话题、逐项结果，以及冷启动、后台回收、锁定、多账号、多次点击和过期操作 |
 
-### 最近 33 个提交改变了什么
+### 盘点时的 33 个提交改变了什么
 
 - **12 月 15–16 日早期修复**覆盖退群与取消订阅、禁言、密聊删除、新设备提醒、管理员权限、外链、机器人键盘、视频续播、黑名单分页、中文系统语言包提示。详见[第 10 份记录的复查章节](implementation/10-daily-driver-audit-fixes-and-completeness.md#L447)。
 - **12 月 16 日**重点改善从首条未读开始阅读、历史缺口补齐、发送期间继续输入、草稿合并、回应与动图、图片查看、会话返回、录音恢复、失败消息重试和通知回复保留。见[第一、二批记录](implementation/10-daily-driver-audit-fixes-and-completeness.md#L526)。
@@ -133,7 +135,9 @@
 
 ### P1 · 每天会碰到的操作
 
-| 优先顺序 | 问题 | 建议的验收场景 |
+下表保留 12 月 20 日的问题基线。[第三阶段任务与验收标准](implementation/12-phase3-daily-operations.md)列出已接入的路径。[第三阶段隔离验收记录](evidence/telegram-tablet-tb321fu/13.4.4-stage3-6ab4a3f.md)覆盖聊天搜索第 51 条、置顶第 101 条、离线单字查找、原文返回、部分话题计数、权限变化、相册准备失败和窄屏操作。B5 的帧时间与卡顿率仍高于目标。
+
+| 优先顺序 | 盘点时的问题 | 建议的验收场景 |
 | --- | --- | --- |
 | B1 查找与返回 | [聊天内搜索](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt#L1194)只在现有命中数组中移动，换词或关闭后旧请求仍可能执行首次跳转。[全部置顶](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatAdvancedActions.kt#L320)只取前 100 条。首页搜索与分享使用不同的本地查找范围 | 搜含 51 条以上命中的中文关键词，定位第 51 条，再看第 101 条置顶。换词、收起搜索和切换话题时，延迟结果不带走阅读位置。离线时能查到尚未滚到的旧会话 |
 | B2 频道与群组 | 评论页没有传入主聊天的未缓存目标加载与跳转回调。[跨会话引用](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveRoot.kt#L330)碰到用户类型目标会优先打开资料。话题角标取决于已加载集合 | 从评论跳到未加载原文，再返回原评论。区分点人名和点原文。用两个话题和一个未加载话题测试已读、提及、回应、文件夹总数和另一端同步 |
@@ -141,7 +145,7 @@
 | B4 媒体与存储 | [长宽比大于 10 的图片](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMediaSending.kt#L37)即便禁止文件也走原图文件判断，和历史说明有差异。[清缓存](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveSettingsNetworkStorage.kt#L591)会处理多个已登录账号的下载 | 在禁文件群对比普通截图、长图和超长图，发送前就提示实际格式或不可发原因。测试相机期间进程回收、上传时清缓存、空间不足后重试、拔耳机、蓝牙与贴耳听筒 |
 | B5 长聊天与小屏 | [历史分页](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedHistory.kt#L539)逐步累加，刷新会重读已加载区间。聊天顶部同时存在搜索、拉取云端、刷新缓存等操作。当前提交没有长聊天性能数据 | 分别在加载 100、1,000、5,000 条后滚动并插入新消息，记录刷新耗时、帧时间、内存和位置偏移。给 360dp 手机、200% 字号、平板分屏和读屏各跑一遍回复、重试、搜索。根据数据决定是否限制内存窗口，把诊断动作放进更多菜单 |
 
-### 高频交互的三处减负
+### 盘点时建议精简的三处操作
 
 1. **看消息时把空间让给正文。** [顶部工具](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt#L1037)常驻“本机缓存”“拉取云端”“刷新缓存”。建议正常联网时只留搜索、未读和与当前会话有关的操作，出现缺口时就在对应位置提示重试。对比同一台手机上首屏能完整读到的消息数。
 2. **回复时少找一次按钮。** [消息底部](../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageParts.kt#L151)反复出现“回复到草稿”和“操作”。建议把文案简化为“回复”，增加滑动回复，保留可点入口、长按多选和读屏操作。点回复后焦点进入输入框，取消引用保留正在写的文字。

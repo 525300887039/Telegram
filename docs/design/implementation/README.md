@@ -1,6 +1,8 @@
 # TG Expressive 实现阶段索引
 
-当前迭代见 [11 日常主力候选版五阶段计划](11-daily-driver-roadmap.md)，第一阶段已完成本机发送交接复验。[第二阶段发送与恢复复验](../evidence/telegram-tablet-tb321fu/13.4.4-a6-5799491.md)和[第二阶段通知复验记录](../evidence/telegram-tablet-tb321fu/13.4.4-a7-05f82a7.md)单列候选包、已验证的本机行为和仍需双端核验的项目。后续覆盖交互精修、上游同步与持续试用、功能扩展。
+当前迭代见 [11 日常主力候选版五阶段计划](11-daily-driver-roadmap.md)，第一阶段已完成本机发送交接复验。[第二阶段发送与恢复复验](../evidence/telegram-tablet-tb321fu/13.4.4-a6-5799491.md)和[第二阶段通知复验记录](../evidence/telegram-tablet-tb321fu/13.4.4-a7-05f82a7.md)单列候选包、已验证的本机行为和仍需双端核验的项目。后续安排上游同步、七天试用和功能扩展。
+
+[12 第三阶段任务与验收标准](12-phase3-daily-operations.md)按 B1–B5 列出入口、依赖和退出条件。[第三阶段隔离验收记录](../evidence/telegram-tablet-tb321fu/13.4.4-stage3-6ab4a3f.md)绑定候选 `6ab4a3f05`。真机、双端和长列表性能仍未验收通过。
 
 ## 历史方案 01–10
 

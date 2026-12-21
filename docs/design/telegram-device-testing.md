@@ -6,6 +6,8 @@
 
 第一阶段候选提交 `28bef2b513e7783af36b7249430e5cfea9976d47` 的复验记录见[消息可靠性与交接复验](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)。历史 13.4.4 验收记录包括[稳定性：索引、播放器与群组邀请](evidence/telegram-tablet-tb321fu/13.4.4-d4185c7dd.md)、[复验：升级中断恢复与正式包性能](evidence/telegram-tablet-tb321fu/13.4.4-b1609d16b.md)、[第三阶段：发送中断、媒体与通知恢复](evidence/telegram-tablet-tb321fu/13.4.4-cdf85ff96.md)、[第二阶段：消息与日常体验](evidence/telegram-tablet-tb321fu/13.4.4-46de590fc.md)和[第一阶段：正式包只读与性能](evidence/telegram-tablet-tb321fu/13.4.4-c8f58e1e7.md)。
 
+[第三阶段隔离验收记录](evidence/telegram-tablet-tb321fu/13.4.4-stage3-6ab4a3f.md)对应未登录 Beta `6ab4a3f05`。新的聊天和媒体性能检查独立于历史 Release 会话列表基准。
+
 ## 1. 构建
 
 根目录没有 `gradlew.bat`，Gradle 一律这样调用：
@@ -117,6 +119,7 @@ foreach ($pkg in $packages.Keys) {
 }
 $suites = 'default','fixture','restore','history','business','transfers','transfer-restore','permissions','navigation','route-a','daily','screens','adaptive'
 $seedPid = $null
+$transferSeedPid = $null
 foreach ($s in $suites) {
     $extra = if ($s -eq 'default') { @() } else { @('-e', 'chat', $s) }
     $out = @(adb -s $serial shell am instrument -w @extra org.telegram.messenger.beta.test/org.telegram.debug.ReadOnlyDialogsCheck)
@@ -130,6 +133,24 @@ foreach ($s in $suites) {
     if ($s -eq 'fixes') {
         $parts = @($out -cmatch '^Fixes:')
         if ($parts.Count -ne 54 -or @($parts | Sort-Object -Unique).Count -ne 54) { throw 'Expected 54 distinct fixes' }
+    }
+    if ($s -eq 'transfers') {
+        $transfer = @($out -cmatch '^Transfers: seed in PID ')
+        if ($transfer.Count -ne 1 -or $transfer[0] -cnotmatch '^Transfers: seed in PID (\d+) ') { throw 'Missing transfer seed PID' }
+        $transferSeedPid = $Matches[1]
+        $transfer[0]
+    }
+    if ($s -eq 'transfer-restore') {
+        $transfer = @($out -cmatch '^Transfers: restore in PID ')
+        if ($transfer.Count -ne 1 -or $transfer[0] -cnotmatch '^Transfers: restore in PID (\d+) after PID (\d+) verified' -or
+            $Matches[2] -ne $transferSeedPid -or $Matches[1] -eq $transferSeedPid) { throw 'Transfer process mismatch' }
+        $transfer[0]
+    }
+    if ($s -eq 'reading-perf') {
+        $frames = @($out -cmatch '^reading-perf page=\S+ count=\d+ phase=scroll ')
+        if ($frames.Count -ne 6 -or @($frames -cmatch ' dropped=0 invalid=0 complete=true ').Count -ne 6) { throw 'Incomplete frame data' }
+        $frames
+        if ($frames -cmatch ' withinBudget=false ') { Write-Warning 'Check frame budget separately from functional results' }
     }
     if ($s -eq 'notification-seed') {
         $seed = @($out -cmatch '^Notification seed in PID ')
@@ -148,6 +169,10 @@ foreach ($s in $suites) {
 ```
 
 - `navigation` 在独立临时 SQLite 文件中验证[数据库升级和索引恢复](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/DatabaseMigrationCheck.kt)：v177 正常升级、v179 在建完一张或两张组件表后重启，以及替换索引失败、写锁冲突、读游标占用时的回滚与重试。[通知已读回归](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/NotificationReadCheck.kt)使用未登录 Beta 的槽位 3 及保留 ID，替换通知渲染器，调用实际存储、更新和通知队列。它还用合成回调检查补差期间的登录变化。无需登录，不向收件人发消息。
+- 第三阶段与 A6、A7 分开选择。第三阶段在常规 13 套的循环前追加 `$suites += 'reliability','fixes','notification-seed','notification-restore','operations','unread','offline','forum','photo-save','forward-photo','cache-race','reading-perf'`，共 25 套，横竖屏分别执行。保持每组写入与恢复的顺序，先比对设备与本地两个 APK 哈希。每套须恰有一条匹配的 PASS，另查异常、跳过和进程崩溃。
+- `forum` 会在全部未登录的 Beta 第 3 号槽使用预留合成论坛和真实存储队列，命中已有数据即拒绝。缓存清理只能使用专属临时根与独立路径表。照片故障检查只运行在未登录的隔离包。
+- `compact-ops` 在 200% 系统字号下对 360dp 手机和平板各跑一次。每次检查 LTR 和 RTL 的 360dp、320dp 容器内按钮、读屏动作、单字搜索、缓存失败重试和原稿。系统分屏另跑一次，核对两个任务同时处于多窗口，并要求四组记录各自包含 `系统多窗口=true` 和 `系统字号=2.0`。TalkBack 朗读另验。
+- `reading-perf` 需 API 24 以上的可见硬件加速窗口。每组往返滚动 168 步，至少 120 帧，逐一核对聊天与媒体各三种条数的采样完整性、刷新和插入后的消息 key 与偏移。PASS 只说明数据齐全和位置正确。性能另查每组 `withinBudget`，真机 Release 仍须独立测量。
 - A6 和 A7 候选复验时在 `foreach` 前给常规 13 套追加 `$suites += 'reliability','fixes','notification-seed','notification-restore'`，共 17 套。下文按单项介绍的套件无需重复追加。其中 `notification-seed` 和 `notification-restore` 必须在同一个未登录 Beta 上连续运行，中间不要清数据。核对[跨进程测试](../../TMessagesProj_App/src/androidTest/java/org/telegram/messenger/NotificationRestartCheck.kt)输出中前后 PID 不同。后者检查频道清理、逐条删除、带符号话题、64 位用户、定时预览和回应。
 - 后台受限检查只用隔离模拟器，记录 Beta 的 `RUN_ANY_IN_BACKGROUND` 初值。确认默认允许后临时设为 `ignore`，运行 `screens`，核对后台限制提示及电池优化白名单各自显示。在退出清理中恢复为 `default` 并重新查询。设备设置往返验证的是界面与开关，真实送达和系统回收需独立实测。
 - `screens` 用私有文件和 Activity 重建检查相机结果，不打开外部相机。群组邀请用合成对象，只构造、解析接听和入会命令，不启动通话服务或请求权限。`transfers` 后紧接 `transfer-restore`。核对附件恢复日志引用了前一套的 PID，且两次 PID 不同。检查原文件字节、部分相册和下一条文字，旧版附件未明确确认放弃时应保留原稿。

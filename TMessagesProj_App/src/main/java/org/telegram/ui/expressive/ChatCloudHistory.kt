@@ -286,9 +286,11 @@ private fun markUnread(database: SQLiteDatabase, key: ChatKey, messages: List<TL
 }
 
 /** The cached messages of [key], which [loader] completes. The server has no copy of a secret chat. */
-internal fun nativeCachedHistory(key: ChatKey, loader: CloudHistoryLoader): CachedHistory =
-    if (isSecretDialog(key.dialogId)) CachedHistory({ loadCachedMessages(key, it) })
-    else CachedHistory({ loadCachedMessages(key, it) }, { from, page -> loader.fill(from, page) })
+internal fun nativeCachedHistory(key: ChatKey, loader: CloudHistoryLoader): CachedHistory {
+    val exists: suspend (CacheQuery) -> Boolean = { cachedMessagesExist(key, it) }
+    return if (isSecretDialog(key.dialogId)) CachedHistory({ loadCachedMessages(key, it) }, exists = exists)
+    else CachedHistory({ loadCachedMessages(key, it) }, { from, page -> loader.fill(from, page) }, exists)
+}
 
 private const val SYNC_INTERVAL_MS = 60_000L
 private const val SYNC_RETRY_MS = 5_000L

@@ -8,7 +8,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.telegram.messenger.MediaDataController
 import org.telegram.messenger.MessageObject
@@ -28,32 +32,49 @@ private const val ANSWER_TIMEOUT_MS = 15_000L
 /** Keeps the messages in view up to date, and finds what the loaded ones reply to. */
 @Composable
 internal fun LiveMessagesEffect(items: List<ChatDisplayItem>, position: LazyListState, active: Boolean, actions: ChatMessageActions?) {
-    AskAboutViewEffect(items, position, active, REACTION_POLL_MS, { !it.mine }, actions?.pollReactions)
-    AskAboutViewEffect(items, position, active, POLL_VOTES_MS, { it.media?.poll?.closed == false }, actions?.pollVotes)
-    AskAboutViewEffect(items, position, active, Long.MAX_VALUE, CachedMessage::hasCounts, actions?.countViews) // Each counts once.
+    val rows by rememberUpdatedState(items)
+    val questions = remember(position, actions) {
+        listOfNotNull(
+            actions?.pollReactions?.let { ViewQuestion(REACTION_POLL_MS, { message -> !message.mine }, it) },
+            actions?.pollVotes?.let { ViewQuestion(POLL_VOTES_MS, { message -> message.media?.poll?.closed == false }, it) },
+            actions?.countViews?.let { ViewQuestion(Long.MAX_VALUE, CachedMessage::hasCounts, it) } // Each counts once.
+        )
+    }
+    // One look at the screen serves every question.
+    LaunchedEffect(position, active, questions) {
+        if (!active || questions.isEmpty()) return@LaunchedEffect
+        coroutineScope {
+            while (true) {
+                delay(LOOK_AGAIN_MS)
+                val now = SystemClock.elapsedRealtime()
+                val inView = position.layoutInfo.visibleItemsInfo
+                    .flatMap { row -> rows.getOrNull(row.index)?.takeIf { it.key == row.key }?.messages.orEmpty() }
+                    .filter { message -> message.id > 0 && !message.service }
+                questions.forEach { it.askAbout(inView, now, this) }
+            }
+        }
+    }
     MissingRepliesEffect(items, position, active, actions?.loadReplies)
 }
 
-/** Hands the [wanted] messages in view to [ask], and those that stay there again after [interval] milliseconds. */
-@Composable
-private fun AskAboutViewEffect(
-    items: List<ChatDisplayItem>, position: LazyListState, active: Boolean, interval: Long,
-    wanted: (CachedMessage) -> Boolean, ask: (suspend (List<CachedMessage>) -> Unit)?
+/**
+ * Hands the [wanted] messages in view to [ask], and those that stay there again after [interval] milliseconds. Nothing more
+ * is asked until the answer has come.
+ */
+private class ViewQuestion(
+    private val interval: Long,
+    private val wanted: (CachedMessage) -> Boolean,
+    private val ask: suspend (List<CachedMessage>) -> Unit
 ) {
-    val rows by rememberUpdatedState(items)
-    val asked = remember(position) { HashMap<Int, Long>() }
-    LaunchedEffect(position, active, ask) {
-        if (!active || ask == null) return@LaunchedEffect
-        while (true) {
-            delay(LOOK_AGAIN_MS)
-            val now = SystemClock.elapsedRealtime()
-            val due = position.layoutInfo.visibleItemsInfo
-                .flatMap { row -> rows.getOrNull(row.index)?.takeIf { it.key == row.key }?.messages.orEmpty() }
-                .filter { message -> message.id > 0 && !message.service && wanted(message) && asked[message.id].let { it == null || now - it >= interval } }
-            if (due.isEmpty()) continue
-            due.forEach { asked[it.id] = now }
-            ask(due)
-        }
+    private val asked = HashMap<Int, Long>()
+    private var answer: Job? = null
+
+    fun askAbout(inView: List<CachedMessage>, now: Long, scope: CoroutineScope) {
+        if (answer?.isActive == true) return
+        val due = inView.filter { message -> wanted(message) && asked[message.id].let { it == null || now - it >= interval } }
+        if (due.isEmpty()) return
+        due.forEach { asked[it.id] = now }
+        answer = scope.launch { ask(due) }
     }
 }
 

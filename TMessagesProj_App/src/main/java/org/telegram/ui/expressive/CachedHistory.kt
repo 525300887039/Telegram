@@ -215,23 +215,17 @@ private fun fetchedPreview(database: SQLiteDatabase, spec: CachedMessagesSqlSpec
     } finally { cursor.dispose() }
 }
 
-/** All SQL is confined to the selected account's storage queue and dialog/topic. */
-internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: CacheQuery = CacheQuery()): List<CachedMessage> {
-    require(isSupportedDialogId(key.dialogId))
-    require(key.topicId >= 0 && (key.topicId == 0L || DialogObject.isChatDialog(key.dialogId)))
-    require(query.limit == null || query.limit in 1..101)
-    val spec = cachedMessagesSqlSpec(key)
-    val table = spec.table
-    val scope = spec.scope
+/** The rows of the chat that [query] bounds, as a WHERE clause for [CachedMessagesSqlSpec.table] with its arguments. */
+private fun boundedRows(database: SQLiteDatabase, spec: CachedMessagesSqlSpec, query: CacheQuery): Pair<String, ArrayList<Any>> {
     val args = ArrayList<Any>(spec.args)
     var before = query.before
     var inclusive = query.inclusive
     if (query.anchorId != 0) {
-        val anchor = database.queryFinalized("SELECT date, mid FROM $table WHERE $scope AND mid = ?", *args.toTypedArray(), query.anchorId)
+        val anchor = database.queryFinalized("SELECT date, mid FROM ${spec.table} WHERE ${spec.scope} AND mid = ?", *args.toTypedArray(), query.anchorId)
         try { if (anchor.next()) { before = CacheCursor(anchor.intValue(0), anchor.intValue(1)); inclusive = true } }
         finally { anchor.dispose() }
     }
-    val where = StringBuilder(scope)
+    val where = StringBuilder(spec.scope)
     fun bound(cursor: CacheCursor?, operator: String) {
         if (cursor == null) return
         // P2-B6: secret chat local negative IDs decrease as newer messages arrive.
@@ -241,6 +235,25 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
     }
     bound(before, "<"); bound(query.after, ">")
     query.newerThan?.let { where.append(if (spec.encrypted) " AND mid < ?" else " AND mid > ?"); args.add(it) }
+    return where.toString() to args
+}
+
+/** Whether the cache has any row that [query] bounds, without reading it. Storage queue only. */
+internal fun hasCachedMessages(database: SQLiteDatabase, key: ChatKey, query: CacheQuery): Boolean {
+    val spec = cachedMessagesSqlSpec(key)
+    val (where, args) = boundedRows(database, spec, query)
+    return database.hasRow("SELECT 1 FROM ${spec.table} WHERE $where LIMIT 1", args)
+}
+
+/** All SQL is confined to the selected account's storage queue and dialog/topic. */
+internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: CacheQuery = CacheQuery()): List<CachedMessage> {
+    require(isSupportedDialogId(key.dialogId))
+    require(key.topicId >= 0 && (key.topicId == 0L || DialogObject.isChatDialog(key.dialogId)))
+    require(query.limit == null || query.limit in 1..101)
+    val spec = cachedMessagesSqlSpec(key)
+    val table = spec.table
+    val scope = spec.scope
+    val (where, args) = boundedRows(database, spec, query)
     val order = if (query.ascending) "ASC" else "DESC"
     val midOrder = if (spec.encrypted) (if (query.ascending) "DESC" else "ASC") else order
     val limit = if (query.limit != null) { args.add(query.limit); " LIMIT ?" } else ""
@@ -341,8 +354,7 @@ internal suspend fun loadCachedMessages(key: ChatKey, query: CacheQuery = CacheQ
             check(key.account.isCurrent()) { "Account changed" }
             recordMissingMessages(storage.database, key)
             val rows = readCachedMessages(storage.database, key, query).map { row -> row.copy(media = row.source?.let { cachedMedia(it, key.account.slot) }) }
-            val isAfterProbe = query.limit == 1 && query.anchorId == 0 && query.before == null
-            val merged = if ((SharedConfig.antiDeleteEnabled || SharedConfig.repeatViewOnceEnabled) && !isAfterProbe) {
+            val merged = if (query.mergesArchive) {
                 // P1-3: merge archived (deleted / view-once) messages on initial pages and refresh() windows too.
                 runCatching {
                     mergeArchivedMessages(key, query, rows, ignoredRestrictionReasonsForAccount(key.account.slot))
@@ -357,6 +369,17 @@ internal suspend fun loadCachedMessages(key: ChatKey, query: CacheQuery = CacheQ
             else Result.failure(IllegalStateException("Account changed")))
         }
     }
+}
+
+/** Whether a read adds what the archive keeps: messages that were taken back, or seen only once. A look for newer ones does not. */
+private val CacheQuery.mergesArchive: Boolean
+    get() = (SharedConfig.antiDeleteEnabled || SharedConfig.repeatViewOnceEnabled) && !(limit == 1 && anchorId == 0 && before == null)
+
+/** Whether [loadCachedMessages] finds anything for [query]. What the archive adds comes with a full read only. */
+internal suspend fun cachedMessagesExist(key: ChatKey, query: CacheQuery): Boolean {
+    if (query.mergesArchive) return loadCachedMessages(key, query).isNotEmpty()
+    // Without an answer the history assumes that there is more, and the next read tells.
+    return readStorage(key, true) { hasCachedMessages(it, key, query) }
 }
 
 /** After a restart only the database knows most of the people and chats that [rows] name. Storage queue only. */
@@ -455,7 +478,9 @@ private fun List<CachedMessage>.beforeGap(skip: Int = 0): List<CachedMessage> =
  */
 internal class CachedHistory(
     private val read: suspend (CacheQuery) -> List<CachedMessage>,
-    private val fill: (suspend (from: Int, page: HistoryPage) -> Boolean)? = null
+    private val fill: (suspend (from: Int, page: HistoryPage) -> Boolean)? = null,
+    /** Whether [read] finds anything. Asked where only that matters, since it can be answered without reading. */
+    private val exists: suspend (CacheQuery) -> Boolean = { read(it).isNotEmpty() }
 ) {
     var messages by mutableStateOf(emptyList<CachedMessage>()); private set
     var initialized by mutableStateOf(false); private set
@@ -503,7 +528,7 @@ internal class CachedHistory(
     }
     private suspend fun showFrom(anchorId: Int, exact: Boolean = false, canCommit: () -> Boolean = { true }) {
         val rows = read(CacheQuery(anchorId = anchorId, limit = 101))
-        val newer = rows.firstOrNull()?.let { read(CacheQuery(after = it.cursor, limit = 1)).isNotEmpty() } ?: false
+        val newer = rows.firstOrNull()?.let { exists(CacheQuery(after = it.cursor, limit = 1)) } ?: false
         val shown = rows.take(100).let { if (fill == null) it else it.untilGap() }
         currentCoroutineContext().ensureActive()
         if (exact) check(shown.any { it.id == anchorId }) { "未找到目标消息。" }
@@ -610,8 +635,8 @@ internal class CachedHistory(
             rows = rows.drop(rows.take(known).indexOfLast { it.olderGap } + 1)
         }
         if (rows.isEmpty()) return showFrom(0)
-        val older = read(CacheQuery(before = rows.last().cursor, limit = 1)).isNotEmpty()
-        val newer = read(CacheQuery(after = rows.first().cursor, limit = 1)).isNotEmpty()
+        val older = exists(CacheQuery(before = rows.last().cursor, limit = 1))
+        val newer = exists(CacheQuery(after = rows.first().cursor, limit = 1))
         currentCoroutineContext().ensureActive()
         show(rows, older, newer)
     }

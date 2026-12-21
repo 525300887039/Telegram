@@ -15,6 +15,7 @@ import org.telegram.messenger.FileLog
 import org.telegram.messenger.MessageObject
 import org.telegram.messenger.MessagesController
 import org.telegram.messenger.MessagesStorage
+import org.telegram.messenger.NotificationCenter
 import org.telegram.tgnet.TLRPC
 import kotlin.math.abs
 
@@ -95,6 +96,23 @@ internal fun keepPinnedMessages(key: ChatKey, answer: TLRPC.messages_Messages): 
         wholeChat && answer.messages.size < PINS, messages
     )
     return messages.keys.maxOrNull() ?: 0
+}
+
+/** What can change the pinned message: news of the pins, the data of the chat, edits or deletions of messages, and a cleared history. */
+private val PIN_EVENTS: IntArray get() = intArrayOf(
+    NotificationCenter.didLoadPinnedMessages, NotificationCenter.pinnedInfoDidLoad, NotificationCenter.chatInfoDidLoad,
+    NotificationCenter.userInfoDidLoad, NotificationCenter.replaceMessagesObjects, NotificationCenter.messagesDeleted,
+    NotificationCenter.removeAllMessagesFromDialog, NotificationCenter.historyCleared
+)
+
+/** Goes up when the pinned message of the chat may have changed. The other events of the chat leave it alone. */
+@Composable
+internal fun rememberPinNews(key: ChatKey): Int = rememberNotificationRevision(key.account.slot, *PIN_EVENTS) { id, args ->
+    when (id) {
+        // A cleared history takes its pins along. The rest of the chat hears of that as dialogsNeedReload, which every new message sends.
+        NotificationCenter.removeAllMessagesFromDialog, NotificationCenter.historyCleared -> args.firstOrNull() == key.dialogId
+        else -> classifyChatEvent(id, args, key.dialogId) == ChatEventKind.Reload
+    }
 }
 
 /**

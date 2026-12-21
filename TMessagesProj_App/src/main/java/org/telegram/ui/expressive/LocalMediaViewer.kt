@@ -52,7 +52,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.telegram.messenger.FileLoader
-import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.SharedConfig
 import java.io.File
 import java.util.Locale
@@ -153,7 +152,6 @@ private class ViewerExport(private val scope: CoroutineScope) {
     var dismissFraction by remember { mutableFloatStateOf(0f) }
     var controls by rememberSaveable { mutableStateOf(true) }
     var barHeight by remember { mutableStateOf(72.dp) }
-    val loaded = rememberNotificationRevision(accountSlot, NotificationCenter.fileLoaded)
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false,
         securePolicy = if (forceSecure) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit)) {
         val density = LocalDensity.current
@@ -178,7 +176,7 @@ private class ViewerExport(private val scope: CoroutineScope) {
                         key(accountSlot, item.source?.dialog_id, item.id) {
                             if (item.media?.fillsPage == true) Box(Modifier.fillMaxSize()) {
                                 PicturePage(
-                                    row = item, accountSlot = accountSlot, current = inView, controls = controls, loaded = loaded,
+                                    row = item, accountSlot = accountSlot, current = inView, controls = controls,
                                     onToggleControls = { controls = !controls }, onDismiss = onClose, onDismissFractionChange = { dismissFraction = it }, pages = pages
                                 )
                                 // What is timed keeps counting also while the controls are hidden.

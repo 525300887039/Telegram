@@ -183,7 +183,9 @@ private class FollowState {
             isInterfaceUpdate(id, args, MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE)
         }
         val readState = remember(target, generation, readRevision) { nativeChatReadState(target) ?: ChatReadState() }
-        val pinned = rememberPinnedMessage(target, generation, permissions.ready)
+        // A refresh reads the pins again too. Other news of the chat leaves them alone.
+        var pinReads by remember(target) { mutableIntStateOf(0) }
+        val pinned = rememberPinnedMessage(target, rememberPinNews(target), pinReads, permissions.ready)
         val stickerProvider = remember(target) { nativeStickerPanelProvider(target, metadata, permissions) }
         val business = remember(target) { nativeChatBusiness(target, metadata, permissions) }
         val scheduledProvider = remember(target) { nativeScheduledMessagesProvider(target, business) }
@@ -272,7 +274,7 @@ private class FollowState {
             onCancelPendingOrigin = onCancelPendingOrigin,
             originPending = originPending,
             onOpenDialogWithDraft = onOpenDialogWithDraft,
-            onRefresh = { generation++ }
+            onRefresh = { pinReads++; generation++ }
         )
         }
     }

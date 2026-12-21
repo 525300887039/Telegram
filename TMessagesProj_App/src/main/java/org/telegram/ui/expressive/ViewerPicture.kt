@@ -36,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.FileLoader
+import org.telegram.messenger.NotificationCenter
 import org.telegram.tgnet.TLRPC
 import java.io.File
 import kotlin.math.abs
@@ -116,8 +117,6 @@ internal fun PicturePage(
     current: Boolean,
     /** Whether the controls show. */
     controls: Boolean,
-    /** Goes up when a file has arrived. */
-    loaded: Int,
     onToggleControls: () -> Unit,
     onDismiss: () -> Unit,
     onDismissFractionChange: (Float) -> Unit,
@@ -127,10 +126,13 @@ internal fun PicturePage(
     val zoom = remember { PictureZoom() }
     val photo = if (media.kind == MediaKind.Photo) (row.source?.media as? TLRPC.TL_messageMediaPhoto)?.photo else null
     val timed = media.secretTtlSeconds > 0
-    val original by produceState(Original(), row.id, media.file, loaded) {
+    val originalSize = remember(photo, timed) { largestOriginalPhotoSize(photo.takeIf { !timed }) }
+    val originalName = remember(originalSize) { originalSize?.let { FileLoader.getAttachFileName(it) } }
+    // Only the arrival of this original changes the page. Other files that come in meanwhile do not.
+    val loaded = rememberNotificationRevision(accountSlot, NotificationCenter.fileLoaded) { _, args -> originalName != null && args.firstOrNull() == originalName }
+    val original by produceState(Original(), row.id, media.file, originalName, loaded) {
         value = withContext(Dispatchers.IO) {
-            val size = largestOriginalPhotoSize(photo.takeIf { !timed })
-            Original(size, size?.let { runCatching { localAttachment(accountSlot, it, FileLoader.MEDIA_DIR_IMAGE) }.getOrNull() })
+            Original(originalSize, originalSize?.let { runCatching { localAttachment(accountSlot, it, FileLoader.MEDIA_DIR_IMAGE) }.getOrNull() })
         }
     }
     Box(Modifier.fillMaxSize()) {

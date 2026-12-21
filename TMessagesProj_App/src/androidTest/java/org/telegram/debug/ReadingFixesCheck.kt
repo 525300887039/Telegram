@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.*
@@ -91,6 +92,147 @@ internal fun ReadOnlyDialogsCheck.checkSearchStaysPut(activity: Activity, store:
     val older = generateSequence(nodes().first { it.text?.toString() == "更早一条" }) { it.parent }.first { it.isClickable }
     repeat(2) { older.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
     await("two quick taps are two steps") { has("关键 5") && has("命中 3 / 3") }
+    checkCommentReturn(activity, store)
+    checkOriginCancellationAndEmptyTopic(activity, store)
+}
+
+/** No account or RPC needed. Open a reply outside the loaded window, then return before the draft debounce. */
+private fun ReadOnlyDialogsCheck.checkCommentReturn(activity: Activity, store: ChatDraftStore) {
+    val account = DialogAccount(0, 101, 81)
+    val thread = ChatKey(account, -9284, 7, isCommentThread = true)
+    val post = ChatSelection(account, -9283, "示例频道", PeerKind.Channel)
+    val source = ExpressiveDestination.ChannelComments(post, 4, thread.dialogId)
+    source.visit.discussion = DiscussionAnchor(thread.dialogId, 7)
+    val nav = ExpressiveNavState().also { it.openChat(post); it.push(source) }
+    val draft = LocalChatDraft(text = "未提交的评论", replyId = 91)
+    store.write(thread, draft)
+    val initialPosition = LazyListState()
+    val postLink = "t.me/A/4"
+    show(activity) {
+        val page = nav.current
+        if (page is ExpressiveDestination.Chat) {
+            androidx.compose.material3.Text("已打开原帖 #${page.initialAnchorId}")
+            return@show
+        }
+        check(page is ExpressiveDestination.ChannelComments)
+        key(page) {
+            val origins = remember { ChatOriginNavigation(page) }
+            fun follow() {
+                val request = checkNotNull(origins.pending)
+                val next = runBlocking {
+                    request.resolve(byName = { acc, name -> check(acc == account && name == "A"); post }) { _, _ -> error("wrong dialog") }
+                }
+                check(origins.current(request, nav.current, account))
+                origins.cancel()
+                nav.push(checkNotNull(next))
+            }
+            val position = remember { if (page === source && page.visit.place == null) initialPosition else LazyListState() }
+            TrackChatReadingPlace(page.visit, thread, position)
+            val opening = remember { ChatOpening(restored = page.visit.placeFor(thread)) }
+            val rows = if (page === source) (100 downTo 61).map { id ->
+                if (id == 96) message(id, postLink).copy(replyPreview = "更早的评论", replyToMsgId = 20,
+                    richEntities = listOf(TLRPC.TL_messageEntityUrl().apply { offset = 0; length = postLink.length }))
+                else message(id)
+            } else (20 downTo 8).map { message(it) }
+            CachedChatBody(thread, Result.success(rows), store, position = position, opening = opening,
+                onOpenPeer = { dialog, id -> origins.openPeer(dialog, id); follow() },
+                onOpenUrl = { url -> origins.openUrl(url) { error("消息链接进入了外部入口") }; follow() },
+                onCancelPendingOrigin = origins::cancel, onRefresh = {})
+        }
+    }
+    fun current() = onMain { source.visit.reader?.invoke() }
+    await("the comment list") { has("消息 100") }
+    settle()
+    runOnMainSync { initialPosition.requestScrollToItem(4, 13) }
+    val place = ChatReadingPlace(thread, 96, 13)
+    await("an offset inside a comment") { current() == place && has("回复：更早的评论") }
+    tap("回复：更早的评论")
+    await("the earlier comment in this discussion") { has("消息 20") && onMain { nav.current !== source } }
+    runOnMainSync {
+        store.write(thread, store.read(thread).copy(anchor = 20, offset = 0))
+        nav.pop()
+    }
+    await("same comment and offset despite the other visit") { current() == place && has("回复：更早的评论") }
+    await("评论中的频道链接") { has(postLink) }
+    val bounds = Rect().also { nodes().first { it.text?.toString() == postLink }.getBoundsInScreen(it) }
+    val down = SystemClock.uptimeMillis()
+    for (action in intArrayOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+        val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, bounds.exactCenterX(), bounds.exactCenterY(), 0)
+        try { sendPointerSync(event) } finally { event.recycle() }
+    }
+    await("文本链接定位原帖并保留评论") { has("已打开原帖 #4") && onMain { nav.backStack.size == 4 } }
+    runOnMainSync { nav.pop() }
+    await("从原帖返回原评论和偏移") { current() == place && has(postLink) }
+    check(store.read(thread).let { it.text == draft.text && it.replyId == draft.replyId })
+}
+
+/** Keep the remote result pending while the local action runs, even when its row is already visible. */
+private fun ReadOnlyDialogsCheck.checkOriginCancellationAndEmptyTopic(activity: Activity, store: ChatDraftStore) {
+    val account = DialogAccount(0, 101, 81)
+    val first = ChatKey(account, -9285, 11)
+    val second = first.copy(topicId = 22)
+    val forum = ChatSelection(account, first.dialogId, "示例论坛", PeerKind.Group, initialTopicId = first.topicId)
+    val page = ExpressiveDestination.Chat(forum)
+    val nav = ExpressiveNavState().also { it.push(page) }
+    val origins = ChatOriginNavigation(page)
+    val loaded = LazyListState()
+    var newer by mutableStateOf(true)
+    var switchTopic by mutableStateOf(false)
+    show(activity) {
+        if (nav.current !== page) return@show
+        val initialTopic = remember { page.visit.topicFor(forum) }
+        val target = if (switchTopic) second else first.copy(topicId = initialTopic)
+        val position = remember(target) { if (target == first) loaded else LazyListState() }
+        TrackChatReadingPlace(page.visit, target, position)
+        if (target == second) {
+            androidx.compose.material3.Text("话题暂无消息")
+            return@show
+        }
+        val rows = remember { (100 downTo 61).map { message(it) } }
+        CachedChatBody(target, Result.success(rows), store, position = position, initialAnchorId = 100, pinnedMessageId = 100,
+            hasNewer = newer, onLatest = { check(origins.pending == null); newer = false },
+            onCancelPendingOrigin = origins::cancel, onRefresh = {})
+    }
+    fun begin(url: String) = onMain {
+        origins.openUrl(url) { error("未拦截 Telegram 消息链接") }
+        val request = checkNotNull(origins.pending)
+        check(request.messageId == 42 && origins.current(request, page, account))
+        if ("comment=" in url) {
+            val channel = ChatSelection(account, -9876, "目标频道", PeerKind.Channel)
+            val result = runBlocking {
+                request.resolve(byName = { acc, name -> check(acc == account && name == "news"); channel }) { acc, id ->
+                    check(acc == account && id == channel.dialogId)
+                    channel
+                }
+            }
+            check(result is ExpressiveDestination.ChannelComments && result.channelMessageId == 42 && result.commentId == 88)
+        }
+    }
+    await("置顶与最新消息入口") { hasDescription("置顶消息") && has("最新消息") && has("消息 100") }
+    begin("https://t.me/news/42?comment=88")
+    tapDescription("置顶消息")
+    check(onMain { origins.pending == null }) { "跳转到已可见的置顶时旧链接仍可生效" }
+    begin("https://t.me/c/9876/42?comment=88")
+    tap("最新消息")
+    await("拉取最新消息前已取消原请求") { onMain { !newer && origins.pending == null } }
+    runOnMainSync { loaded.requestScrollToItem(6, 9) }
+    await("本地回底部入口") { hasDescription("滚动到底部") }
+    begin("tg://resolve?domain=news&post=42")
+    tapDescription("滚动到底部")
+    await("本地滚动前已取消原请求") { onMain { origins.pending == null && loaded.firstVisibleItemIndex == 0 } }
+    runOnMainSync {
+        for (url in listOf("https://example.org/a", "https://t.me/share?url=abc", "https://t.me/addstickers/example")) {
+            var fallback: String? = null
+            origins.openUrl(url) { fallback = it }
+            check(fallback == url && origins.pending == null)
+        }
+        switchTopic = true
+    }
+    await("已切到空话题") { has("话题暂无消息") && onMain { page.visit.placeFor(first) != null && page.visit.reader?.invoke() == null } }
+    runOnMainSync { nav.push(ExpressiveDestination.Profile(forum)) }
+    await("空话题已离开") { onMain { page.visit.reader == null } }
+    runOnMainSync { switchTopic = false; nav.pop() }
+    await("资料返回空话题") { has("话题暂无消息") && onMain { page.visit.selectedKey == second } }
 }
 
 /** Stores a message the way the app does. */

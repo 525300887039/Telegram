@@ -14,7 +14,11 @@ import androidx.compose.runtime.*
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.telegram.SQLite.SQLiteDatabase
+import org.telegram.messenger.ChatObject
 import org.telegram.messenger.DialogObject
+import org.telegram.messenger.MessagesController
+import org.telegram.messenger.NotificationCenter
+import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.NativeByteBuffer
 import org.telegram.tgnet.TLRPC
 import org.telegram.messenger.UserConfig
@@ -180,20 +184,26 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
         progress("poll review cancellation leaves both question and options intact")
         show(activity) {
             CreatePollDialog(key.copy(isCommentThread = true), 7, { "账号 1 · 发言身份 编辑 · 帖子 #16" },
-                { error("Unexpected poll") }, { error("Unexpected close") })
+                { error("Unexpected poll") }, { error("Unexpected close") },
+                ChatBusiness({ NativeDraft() }, { null }, { _, _, _ -> error("Unexpected send") }, {}))
         }
         fun fields() = nodes().filter { it.className == "android.widget.EditText" }
-        await("poll inputs") { fields().size >= 3 }
-        listOf("周末活动", "跑步", "游泳").forEachIndexed { index, text ->
-            check(fields()[index].performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            }))
-            settle()
+        fun fillPoll() {
+            await("poll inputs") { fields().size >= 3 }
+            listOf("周末活动", "跑步", "游泳").forEachIndexed { index, text ->
+                check(fields()[index].performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                }))
+                settle()
+            }
         }
+        fillPoll()
         tap(Ex.send)
         await("poll destination and post") { has("确认发送投票") && nodes().any { it.text?.contains("帖子 #16") == true } }
         tap(Ex.cancel)
         await("poll restored") { fields().map { it.text.toString() }.containsAll(listOf("周末活动", "跑步", "游泳")) }
+        progress("channel poll survives permission failure, loss of posting rights and manual retry")
+        checkChannelPollPermissions(activity, account, store, ::fillPoll)
         progress("comment button and Ctrl+Enter both require review and preserve a cancelled draft")
         val thread = key.copy(dialogId = -9414, isCommentThread = true)
         val calls = AtomicInteger()
@@ -224,6 +234,85 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
         settle()
         prefs.edit().clear().commit()
         folder.deleteRecursively()
+    }
+}
+
+private fun ReadOnlyDialogsCheck.checkChannelPollPermissions(
+    activity: Activity, account: DialogAccount, store: ChatDraftStore, fillPoll: () -> Unit
+) {
+    val channel = TLRPC.TL_channel().apply {
+        id = 9_411_016; title = "投票示例频道"; broadcast = true; creator = true; photo = TLRPC.TL_chatPhotoEmpty()
+    }
+    val key = ChatKey(account, -channel.id)
+    runOnMainSync { MessagesController.getInstance(account.slot).putChat(channel, false) }
+    val events = NotificationCenter(account.slot)
+    var connection = ConnectionsManager.ConnectionStateConnected
+    var checks = 0
+    var reviews = 0
+    val permissions = ChatPermissions({ true }, initialReady = true) { refresh ->
+        check(refresh)
+        when (++checks) {
+            1 -> error("本次权限核对失败。")
+            2 -> { channel.creator = false; channel.left = true }
+            3 -> { channel.creator = true; channel.left = false }
+            else -> error("Unexpected permission check")
+        }
+    }
+    val denied = "当前没有发送投票的权限。"
+    val business = ChatBusiness(
+        { NativeDraft() }, { permissions.sendRestriction() }, { _, _, _ -> error("Unexpected send") }, {},
+        destination = { reviews++; "编辑 → 投票示例频道" },
+        mediaPermission = { kind ->
+            permissions.sendRestriction() ?: denied.takeIf { kind == MediaKind.Poll && !ChatObject.canPost(channel) }
+        },
+        clearNativeDraft = { error("Unexpected draft clear") }, permissionState = permissions
+    )
+    fun connect(state: Int) = runOnMainSync {
+        connection = state
+        events.postNotificationName(NotificationCenter.didUpdateConnectionState)
+    }
+    fun disabled(label: String): Boolean {
+        var node = nodes().firstOrNull { it.text?.toString() == label }
+        while (node != null) {
+            if (!node.isEnabled) return true
+            node = node.parent
+        }
+        return false
+    }
+    try {
+        show(activity) {
+            ChatPermissionEffect(key, permissions, true, events) { connection }
+            val mode = remember(permissions.revision) {
+                if (channel.left) ChatBottomBarMode.JoinChannel else ChatBottomBarMode.Normal
+            }
+            CachedChatBody(key, Result.success(emptyList()), store, business = business, confirmBeforeSend = true,
+                bottomBarMode = mode, onRefresh = {})
+        }
+        await("channel composer") { hasDescription("附件与工具") }
+        tapDescription("附件与工具")
+        tap("发起投票")
+        fillPoll()
+        tap(Ex.send)
+        await("channel poll review") { has("确认发送投票") && has("周末活动") }
+        connect(ConnectionsManager.ConnectionStateWaitingForNetwork)
+        await("review offline") { has(CHAT_PERMISSION_WAITING) && disabled("确认发送") && !has("重试加载权限") }
+        connect(ConnectionsManager.ConnectionStateConnected)
+        await("retry in review") { has("本次权限核对失败。") && disabled("确认发送") && has("重试加载权限") }
+        tap("重试加载权限")
+        await("lost channel post rights") { has(denied) && disabled("确认发送") && has("周末活动") && has("编辑 → 投票示例频道") }
+        tap(Ex.cancel)
+        fun intact() = nodes().filter { it.className == "android.widget.EditText" }.map { it.text.toString() }
+            .containsAll(listOf("周末活动", "跑步", "游泳"))
+        await("retry in editor") { has(denied) && disabled(Ex.send) && intact() }
+        tap("重试加载权限")
+        await("restored poll requires manual send") { has(Ex.send) && !disabled(Ex.send) && !has(denied) && intact() }
+        check(onMain { checks == 3 && reviews == 1 && store.read(key) == LocalChatDraft() })
+        tap(Ex.cancel)
+        await("back to channel") { hasDescription("附件与工具") }
+    } finally {
+        show(activity) { Text("投票权限核对结束") }
+        await("channel poll disposed") { has("投票权限核对结束") }
+        runOnMainSync { permissions.close() }
     }
 }
 

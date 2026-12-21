@@ -70,6 +70,18 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         File(targetContext.filesDir, "business-$name.png").outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }; shot.recycle()
     }
     try {
+        progress("B4 media preflight: ordinary photo, long photo and ultra-long photo in a no-file chat")
+        check(photoQuality(640, 400, files = false) == PhotoQuality.Standard)
+        check(photoQuality(1080, 4800, files = false) == PhotoQuality.Sharp)
+        check(photoQuality(1080, 12000, files = false) == PhotoQuality.Original)
+        check(photoSendProblem(PhotoQuality.Original, files = false)?.contains("不能发文件") == true)
+        val preflightNormal = DraftAttachment("/preflight-normal.png", "normal.png", "image/png", MediaKind.Photo, 1)
+        val preflightLong = preflightNormal.copy(path = "/preflight-long.png", name = "long.png")
+        val preflight = reviewPhotos(listOf(preflightNormal, preflightLong), files = false, qualities = mapOf(
+        preflightNormal.path to PhotoQuality.Standard,
+        preflightLong.path to PhotoQuality.Original
+        ))
+        check(preflight.blockingReason?.startsWith("第 2 个附件的") == true)
         progress("opening a chat must not publish a restored draft or typing status")
         val syncs = mutableListOf<String>()
         val typing = mutableListOf<Boolean>()

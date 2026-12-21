@@ -16,6 +16,8 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.collection.LongSparseArray
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -139,8 +141,170 @@ internal fun ReadOnlyDialogsCheck.checkReplyBar(activity: Activity, store: ChatD
     await("lost again, it is asked for again") { asked.toList() == listOf(listOf(60, 10), listOf(60)) }
 }
 
+/** Real native SQL on a scratch database, then the home list with an intentionally late first request. */
+internal fun ReadOnlyDialogsCheck.checkOfflineDialogNames(activity: Activity) {
+    val evidence = onStorage {
+        val file = File.createTempFile("home-dialogs", ".db", activity.cacheDir)
+        val db = SQLiteDatabase(file.absolutePath)
+        fun sql(statement: String) = db.executeFast(statement).stepThis().dispose()
+        val secret = DialogObject.makeEncryptedDialogId(71L)
+        try {
+            MessagesStorage.createTables(db)
+            sql("INSERT INTO users(uid, name) VALUES(11, '李雷;;;lilei')")
+            sql("INSERT INTO users(uid, name) VALUES(12, '雷婷;;;')")
+            sql("INSERT INTO contacts VALUES(12, 1)")
+            sql("INSERT INTO chats(uid, name) VALUES(21, '雷达小组 100%_a\\b')")
+            sql("INSERT INTO enc_chats(uid, user) VALUES(71, 11)")
+            sql("INSERT INTO dialogs(did, date) VALUES(11, 90)")
+            sql("INSERT INTO dialogs(did, date) VALUES($secret, 90)")
+            sql("INSERT INTO dialogs(did, date, folder_id, flags, unread_count_i, unread_reactions) VALUES(-21, 80, 1, 1, 2, 3)")
+            fun ids(q: String) = storedHomeDialogsByName(db, q).map { it.id }
+            check(ids("雷") == listOf(secret, 11L, -21L))
+            check(ids("@LiLei") == listOf(secret, 11L))
+            check(ids("@").isEmpty() && ids("  ").isEmpty() && ids("'").isEmpty())
+            listOf("%", "_", "\\").forEach { check(ids(it) == listOf(-21L)) }
+            val first = storedHomeDialogsByName(db, "雷", limit = 1).single()
+            val rest = storedHomeDialogsByName(db, "雷", OfflineDialogCursor(first.last_message_date, first.id))
+            check(rest.map { it.id } == listOf(11L, -21L))
+            check(rest.last().run { folder_id == 1 && unread_mark && unread_mentions_count == 2 && unread_reactions_count == 3 })
+
+            // Mirror MessagesStorage.putChatsInternal: the name column holds only the title.
+            fun channel(uid: Long, primary: String?, vararg aliases: Pair<String, Boolean>) {
+                val chat = TLRPC.TL_channel().apply {
+                    id = uid; title = if (uid == 923023L) "beta_team 读书会" else "读书会"
+                    megagroup = true; forum = true; photo = TLRPC.TL_chatPhotoEmpty()
+                    if (primary != null) { flags = 64; username = primary }
+                    flags2 = 1
+                    for ((name, enabled) in aliases) usernames.add(TLRPC.TL_username().apply {
+                        username = name; active = enabled; editable = !enabled
+                    })
+                }
+                val data = org.telegram.tgnet.NativeByteBuffer(chat.objectSize)
+                val stmt = db.executeFast("INSERT INTO chats(uid, name, data) VALUES(?, ?, ?)")
+                try {
+                    chat.serializeToStream(data)
+                    stmt.bindLong(1, uid); stmt.bindString(2, chat.title); stmt.bindByteBuffer(3, data); stmt.step()
+                } finally { stmt.dispose(); data.reuse() }
+            }
+            channel(923022, "Alpha_Team", "Beta_Team" to true, "Gamma_Team" to true, "Dormant_Team" to false)
+            channel(923023, "AlphaXTeam", "bETA_Team_Old" to true)
+            channel(923024, "Beta_Team_No_Dialog")
+            channel(923025, null, "Vector_Only" to true)
+            sql("INSERT INTO dialogs(did, date) VALUES(-923022, 75), (-923023, 75), (-923025, 76)")
+            val names = OfflineChatNames()
+            fun lookup(q: String, before: OfflineDialogCursor? = null, limit: Int = 10) =
+                storedHomeDialogsByName(db, q, before, limit, names).map { it.id }
+            check(lookup("@vector_only") == listOf(-923025L))
+            check(lookup("@alpha_team") == listOf(-923022L))
+            check(lookup("@DORMANT_team").isEmpty())
+            check(lookup("gamma_tea") == listOf(-923022L))
+            check(lookup("@BeTa_") == listOf(-923022L, -923023L))
+            check(lookup("@beta_team", limit = 1) == listOf(-923022L))
+            check(lookup("@beta_team", OfflineDialogCursor(75, -923022), 1) == listOf(-923023L))
+            check(lookup("@beta_team_old") == listOf(-923023L))
+            check(lookup("@beta_team", OfflineDialogCursor(75, -923023)).isEmpty())
+
+            sql("""INSERT INTO topics(did, topic_id, unread_count, unread_mentions, unread_reactions) VALUES
+                (-923022, 0, 90, 90, 90), (-923022, 1, 0, 0, 3), (-923023, 1, 2, 0, 0),
+                (-923023, 17, 1, 2, 0), (-923024, 2, 42, 0, 0)""")
+            storedForumEvidence(db, lookup("读")).also { stored ->
+                check(stored.keys == setOf(-923022L, -923023L))
+                check(stored[-923022L] == DialogBadges(reactions = 3))
+                check(stored[-923023L] == DialogBadges(3, 2, 0))
+            }
+        } finally { db.close(); file.delete() }
+    }
+
+    val checks = onMain {
+        val instance = org.telegram.messenger.AccountInstance.getInstance(0)
+        val controller = instance.messagesController
+        val filter = MessagesController.DialogFilter().apply {
+            flags = MessagesController.DIALOG_FILTER_FLAG_GROUPS or MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_READ
+        }
+        evidence.map { (did, stored) ->
+            val forum = TLRPC.TL_channel().apply { id = -did; megagroup = true; forum = true }
+            val dialog = TLRPC.TL_dialog().apply { id = did }
+            val previous = controller.getChats().put(forum.id, forum)
+            try {
+                val badges = DialogListBadges(instance, evidence)
+                runCatching {
+                    check(!controller.isDialogUnreadForList(dialog))
+                    // SQL yields message totals. Without a complete topic list only presence is known.
+                    val actual = badges.badges(dialog, forum)
+                    check(actual == stored.copy(unit = DialogBadgeUnit.UnknownTopics)) { "Forum $did totals $stored, badge $actual" }
+                    check(badges.includes(filter, dialog) && badges.count(listOf(dialog), filter) == 1)
+                    filter.neverShow.add(did)
+                    check(!badges.includes(filter, dialog))
+                }
+            } finally {
+                if (previous == null) controller.getChats().remove(forum.id) else controller.getChats().put(forum.id, previous)
+            }
+        }
+    }
+
+    checks.forEach { it.getOrThrow() }
+
+    val entered = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val late = DialogRow(30, "雷达旧结果", 0, false)
+    val current = DialogRow(31, "猫友", 0, false)
+    val old = DialogRow(-32, "老猫群", 0, true, kind = PeerKind.Group)
+    val opening = CompletableDeferred<Unit>()
+    val finishOpen = CompletableDeferred<Unit>()
+    var detail by mutableStateOf<Long?>(null)
+    val search = OfflineDialogSearch(account(), { true }, recheck = { _, row ->
+        if (opening.complete(Unit)) withContext(NonCancellable) { finishOpen.await() }
+        row
+    }) { request, cursor ->
+        when {
+            request.text == "雷" -> {
+                entered.complete(Unit)
+                withContext(NonCancellable) { release.await() }
+                OfflineDialogPage(listOf(late))
+            }
+            cursor == null -> OfflineDialogPage(listOf(current), OfflineDialogCursor(10, current.id))
+            else -> OfflineDialogPage(listOf(old))
+        }
+    }
+    var opened: DialogRow? = null
+    var cloudRequests = 0
+    val provider = GlobalSearchProvider(isOnline = { cloudRequests++; false })
+    val view = DialogListView(query = "雷")
+    try {
+        show(activity) {
+            ReadOnlyDialogRows(listOf(current), view = view, activeDialogId = detail, offlineSearch = search, globalSearch = provider,
+                actions = DialogListActions(), onOpen = { opened = it })
+        }
+        await("local search began") { entered.isCompleted }
+        runOnMainSync { view.query = "猫" }
+        await("the second page has a chat outside the list") { has(old.name) }
+        runOnMainSync { release.complete(Unit) }
+        settle()
+        check(!has(late.name) && has(old.name))
+        tap("仅未读")
+        await("only the marked chat") { has(old.name) && !has(current.name) }
+        tap(old.name)
+        await("the stored dialog is being checked again") { opening.isCompleted }
+        runOnMainSync { detail = current.id }
+        settle()
+        runOnMainSync { finishOpen.complete(Unit) }
+        settle()
+        check(onMain { opened == null })
+        tap(old.name)
+        await("only the new click opens the old chat") { onMain { opened == old } }
+        check(onMain { cloudRequests == 0 && view.selectedIds.isEmpty() })
+        runOnMainSync { view.stepBack() }
+        await("back clears the stored result") { !has(old.name) }
+    } finally {
+        release.complete(Unit)
+        finishOpen.complete(Unit)
+        show(activity) {}
+    }
+}
+
 // ---- Coming back to a chat ----
 internal fun ReadOnlyDialogsCheck.checkComingBack(activity: Activity, store: ChatDraftStore) {
+    checkOfflineDialogNames(activity)
     val channel = TLRPC.TL_channel().apply { id = 9252; access_hash = 1; title = "示例频道"; broadcast = true; left = true; photo = TLRPC.TL_chatPhotoEmpty() }
     val chat = ChatSelection(account(), -channel.id, channel.title, PeerKind.Channel)
     val key = ChatKey(chat.account, chat.dialogId)
@@ -398,41 +562,54 @@ internal fun ReadOnlyDialogsCheck.checkJoinedChat() {
 
 // ---- Clearing the cache ----
 
-/** Clears the pictures, and then everything else that is not a document. Keep this the last one that needs files. */
+/** Isolate both the media tree and the native path tables, even on an account-free device. */
 internal fun ReadOnlyDialogsCheck.checkClearedCache() {
-    val paths = FileLoader.getInstance(0).fileDatabase
-    fun file(directory: Int, name: String) = File(checkNotNull(FileLoader.checkDirectory(directory)), name).apply { writeBytes(ByteArray(16)) }
-    val picture = file(FileLoader.MEDIA_DIR_IMAGE, "expressive-cleared.jpg")
-    val document = file(FileLoader.MEDIA_DIR_DOCUMENT, "expressive-kept.pdf")
-    val loading = file(FileLoader.MEDIA_DIR_CACHE, "expressive-cleared.temp")
-    val numbers = mapOf(picture to 9_251_001L, document to 9_251_002L)
-    fun known(file: File) = paths.getPath(numbers.getValue(file), 2, FileLoader.MEDIA_DIR_DOCUMENT, true)
-    var told = 0
-    val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> told++ }
-    val currentUser = UserConfig::class.java.getDeclaredField("currentUser").apply { isAccessible = true }
-    /** Only accounts that are signed in have anything to clear, so one stands in for the length of this call. */
-    fun clear(bucket: CacheBucket) = runBlocking {
-        withContext(Dispatchers.Main) {
-            currentUser.set(UserConfig.getInstance(0), TLRPC.TL_user().apply { id = 101; first_name = "fixture" })
-            try { clearCache(setOf(bucket)) } finally { currentUser.set(UserConfig.getInstance(0), null) }
-        }
-    }
+    val root = File(targetContext.cacheDir, "cache-check-${System.nanoTime()}")
+    check(root.mkdir())
+    val db = SQLiteDatabase(":memory:")
     try {
-        numbers.forEach { (file, number) -> paths.putPath(number, 2, FileLoader.MEDIA_DIR_DOCUMENT, 0, file.path) }
-        check(known(picture) == picture.path && known(document) == document.path)
-        runOnMainSync { NotificationCenter.getInstance(0).addObserver(observer, NotificationCenter.dialogsNeedReload) }
+        val sandbox = File(root, "sandbox").apply { check(mkdir()) }
+        val albums = File(root, "public").apply { check(mkdir()) }
+        val images = File(sandbox, "images").apply { check(mkdir()) }
+        val other = File(sandbox, "other").apply { check(mkdir()) }
+        fun sample(dir: File, name: String) = File(dir, name).apply { check(createNewFile()); writeText("sample") }
+        val picture = sample(images, "picture.jpg")
+        val outside = sample(albums, picture.name)
+        val document = sample(other, "kept.pdf")
+        val queued = sample(images, "queued.jpg")
+        val active = sample(images, "active.jpg")
+        val partial = sample(other, "123_456.temp")
+        val tables = listOf("paths", "paths_by_dialog_id")
+        for (table in tables) {
+            db.executeFast("CREATE TABLE $table(path TEXT)").stepThis().dispose()
+            for (file in listOf(picture, outside, document, queued, active, partial)) {
+                val statement = db.executeFast("INSERT INTO $table VALUES(?)")
+                try { statement.bindString(1, file.path); statement.step() } finally { statement.dispose() }
+            }
+        }
+        val cache = MediaCacheFiles(mapOf(CacheBucket.Photos to listOf(images, albums), CacheBucket.Other to listOf(other)),
+            setOf(sandbox.canonicalFile), emptySet()) // No explicit public paths on older Android.
+        val protectedPaths = setOf(queued.canonicalPath)
+        fun clear(bucket: CacheBucket) {
+            val files = cache.candidates(setOf(bucket), protectedPaths) { false }
+            check(cache.delete(files) { it.name == active.name } == 0)
+            org.telegram.messenger.FilePathDatabase.forgetMissingPaths(db)
+            for (table in tables) {
+                val cursor = db.queryFinalized("SELECT path FROM $table")
+                val known = mutableSetOf<String>()
+                try { while (cursor.next()) known.add(cursor.stringValue(0)) } finally { cursor.dispose() }
+                val kept = listOf(outside, queued, active, partial) + if (bucket == CacheBucket.Photos) listOf(document) else emptyList()
+                check(known == kept.map { it.path }.toSet())
+                check(kept.all { it.readText() == "sample" })
+            }
+        }
+        check(cache.sizes()[CacheBucket.Photos] == 18L)
         clear(CacheBucket.Photos)
-        check(!picture.exists() && document.exists() && loading.exists()) { "It clears something else" }
-        check(known(picture) == null) { "The picture is still taken for loaded" }
-        check(known(document) == document.path) { "The document would be loaded once more" }
-        check(onMain { told } == 1) { "Nobody hears of it" }
-        val start = SystemClock.uptimeMillis()
+        check(!picture.exists() && document.exists())
         clear(CacheBucket.Other)
-        check(!loading.exists() && document.exists()) { "What was coming in is still there" }
-        check(SystemClock.uptimeMillis() - start < 2_500) { "The downloads did not stop" }
+        check(!document.exists())
     } finally {
-        runOnMainSync { NotificationCenter.getInstance(0).removeObserver(observer, NotificationCenter.dialogsNeedReload) }
-        numbers.forEach { (file, number) -> paths.putPath(number, 2, FileLoader.MEDIA_DIR_DOCUMENT, 0, null); file.delete() }
-        loading.delete()
+        db.close()
+        check(root.deleteRecursively())
     }
 }

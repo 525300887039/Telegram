@@ -75,7 +75,10 @@ internal fun ReadOnlyDialogsCheck.checkUnreadJumps(activity: Activity) {
     val counts = hashMapOf(UnreadJump.Mention to 2, UnreadJump.Reaction to 0)
     val waiting = ArrayDeque(listOf(41, 44))
     val gone = Collections.synchronizedList(ArrayList<Int>())
-    val seen = Collections.synchronizedList(ArrayList<Int>())
+    val screen = ChatScreenState()
+    val delayed = kotlinx.coroutines.CompletableDeferred<Unit>()
+    val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+    val returned = kotlinx.coroutines.CompletableDeferred<Unit>()
     val notes = Collections.synchronizedList(ArrayList<String>())
     fun count(kind: UnreadJump, value: Int) = runOnMainSync {
         counts[kind] = value
@@ -83,16 +86,23 @@ internal fun ReadOnlyDialogsCheck.checkUnreadJumps(activity: Activity) {
     }
     val jumps = UnreadJumps(
         count = { counts.getValue(it) },
-        next = { waiting.removeFirstOrNull()?.let { id -> UnreadJumpTarget(id, CachedMessage(id, "提到你", id, false, true)) } ?: error("网络超时，请稍后重试。") },
+        next = { kind ->
+            if (kind == UnreadJump.Reaction) {
+                delayed.complete(Unit)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { release.await() }
+                returned.complete(Unit)
+                UnreadJumpTarget(99)
+            } else waiting.removeFirstOrNull()?.let { UnreadJumpTarget(it) } ?: error("网络超时，请稍后重试。")
+        },
         clear = { kind -> counts[kind] = 0; NotificationCenter.getInstance(0).postNotificationName(NotificationCenter.dialogsNeedReload) }
     )
     show(activity) {
         Text("会话")
-        UnreadJumpButtons(ChatKey(DialogAccount(0, 101, 78), -9310), { rows, _ -> rows.mapTo(seen) { it.id } }, { notes += it }, jumps) { gone += it }
+        UnreadJumpButtons(ChatKey(DialogAccount(0, 101, 78), -9310), screen, {}, { notes += it }, jumps) { gone += it.id }
     }
     await("a button for mentions only") { hasDescription("跳到提到你的消息，还有 2 条") && nodes().none { it.contentDescription?.contains("新回应") == true } }
     tapDescription("跳到提到你的消息，还有 2 条")
-    await("the first one") { gone.toList() == listOf(41) && seen.toList() == listOf(41) }
+    await("the first one") { gone.toList() == listOf(41) && onMain { screen.jump == null } }
     count(UnreadJump.Mention, 1)
     await("one is left") { hasDescription("跳到提到你的消息，还有 1 条") }
     tapDescription("跳到提到你的消息，还有 1 条")
@@ -103,12 +113,50 @@ internal fun ReadOnlyDialogsCheck.checkUnreadJumps(activity: Activity) {
 
     count(UnreadJump.Reaction, 3)
     await("a button for reactions as well") { hasDescription("跳到新回应，还有 3 条") }
+    val latest = ChatJump(0, fromSearch = false)
+    try {
+        tapDescription("跳到新回应，还有 3 条")
+        await("unread lookup outstanding") { delayed.isCompleted }
+        runOnMainSync { screen.replaceJump(latest) }
+    } finally { release.complete(Unit) }
+    await("late unread response") { returned.isCompleted }
+    settle()
+    check(gone.toList() == listOf(41, 44) && notes.size == 1 && onMain { screen.jump === latest })
     val button = generateSequence(nodes().first { it.contentDescription?.toString() == "跳到新回应，还有 3 条" }) { it.parent }.first { it.isLongClickable }
     check(button.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK))
     await("the menu") { has("全部标为已读") }
     tap("全部标为已读")
     await("all reactions are read") { nodes().none { it.contentDescription?.contains("新回应") == true } }
     check(counts[UnreadJump.Mention] == 1 && hasDescription("跳到提到你的消息，还有 1 条")) { "The mentions went with them" }
+
+    val cached = CachedMessage(51, "旧缓存", 1_700_000_000, true, true)
+    val fresh = cached.copy(source = TLRPC.TL_message().apply {
+        id = cached.id; out = true
+        reactions = TLRPC.TL_messageReactions().apply {
+            recent_reactions.add(TLRPC.TL_messagePeerReaction().apply {
+                peer_id = TLRPC.TL_peerUser().apply { user_id = 7 }; unread = true; date = 1_700_000_100
+            })
+        }
+    })
+    val seenAt = Collections.synchronizedList(ArrayList<Long>())
+    val position = androidx.compose.foundation.lazy.LazyListState()
+    var settled by mutableStateOf(false)
+    show(activity) {
+        androidx.compose.foundation.lazy.LazyColumn(state = position) {
+            item(key = cached.id) { Text(cached.text) }
+        }
+        SeenContentEffect(listOf(ChatDisplayItem.Single(cached)), position, settled, unreadFromJump = fresh) { rows ->
+            if (rows.singleOrNull() === fresh) seenAt.add(SystemClock.uptimeMillis())
+        }
+    }
+    await("cached message without reaction metadata") { has(cached.text) }
+    SystemClock.sleep(SEEN_DWELL_MS + 100)
+    check(seenAt.isEmpty())
+    val start = SystemClock.uptimeMillis()
+    runOnMainSync { settled = true }
+    await("server-only reaction reported after dwell") { seenAt.size == 1 }
+    SystemClock.sleep(SEEN_DWELL_MS)
+    check(seenAt.single() - start >= SEEN_DWELL_MS)
 }
 
 // ---- Turning the device ----

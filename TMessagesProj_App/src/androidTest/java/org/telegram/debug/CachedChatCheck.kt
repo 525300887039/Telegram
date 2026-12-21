@@ -146,7 +146,7 @@ internal fun ReadOnlyDialogsCheck.checkCachedChat(activity: Activity, restore: B
     await("oversize draft rejected visibly") { has("草稿最多 4096 字符，原内容已保留") }
     check(store.read(root).text == "main draft")
     search("main draft")
-    tap("回复到草稿")
+    tap("回复")
     await("reply saved") { store.read(root).replyId != 0 }
     val reply = store.read(root).replyId
     tap("话题甲")
@@ -202,9 +202,9 @@ internal fun ReadOnlyDialogsCheck.checkCachedChat(activity: Activity, restore: B
     }
     check(searchText() == "main draft")
     runOnMainSync { failed = true }
-    await("cache error keeps draft") { has("缓存读取失败，请重试；草稿仍保留。") && searchText() == "main draft" }
-    tap("刷新缓存")
-    await("retry clears error") { !has("缓存读取失败，请重试；草稿仍保留。") }
+    await("cache error keeps draft") { has("缓存读取失败，草稿已保留。") && searchText() == "main draft" }
+    tap("重试加载")
+    await("retry clears error") { !has("缓存读取失败，草稿已保留。") && searchText() == "main draft" }
     val image = checkNotNull(uiAutomation.takeScreenshot())
     File(targetContext.filesDir, "cached-chat.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
     image.recycle()

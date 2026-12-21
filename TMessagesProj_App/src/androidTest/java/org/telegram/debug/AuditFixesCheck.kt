@@ -46,7 +46,8 @@ import java.util.concurrent.TimeUnit
  */
 internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
     val prefs = targetContext.getSharedPreferences("expressive-fixes-check", Context.MODE_PRIVATE)
-    val folder = File(targetContext.cacheDir, "expressive-fixes-check").apply { mkdirs() }
+    // A process crash can leave the previous run’s tables behind. Never reuse or clear that directory.
+    val folder = File(targetContext.cacheDir, "expressive-fixes-${java.util.UUID.randomUUID()}").apply { check(mkdir()) }
     prefs.edit().clear().commit()
     val failures = ArrayList<Throwable>()
     /** The repairs have nothing to do with each other, so one failure does not hide the next. */

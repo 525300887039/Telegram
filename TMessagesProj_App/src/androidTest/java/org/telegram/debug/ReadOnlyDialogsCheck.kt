@@ -2,6 +2,8 @@ package org.telegram.debug
 
 import org.telegram.ui.expressive.*
 import org.telegram.messenger.checkNotificationRestart
+import org.telegram.messenger.checkCacheRace
+import org.telegram.messenger.checkForumStorage
 
 import android.app.Activity
 import android.app.Instrumentation
@@ -110,13 +112,22 @@ class ReadOnlyDialogsCheck : Instrumentation() {
             fixtureMounted = true
             when (chatCheck) {
                 "fixture", "restore" -> checkCachedChat(activity, chatCheck == "restore")
-                "history" -> checkCachedHistory(activity)
+                "history" -> { checkHistoryRaces(); checkCachedHistory(activity) }
                 "business" -> checkMediaBusiness(activity)
                 "transfers" -> checkMediaTransfers(activity)
                 "transfer-restore" -> checkMediaTransferRestore()
                 "permissions" -> checkChatPermissions()
                 "route-a" -> checkRouteA(activity)
                 "daily" -> checkDailyExperience(activity)
+                "forum" -> checkForumStorage()
+                "compact-ops" -> checkCompactOperations(activity)
+                "operations" -> { checkStoredForumEvidence(); checkDailyOperations(activity) }
+                "offline" -> { checkOfflineDialogNames(activity); checkClearedCache() }
+                "unread" -> checkUnreadJumps(activity)
+                "photo-save" -> checkPhotoSaveFailures()
+                "forward-photo" -> checkForwardPhoto()
+                "cache-race" -> checkCacheRace()
+                "reading-perf" -> checkReadingPerformance(activity)
                 "screens" -> checkScreenCoverage(activity)
                 "stability" -> checkStability(activity)
                 "adaptive" -> checkAdaptivePerf(activity)

@@ -4,7 +4,9 @@ import org.telegram.ui.expressive.*
 
 import android.app.Activity
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
 import androidx.compose.runtime.*
 import org.telegram.tgnet.TLRPC
@@ -31,7 +33,8 @@ private fun ReadOnlyDialogsCheck.frame(description: String) =
 private fun ReadOnlyDialogsCheck.screen(): Bitmap {
     var shot: Bitmap? = null
     await("a screenshot") { uiAutomation.takeScreenshot()?.also { shot = it } != null }
-    return checkNotNull(shot).copy(Bitmap.Config.ARGB_8888, false)
+    val raw = checkNotNull(shot)
+    return try { raw.copy(Bitmap.Config.ARGB_8888, false) } finally { raw.recycle() }
 }
 
 private fun near(color: Int, wanted: Int) =
@@ -52,7 +55,10 @@ internal fun ReadOnlyDialogsCheck.checkPicturePlaces(activity: Activity, folder:
     settle()
     val place = frame("图 1")
     val text = bounds("图片说明")
-    fun middle() = screen().getPixel(place.centerX(), place.centerY())
+    fun middle(): Int {
+        val shot = screen()
+        return try { shot.getPixel(place.centerX(), place.centerY()) } finally { shot.recycle() }
+    }
     check(place.width() > place.height() && abs(place.width() * 720f / 1280 - place.height()) < 4) { "Not the shape of the picture: $place" }
     check(near(middle(), Color.CYAN)) { "The preview from the message does not show: ${Integer.toHexString(middle())}" }
     runOnMainSync { rows = listOf(row(file)) }
@@ -124,36 +130,75 @@ internal fun ReadOnlyDialogsCheck.checkPicturePage(activity: Activity, folder: F
             android.view.WindowInsets.Type.displayCutout() or android.view.WindowInsets.Type.navigationBars())
         window.bounds.width() - safe.left - safe.right
     } else metrics.widthPixels
-    val image = picture(File(folder, "page.png"), 2560, 1440)
+    // An unzoomed 16:9 photo can already fill a landscape page. The centre marker is
+    // one eighth of each dimension, so it remains measurable at both 1x and 2x.
+    val image = File(folder, "page.png")
+    val fixture = Bitmap.createBitmap(2560, 1440, Bitmap.Config.ARGB_8888)
+    try {
+        fixture.eraseColor(Color.MAGENTA)
+        Canvas(fixture).drawRect(1120f, 630f, 1440f, 810f, Paint().apply { color = Color.CYAN })
+        image.outputStream().use { check(fixture.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+    } finally { fixture.recycle() }
     fun photo(id: Int, timer: Int = 0) = CachedMessage(id, "", id, mine = timer > 0, replyable = true, secretMediaTtlSeconds = timer,
         media = CachedMedia(MediaKind.Photo, "图 $id", file = image, image = image, secretTtlSeconds = timer))
     show(activity) { LocalMediaViewer(listOf(photo(1), photo(2)), 1, onClose = {}) }
     val label = "全屏本机图片"
     await("the page") { hasDescription(label) && has("关闭查看器") && has("放大") && has("1 / 2") }
+    tapDescription(label)
+    await("a tap leaves nothing but the picture") { hasDescription(label) && !has("关闭查看器") && !has("放大") }
+    // Wait for the dialog's insets before fixing the measurement area. Zooming changes
+    // the rendered image, not the viewport used to measure it.
+    settle()
     val page = frame(label)
     check(page.width() >= availableWidth * 0.95f && page.height() >= metrics.heightPixels * 0.8f) { "The picture has only $page" }
 
-    /** How much of the page is picture, along the lines through its middle. */
-    fun covered(color: Int = Color.MAGENTA): Pair<Float, Float> {
-        val shot = screen()
-        val across = (page.left until page.right).count { near(shot.getPixel(it, page.centerY()), color) }
-        val down = (page.top until page.bottom).count { near(shot.getPixel(page.centerX(), it), color) }
-        return across / page.width().toFloat() to down / page.height().toFloat()
+    data class Axis(val pixels: Int, val marker: Int) {
+        fun fits(length: Int, expected: Float): Boolean =
+            abs(pixels - minOf(expected, length.toFloat())) <= length * 0.02f &&
+                marker > 0 && abs(marker - expected / 8f) <= 4f
     }
-    tapDescription(label)
-    await("a tap leaves nothing but the picture") { !has("关闭查看器") && !has("放大") && covered().let { maxOf(it.first, it.second) } > 0.98f }
-    val whole = covered()
+    val fitted = minOf(page.width() / 2560f, page.height() / 1440f)
+    fun checkPhoto(scale: Int) {
+        var measured = "no frame"
+        try {
+            await("picture and centre marker at $scale×") {
+                if (!hasDescription(label) || has("关闭查看器") || has("放大")) return@await false
+                val shot = screen()
+                try {
+                    fun scan(range: IntRange, pixel: (Int) -> Int): Axis {
+                        var background = 0
+                        var marker = 0
+                        for (i in range) {
+                            val color = pixel(i)
+                            if (near(color, Color.CYAN)) marker++ else if (near(color, Color.MAGENTA)) background++
+                        }
+                        return Axis(background + marker, marker)
+                    }
+                    val x = scan(page.left until page.right) { shot.getPixel(it, page.centerY()) }
+                    val y = scan(page.top until page.bottom) { shot.getPixel(page.centerX(), it) }
+                    measured = "x=$x y=$y"
+                    x.fits(page.width(), 2560f * fitted * scale) && y.fits(page.height(), 1440f * fitted * scale)
+                } finally { shot.recycle() }
+            }
+        } catch (failure: IllegalStateException) {
+            throw IllegalStateException("$scale× viewport=$page $measured", failure)
+        }
+    }
+    checkPhoto(1)
     tapDescription(label)
     await("a tap brings the controls back") { has("关闭查看器") && has("放大") }
     tap("放大")
     await("twice as large") { has("2×") }
     tapDescription(label)
-    await("a larger picture goes on beyond the place it had") {
-        covered().let { it.first > minOf(whole.first * 2, 1f) - 0.02f && it.second > minOf(whole.second * 2, 1f) - 0.02f }
-    }
+    checkPhoto(2)
     tapDescription(label)
+    await("fit control") { has("适合屏幕") }
     tap("适合屏幕")
     await("all of it again") { has("1×") }
+    tapDescription(label)
+    checkPhoto(1)
+    tapDescription(label)
+    await("controls restored") { has("关闭查看器") && has("放大") }
 
     // What says that a picture is timed is on the same page, above the picture.
     show(activity) { LocalMediaViewer(listOf(photo(3, timer = 30)), 3, onClose = {}) }
@@ -164,5 +209,12 @@ internal fun ReadOnlyDialogsCheck.checkPicturePage(activity: Activity, folder: F
     show(activity) { LocalMediaViewer(listOf(film), 4, onClose = {}) }
     await("the video") { has("播放本机视频") && has("视频 4") }
     // Black until it plays.
-    await("the video uses the height beside its controls") { covered(Color.BLACK).let { it.second > 0.65f || it.first > 0.9f } }
+    await("the video uses the height beside its controls") {
+        val shot = screen()
+        try {
+            val across = (page.left until page.right).count { near(shot.getPixel(it, page.centerY()), Color.BLACK) }
+            val down = (page.top until page.bottom).count { near(shot.getPixel(page.centerX(), it), Color.BLACK) }
+            down > page.height() * 0.65f || across > page.width() * 0.9f
+        } finally { shot.recycle() }
+    }
 }

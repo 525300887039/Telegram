@@ -183,11 +183,13 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
         }
     }
     await("chat mounted with pinned bar and badges") {
-        has("置顶：置顶公告内容") && has("Reaction 排行") && nodes().any { it.text?.toString()?.contains("已防撤回") == true }
+        has("置顶：置顶公告内容") && hasDescription("更多会话操作") && nodes().any { it.text?.toString()?.contains("已防撤回") == true }
     }
     capture("chat-features")
 
-    tap("Reaction 排行")
+    tapDescription("更多会话操作")
+    await("reaction rank menu") { has("回应排行") }
+    tap("回应排行")
     await("reaction rank callback") { rankOpened }
 
     tap("置顶：置顶公告内容")

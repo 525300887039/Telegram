@@ -221,7 +221,7 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
                 }
             }
         }
-        await("cloud chat mounted") { has("拉取云端") && has("标为已读 (3)") && has("部分消息未缓存 · 拉取缺失历史") && has("加载更早云端消息") }
+        await("cloud chat mounted") { hasDescription("更多会话操作") && has("标为已读 (3)") && has("部分消息未缓存 · 拉取缺失历史") && has("加载更早云端消息") }
         capture("cloud-chat")
 
         // Explicit mark as read
@@ -231,6 +231,8 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
 
         // Cloud error + retry
         failCloud = true
+        tapDescription("更多会话操作")
+        await("history menu") { has("拉取云端") && has("刷新缓存") }
         tap("拉取云端")
         await("cloud error shown") { has("模拟云端网络异常") && has("重试云端拉取") }
         tap("重试云端拉取")

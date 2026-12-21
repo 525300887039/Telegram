@@ -3,6 +3,7 @@ package org.telegram.debug
 import org.telegram.ui.expressive.*
 
 import android.app.Activity
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.os.Bundle
 import androidx.compose.foundation.layout.Column
@@ -20,6 +21,7 @@ import org.telegram.tgnet.ConnectionsManager
 import org.telegram.messenger.ChatObject
 import org.telegram.messenger.ExpressiveHostBridge
 import org.telegram.messenger.SharedConfig
+import org.telegram.messenger.UserConfig
 import org.telegram.messenger.voip.VoIPGroupNotification
 import org.telegram.messenger.voip.VoIPService
 import org.telegram.tgnet.TLRPC
@@ -451,7 +453,13 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     }
     progress("camera: unconsumed result survives a second activity recreation without launching a camera")
     val file = File(targetContext.filesDir, "cache/expressive-camera/camera_${java.util.UUID.randomUUID()}.jpg")
-    val target = ChatKey(account, sel.dialogId, 42).cameraTarget
+    val slot = UserConfig.selectedAccount
+    val cameraKey = ChatKey(DialogAccount(slot, 0, UserConfig.getInstance(slot).loginTime), sel.dialogId, 42)
+    val target = cameraKey.cameraTarget
+    val prefs = targetContext.getSharedPreferences("expressive-camera-check", android.content.Context.MODE_PRIVATE)
+    val copies = attachmentDirectory(targetContext, cameraKey)
+    val existing = copies.listFiles().orEmpty().toSet()
+    fun newCopies() = copies.listFiles().orEmpty().filterNot { it in existing }
     val host = ExpressiveActivity::class.java
     // Seed only the pending result fields; no permission prompt, account, camera intent or media capture.
     val result = host.getDeclaredMethod("onCameraResult", Boolean::class.javaPrimitiveType).apply { isAccessible = true }
@@ -480,7 +488,93 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
         val second = recreate(first)
         val restored = checkNotNull(captureOf(second)) { "Unconsumed camera result lost on second recreation" }
         check(restored.uri == ready.uri && restored.target == target && !restored.isVideo && restored.needsDecision)
-        runBlocking(Dispatchers.Main) { restored.onConsumed() }
-        check(!file.exists() && captureOf(recreate(second)) == null) { "Consumed camera result replayed" }
-    } finally { file.delete() }
+        progress("camera: reject the draft commit after a successful copy, recreate, retry exactly once")
+        val originalDraft = LocalChatDraft("保留正文", replyId = 7, anchor = 12)
+        val disk = ChatDraftStore(prefs)
+        check(prefs.edit().clear().commit())
+        disk.write(cameraKey, originalDraft)
+        check(disk.flush())
+        var updates = 0
+        fun mount(owner: Activity, capture: RecoveredCameraCapture, store: ChatDraftStore) {
+            var draft by mutableStateOf(store.read(cameraKey))
+            check(captureOf(owner) === capture)
+            @Suppress("UNCHECKED_CAST")
+            val pending = captures.get(owner) as List<RecoveredCameraCapture>
+            show(owner) {
+                CompositionLocalProvider(LocalRecoveredCameraCaptures provides pending) {
+                    rememberAttachmentPickerController(cameraKey, draft, store) {
+                        updates++
+                        store.write(cameraKey, it)
+                        draft = it
+                    }
+                }
+            }
+            await("camera confirmation") { has("加入草稿") }
+        }
+        val rejected = ChatDraftStore(RejectCameraCommit(prefs))
+        mount(second, restored, rejected)
+        tap("加入草稿")
+        await("failed camera commit") { runBlocking(Dispatchers.Main) { rejected.writeFailed } && has("加入草稿") }
+        check(updates == 0 && disk.read(cameraKey) == originalDraft && !disk.hasCaptureReceipt(target, file.name))
+        check(restored.needsDecision)
+        check(file.readText() == "fixture" && newCopies().isEmpty() && captureOf(second) === restored)
+
+        val third = recreate(second)
+        val retry = checkNotNull(captureOf(third)) { "Failed camera result lost on recreation" }
+        check(retry.uri == restored.uri && retry.needsDecision)
+        val edited = originalDraft.copy(text = "重试前的新正文")
+        val interrupted = ChatDraftStore(RejectCameraCommit(prefs) {
+            disk.write(cameraKey, edited)
+            throw SecurityException("permission revoked after publishing")
+        })
+        mount(third, retry, interrupted)
+        tap("加入草稿")
+        await("newer edit survives rollback") { runBlocking(Dispatchers.Main) { interrupted.writeFailed } && has("加入草稿") }
+        check(updates == 0 && disk.read(cameraKey) == edited && !disk.hasCaptureReceipt(target, file.name))
+        check(file.isFile && newCopies().isEmpty() && captureOf(third) === retry)
+
+        val fourth = recreate(third)
+        val reopened = ChatDraftStore(prefs)
+        mount(fourth, checkNotNull(captureOf(fourth)), reopened)
+        val latest = edited.copy(anchor = 99, offset = 5, synced = true)
+        reopened.write(cameraKey, latest)
+        tap("加入草稿")
+        await("camera retry committed") { runBlocking(Dispatchers.Main) { updates == 1 } && !file.exists() }
+        val saved = ChatDraftStore(prefs).read(cameraKey)
+        val copy = saved.allAttachments.single()
+        check(saved == latest.withAttachments(listOf(copy)) && File(copy.path).readText() == "fixture")
+        // Only the activity's own store gets the deletion callback. The isolated receipt models
+        // a duplicate delivery between the commit and that callback.
+        check(reopened.hasCaptureReceipt(target, file.name))
+        check(runCatching { reopened.commitCapture(cameraKey, saved, file.name, copy) }.isFailure)
+        check(reopened.read(cameraKey) == saved && newCopies() == listOf(File(copy.path)))
+        check(captureOf(recreate(fourth)) == null) { "Consumed camera result replayed" }
+    } finally {
+        file.delete()
+        newCopies().forEach { it.delete() }
+        prefs.edit().clear().commit()
+    }
+}
+
+/** A failed Android commit may already have published its changes to in-process readers. */
+private class RejectCameraCommit(
+    private val backing: SharedPreferences, private val afterPublish: () -> Unit = {}
+) : SharedPreferences by backing {
+    private var reject = true
+    override fun edit(): SharedPreferences.Editor {
+        val editor = backing.edit()
+        return object : SharedPreferences.Editor by editor {
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor {
+                editor.putString(key, value)
+                return this
+            }
+            override fun commit(): Boolean {
+                if (!reject) return editor.commit()
+                reject = false
+                editor.apply()
+                afterPublish()
+                return false
+            }
+        }
+    }
 }

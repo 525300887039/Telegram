@@ -159,8 +159,8 @@ internal fun buildInputPeersFromIds(
 ): ArrayList<TLRPC.InputPeer> {
     val out = ArrayList<TLRPC.InputPeer>(ids.size)
     ids.forEach { did ->
-        val peer = controller.getInputPeer(did)
-        if (peer != null && peer !is TLRPC.TL_inputPeerEmpty) {
+        val peer = controller.inputPeerOrNull(did)
+        if (peer != null) {
             out.add(peer)
         }
     }

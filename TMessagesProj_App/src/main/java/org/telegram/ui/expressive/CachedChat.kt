@@ -1930,7 +1930,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                 BadgedBox(
                     badge = {
                         if (waiting > 0) {
-                            Badge { Text(if (waiting > 999) "999+" else waiting.toString()) }
+                            Badge { Text(badgeCount(waiting)) }
                         }
                     }
                 ) {

@@ -29,7 +29,7 @@ internal suspend fun queuedAttachmentPathsForActiveAccounts(): Set<String>? {
     for (slot in 0 until org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT) {
         val config = org.telegram.messenger.UserConfig.getInstance(slot)
         if (!config.isClientActivated) continue
-        val account = DialogAccount(slot, config.clientUserId, config.loginTime)
+        val account = DialogAccount.of(slot)
         val queued = readStorage<Set<String>?>(ChatKey(account, account.userId), null) { db ->
             queuedAttachmentPaths(db, account.userId)
         } ?: return null

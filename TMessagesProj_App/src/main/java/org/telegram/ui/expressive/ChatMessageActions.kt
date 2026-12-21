@@ -152,8 +152,7 @@ internal fun nativeForwardRestriction(account: DialogAccount, targetDialogId: Lo
         DialogObject.getMessagesStarsPrice(controller.isUserContactBlocked(targetDialogId, true))
     )
     if (stars > 0) return "目标会话需支付 $stars Stars，当前独立版暂不支持付费转发。"
-    val peer = controller.getInputPeer(targetDialogId)
-    if (peer == null || peer is TLRPC.TL_inputPeerEmpty) return "目标会话地址尚未就绪。"
+    val peer = controller.inputPeerOrNull(targetDialogId) ?: return "目标会话地址尚未就绪。"
     return null
 }
 
@@ -560,8 +559,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             check(hasMedia || trimmed.isNotEmpty()) { "文字消息不能为空。" }
             check(trimmed.length <= maxLen) { "内容最多 $maxLen 字符。" }
             check(trimmed != source.message.orEmpty().trim()) { "内容未发生变化。" }
-            val peer = controller.getInputPeer(key.dialogId)
-            check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
+            val peer = checkNotNull(controller.inputPeerOrNull(key.dialogId)) { "会话地址尚未加载。" }
             // P1-2: keep bold/links/spoilers etc. by re-mapping the original entities onto the edited text.
             val keptEntities = adjustMessageEntitiesForEdit(source.message.orEmpty(), trimmed, source.entities.orEmpty())
             val req = TLRPC.TL_messages_editMessage().apply {
@@ -717,8 +715,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             media.poll ?: error("投票内容不可用。")
             val cachedPoll = fresh.media?.poll ?: error("投票内容不可用。")
             validatePollVote(cachedPoll, optionBytes)?.let { error(it) }
-            val peer = controller.getInputPeer(key.dialogId)
-            check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
+            val peer = checkNotNull(controller.inputPeerOrNull(key.dialogId)) { "会话地址尚未加载。" }
             val req = TLRPC.TL_messages_sendVote().apply {
                 this.peer = peer
                 this.msg_id = source.id

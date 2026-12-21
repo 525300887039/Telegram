@@ -78,7 +78,7 @@ internal fun rememberChatOpening(
             visit.arrived = true
             return@LaunchedEffect
         }
-        fun current() = request === attempt && target.account.slot == UserConfig.selectedAccount && permissionIdentityValid(target)
+        fun current() = request === attempt && target.account.isActive()
         try {
             val found = ensureMessageCached(target, id)
             ensureActive()

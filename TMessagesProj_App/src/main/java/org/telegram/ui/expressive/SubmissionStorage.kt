@@ -122,7 +122,7 @@ internal suspend fun ChatDraftStore.pruneAfterStartup() {
     for (slot in 0 until UserConfig.MAX_ACCOUNT_COUNT) {
         val user = UserConfig.getInstance(slot)
         if (!user.isClientActivated) continue
-        val account = DialogAccount(slot, user.clientUserId, user.loginTime)
+        val account = DialogAccount.of(slot)
         val paths = readStorage<Set<String>?>(ChatKey(account, account.userId), null) { db ->
             queuedAttachmentPaths(db, account.userId)
         } ?: return

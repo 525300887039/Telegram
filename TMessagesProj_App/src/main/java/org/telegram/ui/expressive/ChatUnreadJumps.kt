@@ -201,7 +201,7 @@ internal fun UnreadJumpButtons(
 @Composable
 private fun UnreadJumpButton(kind: UnreadJump, count: Int, onClick: () -> Unit, onClear: () -> Unit) {
     var menuOpen by remember { mutableStateOf(false) }
-    BadgedBox(badge = { Badge { Text(if (count > 999) "999+" else count.toString()) } }) {
+    BadgedBox(badge = { Badge { Text(badgeCount(count)) } }) {
         Surface(
             shape = CircleShape,
             color = MaterialTheme.colorScheme.surfaceContainerHighest,

@@ -20,13 +20,19 @@ import kotlin.coroutines.resumeWithException
 internal fun permissionConnectionReady(state: Int): Boolean =
     state == ConnectionsManager.ConnectionStateConnected || state == ConnectionsManager.ConnectionStateUpdating
 
+/** Whether the account on [slot] is connected. */
+internal fun accountConnected(slot: Int): Boolean = permissionConnectionReady(ConnectionsManager.getInstance(slot).connectionState)
+
+/** The address of a chat for requests to the server, or null while it is not known. */
+internal fun MessagesController.inputPeerOrNull(dialogId: Long): TLRPC.InputPeer? =
+    getInputPeer(dialogId)?.takeUnless { it is TLRPC.TL_inputPeerEmpty }
+
 internal const val CHAT_PERMISSION_WAITING = "等待连接，可继续输入。恢复后请手动发送。"
 internal const val CHAT_PERMISSION_CHECKING = "正在核对发送权限…"
 
 /** The generation also separates logins to the same slot and user within a single second. */
 internal data class PermissionTarget(val key: ChatKey, val loginGeneration: Long) {
-    fun isCurrent(): Boolean = key.account.userId > 0 && permissionIdentityValid(key) &&
-        UserConfig.selectedAccount == key.account.slot &&
+    fun isCurrent(): Boolean = key.account.userId > 0 && key.account.isActive() &&
         MessagesController.getInstance(key.account.slot).permissionLoginGeneration == loginGeneration
 }
 
@@ -257,7 +263,7 @@ internal fun rememberChatPermissions(key: ChatKey, metadata: PermissionMetadata)
     val target = PermissionTarget(key, controller.permissionLoginGeneration)
     if (key.account.isCurrent()) pendingPermissionChecks.forgetPreviousLogin(target)
     metadata.bind(target)
-    val connected = { permissionConnectionReady(ConnectionsManager.getInstance(slot).connectionState) }
+    val connected = { accountConnected(slot) }
     ChatPermissions(
         current = { metadata.target == target && target.isCurrent() },
         initialReady = isPermissionMetadataCached(key),
@@ -376,8 +382,7 @@ internal class GroupPermissionSnapshot(
         full?.default_send_as === sender && fields() == before
 }
 
-internal fun permissionIdentityValid(key: ChatKey) = key.account.isCurrent() &&
-    !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter && !AndroidUtilities.needShowPasscode(false)
+internal fun permissionIdentityValid(key: ChatKey) = dialogAccountIdentityValid(key.account)
 
 internal fun isPermissionMetadataCached(key: ChatKey): Boolean {
     if (!permissionIdentityValid(key)) return false
@@ -411,7 +416,7 @@ internal suspend fun unblockAndVerifyPeer(target: PermissionTarget) {
     check(if (key.dialogId > 0) controller.getUser(key.dialogId) != null else controller.getChat(-key.dialogId) != null) {
         "会话资料尚未加载，请刷新后重试。"
     }
-    check(permissionConnectionReady(ConnectionsManager.getInstance(slot).connectionState)) { "请连接网络后再解除屏蔽。" }
+    check(accountConnected(slot)) { "请连接网络后再解除屏蔽。" }
     val metadata = PermissionMetadata()
     metadata.bind(target)
     val verified = withTimeoutOrNull(20_000) {
@@ -436,7 +441,7 @@ internal suspend fun unblockAndVerifyPeer(target: PermissionTarget) {
 /** A chat that was not joined opens without its ChatFull. What it allows, such as which reactions, is only in there. */
 internal suspend fun loadMissingChatFull(key: ChatKey) {
     if (key.dialogId >= 0 || !permissionIdentityValid(key) ||
-        !permissionConnectionReady(ConnectionsManager.getInstance(key.account.slot).connectionState)) return
+        !accountConnected(key.account.slot)) return
     val controller = MessagesController.getInstance(key.account.slot)
     val chat = controller.getChat(-key.dialogId) ?: return
     if (chat is TLRPC.TL_community || controller.getChatFull(chat.id) != null) return
@@ -472,7 +477,7 @@ internal suspend fun loadPermissionMetadata(
         check(connection == ConnectionsManager.getInstance(key.account.slot).disconnectGeneration) { "网络已重新连接，请重新核对权限。" }
         check(stillCurrent() && metadata.target == target && target.isCurrent()) { "账号、锁定状态或目标已变化，请重新确认。" }
         check(pendingPermissionChecks[target] === ticket) { "权限资料已变化，请重新核对。" }
-        check(permissionConnectionReady(ConnectionsManager.getInstance(key.account.slot).connectionState)) { CHAT_PERMISSION_WAITING }
+        check(accountConnected(key.account.slot)) { CHAT_PERMISSION_WAITING }
     }
     suspend fun request(value: TLObject): TLObject {
         currentCoroutineContext().ensureActive()

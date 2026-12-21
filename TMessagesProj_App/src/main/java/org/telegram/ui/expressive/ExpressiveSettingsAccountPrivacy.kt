@@ -967,7 +967,7 @@ internal fun ExpressivePrivacySettingsScreen(
     var revision by remember { mutableIntStateOf(0) }
     var savingRuleType by remember { mutableStateOf<Int?>(null) }
     val blockOwner = remember(accountSlot) {
-        UserConfig.getInstance(accountSlot).let { DialogAccount(accountSlot, it.clientUserId, it.loginTime) }
+        DialogAccount.of(accountSlot)
     }
     val blockGeneration = remember(accountSlot) { MessagesController.getInstance(accountSlot).permissionLoginGeneration }
     var unblockingId by remember(accountSlot) { mutableStateOf<Long?>(null) }

@@ -385,3 +385,5 @@ class ExpressiveMessageParityTest {
         assertEquals(FileLoader.DEFAULT_MAX_FILE_SIZE_PREMIUM, maxAttachmentBytes(isPremium = true))
     }
 }
+
+private fun LocalChatDraft.hasCachedHandoff(messages: List<CachedMessage>) = cachedHandoff(messages).complete

@@ -40,11 +40,14 @@ private fun checkPinLimit(slot: Int, dialogId: Long) {
     pinLimitError(pinned, limit)?.let { error(it) }
 }
 
-internal fun dialogAccountIdentityValid(account: DialogAccount): Boolean =
-    account.isCurrent() &&
-        !SharedConfig.appLocked &&
-        !SharedConfig.isWaitingForPasscodeEnter &&
-        !AndroidUtilities.needShowPasscode(false)
+/** Whether the passcode hides the app now, or is about to. */
+internal fun appLocked(): Boolean =
+    SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter || AndroidUtilities.needShowPasscode(false)
+
+internal fun dialogAccountIdentityValid(account: DialogAccount): Boolean = account.isCurrent() && !appLocked()
+
+/** Whether [this] is the account in front, still signed in as before, while the app is not locked. */
+internal fun DialogAccount.isActive(): Boolean = UserConfig.selectedAccount == slot && dialogAccountIdentityValid(this)
 
 internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0): DialogListActions {
     val controller = MessagesController.getInstance(account.slot)
@@ -80,8 +83,8 @@ internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0):
             val folderId = if (archive) 1 else 0
             val peers = ArrayList<TLRPC.TL_inputFolderPeer>(allowed.size)
             allowed.forEach { id ->
-                val inputPeer = controller.getInputPeer(id)
-                if (inputPeer != null && inputPeer !is TLRPC.TL_inputPeerEmpty) {
+                val inputPeer = controller.inputPeerOrNull(id)
+                if (inputPeer != null) {
                     peers.add(TLRPC.TL_inputFolderPeer().apply {
                         peer = inputPeer
                         folder_id = folderId

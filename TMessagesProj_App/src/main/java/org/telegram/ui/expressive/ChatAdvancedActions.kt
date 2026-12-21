@@ -231,9 +231,6 @@ internal suspend fun nativeChatSearchPage(request: ChatSearchRequest): ChatSearc
     return ChatSearchPage(hits, result.messages.map { it.id }, total)
 }
 
-internal suspend fun nativeCloudSearch(key: ChatKey, query: String, pinnedOnly: Boolean = false, offsetId: Int = 0, limit: Int = 50): List<CloudSearchHit> =
-    nativeChatSearchPage(ChatSearchRequest(key, query, pinnedOnly = pinnedOnly, offsetId = offsetId, limit = limit)).hits
-
 /** The pin summary consumes TL messages directly, with the same scope as the full list. */
 internal suspend fun nativeSearchMessages(key: ChatKey, query: String, pinnedOnly: Boolean, offsetId: Int = 0, limit: Int): TLRPC.messages_Messages {
     val answer = fetchChatSearch(ChatSearchRequest(key, query, pinnedOnly = pinnedOnly, offsetId = offsetId, limit = limit))

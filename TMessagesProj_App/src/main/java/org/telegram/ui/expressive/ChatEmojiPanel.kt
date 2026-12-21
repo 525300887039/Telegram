@@ -376,7 +376,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey, restriction: (MediaKind) -
             else docToGifChoice(key.account.slot, doc, choice.title, choice.inlineQueryId, choice.inlineResultId)
         },
         canSendStickers = {
-            if (!permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) false
+            if (!key.account.isActive()) false
             else if (key.dialogId > 0) true
             else {
                 val chat = controller.getChat(-key.dialogId)
@@ -442,7 +442,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey, restriction: (MediaKind) -
             sendDocument(doc, replyId, MediaKind.Sticker)
         },
         canSendGifs = {
-            if (!permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) false
+            if (!key.account.isActive()) false
             else if (key.dialogId > 0) true
             else {
                 val chat = controller.getChat(-key.dialogId)
@@ -493,7 +493,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey, restriction: (MediaKind) -
         },
         searchOnlineGifs = if (isSecretDialog(key.dialogId)) null else { queryText ->
             val trimmed = queryText.trim()
-            if (trimmed.isEmpty() || !permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) {
+            if (trimmed.isEmpty() || !key.account.isActive()) {
                 emptyList()
             } else {
                 var botUser = controller.getUser("gif")

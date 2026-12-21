@@ -153,8 +153,7 @@ internal fun extractPendingShare(intent: Intent?): ExpressivePendingShare? {
     val rawDialogId = intent.getLongExtra("dialogId", 0L)
     val directHash = intent.getStringExtra("hash")
     val slot = UserConfig.selectedAccount
-    val config = UserConfig.getInstance(slot)
-    val account = DialogAccount(slot, config.clientUserId, config.loginTime)
+    val account = DialogAccount.of(slot)
     val preselectedDialogId = when {
         account.userId == 0L -> 0L
         intent.hasExtra(Intent.EXTRA_SHORTCUT_ID) -> parseDirectShareShortcutId(intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID), account)
@@ -223,17 +222,7 @@ internal suspend fun stageShareUris(
             try {
                 resolver.openInputStream(uri)?.use { input ->
                     file.outputStream().use { output ->
-                        val buffer = ByteArray(65536)
-                        var total = 0L
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            total += read
-                            require(total < maxBytes) { "共享文件超过 ${AndroidUtilities.formatFileSize(maxBytes)} 上限。" }
-                            output.write(buffer, 0, read)
-                        }
-                        output.fd.sync()
+                        input.copySynced(output) { soFar -> require(soFar < maxBytes) { "共享文件超过 ${AndroidUtilities.formatFileSize(maxBytes)} 上限。" } }
                     }
                 } ?: error("无法读取系统共享的内容（$displayName）。")
                 require(file.length() > 0L) { "不能发送空文件（$displayName）。" }
@@ -366,6 +355,10 @@ internal fun ExpressiveShareSheetScreen(
         if (target.isForum() && target.initialTopicId == 0L) chooseTopic = target
         else if (selected.none { it.shareKey == target.shareKey }) selected.add(target)
     }
+    fun unselect(target: ChatSelection) {
+        selected.removeAll { it.shareKey == target.shareKey }
+        session.results.remove(target.shareKey)
+    }
     chooseTopic?.let { target ->
         ShareTopicPicker(target, onSelect = { chooseTopic = null; select(it) }, onDismiss = { chooseTopic = null })
     }
@@ -487,8 +480,7 @@ internal fun ExpressiveShareSheetScreen(
                         (if (target.initialTopicId > 0) " · 话题 #${target.initialTopicId}" else "") + "\n$state",
                         Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                     if (!session.locked) TextButton(onClick = {
-                        selected.remove(target)
-                        session.results.remove(target.shareKey)
+                        unselect(target)
                     }) { Text("移除") }
                 }
             }
@@ -526,8 +518,7 @@ internal fun ExpressiveShareSheetScreen(
                     color = if (isPicked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceContainerLow,
                     modifier = Modifier.fillMaxWidth().clickable(enabled = !sending) {
                         if (isPicked) {
-                            selected.removeAll { it.shareKey == target.shareKey }
-                            session.results.remove(target.shareKey)
+                            unselect(target)
                         } else select(target)
                     }
                 ) {

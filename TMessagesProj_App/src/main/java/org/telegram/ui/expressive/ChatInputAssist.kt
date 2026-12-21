@@ -421,7 +421,7 @@ internal suspend fun loadInlineBotResults(
     botUsername: String,
     query: String
 ): List<InlineAssistResultItem> {
-    if (isSecretDialog(key.dialogId) || !permissionIdentityValid(key) || UserConfig.selectedAccount != key.account.slot) return emptyList()
+    if (isSecretDialog(key.dialogId) || !key.account.isActive()) return emptyList()
     val controller = MessagesController.getInstance(key.account.slot)
     var botUser = controller.getUser(botUsername)
     if (botUser == null) {
@@ -469,7 +469,7 @@ internal suspend fun sendInlineAssistResult(
     replyToId: Int
 ) {
     check(!isSecretDialog(key.dialogId)) { "私密聊天不支持在线行内查询。" }
-    check(permissionIdentityValid(key) && UserConfig.selectedAccount == key.account.slot) {
+    check(key.account.isActive()) {
         "当前账号已切换或锁定，请重新打开会话。"
     }
     val controller = MessagesController.getInstance(key.account.slot)
@@ -490,7 +490,7 @@ internal suspend fun sendInlineAssistResult(
     }
     business.requireSendPermission(item.kind)
     val updates = sendExpressiveRpc(key.account.slot, req) as? TLRPC.Updates
-    if (updates != null && permissionIdentityValid(key) && UserConfig.selectedAccount == key.account.slot) {
+    if (updates != null && key.account.isActive()) {
         controller.processUpdates(updates, false)
     }
 }

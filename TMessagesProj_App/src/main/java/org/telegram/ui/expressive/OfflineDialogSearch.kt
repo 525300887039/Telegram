@@ -277,7 +277,7 @@ internal fun resolveOfflineDialogs(
 
 internal fun nativeOfflineDialogSearch(account: DialogAccount, validRevision: () -> Boolean = { true }): OfflineDialogSearch {
     val chatNames = OfflineChatNames()
-    fun current() = validRevision() && activeDialogSearchAccount(account)
+    fun current() = validRevision() && account.isActive()
     suspend fun load(
         request: OfflineDialogQuery, before: OfflineDialogCursor?, opening: Long? = null, loaded: DialogRow? = null
     ): OfflineDialogPage {

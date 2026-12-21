@@ -679,7 +679,7 @@ class ExpressiveActivity : FragmentActivity() {
         check(UserConfig.isValidAccount(currentSlot) && UserConfig.getInstance(currentSlot).isClientActivated && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
             "当前账号状态不可用，请重试。"
         }
-        val account = UserConfig.getInstance(currentSlot).let { DialogAccount(currentSlot, it.clientUserId, it.loginTime) }
+        val account = DialogAccount.of(currentSlot)
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "image/*"
@@ -716,7 +716,7 @@ class ExpressiveActivity : FragmentActivity() {
         val selection = activeChatSelection ?: error("请先选择会话。")
         fun current() = activeChatSelection == selection && selection.account == key.account &&
             (if (key.isCommentThread) nav.current is ExpressiveDestination.ChannelComments else nav.visibleChat == key) &&
-            UserConfig.selectedAccount == key.account.slot && permissionIdentityValid(key)
+            key.account.isActive()
         check(current())
         if (!requestCameraPermission()) {
             error("未获得相机权限，请在系统设置中开启后重试。")

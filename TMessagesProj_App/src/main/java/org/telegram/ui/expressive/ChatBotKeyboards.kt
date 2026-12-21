@@ -313,7 +313,7 @@ internal suspend fun nativeSendBotStart(target: ChatKey, startParam: String?, bu
         "仅私聊机器人支持开始对话。"
     }
     business.requireSendPermission()
-    check(permissionIdentityValid(target) && UserConfig.selectedAccount == target.account.slot) {
+    check(target.account.isActive()) {
         "当前账号已切换或锁定，请重新打开会话。"
     }
     val controller = MessagesController.getInstance(target.account.slot)

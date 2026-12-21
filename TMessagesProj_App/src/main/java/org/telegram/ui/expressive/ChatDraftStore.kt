@@ -337,12 +337,18 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
 
     private fun dispatchKey(key: ChatKey) = "${key.storageKey}:dispatch"
 
+    private fun handoffKey(key: ChatKey) = "${key.storageKey}:handoff"
+
+    /** Ends the submission in the stored draft, which is [next] from then on. */
+    private fun submissionEnd(key: ChatKey, next: LocalChatDraft): SharedPreferences.Editor =
+        prefs.edit().putString(key.storageKey, encode(next)).remove(handoffKey(key)).remove(dispatchKey(key))
+
     private fun encodeDispatch(token: String, entries: List<DispatchEntry>): String =
         JSONObject().put("token", token).put("entries", JSONArray().apply { entries.forEach { put(it.json()) } }).toString()
 
     // commit() can return false after changing the in-memory map. Restore the whole transition together.
     private fun commitDraft(key: ChatKey, editor: SharedPreferences.Editor, extra: String? = null): Boolean {
-        val original = listOfNotNull(key.storageKey, dispatchKey(key), "${key.storageKey}:handoff", extra)
+        val original = listOfNotNull(key.storageKey, dispatchKey(key), handoffKey(key), extra)
             .associateWith { prefs.getString(it, null) }
         if (editor.commit()) {
             dispatchRevision++
@@ -360,7 +366,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         val entries = if (pending.allAttachments.isEmpty()) listOf(DispatchEntry(-1))
         else pending.allAttachments.mapIndexed { index, item -> DispatchEntry(index, item.path, item.name) }
         val editor = prefs.edit().putString(key.storageKey, encode(pending))
-            .putString(dispatchKey(key), encodeDispatch(pending.submission, entries)).remove("${key.storageKey}:handoff")
+            .putString(dispatchKey(key), encodeDispatch(pending.submission, entries)).remove(handoffKey(key))
         check(commitDraft(key, editor)) { "草稿未能落盘，未提交发送。" }
     }
 
@@ -414,13 +420,13 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     }
 
     fun recovery(key: ChatKey, token: String): SubmissionReview = runCatching {
-        val marker = prefs.getString("${key.storageKey}:handoff", null)
+        val marker = prefs.getString(handoffKey(key), null)
         check(marker == null || marker == token)
         SubmissionReview(dispatchEntries(key, token), marker != null)
     }.getOrElse { SubmissionReview() }
 
     fun noteHandoff(key: ChatKey, token: String) {
-        val marker = "${key.storageKey}:handoff"
+        val marker = handoffKey(key)
         // A conflicting marker is evidence of an inconsistent handoff. Keep it for manual review.
         if (!prefs.contains(marker) && read(key).submission == token) {
             if (!prefs.edit().putString(marker, token).commit()) writeFailed = true
@@ -447,7 +453,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             "附件提交状态不明或已变化，请重新核对。原稿已保留。"
         }
         val next = if (uncertain) previous.resetAfterSubmission() else previous.afterDispatchReview(review.entries)
-        val editor = prefs.edit().putString(key.storageKey, encode(next)).remove("${key.storageKey}:handoff").remove(dispatchKey(key))
+        val editor = submissionEnd(key, next)
         val copyKey = "${key.storageKey}:sent:$expectedSubmission"
         if (allowHistory && !previous.noHistory && !isSecretDialog(key.dialogId)) {
             val summary = JSONObject().put("created", now).put("text", previous.text)
@@ -466,7 +472,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         if (submission.isEmpty() || current.submission != submission) return false
         if (failed && !recovery(key, submission).canRestore) return false
         val next = if (failed) current.resumeAfterFailure() else current.resetAfterSubmission()
-        val editor = prefs.edit().putString(key.storageKey, encode(next)).remove("${key.storageKey}:handoff").remove(dispatchKey(key))
+        val editor = submissionEnd(key, next)
         check(commitDraft(key, editor)) { "草稿保存失败，原提交仍待核对。" }
         submissionsEnded++
         return true

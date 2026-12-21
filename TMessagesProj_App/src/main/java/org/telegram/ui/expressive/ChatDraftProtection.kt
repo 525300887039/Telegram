@@ -87,7 +87,7 @@ internal fun InlineQueryReplacement(
     }
     fun applyQuery() {
         runCatching {
-            check(permissionIdentityValid(target) && UserConfig.selectedAccount == target.account.slot) { "账号或锁定状态已变化。" }
+            check(target.account.isActive()) { "账号或锁定状态已变化。" }
             val current = store.read(target)
             check(current.sameContent(before) && cloud() == native) { "目标草稿已变化，请重新选择。" }
             val next = current.forInlineQuery(request.query)

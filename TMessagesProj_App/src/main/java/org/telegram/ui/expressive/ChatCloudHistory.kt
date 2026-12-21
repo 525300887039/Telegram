@@ -120,7 +120,7 @@ internal suspend fun locateChatOrigin(
 
 internal suspend fun ensureMessageCached(key: ChatKey, msgId: Int): Boolean = withTimeout(10_000) {
     locateChatOrigin(key, msgId,
-        current = { permissionIdentityValid(key) && key.account.slot == UserConfig.selectedAccount },
+        current = { key.account.isActive() },
         cached = { target, id -> loadCachedMessage(target, id)?.source != null },
         fetch = { target, id -> fetchNativeCloudHistory(target, id, 40, HistoryPage.Around) }
     )
@@ -140,8 +140,8 @@ internal suspend fun fetchNativeCloudHistory(key: ChatKey, from: Int = 0, limit:
     fun checkCurrent() { check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" } }
     checkCurrent()
     val controller = MessagesController.getInstance(key.account.slot)
-    val peer = controller.getInputPeer(key.dialogId)
-    if (peer == null || peer is TLRPC.TL_inputPeerEmpty) {
+    val peer = controller.inputPeerOrNull(key.dialogId)
+    if (peer == null) {
         error("会话地址尚未就绪，请返回列表后重试。")
     }
     if (ConnectionsManager.getInstance(key.account.slot).connectionState == ConnectionsManager.ConnectionStateWaitingForNetwork) {

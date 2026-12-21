@@ -47,6 +47,11 @@ internal fun shownDraft(draft: TLRPC.DraftMessage?, lastDate: Int, unread: Int, 
 internal data class DialogAccount(val slot: Int, val userId: Long, val loginTime: Int = 0) {
     val key: String get() = "$slot:$userId:$loginTime"
     fun isCurrent(): Boolean = UserConfig.getInstance(slot).let { it.clientUserId == userId && it.loginTime == loginTime }
+
+    companion object {
+        /** Whoever is signed in on [slot] now. */
+        fun of(slot: Int): DialogAccount = UserConfig.getInstance(slot).let { DialogAccount(slot, it.clientUserId, it.loginTime) }
+    }
 }
 
 @Immutable

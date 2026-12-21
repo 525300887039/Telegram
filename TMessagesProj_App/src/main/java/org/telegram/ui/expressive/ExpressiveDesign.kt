@@ -46,6 +46,9 @@ import kotlin.math.abs
 
 internal enum class PeerKind { User, Group, Channel, Self }
 
+/** A count on a badge: there is no room for more than three digits. */
+internal fun badgeCount(count: Int): String = if (count > 999) "999+" else count.toString()
+
 internal val ExpressiveLightColors = lightColorScheme(
     primary = Color(0xFF6750A4),
     onPrimary = Color(0xFFFFFFFF),

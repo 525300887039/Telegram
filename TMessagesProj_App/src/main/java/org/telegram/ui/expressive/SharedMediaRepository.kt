@@ -68,8 +68,7 @@ internal fun nativeSharedMediaRepository(account: DialogAccount, dialogId: Long)
     return SharedMediaRepository(
         loadCounts = {
             if (isSecretDialog(dialogId)) return@SharedMediaRepository emptyMap()
-            val peer = controller.getInputPeer(dialogId)
-            if (peer == null || peer is TLRPC.TL_inputPeerEmpty) return@SharedMediaRepository emptyMap()
+            val peer = controller.inputPeerOrNull(dialogId) ?: return@SharedMediaRepository emptyMap()
             val tabs = SharedMediaTab.entries
             val req = TLRPC.TL_messages_getSearchCounters().apply {
                 this.peer = peer
@@ -98,8 +97,7 @@ internal fun nativeSharedMediaRepository(account: DialogAccount, dialogId: Long)
         },
         loadPage = { tab, offsetId, limit ->
             if (isSecretDialog(dialogId)) return@SharedMediaRepository SharedMediaPage(reachedEnd = true)
-            val peer = controller.getInputPeer(dialogId)
-            check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未就绪，请返回列表重试。" }
+            val peer = checkNotNull(controller.inputPeerOrNull(dialogId)) { "会话地址尚未就绪，请返回列表重试。" }
             val req = TLRPC.TL_messages_search().apply {
                 this.peer = peer
                 this.q = ""

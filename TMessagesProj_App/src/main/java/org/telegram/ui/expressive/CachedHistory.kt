@@ -482,6 +482,9 @@ internal class CachedHistory(
     /** Whether [read] finds anything. Asked where only that matters, since it can be answered without reading. */
     private val exists: suspend (CacheQuery) -> Boolean = { read(it).isNotEmpty() }
 ) {
+    /** Whether messages are missing right after what [query] bounds: the next newer one is not here, or a gap comes before it. */
+    private suspend fun gapAfter(query: CacheQuery): Boolean = read(query.copy(ascending = true, limit = 1)).firstOrNull()?.olderGap != false
+
     var messages by mutableStateOf(emptyList<CachedMessage>()); private set
     var initialized by mutableStateOf(false); private set
     var loading by mutableStateOf(false); private set
@@ -555,7 +558,7 @@ internal class CachedHistory(
         val opening = windowGeneration
         if (fill != null) {
             var missing = false
-            update(opening) { missing = read(CacheQuery(newerThan = readUpTo, ascending = true, limit = 1)).firstOrNull()?.olderGap != false }
+            update(opening) { missing = gapAfter(CacheQuery(newerThan = readUpTo)) }
             if (missing) ask(readUpTo, HistoryPage.Around)
         }
         update(opening) {
@@ -609,7 +612,7 @@ internal class CachedHistory(
         if (!hasNewer || first == null) return@page
         var missing = false
         if (fill != null) {
-            update { missing = read(CacheQuery(after = first.cursor, ascending = true, limit = 1)).firstOrNull()?.olderGap != false }
+            update { missing = gapAfter(CacheQuery(after = first.cursor)) }
             if (failure != null) return@page
         }
         val answered = missing && ask(messages.firstOrNull { it.id > 0 }?.id ?: 0, HistoryPage.Newer)

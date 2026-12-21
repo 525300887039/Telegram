@@ -132,8 +132,7 @@ internal fun pollChanged(shown: TLRPC.TL_messageMediaPoll, update: TL_update.TL_
 internal suspend fun nativePollVotes(key: ChatKey, messages: List<CachedMessage>) {
     if (isSecretDialog(key.dialogId) || !permissionIdentityValid(key)) return
     val controller = MessagesController.getInstance(key.account.slot)
-    val inputPeer = controller.getInputPeer(key.dialogId)
-    if (inputPeer == null || inputPeer is TLRPC.TL_inputPeerEmpty) return
+    val inputPeer = controller.inputPeerOrNull(key.dialogId) ?: return
     for (message in messages) {
         val shown = message.source?.media as? TLRPC.TL_messageMediaPoll ?: continue
         val request = TLRPC.TL_messages_getPollResults().apply {

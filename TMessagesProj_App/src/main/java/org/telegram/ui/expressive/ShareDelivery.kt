@@ -127,18 +127,8 @@ internal suspend fun copyShareFilesForTarget(
             created += copy
             File(item.path).inputStream().use { input ->
                 copy.outputStream().use { output ->
-                    val buffer = ByteArray(65536)
-                    var total = 0L
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        total += n
-                        check(total <= item.bytes) { "共享文件大小已变化，请重新准备。" }
-                        output.write(buffer, 0, n)
-                    }
+                    val total = input.copySynced(output) { soFar -> check(soFar <= item.bytes) { "共享文件大小已变化，请重新准备。" } }
                     check(total == item.bytes) { "共享文件复制未完成，请重新准备。" }
-                    output.fd.sync()
                 }
             }
             DraftAttachment(copy.absolutePath, item.name, item.mime, item.kind, item.bytes)
@@ -150,7 +140,7 @@ internal suspend fun copyShareFilesForTarget(
 }
 
 private fun checkShareOwner(key: ChatKey, account: DialogAccount) {
-    check(key.account == account && permissionIdentityValid(key) && UserConfig.selectedAccount == account.slot) {
+    check(key.account == account && account.isActive()) {
         "账号或锁定状态已变化，请重新打开分享。"
     }
     check(!isSecretDialog(key.dialogId)) { "此会话不支持系统分享。" }
@@ -213,11 +203,7 @@ internal suspend fun prepareShareMessages(
             message.params["expressive_keep_draft"] = "1"
             message.sendMessageChatArguments = arguments
         }
-        val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
-        if (chat?.slowmode_enabled == true && !ChatObject.hasAdminRights(chat) && messages.size > 1) {
-            val group = messages.first().params["groupId"]
-            check(group != null && messages.all { it.params["groupId"] == group }) { "慢速模式下一次只能分享一条消息或一组相册。" }
-        }
+        check(key.sendableAtOnce(messages)) { "慢速模式下一次只能分享一条消息或一组相册。" }
         currentCoroutineContext().ensureActive()
         return PreparedShare(key, media, plain, metadata, targetFiles)
     } catch (failure: Throwable) {

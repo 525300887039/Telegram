@@ -203,17 +203,7 @@ private suspend fun copyAttachment(context: Context, key: ChatKey, uri: Uri, kin
     check(dir.mkdirs() || dir.isDirectory) { "无法创建附件目录，请检查设备存储空间后重试。" }
     val maxBytes = maxAttachmentBytesForAccount(key.account.slot)
     resolver.openInputStream(uri)?.use { input -> file.outputStream().use { output ->
-        val buffer = ByteArray(65536)
-        var total = 0L
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            val count = input.read(buffer)
-            if (count < 0) break
-            total += count
-            require(total < maxBytes) { "附件超过当前账号上限（${maxBytes / (1024L * 1024L)} MiB），请压缩后重试。" }
-            output.write(buffer, 0, count)
-        }
-        output.fd.sync()
+        input.copySynced(output) { soFar -> require(soFar < maxBytes) { "附件超过当前账号上限（${maxBytes / (1024L * 1024L)} MiB），请压缩后重试。" } }
     } } ?: error("无法读取所选文件。")
     require(file.length() > 0) { "不能发送空文件。" }
     return DraftAttachment(file.absolutePath, name, mime, kind, file.length())
@@ -466,7 +456,7 @@ internal fun rememberAttachmentPickerController(
         (store == null || runCatching { store.read(key).sameContent(original) }.getOrDefault(false))
     var selecting by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    fun captureAllowed() = current.canAddCapture() && UserConfig.selectedAccount == key.account.slot && permissionIdentityValid(key)
+    fun captureAllowed() = current.canAddCapture() && key.account.isActive()
     var previewIndex by remember { mutableStateOf<Int?>(null) }
     // Mark an attempt before importing. A cancelled copy cannot run again against a different draft.
     suspend fun addCapture(capture: RecoveredCameraCapture, original: LocalChatDraft) {
@@ -712,3 +702,18 @@ internal fun AttachmentBannerAndPreview(
     }
 }
 
+/** Copies [this] into [output] a chunk at a time, and onto the disk at the end. [checkSoFar] sees how much was read before each chunk is written. */
+internal suspend fun java.io.InputStream.copySynced(output: java.io.FileOutputStream, checkSoFar: (Long) -> Unit): Long {
+    val buffer = ByteArray(65536)
+    var total = 0L
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val count = read(buffer)
+        if (count < 0) break
+        total += count
+        checkSoFar(total)
+        output.write(buffer, 0, count)
+    }
+    output.fd.sync()
+    return total
+}

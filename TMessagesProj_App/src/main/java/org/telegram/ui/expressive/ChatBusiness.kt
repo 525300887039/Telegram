@@ -270,7 +270,7 @@ internal fun nativeSendRestriction(key: ChatKey, kind: MediaKind? = null, metada
     val target = PermissionTarget(key, controller.permissionLoginGeneration)
     if (metadata?.target != null) {
         if (metadata.target != target) return "账号或会话已变化，请重新打开。"
-        if (!permissionConnectionReady(ConnectionsManager.getInstance(key.account.slot).connectionState)) return CHAT_PERMISSION_WAITING
+        if (!accountConnected(key.account.slot)) return CHAT_PERMISSION_WAITING
     }
     if (needsPermissionCheck(target)) return CHAT_PERMISSION_CHECKING
     if (isSecretDialog(key.dialogId)) return secretChatRestriction(secretChatState(secretChatOf(key.account.slot, key.dialogId)))
@@ -325,8 +325,7 @@ internal fun nativeSendRestriction(key: ChatKey, kind: MediaKind? = null, metada
         DialogObject.getMessagesStarsPrice(controller.isUserContactBlocked(key.dialogId, true))
     )
     if (stars > 0) return "此会话发送消息需支付 $stars Stars，当前独立版暂不支持付费消息确认。"
-    val peer = controller.getInputPeer(key.dialogId)
-    if (peer == null || peer is TLRPC.TL_inputPeerEmpty) return "会话地址尚未加载。"
+    val peer = controller.inputPeerOrNull(key.dialogId) ?: return "会话地址尚未加载。"
     return null
 }
 
@@ -363,7 +362,7 @@ internal fun buildCommentThreadRootPlaceholder(dialogId: Long, rootId: Int, peer
 
 /** The identity and login checked before any suspension also travel through native media preparation. */
 internal fun ChatKey.outgoingArguments(current: (() -> Boolean)? = null): SendMessageChatArguments {
-    check(permissionIdentityValid(this) && UserConfig.selectedAccount == account.slot) { "账号或锁定状态已变化。" }
+    check(account.isActive()) { "账号或锁定状态已变化。" }
     val controller = MessagesController.getInstance(account.slot)
     val chat = if (dialogId < 0) controller.getChat(-dialogId) else null
     val sender = if (chat != null && ChatObject.isChannel(chat)) {
@@ -381,7 +380,7 @@ internal fun ChatKey.outgoingArguments(current: (() -> Boolean)? = null): SendMe
 
 internal fun ChatKey.outgoingIdentity(): TLRPC.InputPeer? {
     // Inline results and an already-open poll editor submit outside the normal text/media path.
-    check(permissionConnectionReady(ConnectionsManager.getInstance(account.slot).connectionState)) { CHAT_PERMISSION_WAITING }
+    check(accountConnected(account.slot)) { CHAT_PERMISSION_WAITING }
     return outgoingArguments().confirmedSenderId.takeIf { it != 0L }?.let {
         MessagesController.getInstance(account.slot).getInputPeer(it)
     }
@@ -443,11 +442,6 @@ internal fun nativeChatBusiness(
             ?.takeIf { it.replyable && (it.id > 0 || (allowNegativeReply && it.id < 0 && it.sendState == 0)) }?.source
             ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
     }
-    /** Slow mode lets one message, or one album, through at a time. */
-    fun oneAtATime(): Boolean {
-        val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
-        return chat?.slowmode_enabled == true && !ChatObject.hasAdminRights(chat)
-    }
     fun checkSentKind(params: SendMessagesHelper.SendMessageParams) {
         check(Looper.myLooper() == Looper.getMainLooper())
         val kind = MediaKind.fromLabel(params.params["expressive_media_kind"])
@@ -474,8 +468,7 @@ internal fun nativeChatBusiness(
             check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "原生草稿已变化，请重新核对。" }
             val messages = if (attachments.isEmpty()) listOf(textSendParams(key, draft, reply, top, token, options))
                 else prepareOutgoingMedia(ApplicationLoader.applicationContext, key, draft, token, reply, top, options, photos.files, uploads)
-            check(messages.size == 1 || !oneAtATime() || messages.first().params["groupId"] != null &&
-                messages.all { it.params["groupId"] == messages.first().params["groupId"] }) {
+            check(key.sendableAtOnce(messages)) {
                 "慢速模式下一次只能发送一条消息。动图和很长的图片不能放进相册，请分开发送。"
             }
             if (attachments.isNotEmpty()) {
@@ -561,10 +554,7 @@ internal fun nativeChatBusiness(
             }
         },
         syncNativeDraft = { text, replyId ->
-            if (Looper.myLooper() == Looper.getMainLooper() &&
-                permissionIdentityValid(key) &&
-                UserConfig.selectedAccount == key.account.slot
-            ) {
+            if (Looper.myLooper() == Looper.getMainLooper() && key.account.isActive()) {
                 val existing = nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId))
                 // Never overwrite rich-text / quote / effect native drafts.
                 if (existing.simple && (existing.text != text || existing.replyId != replyId)) {
@@ -582,8 +572,7 @@ internal fun nativeChatBusiness(
             }
         },
         clearNativeDraft = {
-            check(Looper.myLooper() == Looper.getMainLooper() && permissionIdentityValid(key) &&
-                UserConfig.selectedAccount == key.account.slot) { "账号或锁定状态已变化，请重新打开会话。" }
+            check(Looper.myLooper() == Looper.getMainLooper() && key.account.isActive()) { "账号或锁定状态已变化，请重新打开会话。" }
             data.saveDraft(key.dialogId, key.topicId.toInt(), "", null, null, false, 0L)
         },
         isBlockedPeer = {
@@ -613,7 +602,7 @@ internal fun nativeChatBusiness(
 }
 
 internal fun sendNativeTypingAction(target: ChatKey, cancel: Boolean = false) {
-    if (!permissionIdentityValid(target) || target.account.slot != UserConfig.selectedAccount || target.dialogId == target.account.userId) return
+    if (!target.account.isActive() || target.dialogId == target.account.userId) return
     val controller = MessagesController.getInstance(target.account.slot)
     if (target.dialogId < 0L) {
         val chat = controller.getChat(-target.dialogId) ?: return
@@ -751,13 +740,26 @@ internal class DraftHandoff(val token: String, private val required: Int) {
         (rows.values.all { it.index == null } || rows.values.count { it.index != null } == required)
 }
 
+/** Slow mode lets one message, or one album, through at a time. */
+internal fun ChatKey.sendsOneAtATime(): Boolean {
+    val chat = if (dialogId < 0) MessagesController.getInstance(account.slot).getChat(-dialogId) else null
+    return chat?.slowmode_enabled == true && !ChatObject.hasAdminRights(chat)
+}
+
+/** Whether [messages] may go out together. In slow mode only one message, or one album, may. */
+internal fun ChatKey.sendableAtOnce(messages: List<SendMessagesHelper.SendMessageParams>): Boolean {
+    if (messages.size <= 1 || !sendsOneAtATime()) return true
+    val album = messages.first().params["groupId"]
+    return album != null && messages.all { it.params["groupId"] == album }
+}
+
 internal val HANDOFF_EVENTS: IntArray
     get() = intArrayOf(NotificationCenter.didReceiveNewMessages, NotificationCenter.messageSendError, NotificationCenter.messagesDeleted, NotificationCenter.messageReceivedByServer)
 
 private const val HANDOFF_WATCH_MS = 10 * 60_000L
 private const val HANDOFF_PATIENCE_MS = 3_000L
 
-/** A message that was submitted goes out even if its chat is left right away. */
+/** A message or a reaction that was submitted goes out even if its chat is left right away. */
 internal val submissionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
 /** Preparation outlives the composition. A second screen for the same draft must also wait. */
@@ -797,8 +799,6 @@ private fun watchHandoff(key: ChatKey, pending: LocalChatDraft, store: ChatDraft
 internal fun finishSubmission(key: ChatKey, submission: String, store: ChatDraftStore, business: ChatBusiness) {
     if (store.endSubmission(key, submission, failed = false)) business.consumeCaption(submission)
 }
-
-internal fun LocalChatDraft.hasCachedHandoff(messages: List<CachedMessage>) = cachedHandoff(messages).complete
 
 internal fun LocalChatDraft.cachedHandoff(messages: List<CachedMessage>): DraftHandoff {
     val handoff = DraftHandoff(this)

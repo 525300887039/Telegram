@@ -38,8 +38,7 @@ internal fun nativeChannelCommentsLoader(): ChannelCommentsLoader = ChannelComme
     val key = ChatKey(selection.account, selection.dialogId)
     check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开评论区。" }
     val controller = MessagesController.getInstance(selection.account.slot)
-    val peer = controller.getInputPeer(selection.dialogId)
-    check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "频道地址尚未就绪。" }
+    val peer = checkNotNull(controller.inputPeerOrNull(selection.dialogId)) { "频道地址尚未就绪。" }
     val req = TLRPC.TL_messages_getDiscussionMessage().apply {
         this.peer = peer
         this.msg_id = channelMessageId
@@ -111,7 +110,7 @@ internal fun ColumnScope.ChannelCommentsScreen(
         try {
             val account = destination.selection.account
             val channel = ChatKey(account, destination.selection.dialogId)
-            fun current() = account.slot == UserConfig.selectedAccount && permissionIdentityValid(channel)
+            fun current() = account.isActive()
             check(current()) { "账号或锁定状态已变化，请重新打开评论区。" }
             // A return to these comments also works offline. A new visit resolves the association afresh.
             val resolved = destination.visit.discussion ?: loader.resolveDiscussion(destination.selection, destination.channelMessageId)

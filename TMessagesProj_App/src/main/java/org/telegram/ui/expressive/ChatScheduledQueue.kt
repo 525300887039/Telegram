@@ -153,7 +153,7 @@ internal suspend fun <T> watchScheduledChanges(
 internal fun nativeScheduledMessagesProvider(key: ChatKey, business: ChatBusiness? = null): ScheduledMessagesProvider? {
     if (isSecretDialog(key.dialogId)) return null
     val controller = MessagesController.getInstance(key.account.slot)
-    fun current() = permissionIdentityValid(key) && UserConfig.selectedAccount == key.account.slot
+    fun current() = key.account.isActive()
     var queueVersion = 0L
     return ScheduledMessagesProvider(
         load = {
@@ -161,8 +161,8 @@ internal fun nativeScheduledMessagesProvider(key: ChatKey, business: ChatBusines
             if (!current()) {
                 emptyList()
             } else {
-                val peer = controller.getInputPeer(key.dialogId)
-                if (peer == null || peer is TLRPC.TL_inputPeerEmpty) emptyList()
+                val peer = controller.inputPeerOrNull(key.dialogId)
+                if (peer == null) emptyList()
                 else {
                     val req = TLRPC.TL_messages_getScheduledHistory().apply {
                         this.peer = peer
@@ -184,12 +184,12 @@ internal fun nativeScheduledMessagesProvider(key: ChatKey, business: ChatBusines
         sendNow = { items ->
             check(current()) { "当前账号已切换或锁定，请重新打开会话。" }
             val sender = business ?: throw NotSubmitted("请重新打开会话后立即发送。")
-            val peer = controller.getInputPeer(key.dialogId)?.takeUnless { it is TLRPC.TL_inputPeerEmpty }
+            val peer = controller.inputPeerOrNull(key.dialogId)
                 ?: error("会话地址尚未加载。")
             val version = queueVersion
             val center = NotificationCenter.getInstance(key.account.slot)
             sendScheduledNow(items, sender, readSelected = { selected ->
-                if (!permissionConnectionReady(ConnectionsManager.getInstance(key.account.slot).connectionState)) {
+                if (!accountConnected(key.account.slot)) {
                     throw NotSubmitted(CHAT_PERMISSION_WAITING)
                 }
                 val request = TLRPC.TL_messages_getScheduledMessages().apply {
@@ -214,7 +214,7 @@ internal fun nativeScheduledMessagesProvider(key: ChatKey, business: ChatBusines
         },
         delete = { ids ->
             queueVersion++
-            check(permissionIdentityValid(key) && UserConfig.selectedAccount == key.account.slot) {
+            check(key.account.isActive()) {
                 "当前账号已切换或锁定，请重新打开会话。"
             }
             if (ids.isNotEmpty()) {

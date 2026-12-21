@@ -201,8 +201,7 @@ internal suspend fun acceptExpressiveIncomingCall(
 ): Boolean {
     val account = target.accountSlot
     if (!UserConfig.isValidAccount(account)) return false
-    val config = UserConfig.getInstance(account)
-    val identity = DialogAccount(account, config.clientUserId, config.loginTime)
+    val identity = DialogAccount.of(account)
     fun matchingCall() = currentCall()?.takeIf { target.matches(it, identity, isExpressivePasscodeLocked()) }
     val call = matchingCall() ?: return false
     val isVideo = call.isCallingVideo

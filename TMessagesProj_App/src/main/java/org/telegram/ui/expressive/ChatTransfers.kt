@@ -82,7 +82,7 @@ internal fun nativeDownload(key: ChatKey, message: CachedMessage): MediaTransfer
     val loader = FileLoader.getInstance(key.account.slot)
     val name = FileLoader.getAttachFileName(attachment)
     fun checkIdentity() {
-        check(UserConfig.selectedAccount == key.account.slot && permissionIdentityValid(key)) { "请先解锁或重新打开账号。" }
+        check(key.account.isActive()) { "请先解锁或重新打开账号。" }
     }
     return MediaTransfer(
         state = {
@@ -153,7 +153,7 @@ internal suspend fun cancelActiveUpload(
     key(attempt) {
         val transfer = MediaTransfer({ state }, {}, {
             fun checkIdentity() {
-                check(UserConfig.selectedAccount == key.account.slot && permissionIdentityValid(key)) { "请先解锁或重新打开账号。" }
+                check(key.account.isActive()) { "请先解锁或重新打开账号。" }
             }
             checkIdentity()
             cancelActiveUpload(key, message, sender, attempt) {

@@ -717,7 +717,7 @@ internal fun ChatVoiceRecorderBar(controller: VoiceRecorderController, triggerRe
     }
 }
 
-private fun formatVoiceSeconds(seconds: Int): String = String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
+private fun formatVoiceSeconds(seconds: Int): String = formatVideoTime(seconds * 1000L)
 
 internal enum class RecordGesture { None, Lock, Cancel }
 

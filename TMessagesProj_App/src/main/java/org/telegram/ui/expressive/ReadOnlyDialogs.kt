@@ -389,11 +389,11 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             folders = folders,
             selectedFolderId = activeFolderId,
             onSelectFolder = { view.folderId = it },
-            onOpen = onOpen?.let { open -> { row -> if (view.query.isBlank() || activeDialogSearchAccount(selected)) open(selected, row) } },
+            onOpen = onOpen?.let { open -> { row -> if (view.query.isBlank() || selected.isActive()) open(selected, row) } },
             actions = dialogActions,
             globalSearch = globalSearch,
             offlineSearch = offlineSearch,
-            onOpenGlobalMessage = onOpenWithAnchor?.let { openAnchor -> { row, msgId -> if (activeDialogSearchAccount(selected)) openAnchor(selected, row, msgId) } },
+            onOpenGlobalMessage = onOpenWithAnchor?.let { openAnchor -> { row, msgId -> if (selected.isActive()) openAnchor(selected, row, msgId) } },
             onMultiSelectChanged = onMultiSelectChanged,
             activeDialogId = activeDialogId,
             onRefresh = {

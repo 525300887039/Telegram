@@ -118,7 +118,7 @@ internal class SeenContentReporter(private val key: ChatKey) {
 
     fun report(rows: List<CachedMessage>, opened: Boolean = false) {
         val slot = key.account.slot
-        if (isSecretDialog(key.dialogId) || !permissionIdentityValid(key) || UserConfig.selectedAccount != slot) return
+        if (isSecretDialog(key.dialogId) || !key.account.isActive()) return
         if (key.topicId == 0L) readForumTopics(slot, key.dialogId) { topic -> rows.any { it.id == topic.top_message } }
         val mentions = rows.filter { row -> row.unseenMention(opened)?.let(reported::add) == true }
         val reacted = rows.filter { row -> row.unseenReactions()?.let(reported::add) == true }

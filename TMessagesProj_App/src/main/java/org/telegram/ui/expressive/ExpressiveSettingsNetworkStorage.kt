@@ -543,22 +543,20 @@ internal class MediaCacheFiles(
 private fun mediaCacheFiles() = MediaCacheFiles(cacheDirectories(), privateCacheRoots(), publicMediaRoots())
 private fun scanCacheBuckets() = mediaCacheFiles().sizes()
 
-private fun cacheOwner(slot: Int) = UserConfig.getInstance(slot).let { DialogAccount(slot, it.getClientUserId(), it.loginTime) }
-
 /** Called from the settings screen on the main thread. Revalidate the original owner across storage and IO waits. */
-internal suspend fun clearCache(selected: Set<CacheBucket>, owner: DialogAccount = cacheOwner(UserConfig.selectedAccount)) {
+internal suspend fun clearCache(selected: Set<CacheBucket>, owner: DialogAccount = DialogAccount.of(UserConfig.selectedAccount)) {
     val slot = owner.slot
     val loader = FileLoader.getInstance(slot)
     val revision = SendMessagesHelper.mediaPreparationRevision()
     fun requireOwner(locked: Boolean) {
         val current = UserConfig.selectedAccount
-        val reason = cacheScopeProblem(owner, current, cacheOwner(current),
+        val reason = cacheScopeProblem(owner, current, DialogAccount.of(current),
             otherAccount = (0 until UserConfig.MAX_ACCOUNT_COUNT).any { it != slot && UserConfig.getInstance(it).isClientActivated },
             locked = locked)
         check(reason == null) { reason.orEmpty() }
     }
     fun requireScope() {
-        requireOwner(SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter || AndroidUtilities.needShowPasscode(false))
+        requireOwner(appLocked())
         check(!hasActiveOutgoingTransfer(slot)) { "有媒体正在发送，请稍后再清理缓存。" }
     }
     requireScope()
@@ -575,7 +573,7 @@ internal suspend fun clearCache(selected: Set<CacheBucket>, owner: DialogAccount
         withContext(Dispatchers.IO) {
             missed += cache.delete(batch, revision) { file ->
                 ensureActive()
-                requireOwner(SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter)
+                requireOwner(appLocked())
                 check(!loader.hasActiveUploads()) { "有媒体正在准备或上传，已停止清理。" }
                 loader.isLoadingFile(file.name)
             }
@@ -598,7 +596,7 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
     var sizes by remember { mutableStateOf<Map<CacheBucket, Long>>(emptyMap()) }
     var scanning by remember { mutableStateOf(true) }
     var clearing by remember { mutableStateOf(false) }
-    val owner = remember(accountSlot) { cacheOwner(accountSlot) }
+    val owner = remember(accountSlot) { DialogAccount.of(accountSlot) }
     var confirmClearOpen by remember(owner) { mutableStateOf(false) }
     var confirmResetDownloadOpen by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }

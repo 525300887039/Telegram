@@ -244,3 +244,6 @@ class DailyDriverReliabilityTest {
         }
     }
 }
+
+private suspend fun nativeCloudSearch(key: ChatKey, query: String, pinnedOnly: Boolean = false, offsetId: Int = 0, limit: Int = 50): List<CloudSearchHit> =
+    nativeChatSearchPage(ChatSearchRequest(key, query, pinnedOnly = pinnedOnly, offsetId = offsetId, limit = limit)).hits

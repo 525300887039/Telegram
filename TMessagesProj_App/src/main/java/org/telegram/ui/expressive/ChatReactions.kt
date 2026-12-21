@@ -66,9 +66,6 @@ internal fun withOwnReactions(chips: List<MessageReactionChip>, own: List<Reacti
 
 private const val SHOWN_PATIENCE_MS = 3_000L
 
-/** A reaction goes out even if its chat is left right away. */
-private val reactionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-
 /**
  * The own reactions as they were picked, ahead of Telegram. A pick shows at once, and goes back if it is refused. Taps on a
  * message whose request is still on its way wait for it, and only the last of them is sent then. Main thread only.
@@ -95,7 +92,7 @@ internal class OwnReactions(
         val id = message.id
         val underWay = id in picks
         picks[id] = reactions
-        if (!underWay) reactionScope.launch {
+        if (!underWay) submissionScope.launch {
             try {
                 var sent: List<ReactionOption>
                 do {
@@ -133,8 +130,7 @@ internal fun reactionErrorText(failure: Throwable): String {
 /** Replaces the own reactions on [message]. An empty list takes them back. */
 internal suspend fun nativeSetReactions(key: ChatKey, message: CachedMessage, reactions: List<ReactionOption>) {
     val controller = MessagesController.getInstance(key.account.slot)
-    val peer = controller.getInputPeer(key.dialogId)
-    check(peer != null && peer !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
+    val peer = checkNotNull(controller.inputPeerOrNull(key.dialogId)) { "会话地址尚未加载。" }
     val request = TLRPC.TL_messages_sendReaction().apply {
         this.peer = peer
         msg_id = message.id
@@ -170,8 +166,7 @@ internal fun reactionsChanged(old: TLRPC.MessageReactions?, new: TLRPC.MessageRe
 internal suspend fun nativePollReactions(key: ChatKey, messages: List<CachedMessage>) {
     if (isSecretDialog(key.dialogId) || !permissionIdentityValid(key)) return
     val controller = MessagesController.getInstance(key.account.slot)
-    val inputPeer = controller.getInputPeer(key.dialogId)
-    if (inputPeer == null || inputPeer is TLRPC.TL_inputPeerEmpty) return
+    val inputPeer = controller.inputPeerOrNull(key.dialogId) ?: return
     val request = TLRPC.TL_messages_getMessagesReactions().apply {
         peer = inputPeer
         id.addAll(messages.map { it.id })

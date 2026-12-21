@@ -136,8 +136,8 @@ private class FollowState {
                 NotificationsController.getInstance(account.slot)
             } else null
             nc?.setOpenedDialogId(target.dialogId, target.topicId)
-            if (target.topicId == 0L) nc?.removeNotificationsForDialog(target.dialogId)
-            else nc?.removeNotificationsForTopic(target.dialogId, target.topicId)
+            // An old notification can open history far above the latest message. Only visible reads
+            // and explicit actions may retire the outstanding message and reaction notifications.
             onDispose { nc?.setOpenedDialogId(0, 0) }
         }
         LaunchedEffect(target, mediaActive) { if (mediaActive && !permissions.ready) permissions.load() }

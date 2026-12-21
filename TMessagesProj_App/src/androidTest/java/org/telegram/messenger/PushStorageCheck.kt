@@ -17,6 +17,9 @@ import java.io.File
 internal fun NotificationsController.readFixtureThrough(topic: Long, remaining: Int) =
     removeReadNotifications(-9110, topic, 18, remaining)
 
+internal fun NotificationsController.readFixtureReactions(topic: Long, ids: List<Int>?) =
+    removeReadReactionNotifications(-9110, topic, ids)
+
 internal fun checkPushIdentity(context: Context) {
     val users = longArrayOf(123, 5_000_000_001, 0, 0)
     fun slot(raw: Any?) = PushListenerController.resolvePushAccount(raw, users)
@@ -117,7 +120,7 @@ internal fun checkPushStorage(cache: File): Pair<ArrayList<MessageObject>, Colle
         MessagesStorage.deleteStoryPushes(db, -9120, 0, 27)
         check(db.executeInt("SELECT COUNT(*) FROM story_pushes WHERE uid = -9120 AND sid = 28 AND date = ?", now - 3000) == 1)
 
-        fun preview(dialog: Long, id: Int, random: Long, reaction: Boolean = false) {
+        fun preview(dialog: Long, id: Int, random: Long, reaction: Boolean = false, topic: Int = 70, messageReaction: Boolean = false) {
             val row = TLRPC.TL_message().apply {
                 this.id = id
                 dialog_id = dialog
@@ -125,10 +128,11 @@ internal fun checkPushStorage(cache: File): Pair<ArrayList<MessageObject>, Colle
                 message = "push"
                 date = (now / 1000).toInt() - 10
                 random_id = random
-                reply_to = TLRPC.TL_messageReplyHeader().apply { forum_topic = true; reply_to_top_id = 70 }
+                reply_to = TLRPC.TL_messageReplyHeader().apply { forum_topic = true; reply_to_top_id = topic }
             }
             val push = MessageObject(0, row, "preview", "fixture", null, false, false, true, false)
             push.isStoryReactionPush = reaction
+            push.isReactionPush = messageReaction
             MessagesStorage.writePushMessage(db, push)
         }
         sql("INSERT INTO randoms_v2 VALUES(811, -1, -9110), (913, -2, ${DialogObject.makeEncryptedDialogId(3)})")
@@ -184,6 +188,7 @@ internal fun checkPushStorage(cache: File): Pair<ArrayList<MessageObject>, Colle
         check(MessagesController.unreadAfterRead(2, 19, 18, 1) == 1)
         check(MessagesController.unreadAfterRead(4, 33, 18, 2) == 2)
         check(MessagesController.unreadAfterRead(2, 19, 19, 0) == 0)
+        check(MessagesController.unreadAfterRead(2, 19, 18, 0) == 1)
         preview(-9111, 19, 0)
         preview(-9111, -29, 0, reaction = true)
         preview(-9112, 18, 0)
@@ -195,6 +200,49 @@ internal fun checkPushStorage(cache: File): Pair<ArrayList<MessageObject>, Colle
         check(db.executeInt("SELECT COUNT(*) FROM unread_push_messages WHERE uid = -9112 AND mid = 18") == 1)
         MessagesStorage.deleteReadPushes(db, -9111, 0, 19)
         check(db.executeInt("SELECT COUNT(*) FROM unread_push_messages WHERE uid = -9111") == 3)
+        // The ID of a reaction is the older message it refers to, regardless of when the reaction arrived.
+        preview(-9113, 18, 0)
+        preview(-9113, 19, 0)
+        preview(-9113, 5, 0, messageReaction = true)
+        preview(-9113, 6, 0, topic = 71, messageReaction = true)
+        preview(-9113, 7, 0, topic = 71)
+        preview(-9114, 5, 0, messageReaction = true)
+        sql("UPDATE unread_push_messages SET date = ${now / 1000} WHERE is_reaction = 1")
+        fun retained() = MessagesStorage.readPushMessages(db, 0, hashMapOf()).filter { it.dialogId == -9113L }
+        MessagesStorage.deleteReadPushes(db, -9113, 70, 18)
+        val scoped = retained()
+        check(scoped.map { it.id }.sorted() == listOf(5, 6, 7, 19)) { "Topic read through 18 retained ${scoped.map { it.id }}" }
+        check(scoped.filter { it.isReactionPush }.map { it.id }.sorted() == listOf(5, 6))
+        MessagesStorage.deleteReadPushes(db, -9113, 0, 18)
+        check(retained().map { it.id }.sorted() == listOf(5, 6, 19))
+        preview(-9113, -29, 0, reaction = true)
+        preview(-9113, 8, 0, messageReaction = true)
+        MessagesStorage.deleteReadReactionPushes(db, -9113, 71, listOf(5))
+        MessagesStorage.deleteReadReactionPushes(db, -9113, 70, emptyList())
+        check(retained().map { it.id }.sorted() == listOf(-29, 5, 6, 8, 19))
+        MessagesStorage.deleteReadReactionPushes(db, -9113, 70, listOf(5, 6, 19))
+        check(retained().map { it.id }.sorted() == listOf(-29, 6, 8, 19))
+        MessagesStorage.deleteReadReactionPushes(db, -9113, 70, null)
+        check(retained().map { it.id }.sorted() == listOf(-29, 6, 19))
+        MessagesStorage.deleteReadReactionPushes(db, -9113, 0, null)
+        check(retained().map { it.id }.sorted() == listOf(-29, 19))
+        // Ordinary read cleanup must leave reaction rows in place even when their mid is older.
+        preview(-9113, 4, 0, messageReaction = true)
+        MessagesStorage.deleteReadPushes(db, -9113, 0, 19)
+        check(retained().any { it.isReactionPush && it.id == 4 })
+        check(db.executeInt("SELECT COUNT(*) FROM unread_push_messages WHERE uid = -9114 AND mid = 5 AND is_reaction = 1") == 1)
+
+        // A topic read must update both persistent message copies. The ordinary read bit is set for
+        // every message. Only an explicit content receipt can consume a mention or playback.
+        sql("INSERT INTO messages_v2(uid, mid, read_state, out, mention) VALUES(-9115, 17, 0, 0, 1), (-9115, 18, 0, 0, 0), (-9115, 19, 0, 0, 0)")
+        sql("INSERT INTO messages_topics(uid, mid, topic_id, read_state, out, mention) VALUES(-9115, 17, 70, 0, 0, 1), (-9115, 18, 70, 0, 0, 0), (-9115, 19, 70, 0, 0, 0)")
+        MessagesStorage.markTopicMessagesAsRead(db, -9115, 70, 18)
+        check(db.executeInt("SELECT read_state FROM messages_topics WHERE uid = -9115 AND topic_id = 70 AND mid = 17") == 1)
+        check(db.executeInt("SELECT read_state FROM messages_topics WHERE uid = -9115 AND topic_id = 70 AND mid = 18") == 1)
+        check(db.executeInt("SELECT read_state FROM messages_topics WHERE uid = -9115 AND topic_id = 70 AND mid = 19") == 0)
+        check(db.executeInt("SELECT read_state FROM messages_v2 WHERE uid = -9115 AND mid = 17") == 1)
+        check(db.executeInt("SELECT read_state FROM messages_v2 WHERE uid = -9115 AND mid = 18") == 1)
+        check(db.executeInt("SELECT read_state FROM messages_v2 WHERE uid = -9115 AND mid = 19") == 0)
         return rows to stories.values
     } finally {
         db.close()

@@ -13,6 +13,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import org.telegram.messenger.ApplicationLoader
+import org.telegram.messenger.MessagesController
+import org.telegram.messenger.NotificationCenter
+import org.telegram.tgnet.ConnectionsManager
 import org.telegram.messenger.ChatObject
 import org.telegram.messenger.ExpressiveHostBridge
 import org.telegram.messenger.SharedConfig
@@ -374,6 +378,77 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     while (!has("对话文件夹") && scrollAttempts++ < 6) scrollDown()
     await("folders bridge visible") { has("对话文件夹") }
     check(openedNativeSetting.isEmpty())
+    progress("Notification settings, separate background switches, two account slots and lifecycle refresh")
+    val global = MessagesController.getGlobalNotificationsSettings()
+    val original = global.all
+    val overrides = listOf("pushService", "pushConnection")
+    val fixture = targetContext.getSharedPreferences("notification-reset-fixture", android.content.Context.MODE_PRIVATE)
+    try {
+        check(fixture.edit().clear().putBoolean("pushService", true).putBoolean("pushConnection", false).putInt("mute", 1).commit())
+        check(MessagesController.resetNotificationSettings(0, fixture).commit())
+        check(fixture.all == mapOf("pushService" to true, "pushConnection" to false))
+        check(MessagesController.resetNotificationSettings(1, fixture).commit() && fixture.all.isEmpty())
+        check(MessagesController.resetNotificationSettings(0, fixture).commit() && fixture.all.isEmpty())
+    } finally { fixture.edit().clear().commit() }
+    val connections = (0..1).map { ConnectionsManager.getInstance(it) }
+    var settingsSlot by mutableIntStateOf(0)
+    fun checkBackgroundValues(enabled: Boolean) {
+        check(connections.all { it.isPushConnectionEnabled == enabled })
+        check(ApplicationLoader.isPushServiceEnabled() != enabled)
+    }
+    try {
+        check(global.edit().putBoolean("pushService", false).putBoolean("pushConnection", false).commit())
+        runOnMainSync {
+            checkNotNull(composeView(activity.window.decorView)).setContent {
+                ExpressiveTheme(dark = false, dynamicColor = false) {
+                    Column(Modifier.fillMaxSize().systemBarsPadding()) { ExpressiveNotificationsSettingsScreen(settingsSlot) }
+                }
+            }
+        }
+        await("both notification switches") { has("后台保活服务") && has("后台网络连接") && has("推送通道状态") }
+        check(nodes().any { it.text?.contains("当前账号尚未确认注册") == true })
+        tap("后台网络连接")
+        checkBackgroundValues(true)
+        capture("notifications-slot0")
+        runOnMainSync { settingsSlot = 1 }
+        settle()
+        tap("后台网络连接")
+        tap("后台保活服务")
+        checkBackgroundValues(false)
+        val controller = MessagesController.getInstance(1)
+        runOnMainSync {
+            controller.registeringForPush = true
+            NotificationCenter.getInstance(1).postNotificationName(NotificationCenter.notificationsSettingsUpdated)
+        }
+        await("new account push observer") { nodes().any { it.text?.contains("当前账号正在注册") == true } }
+        // Calling Activity.onResume directly skips Android's lifecycle dispatch. Use an actual round trip.
+        runOnMainSync {
+            activity.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.fromParts("package", targetContext.packageName, null)))
+        }
+        await("system settings opened") {
+            val pkg = uiAutomation.rootInActiveWindow?.packageName?.toString()
+            pkg != null && pkg != targetContext.packageName && !activity.hasWindowFocus()
+        }
+        settle()
+        runOnMainSync { controller.registeringForPush = false }
+        check(uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK))
+        await("registration refreshed on resume") { nodes().any { it.text?.contains("当前账号尚未确认注册") == true } }
+        capture("notifications-slot1")
+        progress("notification settings restored from device overrides after slot change and resume")
+    } finally {
+        runOnMainSync {
+            MessagesController.getInstance(1).registeringForPush = false
+            val reset = global.edit()
+            for (key in overrides) {
+                val old = original[key] as? Boolean
+                if (old == null) reset.remove(key) else reset.putBoolean(key, old)
+            }
+            check(reset.commit())
+            ApplicationLoader.startPushService()
+            ConnectionsManager.refreshPushConnections()
+        }
+    }
     progress("camera: unconsumed result survives a second activity recreation without launching a camera")
     val file = File(targetContext.filesDir, "cache/expressive-camera/camera_${java.util.UUID.randomUUID()}.jpg")
     val target = ChatKey(account, sel.dialogId, 42).cameraTarget

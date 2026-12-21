@@ -24,7 +24,7 @@ internal fun LockedReplyBanner(
     val sameTopic = first.topicId == key.topicId
     var opened by remember(key, store) { mutableStateOf(false) }
     var error by remember(first) { mutableStateOf<String?>(null) }
-    TextButton(onClick = { opened = true }) { Text("锁定时有 ${replies.size} 条通知回复未发送，点击查看") }
+    TextButton(onClick = { opened = true }) { Text("有 ${replies.size} 条通知回复未发送，点击查看") }
     if (!opened) return
     fun remove() {
         store.removeLockedReply(key.copy(topicId = first.topicId), first)

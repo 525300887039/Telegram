@@ -9,7 +9,10 @@ import org.telegram.messenger.ExpressiveEntryIntent
 import org.telegram.messenger.checkDatabaseMigration
 import org.telegram.messenger.checkPushIdentity
 import org.telegram.messenger.checkPushStorage
+import org.telegram.messenger.checkNotificationReads
 import org.telegram.messenger.readFixtureThrough
+import org.telegram.messenger.readFixtureReactions
+import org.telegram.messenger.support.LongSparseIntArray
 import org.telegram.messenger.MessageObject
 import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.NotificationsController
@@ -189,7 +192,6 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
         } finally {
             runOnMainSync { center.removeObserver(onReload, NotificationCenter.dialogsUnreadCounterChanged) }
         }
-        val before = controller.totalUnreadCount
         fun deliver(vararg rows: MessageObject) {
             val done = java.util.concurrent.CountDownLatch(1)
             runOnMainSync { controller.processNewMessages(arrayListOf(*rows), true, false, done) }
@@ -198,6 +200,9 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
         fun promoted(channel: Long) = MessageObject(0, push(channel, 18, 70, 811).messageOwner.apply {
             message = "actual row"; from_scheduled = true
         }, false, false)
+        // The counter event can reach the UI before the notification queue finishes its restore render.
+        deliver(foreign)
+        val before = controller.totalUnreadCount
         val renders = controller.renders
         deliver(promoted(9110), promoted(9111), promoted(9110))
         val after = controller.totalUnreadCount
@@ -319,18 +324,87 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
             ), null, null, null, null)
         }
         controller.readFixtureThrough(70, -1)
+        controller.processDialogsUpdateRead(LongSparseIntArray().apply { put(-9110, 0) })
         deliver(foreign)
-        check(controller.totalUnreadCount == 3 && controller.pushMessagesSnapshot.map { it.id }.sorted() == listOf(0, 17, 19))
+        check(controller.totalUnreadCount == 3 && controller.pushMessagesSnapshot.map { it.id }.sorted() == listOf(0, 17, 19)) {
+            "Zero count after a topic read erased a sibling, newer row or unresolved preview: ${controller.pushMessagesSnapshot.map { it.id }}"
+        }
         controller.readFixtureThrough(0, 0)
         deliver(foreign)
         check(controller.totalUnreadCount == 2 && controller.pushMessagesSnapshot.map { it.id }.sorted() == listOf(0, 19))
         report("bounded notification read retains newer messages, unresolved previews and sibling topics")
+        fun checkNotifications(vararg expected: Int) {
+            deliver(foreign) // Drain the notification queue before reading the snapshot.
+            val ids = controller.pushMessagesSnapshot.map { it.id }.sorted()
+            check(ids == expected.sorted() && controller.totalUnreadCount == expected.size) {
+                "Expected ${expected.toList()}, retained $ids, count=${controller.totalUnreadCount}"
+            }
+        }
+        runOnMainSync {
+            controller.processLoadedUnreadMessages(LongSparseArray(), null, arrayListOf(
+                push(9110, 18, 70), push(9110, 19, 70), push(9110, 7, 71),
+                push(9110, 5, 70).apply { isReactionPush = true }, push(9110, 6, 71).apply { isReactionPush = true }
+            ), null, null, null, null)
+        }
+        checkNotifications(5, 6, 7, 18, 19)
+        controller.readFixtureThrough(70, -1)
+        checkNotifications(5, 6, 7, 19)
+        controller.readFixtureThrough(0, 0)
+        checkNotifications(5, 6, 19)
+        controller.processReadMessages(LongSparseIntArray().apply { put(-9110, 18) }, 0, 0, 0, false)
+        controller.processReadMessages(null, -9110, 0, 5, true)
+        checkNotifications(5, 6, 19)
+        report("message and topic reads preserve newer reactions to older messages in SQLite and memory")
+        controller.readFixtureReactions(71, listOf(5))
+        controller.readFixtureReactions(70, emptyList())
+        checkNotifications(5, 6, 19)
+        controller.readFixtureReactions(70, listOf(5, 6, 19))
+        checkNotifications(6, 19)
+        controller.processDialogsUpdateRead(LongSparseIntArray().apply { put(-9110, 0) })
+        checkNotifications(6, 19)
+        controller.processReadMessages(LongSparseIntArray().apply { put(-9110, 19) }, 0, 0, 0, false)
+        checkNotifications(6)
+        controller.readFixtureReactions(70, null)
+        checkNotifications(6)
+        controller.readFixtureReactions(71, null)
+        checkNotifications()
+        runOnMainSync {
+            controller.processLoadedUnreadMessages(LongSparseArray(), null, arrayListOf(
+                push(9110, 5, 70).apply { isReactionPush = true }, push(9110, 6, 71).apply { isReactionPush = true },
+                push(9111, 5, 70).apply { isReactionPush = true }, push(9110, 19, 70)
+            ), null, null, null, null)
+        }
+        controller.readFixtureReactions(0, null)
+        checkNotifications(5, 19)
+        check(controller.pushMessagesSnapshot.single { it.isReactionPush }.dialogId == -9111L)
+        controller.removeNotificationsForDialog(-9111)
+        checkNotifications(19)
+        controller.removeDeletedHisoryFromNotifications(LongSparseIntArray().apply { put(-9110, 19) })
+        checkNotifications()
+        report("explicit reaction reads are scoped by dialog, topic and id and survive count updates")
+        runOnMainSync {
+            controller.processLoadedUnreadMessages(LongSparseArray(), null, arrayListOf(
+                push(9110, 18, 70), push(9110, 19, 70), push(9110, 0, 70, 921),
+                scheduled(9110, 17), push(9110, 5, 70).apply { isReactionPush = true }
+            ), null, null, null, null)
+        }
+        checkNotifications(0, 5, 17, 18, 19)
+        val beforeInbox = controller.renders
+        controller.processReadMessages(LongSparseIntArray().apply { put(-9110, 18) }, 0, 0, 0, false)
+        checkNotifications(0, 5, 17, 19)
+        check(controller.renders > beforeInbox && !controller.alerted) { "Read without a count update left a stale system notification" }
+        controller.processDialogsUpdateRead(LongSparseIntArray().apply { put(-9110, 0) })
+        checkNotifications(0, 5, 17, 19)
+        controller.removeNotificationsForDialog(-9110)
+        checkNotifications()
+        report("read boundaries survive a late zero count and redraw without a count change")
     } finally {
         runOnMainSync {
             center.removeObserver(observer, NotificationCenter.dialogsUnreadCounterChanged)
             center.removeObserver(controller, NotificationCenter.fileLoaded)
         }
     }
+    checkNotificationReads(::report)
     val historyIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/telegram")).apply {
         addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
     }

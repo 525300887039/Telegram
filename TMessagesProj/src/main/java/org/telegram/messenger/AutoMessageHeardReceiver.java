@@ -12,8 +12,6 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 
-import org.telegram.tgnet.TLRPC;
-
 public class AutoMessageHeardReceiver extends BroadcastReceiver {
 
     @Override
@@ -24,40 +22,18 @@ public class AutoMessageHeardReceiver extends BroadcastReceiver {
         long dialogId = intent.getLongExtra("dialog_id", 0);
         long topicId = intent.getLongExtra("topic_id", 0);
         int maxId = intent.getIntExtra("max_id", 0);
-        if (dialogId == 0 || maxId <= 0 || topicId < 0 || DialogObject.isEncryptedDialog(dialogId)) return;
-        AccountInstance accountInstance = AccountInstance.getInstance(currentAccount);
-        MessagesController controller = accountInstance.getMessagesController();
-        Runnable markRead = () -> {
+        if (maxId <= 0 || !DialogObject.isUserDialog(dialogId) && !DialogObject.isChatDialog(dialogId)) return;
+        AccountInstance account = AccountInstance.getInstance(currentAccount);
+        ExpressiveEntryIntent.withNotificationPeer(this, intent, account, dialogId, () -> {
+            if (ExpressiveEntryIntent.unlockedNotificationAccount(intent) != currentAccount) return;
+            MessagesController controller = account.getMessagesController();
+            if (controller.isMonoForum(dialogId)) {
+                if (!DialogObject.isUserDialog(topicId) && !DialogObject.isChatDialog(topicId)) return;
+            } else if (topicId < 0 || topicId > Integer.MAX_VALUE || controller.isForum(dialogId) && topicId == 0) {
+                return;
+            }
+            // Only acknowledge the message range carried by this action.
             controller.markDialogAsRead(dialogId, maxId, maxId, 0, false, topicId, 0, true, 0);
-            controller.markReactionsAsRead(dialogId, topicId);
-        };
-        if (DialogObject.isUserDialog(dialogId)) {
-            TLRPC.User user = accountInstance.getMessagesController().getUser(dialogId);
-            if (user == null) {
-                Utilities.globalQueue.postRunnable(() -> {
-                    TLRPC.User user1 = accountInstance.getMessagesStorage().getUserSync(dialogId);
-                    AndroidUtilities.runOnUIThread(() -> {
-                        if (user1 == null || ExpressiveEntryIntent.unlockedNotificationAccount(intent) != currentAccount) return;
-                        controller.putUser(user1, true);
-                        markRead.run();
-                    });
-                });
-                return;
-            }
-        } else if (DialogObject.isChatDialog(dialogId)) {
-            TLRPC.Chat chat = accountInstance.getMessagesController().getChat(-dialogId);
-            if (chat == null) {
-                Utilities.globalQueue.postRunnable(() -> {
-                    TLRPC.Chat chat1 = accountInstance.getMessagesStorage().getChatSync(-dialogId);
-                    AndroidUtilities.runOnUIThread(() -> {
-                        if (chat1 == null || ExpressiveEntryIntent.unlockedNotificationAccount(intent) != currentAccount) return;
-                        controller.putChat(chat1, true);
-                        markRead.run();
-                    });
-                });
-                return;
-            }
-        }
-        markRead.run();
+        }, () -> {});
     }
 }

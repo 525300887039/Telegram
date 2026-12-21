@@ -1249,9 +1249,9 @@ public class TopicsController extends BaseController {
                             topic.top_message = update.topMessageId;
                             topic.unread_count = update.unreadCount;
                             topic.unread_mentions_count = update.unreadMentions;
-                            topicsByTopMsgId.put(messageHash(topic.top_message, -update.dialogId), topic);
+                            if (topic.top_message != 0) topicsByTopMsgId.put(messageHash(topic.top_message, -update.dialogId), topic);
                         }
-                        if (update.totalMessagesCount > 0) {
+                        if (update.totalMessagesCount >= 0) {
                             topic.totalMessagesCount = update.totalMessagesCount;
                         }
                         changedDialogs.add(-update.dialogId);

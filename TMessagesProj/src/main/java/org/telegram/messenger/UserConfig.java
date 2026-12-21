@@ -31,7 +31,26 @@ public class UserConfig extends BaseController {
     private final Object sync = new Object();
     private volatile boolean configLoaded;
     private TLRPC.User currentUser;
-    public boolean registeredForPush;
+    private long registeredPushVersion;
+    private long registeredPushOwner;
+    private int registeredPushLogin;
+
+    public boolean isRegisteredForPush() {
+        synchronized (sync) {
+            return registeredPushVersion != 0 && registeredPushVersion == SharedConfig.pushTokenVersion &&
+                    registeredPushOwner != 0 && registeredPushOwner == getClientUserId() && registeredPushLogin == loginTime;
+        }
+    }
+
+    void confirmPushRegistration(long version) {
+        synchronized (sync) {
+            registeredPushVersion = version;
+            registeredPushOwner = version == 0 ? 0 : getClientUserId();
+            registeredPushLogin = version == 0 ? 0 : loginTime;
+        }
+        saveConfig(false);
+    }
+
     public int lastSendMessageId = -210000;
     public int lastBroadcastId = -1;
     public int contactsSavedCount;
@@ -64,7 +83,25 @@ public class UserConfig extends BaseController {
     public boolean suggestContacts = true;
     public boolean showCallsTab;
     public boolean hasSecureData;
-    public int loginTime;
+    public volatile int loginTime;
+    private volatile long loginGeneration;
+
+    // The same account can sign out and sign back in within one second. Reusing a slot
+    // must invalidate in-flight requests even when both the ID and timestamp match.
+    final class Login {
+        final long generation = loginGeneration;
+        final long userId = getClientUserId();
+        final int time = loginTime;
+
+        boolean isCurrent() {
+            return UserConfig.getInstance(currentAccount) == UserConfig.this && generation == loginGeneration &&
+                    userId == getClientUserId() && time == loginTime;
+        }
+    }
+
+    Login captureLogin() {
+        return new Login();
+    }
     public TLRPC.TL_help_termsOfService unacceptedTermsOfService;
     public long autoDownloadConfigLoadTime;
 
@@ -146,7 +183,10 @@ public class UserConfig extends BaseController {
                     if (currentAccount == 0) {
                         editor.putInt("selectedAccount", selectedAccount);
                     }
-                    editor.putBoolean("registeredForPush", registeredForPush);
+                    editor.remove("registeredForPush");
+                    editor.putLong("registeredPushVersion", registeredPushVersion);
+                    editor.putLong("registeredPushOwner", registeredPushOwner);
+                    editor.putInt("registeredPushLogin", registeredPushLogin);
                     editor.putInt("lastSendMessageId", lastSendMessageId);
                     editor.putInt("contactsSavedCount", contactsSavedCount);
                     editor.putInt("lastBroadcastId", lastBroadcastId);
@@ -297,7 +337,9 @@ public class UserConfig extends BaseController {
             if (currentAccount == 0) {
                 selectedAccount = preferences.getInt("selectedAccount", 0);
             }
-            registeredForPush = preferences.getBoolean("registeredForPush", false);
+            registeredPushVersion = preferences.getLong("registeredPushVersion", 0);
+            registeredPushOwner = preferences.getLong("registeredPushOwner", 0);
+            registeredPushLogin = preferences.getInt("registeredPushLogin", 0);
             lastSendMessageId = preferences.getInt("lastSendMessageId", -210000);
             contactsSavedCount = preferences.getInt("contactsSavedCount", 0);
             lastBroadcastId = preferences.getInt("lastBroadcastId", -1);
@@ -459,13 +501,16 @@ public class UserConfig extends BaseController {
     }
 
     public void clearConfig() {
+        loginGeneration++;
         getPreferences().edit().clear().apply();
 
         sharingMyLocationUntil = 0;
         lastMyLocationShareTime = 0;
         currentUser = null;
         clientUserId = 0;
-        registeredForPush = false;
+        registeredPushVersion = 0;
+        registeredPushOwner = 0;
+        registeredPushLogin = 0;
         contactsSavedCount = 0;
         lastSendMessageId = -210000;
         lastBroadcastId = -1;

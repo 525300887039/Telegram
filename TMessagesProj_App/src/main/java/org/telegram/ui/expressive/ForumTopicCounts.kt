@@ -45,7 +45,6 @@ internal fun readForumTopics(slot: Int, dialogId: Long, which: (TLRPC.TL_forumTo
         if (!which(topic)) continue
         MessagesController.getInstance(slot)
             .markDialogAsRead(dialogId, topic.top_message, 0, topic.topMessage?.date ?: 0, false, topic.id.toLong(), 0, true, 0)
-        MessagesStorage.getInstance(slot).updateRepliesMaxReadId(-dialogId, topic.id.toLong(), topic.top_message, 0, true)
     }
 }
 

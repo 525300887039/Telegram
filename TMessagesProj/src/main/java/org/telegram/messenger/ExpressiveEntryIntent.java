@@ -1,9 +1,12 @@
 package org.telegram.messenger;
 
 import android.app.Activity;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+
+import org.telegram.tgnet.TLRPC;
 
 /**
  * Cross-module entry point resolver from :TMessagesProj to standalone Compose host
@@ -75,6 +78,50 @@ public final class ExpressiveEntryIntent {
 
     static int unlockedNotificationAccount(Intent intent) {
         return isAppLocked() ? -1 : notificationAccount(intent);
+    }
+
+    /** A short peer lookup must finish before the receiver can be reclaimed. All callbacks run on the UI thread. */
+    static void withNotificationPeer(BroadcastReceiver receiver, Intent intent, AccountInstance account, long dialogId,
+                                     Runnable ready, Runnable unavailable) {
+        MessagesController controller = account.getMessagesController();
+        boolean user = DialogObject.isUserDialog(dialogId);
+        if (user ? controller.getUser(dialogId) != null : controller.getChat(-dialogId) != null) {
+            ready.run();
+            return;
+        }
+        BroadcastReceiver.PendingResult pending = receiver.goAsync();
+        class Lookup {
+            boolean finished;
+            final Runnable timeout = () -> finish(null, null);
+
+            void finish(TLRPC.User storedUser, TLRPC.Chat storedChat) {
+                if (finished) return;
+                finished = true;
+                AndroidUtilities.cancelRunOnUIThread(timeout);
+                try {
+                    if (notificationAccount(intent) != account.getCurrentAccount()) return;
+                    if (user && storedUser != null && storedUser.id == dialogId) {
+                        controller.putUser(storedUser, true);
+                    } else if (!user && storedChat != null && storedChat.id == -dialogId) {
+                        controller.putChat(storedChat, true);
+                    } else {
+                        unavailable.run();
+                        return;
+                    }
+                    ready.run();
+                } finally {
+                    if (pending != null) pending.finish();
+                }
+            }
+        }
+        Lookup lookup = new Lookup();
+        AndroidUtilities.runOnUIThread(lookup.timeout, 5000);
+        MessagesStorage storage = account.getMessagesStorage();
+        if (!storage.getStorageQueue().postRunnable(() -> {
+            TLRPC.User storedUser = user ? storage.getUser(dialogId) : null;
+            TLRPC.Chat storedChat = user ? null : storage.getChat(-dialogId);
+            AndroidUtilities.runOnUIThread(() -> lookup.finish(storedUser, storedChat));
+        })) lookup.timeout.run();
     }
 
     @SuppressWarnings("unchecked")

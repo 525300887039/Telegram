@@ -62,6 +62,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.io.FileInputStream;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -400,6 +401,7 @@ public class MessagesStorage extends BaseController {
                 NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.onDatabaseMigration, false);
             }
         });
+        restoreHistoryCursors();
         checkDeferredIndexes();
         loadDialogFilters();
         loadUnreadMessages();
@@ -1229,6 +1231,8 @@ public class MessagesStorage extends BaseController {
     }
 
     private void cleanupInternal(boolean deleteFiles) {
+        historyCursors.clear();
+        dialogIsForumTyped.clear();
         if (deleteFiles) {
             reset();
         } else {
@@ -1389,8 +1393,10 @@ public class MessagesStorage extends BaseController {
             return 0;
         }
         long id = lastTaskId.getAndAdd(1);
+        UserConfig.Login login = getUserConfig().captureLogin();
         storageQueue.postRunnable(() -> {
             try {
+                if (!login.isCurrent()) return;
                 SQLitePreparedStatement state = database.executeFast("REPLACE INTO pending_tasks VALUES(?, ?)");
                 state.bindLong(1, id);
                 state.bindByteBuffer(2, data);
@@ -1406,7 +1412,7 @@ public class MessagesStorage extends BaseController {
     }
 
     public void removePendingTask(long id) {
-        storageQueue.postRunnable(() -> {
+        postForCurrentLogin(() -> {
             try {
                 database.executeFast("DELETE FROM pending_tasks WHERE id = " + id).stepThis().dispose();
             } catch (Exception e) {
@@ -1674,7 +1680,7 @@ public class MessagesStorage extends BaseController {
     }
 
     public void saveChannelPts(long channelId, int pts) {
-        storageQueue.postRunnable(() -> {
+        postForCurrentLogin(() -> {
             try {
                 SQLitePreparedStatement state = database.executeFast("UPDATE dialogs SET pts = ? WHERE did = ?");
                 state.bindInteger(1, pts);
@@ -1709,7 +1715,7 @@ public class MessagesStorage extends BaseController {
     }
 
     public void saveDiffParams(int seq, int pts, int date, int qts) {
-        storageQueue.postRunnable(() -> saveDiffParamsInternal(seq, pts, date, qts));
+        postForCurrentLogin(() -> saveDiffParamsInternal(seq, pts, date, qts));
     }
 
     public void updateMutedDialogsFiltersCounters() {
@@ -1826,10 +1832,30 @@ public class MessagesStorage extends BaseController {
         });
     }
 
+    // Written only by storageQueue. The notification queue checks this just before
+    // replacing its in-memory rows with a previously loaded snapshot.
+    private volatile long pushPreviewVersion;
+
+    long getPushPreviewVersion() {
+        return pushPreviewVersion;
+    }
+
     public void putPushMessage(MessageObject message) {
-        storageQueue.postRunnable(() -> {
+        UserConfig.Login login = getUserConfig().captureLogin();
+        executeInStorageQueue(() -> {
+            if (!login.isCurrent()) return;
             try {
+                if (!message.isStoryReactionPush && !message.isOauthPush && isRemovedMessage(message.messageOwner)) return;
+                // The old renderer skipped duplicate ordinary pushes. Keep the existing preview
+                // (especially a newer reaction on this mid), but allow a genuine message edit.
+                if (!message.isReactionPush && !message.isStoryReactionPush && message.getId() > 0) {
+                    Integer type = database.executeInt("SELECT COALESCE(is_reaction, 0) FROM unread_push_messages WHERE uid = ? AND mid = ?",
+                            message.getDialogId(), message.getId());
+                    if (type != null && (type != 0 || !message.localEdit)) return;
+                }
+                resolveNotificationTopic(message);
                 writePushMessage(database, message);
+                pushPreviewVersion++;
             } catch (Exception e) {
                 checkSQLException(e);
             }
@@ -1863,8 +1889,9 @@ public class MessagesStorage extends BaseController {
             } else {
                 state.bindString(8, message.localUserName);
             }
-            state.bindInteger(9, (message.localType == 2 ? 1 : 0) | (message.localChannel ? 2 : 0));
-            state.bindLong(10, MessageObject.getTopicId(message.currentAccount, message.messageOwner, false));
+            state.bindInteger(9, (message.localType == 2 ? 1 : 0) | (message.localChannel ? 2 : 0) |
+                    (message.messageOwner.from_scheduled ? 4 : 0));
+            state.bindLong(10, NotificationsController.notificationTopic(message));
             state.bindInteger(11, message.isStoryReactionPush ? 2 : message.isReactionPush ? 1 : 0);
             state.step();
         } finally {
@@ -2413,9 +2440,8 @@ public class MessagesStorage extends BaseController {
 
     public void saveTopics(long dialogId, List<TLRPC.TL_forumTopic> topics, boolean replace, boolean useQueue, int date) {
         if (useQueue) {
-            storageQueue.postRunnable(() -> {
-                saveTopicsInternal(dialogId, topics, replace, true, date);
-            });
+            List<TLRPC.TL_forumTopic> snapshot = new ArrayList<>(topics);
+            postForCurrentLogin(() -> saveTopicsInternal(dialogId, snapshot, replace, true, date));
         } else {
             saveTopicsInternal(dialogId, topics, replace, false, date);
         }
@@ -2424,33 +2450,35 @@ public class MessagesStorage extends BaseController {
     private void saveTopicsInternal(long dialogId, List<TLRPC.TL_forumTopic> topics, boolean replace, boolean inTransaction, int date) {
         SQLitePreparedStatement state = null;
         try {
-            HashSet<Integer> existingTopics = new HashSet<>();
-            HashMap<Integer, Integer> pinnedValues = new HashMap<>();
-            for (int i = 0; i < topics.size(); i++) {
-                TLRPC.TL_forumTopic topic = topics.get(i);
-                SQLiteCursor cursor = database.queryFinalized("SELECT did, pinned FROM topics WHERE did = " + dialogId + " AND topic_id = " + topic.id);
-                boolean exist = cursor.next();
-                if (exist) {
-                    pinnedValues.put(i, cursor.intValue(2));
-                }
-                cursor.dispose();
-                cursor = null;
-                if (exist) {
-                    existingTopics.add(i);
+            HashMap<Long, Integer> pinnedValues = new HashMap<>();
+            boolean mono = isMonoForum(dialogId);
+            for (TLRPC.TL_forumTopic topic : topics) {
+                long topicId = mono ? DialogObject.getPeerDialogId(topic.from_id) : topic.id;
+                SQLiteCursor cursor = database.queryFinalized("SELECT pinned, max_read_id FROM topics WHERE did = ? AND topic_id = ?", dialogId, topicId);
+                try {
+                    if (cursor.next()) {
+                        pinnedValues.put(topicId, cursor.intValue(0));
+                        rememberCursor(readKey(dialogId, topicId), cursor.intValue(1));
+                    }
+                } finally {
+                    cursor.dispose();
                 }
             }
+            if (inTransaction) database.beginTransaction();
             if (replace) {
                 database.executeFast("DELETE FROM topics WHERE did = " + dialogId).stepThis().dispose();
             }
             state = database.executeFast("REPLACE INTO topics VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-            if (inTransaction) {
-                database.beginTransaction();
-            }
-
-            for (int i = 0; i < topics.size(); i++) {
-                TLRPC.TL_forumTopic topic = topics.get(i);
-                long topicId = isMonoForum(dialogId) ? DialogObject.getPeerDialogId(topic.from_id): topic.id;
-                boolean exist = existingTopics.contains(i);
+            for (TLRPC.TL_forumTopic topic : topics) {
+                long topicId = mono ? DialogObject.getPeerDialogId(topic.from_id) : topic.id;
+                boolean exist = pinnedValues.containsKey(topicId);
+                String key = readKey(dialogId, topicId);
+                rememberCursor(key, topic.read_inbox_max_id);
+                Integer known = historyCursors.get(key);
+                int readMax = known == null ? 0 : known;
+                if (readMax > 0) advanceCursor(key, readMax);
+                boolean cleared = isCleared(dialogId, topic.top_message) || isDeleted(dialogId < 0 ? dialogId : 0, topic.top_message);
+                boolean covered = topic.top_message > 0 && topic.top_message <= readMax;
 
                 state.requery();
                 state.bindLong(1, dialogId);
@@ -2459,22 +2487,22 @@ public class MessagesStorage extends BaseController {
                 topic.serializeToStream(data);
 
                 state.bindByteBuffer(3, data);
-                state.bindInteger(4, topic.top_message);
+                state.bindInteger(4, cleared ? 0 : topic.top_message);
 
                 NativeByteBuffer messageData = new NativeByteBuffer(topic.topicStartMessage.getObjectSize());
                 topic.topicStartMessage.serializeToStream(messageData);
                 state.bindByteBuffer(5, messageData);
-                state.bindInteger(6, topic.unread_count);
-                state.bindInteger(7, topic.read_inbox_max_id);
-                state.bindInteger(8, topic.unread_mentions_count);
+                state.bindInteger(6, cleared || covered ? 0 : topic.unread_count);
+                state.bindInteger(7, readMax);
+                state.bindInteger(8, cleared ? 0 : topic.unread_mentions_count);
                 state.bindInteger(9, topic.unread_reactions_count);
                 state.bindInteger(10, topic.read_outbox_max_id);
-                if (topic.isShort && pinnedValues.containsKey(i)) {
-                    state.bindInteger(11, pinnedValues.get(i));
+                if (topic.isShort && exist) {
+                    state.bindInteger(11, pinnedValues.get(topicId));
                 } else {
                     state.bindInteger(11, topic.pinned ? 1 + topic.pinnedOrder : 0);
                 }
-                state.bindInteger(12, topic.totalMessagesCount);
+                state.bindInteger(12, cleared ? 0 : topic.totalMessagesCount);
                 state.bindInteger(13, topic.hidden ? 1 : 0);
                 state.bindInteger(14, date);
                 state.bindInteger(15, topic.nopaid_messages_exception ? 1 : 0);
@@ -2497,7 +2525,7 @@ public class MessagesStorage extends BaseController {
                     SQLitePreparedStatement state_media_holes = database.executeFast("REPLACE INTO media_holes_topics VALUES(?, ?, ?, ?, ?)");
                     createFirstHoles(dialogId, state_holes, state_media_holes, topic.top_message, topicId);
                     state_holes.dispose();
-                    state_holes.dispose();
+                    state_media_holes.dispose();
                 }
             }
             resetAllUnreadCounters(false);
@@ -2509,7 +2537,7 @@ public class MessagesStorage extends BaseController {
             if (state != null) {
                 state.dispose();
             }
-            database.commitTransaction();
+            if (inTransaction) database.commitTransaction();
         }
     }
 
@@ -4597,7 +4625,8 @@ public class MessagesStorage extends BaseController {
         // A newer message in another dialog says nothing about whether this preview was delivered.
         db.executeFast("DELETE FROM unread_push_messages WHERE COALESCE(is_reaction, 0) = 0 AND (" +
                 "(mid > 0 AND (EXISTS (SELECT 1 FROM messages_v2 m WHERE m.uid = unread_push_messages.uid AND m.mid = unread_push_messages.mid) " +
-                "OR EXISTS (SELECT 1 FROM dialogs d WHERE d.did = unread_push_messages.uid AND d.inbox_max >= unread_push_messages.mid))) " +
+                "OR ((COALESCE(flags, 0) & 4) = 0 AND (EXISTS (SELECT 1 FROM dialogs d WHERE d.did = unread_push_messages.uid AND d.inbox_max >= unread_push_messages.mid) " +
+                "OR EXISTS (SELECT 1 FROM topics t WHERE t.did = unread_push_messages.uid AND t.topic_id = unread_push_messages.topicId AND t.topic_id != 0 AND t.max_read_id >= unread_push_messages.mid))))) " +
                 "OR (COALESCE(mid, 0) = 0 AND random != 0 AND EXISTS (SELECT 1 FROM randoms_v2 r WHERE r.random_id = unread_push_messages.random " +
                 "AND (r.uid = unread_push_messages.uid OR (unread_push_messages.uid = " + NotificationsController.globalSecretChatId +
                 " AND r.uid >= " + DialogObject.makeEncryptedDialogId(0) + ")))))").stepThis().dispose();
@@ -4615,18 +4644,19 @@ public class MessagesStorage extends BaseController {
                 String name = cursor.isNull(6) ? null : cursor.stringValue(6);
                 String userName = cursor.isNull(7) ? null : cursor.stringValue(7);
                 int flags = cursor.intValue(8);
-                int topicId = cursor.intValue(9);
+                long topicId = cursor.longValue(9);
                 if (MessageObject.getFromChatId(message) == 0 && DialogObject.isUserDialog(message.dialog_id)) {
                     message.from_id = new TLRPC.TL_peerUser();
                     message.from_id.user_id = message.dialog_id;
                 }
-                if (topicId != 0) {
+                if (topicId > 0 && topicId <= Integer.MAX_VALUE && message.saved_peer_id == null) {
                     message.reply_to = new TLRPC.TL_messageReplyHeader();
                     message.reply_to.forum_topic = true;
-                    message.reply_to.reply_to_top_id = topicId;
+                    message.reply_to.reply_to_top_id = (int) topicId;
                 }
 
                 MessageObject messageObject = new MessageObject(account, message, messageText, name, userName, (flags & 1) != 0, (flags & 2) != 0, (message.flags & 0x80000000) != 0, false);
+                messageObject.notificationTopicId = topicId;
                 final int is_reaction = cursor.intValue(10);
                 messageObject.isReactionPush = is_reaction == 1;
                 messageObject.isStoryReactionPush = is_reaction == 2;
@@ -4697,10 +4727,10 @@ public class MessagesStorage extends BaseController {
     }
 
     public void loadUnreadMessages() {
-        final long userId = getUserConfig().getClientUserId();
-        final int loginTime = getUserConfig().loginTime;
+        UserConfig.Login login = getUserConfig().captureLogin();
+        final long userId = login.userId;
         storageQueue.postRunnable(() -> {
-            if (getUserConfig().getClientUserId() != userId || getUserConfig().loginTime != loginTime) return;
+            if (!login.isCurrent()) return;
             SQLiteCursor cursor = null;
             try {
                 ArrayList<Long> usersToLoad = new ArrayList<>();
@@ -4763,6 +4793,9 @@ public class MessagesStorage extends BaseController {
                             message.id = cursor.intValue(3);
                             message.date = cursor.intValue(4);
                             message.dialog_id = cursor.longValue(5);
+                            if (isRemovedMessage(message)) continue;
+                            applyTopicRead(message, 0);
+                            if (!message.unread) continue;
                             messages.add(message);
                             addUsersAndChatsFromMessage(message, usersToLoad, chatsToLoad, null);
                             message.send_state = cursor.intValue(2);
@@ -4835,6 +4868,7 @@ public class MessagesStorage extends BaseController {
                 HashMap<Long, NotificationsController.StoryNotification> storyPushes = new HashMap<>();
                 // Pushes can be the only pending rows, before any dialog has a stored unread count.
                 ArrayList<MessageObject> pushMessages = readPushMessages(database, currentAccount, storyPushes);
+                filterReadNotifications(pushMessages);
                 for (MessageObject row : pushMessages) {
                     addLoadPeerInfo(row.messageOwner.peer_id, usersToLoad, chatsToLoad);
                     addUsersAndChatsFromMessage(row.messageOwner, usersToLoad, chatsToLoad, null);
@@ -4855,9 +4889,11 @@ public class MessagesStorage extends BaseController {
                     getChatsInternal(TextUtils.join(",", chatsToLoad), chats);
                 }
 
+                long previewVersion = pushPreviewVersion;
                 AndroidUtilities.runOnUIThread(() -> {
-                    if (getUserConfig().getClientUserId() == userId && getUserConfig().loginTime == loginTime) {
-                        getNotificationsController().processLoadedUnreadMessages(pushDialogs, messages, pushMessages, users, chats, encryptedChats, storyPushes.values());
+                    if (login.isCurrent()) {
+                        getNotificationsController().processLoadedUnreadMessages(pushDialogs, messages, pushMessages, users, chats,
+                                encryptedChats, storyPushes.values(), login, previewVersion);
                     }
                 });
             } catch (Exception e) {
@@ -5413,7 +5449,9 @@ public class MessagesStorage extends BaseController {
     }
 
     public void resetDialogs(TLRPC.messages_Dialogs dialogsRes, int messagesCount, int seq, int newPts, int date, int qts, LongSparseArray<TLRPC.Dialog> new_dialogs_dict, LongSparseArray<ArrayList<MessageObject>> new_dialogMessage, TLRPC.Message lastMessage, int dialogsCount) {
+        UserConfig.Login login = getUserConfig().captureLogin();
         storageQueue.postRunnable(() -> {
+            if (!login.isCurrent()) return;
             SQLiteCursor cursor = null;
             try {
                 int maxPinnedNum = 0;
@@ -5561,7 +5599,7 @@ public class MessagesStorage extends BaseController {
                 }
                 getUserConfig().draftsLoaded = false;
                 getUserConfig().saveConfig(false);
-                getMessagesController().completeDialogsReset(dialogsRes, messagesCount, seq, newPts, date, qts, new_dialogs_dict, new_dialogMessage, lastMessage);
+                if (login.isCurrent()) getMessagesController().completeDialogsReset(dialogsRes, messagesCount, seq, newPts, date, qts, new_dialogs_dict, new_dialogMessage, lastMessage, login);
             } catch (Exception e) {
                 checkSQLException(e);
             } finally {
@@ -6711,59 +6749,21 @@ public class MessagesStorage extends BaseController {
     }
 
     public void markMentionMessageAsRead(long dialogId, int messageId, long did) {
-        storageQueue.postRunnable(() -> {
-            SQLiteCursor cursor = null;
+        // The legacy channel argument is zero for private chats. The row belongs to did.
+        if (did == 0 || dialogId != 0 && dialogId != did) return;
+        postForCurrentLogin(() -> {
             try {
-                database.executeFast(String.format(Locale.US, "UPDATE messages_v2 SET read_state = read_state | 2 WHERE mid = %d AND uid = %d", messageId, dialogId)).stepThis().dispose();
-                cursor = database.queryFinalized("SELECT unread_count_i FROM dialogs WHERE did = " + did);
-                int old_mentions_count = 0;
-                if (cursor.next()) {
-                    old_mentions_count = Math.max(0, cursor.intValue(0) - 1);
-                }
-                cursor.dispose();
-                cursor = null;
-                database.executeFast(String.format(Locale.US, "UPDATE dialogs SET unread_count_i = %d WHERE did = %d", old_mentions_count, did)).stepThis().dispose();
-                LongSparseIntArray sparseArray = new LongSparseIntArray(1);
-                sparseArray.put(did, old_mentions_count);
-                if (old_mentions_count == 0) {
-                    updateFiltersReadCounter(null, sparseArray, true);
-                }
-                getMessagesController().processDialogsUpdateRead(null, sparseArray);
-
-                database.executeFast(String.format(Locale.US, "UPDATE messages_topics SET read_state = read_state | 2 WHERE mid = %d AND uid = %d", messageId, dialogId)).stepThis().dispose();
-                cursor = database.queryFinalized(String.format(Locale.US, "SELECT data FROM messages_topics WHERE mid = %d AND uid = %d", messageId, dialogId));
-                long topicId = 0;
-                while (cursor.next()) {
-                    NativeByteBuffer data = cursor.byteBufferValue(0);
-                    if (data != null) {
-                        TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
-                        data.reuse();
-                        topicId = MessageObject.getTopicId(currentAccount, message, getForumTypeFlags(dialogId));
-                    }
-                }
-                cursor.dispose();
-                cursor = null;
-
-                if (topicId != 0) {
-                    int topicMentionsCount = 0;
-                    cursor = database.queryFinalized(String.format(Locale.US, "SELECT unread_mentions FROM topics WHERE did = %d AND topic_id = %d", did, topicId));
-                    if (cursor.next()) {
-                        topicMentionsCount = Math.max(0, cursor.intValue(0) - 1);
-                    }
-                    cursor.dispose();
-                    cursor = null;
-
-                    database.executeFast(String.format(Locale.US, "UPDATE topics SET unread_mentions = %d WHERE did = %d AND topic_id = %d",topicMentionsCount, dialogId, topicId)).stepThis().dispose();
-
-                    getMessagesController().getTopicsController().updateMentionsUnread(dialogId, topicId, topicMentionsCount);
-                }
-
+                if (database.executeInt("SELECT 1 FROM messages_v2 WHERE uid = ? AND mid = ? AND out = 0 AND mention = 1 AND read_state IN (0,1)", did, messageId) == null) return;
+                markMessagesContentAsReadInternal(did, new ArrayList<>(java.util.Collections.singletonList(messageId)), 0);
+                database.executeFast("UPDATE dialogs SET unread_count_i = MAX(0, unread_count_i - 1) WHERE did = " + did).stepThis().dispose();
+                Integer remaining = database.executeInt("SELECT unread_count_i FROM dialogs WHERE did = ?", did);
+                if (remaining == null) return;
+                LongSparseIntArray counts = new LongSparseIntArray(1);
+                counts.put(did, remaining);
+                if (remaining == 0) updateFiltersReadCounter(null, counts, true);
+                getMessagesController().processDialogsUpdateRead(null, counts);
             } catch (Exception e) {
                 checkSQLException(e);
-            } finally {
-                if (cursor != null) {
-                    cursor.dispose();
-                }
             }
         });
     }
@@ -7717,52 +7717,31 @@ public class MessagesStorage extends BaseController {
                     for (int b = 0; b < inbox.size(); b++) {
                         long key = inbox.keyAt(b);
                         int messageId = inbox.get(key);
-                        int stillUnread = stillUnreadMessagesCount == null ? -2 : stillUnreadMessagesCount.get(key, -2);
-
-                        if (stillUnread >= 0) {
-                            dialogsToUpdate.put(key, stillUnread);
-                            if (BuildVars.DEBUG_VERSION) {
-                                FileLog.d(key + " update unread messages count by still unread " + stillUnread);
-                            }
-                        } else {
-                            boolean canCountByMessageId = true;
-
-                            if (stillUnreadMessagesCount != null && stillUnread != -2) {
-                                SQLiteCursor checkHolesCursor = database.queryFinalized(String.format(Locale.US, "SELECT start, end FROM messages_holes WHERE uid = %d AND end > %d", key, messageId));
-                                while (checkHolesCursor.next()) {
-                                    canCountByMessageId = false;
-                                }
-                                checkHolesCursor.dispose();
-                            }
-
-                            if (canCountByMessageId) {
-                                SQLiteCursor cursor = database.queryFinalized(String.format(Locale.US, "SELECT COUNT(mid) FROM messages_v2" + unreadIndexedBy + " WHERE uid = %d AND mid > %d AND read_state IN(0,2) AND out = 0", key, messageId));
-                                if (cursor.next()) {
-                                    int unread = cursor.intValue(0);
-                                    dialogsToUpdate.put(key, unread);
-                                    if (BuildVars.DEBUG_VERSION) {
-                                        FileLog.d(key + " update unread messages count " + unread);
-                                    }
-                                } else {
-                                    if (BuildVars.DEBUG_VERSION) {
-                                        FileLog.d(key + " can't update unread messages count cursor trouble");
-                                    }
-                                }
-                                cursor.dispose();
-                            } else {
-                                if (BuildVars.DEBUG_VERSION) {
-                                    FileLog.d(key + " can't update unread messages count");
-                                }
-                            }
-                        }
-
+                        int stillUnread = stillUnreadMessagesCount == null ? -1 : stillUnreadMessagesCount.get(key, -1);
                         int oldMaxId = 0;
-                        SQLiteCursor cursor = database.queryFinalized("SELECT inbox_max FROM dialogs WHERE did = " + key);
+                        int oldUnread = 0;
+                        SQLiteCursor cursor = database.queryFinalized("SELECT inbox_max, unread_count FROM dialogs WHERE did = " + key);
                         if (cursor.next()) {
                             oldMaxId = cursor.intValue(0);
+                            oldUnread = cursor.intValue(1);
                         }
                         cursor.dispose();
-                        cursor = null;
+                        if (messageId < oldMaxId) continue;
+
+                        // A count is a snapshot at the time of the read. Messages already received above
+                        // this boundary are a lower bound, including when a late snapshot says zero.
+                        int newer = database.executeInt("SELECT COUNT(*) FROM messages_v2" + unreadIndexedBy +
+                                " WHERE uid = ? AND mid > ? AND read_state IN(0,2) AND out = 0", key, messageId);
+                        if (stillUnread >= 0) {
+                            dialogsToUpdate.put(key, Math.max(stillUnread, newer));
+                        } else if (database.executeInt("SELECT 1 FROM messages_holes WHERE uid = ? AND end > ? LIMIT 1", key, messageId) == null) {
+                            dialogsToUpdate.put(key, newer);
+                        } else {
+                            // An incomplete cache can prove which rows changed, but not that nothing is left.
+                            int changed = database.executeInt("SELECT COUNT(*) FROM messages_v2" + unreadIndexedBy +
+                                    " WHERE uid = ? AND mid > ? AND mid <= ? AND read_state IN(0,2) AND out = 0", key, oldMaxId, messageId);
+                            dialogsToUpdate.put(key, Math.max(newer, oldUnread - changed));
+                        }
 
                         FileLog.d(key + " set inbox max " + messageId);
                         SQLitePreparedStatement state = database.executeFast("UPDATE dialogs SET inbox_max = max((SELECT inbox_max FROM dialogs WHERE did = ?), ?) WHERE did = ?");
@@ -7784,7 +7763,8 @@ public class MessagesStorage extends BaseController {
                         ArrayList<Integer> notFoundMentions = new ArrayList<>(arrayList);
                         String ids = TextUtils.join(",", arrayList);
                         long channelId = 0;
-                        SQLiteCursor cursor = database.queryFinalized(String.format(Locale.US, "SELECT uid, read_state, out, mention, mid, is_channel FROM messages_v2 WHERE mid IN(%s)", ids));
+                        long scope = mentions.keyAt(b);
+                        SQLiteCursor cursor = contentReceiptRows(scope, ids);
                         while (cursor.next()) {
                             long did = cursor.longValue(0);
                             notFoundMentions.remove((Integer) cursor.intValue(4));
@@ -7865,7 +7845,8 @@ public class MessagesStorage extends BaseController {
                     SQLitePreparedStatement state = database.executeFast("UPDATE dialogs SET unread_count_i = ? WHERE did = ?");
                     for (int a = 0; a < dialogsToUpdateMentions.size(); a++) {
                         long did = dialogsToUpdateMentions.keyAt(a);
-                        if (isForum(did, FORUM_TYPE_CHAT | FORUM_TYPE_BOT | FORUM_TYPE_DIRECT)) {
+                        // Bot forums still expose the dialog's aggregate mention count in the chat list.
+                        if (isForum(did, FORUM_TYPE_CHAT | FORUM_TYPE_DIRECT)) {
                             dialogsToUpdateMentions.removeAt(a);
                             a--;
                             continue;
@@ -7915,7 +7896,7 @@ public class MessagesStorage extends BaseController {
             return;
         }
         if (useQueue) {
-            storageQueue.postRunnable(() -> updateDialogsWithReadMessagesInternal(null, inbox, outbox, mentions, stillUnread));
+            postForCurrentLogin(() -> updateDialogsWithReadMessagesInternal(null, inbox, outbox, mentions, stillUnread));
         } else {
             updateDialogsWithReadMessagesInternal(null, inbox, outbox, mentions, stillUnread);
         }
@@ -9108,19 +9089,277 @@ public class MessagesStorage extends BaseController {
     }
 
 
+    // A read can arrive before the topic itself, or while the topic list is being replaced.
+    // Keep one monotonic cursor per signed peer in this account's database.
+    private static String readKey(long dialogId, long topicId) {
+        return "topic_read:" + dialogId + ":" + topicId;
+    }
+
+    // Only storageQueue writes these cursors. The stage queue also needs them before it
+    // publishes a replayed edit or a channel difference to the UI, without blocking on SQL.
+    private final ConcurrentHashMap<String, Integer> historyCursors = new ConcurrentHashMap<>();
+
+    private void restoreHistoryCursors() {
+        historyCursors.clear();
+        try {
+            SQLiteCursor rows = database.queryFinalized("SELECT id, CAST(value AS INTEGER) FROM keyvalue " +
+                    "WHERE id GLOB 'topic_read:*' OR id GLOB 'channel_clear:*' OR id GLOB 'deleted_mid:*' UNION ALL " +
+                    "SELECT 'topic_read:' || did || ':' || topic_id, max_read_id FROM topics WHERE max_read_id > 0");
+            try {
+                while (rows.next()) {
+                    String key = rows.stringValue(0);
+                    if (key.startsWith("deleted_mid:")) historyCursors.put(key, rows.intValue(1));
+                    else rememberCursor(key, rows.intValue(1));
+                }
+            } finally {
+                rows.dispose();
+            }
+        } catch (Exception e) {
+            checkSQLException(e);
+        }
+    }
+
+    private void rememberCursor(String key, int maxId) {
+        Integer previous = historyCursors.get(key);
+        if (maxId > 0 && (previous == null || previous < maxId)) historyCursors.put(key, maxId);
+    }
+
+    private boolean isCleared(long did, int mid) {
+        if (did >= 0 || mid <= 0) return false;
+        Integer through = historyCursors.get("channel_clear:" + did);
+        return through != null && mid <= through;
+    }
+
+    boolean isClearedChannelMessage(TLRPC.Message message) {
+        return message != null && message.peer_id != null && message.peer_id.channel_id > 0 &&
+                isCleared(-message.peer_id.channel_id, message.id);
+    }
+
+    // Server IDs are unique within a channel or the shared non-channel ID space. Store a
+    // bit per deleted ID, grouping adjacent deletions in one account-local keyvalue row.
+    private static String deletionKey(long bucket, int mid) {
+        return "deleted_mid:" + bucket + ":" + (mid >>> 5);
+    }
+
+    void recordServerDeletes(long bucket, List<Integer> ids) {
+        if (bucket > 0 || ids.isEmpty()) return;
+        HashMap<String, Integer> masks = new HashMap<>();
+        for (int mid : ids) {
+            if (mid <= 0) continue;
+            String key = deletionKey(bucket, mid);
+            masks.put(key, Utilities.getOrDefault(masks, key, 0) | (1 << (mid & 31)));
+        }
+        SQLitePreparedStatement write = null;
+        try {
+            write = database.executeFast("REPLACE INTO keyvalue(id, value) VALUES(?, ?)");
+            for (Map.Entry<String, Integer> entry : masks.entrySet()) {
+                Integer old = historyCursors.get(entry.getKey());
+                int mask = (old == null ? 0 : old) | entry.getValue();
+                if (old != null && old == mask) continue;
+                write.requery();
+                write.bindString(1, entry.getKey());
+                write.bindInteger(2, mask);
+                write.step();
+                historyCursors.put(entry.getKey(), mask);
+            }
+        } catch (Exception e) {
+            checkSQLException(e);
+        } finally {
+            if (write != null) write.dispose();
+        }
+    }
+
+    private boolean isDeleted(long bucket, int mid) {
+        if (mid <= 0) return false;
+        Integer mask = historyCursors.get(deletionKey(bucket, mid));
+        return mask != null && (mask & (1 << (mid & 31))) != 0;
+    }
+
+    boolean isRemovedMessage(TLRPC.Message message) {
+        if (message == null || message.id <= 0 || message.peer_id == null ||
+                DialogObject.isEncryptedDialog(message.dialog_id) || message.dialog_id == NotificationsController.globalSecretChatId) return false;
+        return isClearedChannelMessage(message) || isDeleted(-message.peer_id.channel_id, message.id);
+    }
+
+    private long storedTopic(long did, TLRPC.Message message) {
+        return did < 0 && message.saved_peer_id != null ? MessageObject.getMonoForumTopicId(message) :
+                MessageObject.getTopicId(currentAccount, message, getForumTypeFlags(did));
+    }
+
+    void applyTopicRead(TLRPC.Message message, long threadId) {
+        if (!message.unread || message.out || message.from_scheduled || message.id <= 0 || message.peer_id == null) return;
+        long did = MessageObject.getDialogId(message);
+        if (DialogObject.isEncryptedDialog(did)) return;
+        long topic = threadId;
+        if (topic == 0) {
+            if (Thread.currentThread() == storageQueue) topic = storedTopic(did, message);
+            else if (did < 0 && message.saved_peer_id != null) topic = MessageObject.getMonoForumTopicId(message);
+            else topic = MessageObject.getTopicId(currentAccount, message, getMessagesController().isForum(did));
+        }
+        if (topic == 0) return;
+        Integer max = historyCursors.get(readKey(did, topic));
+        if (max != null && message.id <= max) message.unread = false;
+    }
+
+    private void advanceCursor(String key, int maxId) throws SQLiteException {
+        SQLitePreparedStatement statement = database.executeFast("REPLACE INTO keyvalue(id, value) VALUES(?1, " +
+                "MAX(?2, COALESCE((SELECT CAST(value AS INTEGER) FROM keyvalue WHERE id = ?1), 0)))");
+        try {
+            statement.bindString(1, key);
+            statement.bindInteger(2, maxId);
+            statement.step();
+        } finally {
+            statement.dispose();
+        }
+    }
+
+    private int topicReadMax(long dialogId, long topicId) throws SQLiteException {
+        if (topicId == 0) return 0;
+        return database.executeInt("SELECT MAX(COALESCE((SELECT max_read_id FROM topics WHERE did = ? AND topic_id = ?), 0), " +
+                "COALESCE((SELECT CAST(value AS INTEGER) FROM keyvalue WHERE id = ?), 0))", dialogId, topicId, readKey(dialogId, topicId));
+    }
+
+    // General has no reply header. Resolve it while the database is available, before
+    // the user or chat is necessarily in the UI cache, and carry the result to the renderer.
+    private long resolveNotificationTopic(MessageObject row) {
+        if (row.notificationTopicId == 0 && row.getId() > 0 && !row.isStoryReactionPush &&
+                !row.isOauthPush && !DialogObject.isEncryptedDialog(row.getDialogId())) {
+            long topic = storedTopic(row.getDialogId(), row.messageOwner);
+            if (topic == -1 && row.getDialogId() > 0) topic = 0; // Bot's pending topic is not a saved peer.
+            row.notificationTopicId = topic;
+        }
+        return NotificationsController.notificationTopic(row);
+    }
+
+    // Called on storageQueue, after earlier reads and before dispatch to the notification queue.
+    void filterReadNotifications(ArrayList<MessageObject> rows) {
+        HashMap<TopicKey, Integer> reads = new HashMap<>();
+        try {
+            for (int i = rows.size() - 1; i >= 0; i--) {
+                MessageObject row = rows.get(i);
+                long did = row.getDialogId();
+                if (row.getId() <= 0 || row.isStoryPush || row.isLiveStoryPush || row.isStoryReactionPush ||
+                        row.isOauthPush || DialogObject.isEncryptedDialog(did)) continue;
+                if (isRemovedMessage(row.messageOwner)) {
+                    rows.remove(i);
+                    continue;
+                }
+                long topicId = resolveNotificationTopic(row);
+                if (row.messageOwner.from_scheduled || row.isReactionPush) continue;
+                TopicKey key = TopicKey.of(did, topicId);
+                Integer max = reads.get(key);
+                if (max == null) {
+                    Integer inbox = database.executeInt("SELECT inbox_max FROM dialogs WHERE did = ?", did);
+                    max = Math.max(inbox == null ? 0 : inbox, topicReadMax(did, topicId));
+                    reads.put(key, max);
+                }
+                if (row.getId() <= max) {
+                    row.setIsRead();
+                    rows.remove(i);
+                }
+            }
+        } catch (Exception e) {
+            checkSQLException(e);
+        }
+    }
+
+    private void deleteHistoryPushesInternal(long dialogId, int maxId) throws SQLiteException {
+        if (dialogId >= 0 || maxId <= 0) return;
+        pushPreviewVersion++;
+        database.executeFast("DELETE FROM unread_push_messages WHERE uid = " + dialogId + " AND mid > 0 AND mid <= " + maxId +
+                " AND COALESCE(is_reaction, 0) != 2").stepThis().dispose();
+    }
+
+    void deleteHistoryPushes(long dialogId, int maxId) {
+        postForCurrentLogin(() -> {
+            try {
+                deleteHistoryPushesInternal(dialogId, maxId);
+            } catch (Exception e) {
+                checkSQLException(e);
+            }
+        });
+    }
+
     static void deleteReadPushes(SQLiteDatabase db, long dialogId, long topicId, int maxId) throws SQLiteException {
         // A date or a missing message ID cannot establish that a preview is inside the read range.
         db.executeFast("DELETE FROM unread_push_messages WHERE uid = " + dialogId + " AND mid > 0 AND mid <= " + maxId +
-                " AND COALESCE(is_reaction, 0) != 2" + (topicId == 0 ? "" : " AND topicId = " + topicId)).stepThis().dispose();
+                " AND COALESCE(is_reaction, 0) = 0 AND (COALESCE(flags, 0) & 4) = 0" +
+                (topicId == 0 ? "" : " AND topicId = " + topicId)).stepThis().dispose();
     }
 
-    void deleteReadTopicPushes(long dialogId, long topicId, int maxId) {
-        final long userId = getUserConfig().getClientUserId();
-        final int loginTime = getUserConfig().loginTime;
-        storageQueue.postRunnable(() -> {
-            if (getUserConfig().getClientUserId() != userId || getUserConfig().loginTime != loginTime) return;
+    // The ordinary read bit is independent of explicit mention/content receipts and media playback.
+    static void markTopicMessagesAsRead(SQLiteDatabase db, long dialogId, long topicId, int maxId) throws SQLiteException {
+        db.executeFast(String.format(Locale.US, "UPDATE messages_topics SET read_state = read_state | 1 WHERE uid = %d AND topic_id = %d AND mid > 0 AND mid <= %d AND read_state IN(0, 2) AND out = 0", dialogId, topicId, maxId)).stepThis().dispose();
+        db.executeFast(String.format(Locale.US, "UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND out = 0 AND read_state IN(0, 2) AND EXISTS (SELECT 1 FROM messages_topics t WHERE t.uid = messages_v2.uid AND t.mid = messages_v2.mid AND t.topic_id = %d AND t.out = 0)", dialogId, maxId, topicId)).stepThis().dispose();
+    }
+
+    // Dialog loads can populate only messages_v2. A reply index may point at an ordinary reply,
+    // so use the serialized forum header or saved peer to identify these rows.
+    private static final class TopicReadDelta {
+        int changed;
+        int newer;
+    }
+
+    private TopicReadDelta markUnindexedTopicRows(long dialogId, long topicId, int oldMaxId, int maxId) throws SQLiteException {
+        ArrayList<Integer> covered = new ArrayList<>();
+        TopicReadDelta delta = new TopicReadDelta();
+        SQLiteCursor rows = database.queryFinalized("SELECT mid, data FROM messages_v2 m" + unreadIndexedBy +
+                " WHERE uid = ? AND mid > 0 AND out = 0 AND read_state IN(0,2) AND NOT EXISTS " +
+                "(SELECT 1 FROM messages_topics t WHERE t.uid = m.uid AND t.mid = m.mid)", dialogId);
+        try {
+            while (rows.next()) {
+                TLRPC.Message message = rows.tlObjectValue(1, TLRPC.Message::TLdeserialize, false);
+                if (message == null || message.peer_id == null || message.from_scheduled || message.out) continue;
+                if (storedTopic(dialogId, message) != topicId) continue;
+                int id = rows.intValue(0);
+                if (id <= maxId) {
+                    covered.add(id);
+                    if (id > oldMaxId) delta.changed++;
+                } else {
+                    delta.newer++;
+                }
+            }
+        } finally {
+            rows.dispose();
+        }
+        if (!covered.isEmpty()) {
+            database.executeFast("UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = " + dialogId +
+                    " AND mid IN (" + TextUtils.join(",", covered) + ")").stepThis().dispose();
+        }
+        return delta;
+    }
+
+    // A reaction's mid identifies the message it refers to, not the time the reaction arrived.
+    // null means the user explicitly cleared all reaction badges in this dialog or topic.
+    static void deleteReadReactionPushes(SQLiteDatabase db, long dialogId, long topicId, List<Integer> ids) throws SQLiteException {
+        if (dialogId == 0 || ids != null && ids.isEmpty()) return;
+        db.executeFast("DELETE FROM unread_push_messages WHERE uid = " + dialogId + " AND is_reaction = 1" +
+                (topicId == 0 ? "" : " AND topicId = " + topicId) +
+                (ids == null ? "" : " AND mid IN (" + TextUtils.join(",", ids) + ")")).stepThis().dispose();
+    }
+
+    void deleteReadReactionPushes(long dialogId, long topicId, List<Integer> ids) {
+        UserConfig.Login login = getUserConfig().captureLogin();
+        executeInStorageQueue(() -> {
+            if (!login.isCurrent()) return;
             try {
-                deleteReadPushes(database, dialogId, topicId, maxId);
+                deleteReadReactionPushes(database, dialogId, topicId, ids);
+                pushPreviewVersion++;
+            } catch (Exception e) {
+                checkSQLException(e);
+            }
+        });
+    }
+
+    private void deleteReadPreviews(long dialogId, long topicId, int maxId) throws SQLiteException {
+        deleteReadPushes(database, dialogId, topicId, maxId);
+        pushPreviewVersion++;
+    }
+
+    void deleteReadPushes(long dialogId, long topicId, int maxId) {
+        postForCurrentLogin(() -> {
+            try {
+                deleteReadPreviews(dialogId, topicId, maxId);
             } catch (Exception e) {
                 checkSQLException(e);
             }
@@ -9153,8 +9392,17 @@ public class MessagesStorage extends BaseController {
 
                 if (!DialogObject.isEncryptedDialog(dialogId)) {
                     currentMaxId = Math.max(currentMaxId, maxPositiveId);
+                    // Count transitions before updating either copy. Otherwise main-only rows
+                    // disappear from the topic delta and indexed rows are subtracted twice.
+                    boolean topics = isForum(dialogId, FORUM_TYPE_DIRECT | FORUM_TYPE_CHAT_TABS | FORUM_TYPE_BOT);
+                    int changedBeforeTopics = 0;
+                    if (topics) {
+                        changedBeforeTopics = database.executeInt("SELECT COUNT(*) FROM messages_v2" + unreadIndexedBy +
+                                " WHERE uid = ? AND mid > 0 AND mid <= ? AND read_state IN(0,2) AND out = 0", dialogId, currentMaxId);
+                        updateTopicsWithReadFromAllInternal(dialogId, oldMaxId, currentMaxId);
+                    }
 
-                    state = database.executeFast("UPDATE messages_v2" + unreadIndexedBy + " SET read_state = read_state | 1 WHERE uid = ? AND mid <= ? AND read_state IN(0,2) AND out = 0");
+                    state = database.executeFast("UPDATE messages_v2" + unreadIndexedBy + " SET read_state = read_state | 1 WHERE uid = ? AND mid > 0 AND mid <= ? AND read_state IN(0,2) AND out = 0");
                     state.requery();
                     state.bindLong(1, dialogId);
                     state.bindInteger(2, currentMaxId);
@@ -9164,17 +9412,12 @@ public class MessagesStorage extends BaseController {
                     if (currentMaxId >= last_mid) {
                         unreadCount = 0;
                     } else {
-                        int updatedCount = 0;
-                        cursor = database.queryFinalized("SELECT changes()");
-                        if (cursor.next()) {
-                            updatedCount = cursor.intValue(0) + scheduledCount;
-                        }
-                        cursor.dispose();
-                        unreadCount = Math.max(0, unreadCount - updatedCount);
+                        int updatedCount = topics ? changedBeforeTopics : database.executeInt("SELECT changes()");
+                        unreadCount = Math.max(0, unreadCount - updatedCount - scheduledCount);
                     }
 
                     state = null;
-                    deleteReadPushes(database, dialogId, 0, currentMaxId);
+                    deleteReadPreviews(dialogId, 0, currentMaxId);
                 } else {
                     currentMaxId = maxNegativeId;
 
@@ -9214,11 +9457,6 @@ public class MessagesStorage extends BaseController {
                     if (getUserConfig().getClientUserId() == userId && getUserConfig().loginTime == loginTime) onRead.run(changed);
                 });
 
-                if (isForum(dialogId, FORUM_TYPE_DIRECT | FORUM_TYPE_CHAT_TABS | FORUM_TYPE_BOT)) {
-                    updateTopicsWithReadFromAllInternal(dialogId, oldMaxId, currentMaxId);
-                }
-
-                //TODO topics maybe read all topics when all messages read
                 if (prevUnreadCount != 0 && unreadCount == 0 && !isForum(dialogId, FORUM_TYPE_CHAT | FORUM_TYPE_BOT | FORUM_TYPE_DIRECT)) {
                     LongSparseIntArray dialogsToUpdate = new LongSparseIntArray();
                     dialogsToUpdate.put(dialogId, unreadCount);
@@ -12122,7 +12360,7 @@ public class MessagesStorage extends BaseController {
             return;
         }
         if (useQueue) {
-            storageQueue.postRunnable(() -> putUsersAndChatsInternal(users, chats, withTransaction));
+            postForCurrentLogin(() -> putUsersAndChatsInternal(users, chats, withTransaction));
         } else {
             putUsersAndChatsInternal(users, chats, withTransaction);
         }
@@ -12374,7 +12612,9 @@ public class MessagesStorage extends BaseController {
     }
 
     public void overwriteChannel(long channelId, TLRPC.TL_updates_channelDifferenceTooLong difference, int newDialogType, Runnable onDone) {
+        UserConfig.Login login = getUserConfig().captureLogin();
         storageQueue.postRunnable(() -> {
+            if (!login.isCurrent()) return;
             SQLiteCursor cursor = null;
             try {
                 boolean checkInvite = false;
@@ -12425,7 +12665,10 @@ public class MessagesStorage extends BaseController {
                 putDialogsInternal(dialogs, 0);
 
                 updateDialogsWithDeletedMessages(-channelId, channelId, new ArrayList<>(), null);
-                AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.removeAllMessagesFromDialog, did, true, difference));
+                if (!login.isCurrent()) return;
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (login.isCurrent()) getNotificationCenter().postNotificationName(NotificationCenter.removeAllMessagesFromDialog, did, true, difference);
+                });
                 if (checkInvite) {
                     if (newDialogType == 1) {
                         getMessagesController().checkChatInviter(channelId, true);
@@ -12583,6 +12826,9 @@ public class MessagesStorage extends BaseController {
     }
 
     private void updateRepliesMaxReadIdInternal(final long dialogId, long mid, int readMaxId, int unreadCount) {
+        if (dialogId == 0 || mid == 0 || readMaxId <= 0) return;
+        final long userId = getUserConfig().getClientUserId();
+        final int loginTime = getUserConfig().loginTime;
         SQLitePreparedStatement state = null;
         SQLiteCursor cursor = null;
         try {
@@ -12601,12 +12847,12 @@ public class MessagesStorage extends BaseController {
 
                 cursor = null;
                 if (currentReplies != null) {
-                    currentReplies.read_max_id = readMaxId;
+                    currentReplies.read_max_id = Math.max(currentReplies.read_max_id, readMaxId);
                     state.requery();
                     NativeByteBuffer data = new NativeByteBuffer(currentReplies.getObjectSize());
                     currentReplies.serializeToStream(data);
                     state.bindByteBuffer(1, data);
-                    state.bindInteger(2, (int) mid);
+                    state.bindLong(2, mid);
                     state.bindLong(3, dialogId);
                     state.step();
                     data.reuse();
@@ -12615,76 +12861,44 @@ public class MessagesStorage extends BaseController {
                 state = null;
             }
 
-            cursor = database.queryFinalized(String.format(Locale.US, "SELECT max_read_id FROM topics WHERE did = %d AND topic_id = %d", dialogId, mid));
-            boolean updateTopic = false;
-            if (cursor.next()) {
-                int currentMaxId = cursor.intValue(0);
-                if (readMaxId >= currentMaxId) {
-                    updateTopic = true;
-                }
-            }
+            cursor = database.queryFinalized("SELECT max_read_id, unread_count, top_message FROM topics WHERE did = ? AND topic_id = ?", dialogId, mid);
+            boolean updateTopic = cursor.next() && readMaxId >= cursor.intValue(0);
+            int oldMaxId = updateTopic ? cursor.intValue(0) : 0;
+            int oldUnread = updateTopic ? cursor.intValue(1) : 0;
+            int topId = updateTopic ? cursor.intValue(2) : 0;
             cursor.dispose();
             cursor = null;
 
-            database.executeFast(String.format(Locale.US, "UPDATE messages_topics" + unreadTopicsIndexedBy + " SET read_state = read_state | 1 WHERE uid = %d AND topic_id = %d AND mid <= %d AND read_state IN(0, 2) AND out = 0", dialogId, mid, readMaxId)).stepThis().dispose();
-            //mark mentions as read
-            database.executeFast(String.format(Locale.US, "UPDATE messages_topics SET read_state = read_state | 2 WHERE uid = %d AND topic_id = %d AND mid <= %d AND read_state IN(0, 1) AND out = 0", dialogId, mid, readMaxId)).stepThis().dispose();
-
-            int unreadMentionsCount = -1;
-            if (unreadCount < 0) {
-                unreadCount = 0;
-                cursor = database.queryFinalized(String.format(Locale.US, "SELECT count(mid) FROM messages_topics" + unreadTopicsIndexedBy + " WHERE uid = %d AND topic_id = %d AND mid > %d AND read_state IN(0, 2) AND out = 0", dialogId, mid, readMaxId));
-                if (cursor.next()) {
-                    unreadCount = cursor.intValue(0);
+            advanceCursor(readKey(dialogId, mid), readMaxId);
+            rememberCursor(readKey(dialogId, mid), readMaxId);
+            TopicReadDelta unindexed = markUnindexedTopicRows(dialogId, mid, oldMaxId, readMaxId);
+            if (updateTopic) {
+                int newer = unindexed.newer + database.executeInt("SELECT COUNT(*) FROM messages_topics" + unreadTopicsIndexedBy +
+                        " WHERE uid = ? AND topic_id = ? AND mid > ? AND read_state IN(0,2) AND out = 0", dialogId, mid, readMaxId);
+                if (topId > readMaxId && (newer == 0 || database.executeInt("SELECT 1 FROM messages_holes_topics WHERE uid = ? AND topic_id = ? AND end > ? LIMIT 1", dialogId, mid, readMaxId) != null)) {
+                    int changed = unindexed.changed + database.executeInt("SELECT COUNT(*) FROM messages_topics" + unreadTopicsIndexedBy +
+                            " WHERE uid = ? AND topic_id = ? AND mid > ? AND mid <= ? AND read_state IN(0,2) AND out = 0", dialogId, mid, oldMaxId, readMaxId);
+                    newer = Math.max(newer, oldUnread - changed);
                 }
-                cursor.dispose();
-                cursor = null;
-                if (unreadCount == 0) {
-                    unreadMentionsCount = 0;
-                } else {
-                    cursor = database.queryFinalized(String.format(Locale.US, "SELECT count(mid) FROM messages_topics WHERE uid = %d AND topic_id = %d AND mid > %d AND read_state IN(0, 1) AND out = 0", dialogId, mid, readMaxId));
-                    if (cursor.next()) {
-                        unreadMentionsCount = cursor.intValue(0);
-                    }
-                    cursor.dispose();
-                    cursor = null;
-
-                    int currentUnreadMentions = 0;
-                    if (!isMonoForum(dialogId)) {
-                        cursor = database.queryFinalized(String.format(Locale.US, "SELECT unread_mentions FROM topics WHERE did = %d AND topic_id = %d", dialogId, mid));
-                        if (cursor.next()) {
-                            currentUnreadMentions = cursor.intValue(0);
-                        }
-                        cursor.dispose();
-                        cursor = null;
-                    }
-                    if (unreadMentionsCount > currentUnreadMentions) {
-                        unreadMentionsCount = currentUnreadMentions;
-                    }
-                }
-            } else if (unreadCount == 0) {
-                unreadMentionsCount = 0;
+                unreadCount = Math.max(newer, unreadCount);
             }
-
+            markTopicMessagesAsRead(database, dialogId, mid, readMaxId);
+            deleteReadPreviews(dialogId, mid, readMaxId);
 
             if (updateTopic) {
-                if (unreadMentionsCount >= 0) {
-                    if (BuildVars.DEBUG_PRIVATE_VERSION && unreadMentionsCount > 0) {
-                        FileLog.d("(updateRepliesMaxReadIdInternal) new unread mentions " + unreadMentionsCount + " for dialog_id=" + dialogId + " topic_id=" + mid);
-                    }
-                    database.executeFast(String.format(Locale.ENGLISH, "UPDATE topics SET max_read_id = %d, unread_count = %d, unread_mentions = %d WHERE did = %d AND topic_id = %d", readMaxId, unreadCount, unreadMentionsCount, dialogId, mid)).stepThis().dispose();
-                } else {
-                    database.executeFast(String.format(Locale.ENGLISH, "UPDATE topics SET max_read_id = %d, unread_count = %d WHERE did = %d AND topic_id = %d", readMaxId, unreadCount, dialogId, mid)).stepThis().dispose();
-                }
-
+                database.executeFast(String.format(Locale.ENGLISH, "UPDATE topics SET max_read_id = %d, unread_count = %d WHERE did = %d AND topic_id = %d", readMaxId, unreadCount, dialogId, mid)).stepThis().dispose();
                 int finalUnreadCount = unreadCount;
-                int finalUnreadMentionsCount = unreadMentionsCount;
                 AndroidUtilities.runOnUIThread(() -> {
-                    getMessagesController().getTopicsController().updateMaxReadId(-dialogId, mid, readMaxId, finalUnreadCount, finalUnreadMentionsCount);
+                    if (getUserConfig().getClientUserId() != userId || getUserConfig().loginTime != loginTime) return;
+                    getMessagesController().getTopicsController().updateMaxReadId(-dialogId, mid, readMaxId, finalUnreadCount, -1);
                 });
 
                 resetForumBadgeIfNeed(dialogId);
             }
+            AndroidUtilities.runOnUIThread(() -> {
+                if (getUserConfig().getClientUserId() != userId || getUserConfig().loginTime != loginTime) return;
+                getNotificationsController().removeReadNotifications(dialogId, mid, readMaxId, -1);
+            });
         } catch (Exception e) {
             checkSQLException(e);
         } finally {
@@ -12701,7 +12915,9 @@ public class MessagesStorage extends BaseController {
     private void resetForumBadgeIfNeed(long dialogId) {
         SQLiteCursor cursor = null;
         try {
-            cursor = database.queryFinalized(String.format(Locale.ENGLISH, "SELECT topic_id FROM topics WHERE did = %d AND unread_count > 0", dialogId));
+            // Topic metadata can be missing for a sibling whose message is already cached.
+            cursor = database.queryFinalized("SELECT 1 FROM topics WHERE did = ? AND unread_count > 0 UNION ALL " +
+                    "SELECT 1 FROM messages_v2 WHERE uid = ? AND mid > 0 AND read_state IN(0,2) AND out = 0 LIMIT 1", dialogId, dialogId);
 
             LongSparseIntArray dialogsToUpdate = null;
             if (!cursor.next()) {
@@ -12712,7 +12928,7 @@ public class MessagesStorage extends BaseController {
             cursor = null;
 
             if (dialogsToUpdate != null) {
-                database.executeFast(String.format(Locale.ENGLISH, "UPDATE dialogs SET unread_count = 0, unread_count_i = 0 WHERE did = %d", dialogId)).stepThis().dispose();
+                database.executeFast(String.format(Locale.ENGLISH, "UPDATE dialogs SET unread_count = 0 WHERE did = %d", dialogId)).stepThis().dispose();
             }
             updateFiltersReadCounter(dialogsToUpdate, null, true);
             getMessagesController().processDialogsUpdateRead(dialogsToUpdate, null);
@@ -12726,10 +12942,15 @@ public class MessagesStorage extends BaseController {
     }
 
     public void updateRepliesMaxReadId(long chatId, long mid, int readMaxId, int unreadCount, boolean useQueue) {
+        updateRepliesMaxReadIdByDialog(-chatId, mid, readMaxId, unreadCount, useQueue);
+    }
+
+    /** Updates a topic using its already signed dialog ID. This keeps channel and user IDs unambiguous. */
+    public void updateRepliesMaxReadIdByDialog(long dialogId, long topicId, int readMaxId, int unreadCount, boolean useQueue) {
         if (useQueue) {
-            storageQueue.postRunnable(() -> updateRepliesMaxReadIdInternal(-chatId, mid, readMaxId, unreadCount));
+            postForCurrentLogin(() -> updateRepliesMaxReadIdInternal(dialogId, topicId, readMaxId, unreadCount));
         } else {
-            updateRepliesMaxReadIdInternal(-chatId, mid, readMaxId, unreadCount);
+            updateRepliesMaxReadIdInternal(dialogId, topicId, readMaxId, unreadCount);
         }
     }
 
@@ -12876,6 +13097,19 @@ public class MessagesStorage extends BaseController {
                 }
             }
             if (messages != null && mode == ChatMode.MODE_DEFAULT) {
+                // The notification list is a different collection. Filter the actual write batch
+                // before computing dialog, media, topic and delivery changes. Do not mutate callers.
+                ArrayList<TLRPC.Message> retained = null;
+                for (int i = 0; i < messages.size(); i++) {
+                    TLRPC.Message row = messages.get(i);
+                    if (isRemovedMessage(row)) {
+                        if (retained == null) retained = new ArrayList<>(messages.subList(0, i));
+                    } else if (retained != null) {
+                        retained.add(row);
+                    }
+                }
+                if (retained != null) messages = retained;
+                if (messages.isEmpty()) return;
                 int currentTime = -1;
                 for (int i = 0; i < messages.size(); ++i) {
                     TLRPC.Message msg = messages.get(i);
@@ -13132,6 +13366,7 @@ public class MessagesStorage extends BaseController {
                 LongSparseArray<ArrayList<Integer>> dialogMentionsIdsMap = new LongSparseArray<>();
 
                 HashMap<TopicKey, Integer> topicsReadMax = new HashMap<>();
+                HashMap<TopicKey, Integer> topicTops = new HashMap<>();
                 HashMap<TopicKey, Integer> topicsNewUnreadMessages = new HashMap<>();
                 HashMap<TopicKey, Integer> topicsNewMessages = new HashMap<>();
                 HashMap<TopicKey, TLRPC.Message> topicMessagesMap = new HashMap<>();
@@ -13158,7 +13393,7 @@ public class MessagesStorage extends BaseController {
 
                     int messageId = message.id;
                     MessageObject.getDialogId(message);
-                    long topicId = MessageObject.getTopicId(currentAccount, message, getForumTypeFlags(message.dialog_id));
+                    long topicId = storedTopic(message.dialog_id, message);
 
                     if (message.mentioned && message.media_unread) {
                         ArrayList<Integer> ids = dialogMentionsIdsMap.get(message.dialog_id);
@@ -13193,7 +13428,16 @@ public class MessagesStorage extends BaseController {
                             dialogsReadMax.put(message.dialog_id, currentMaxId);
                         }
                         FileLog.d("update messageRead currentMaxId = " + currentMaxId + " dialogId = " + message.dialog_id);
-                        if (message.id < 0 || currentMaxId < message.id) {
+                        TopicKey key = topicId == 0 ? null : TopicKey.of(message.dialog_id, topicId);
+                        if (key != null && !topicsReadMax.containsKey(key)) {
+                            topicsReadMax.put(key, topicReadMax(message.dialog_id, topicId));
+                            Integer top = database.executeInt("SELECT top_message FROM topics WHERE did = ? AND topic_id = ?", message.dialog_id, topicId);
+                            topicTops.put(key, top == null ? 0 : top);
+                        }
+                        boolean covered = message.id > 0 && !message.out && !message.from_scheduled &&
+                                (message.id <= currentMaxId || key != null && message.id <= topicsReadMax.get(key));
+                        if (covered) message.unread = false;
+                        if (!covered && (message.id < 0 || currentMaxId < message.id)) {
                             StringBuilder messageIds = messageIdsMap.get(message.dialog_id);
                             if (messageIds == null) {
                                 messageIds = new StringBuilder();
@@ -13213,21 +13457,10 @@ public class MessagesStorage extends BaseController {
                         }
                         if (topicId != 0) {
                             TopicKey topicKey = TopicKey.of(message.dialog_id, topicId);
-                            Integer value = topicsReadMax.get(topicKey);
-                            int currentTopicMaxId = value == null ? -1 : value;
-                            if (currentTopicMaxId == -1) {
-                                cursor = database.queryFinalized("SELECT top_message FROM topics WHERE did = " + message.dialog_id + " AND topic_id = " + topicId);
-                                if (cursor.next()) {
-                                    currentTopicMaxId = cursor.intValue(0);
-                                } else {
-                                    currentTopicMaxId = 0;
-                                }
-                                cursor.dispose();
-                                cursor = null;
-                                topicsReadMax.put(topicKey, currentTopicMaxId);
-                            }
-
-                            if (currentTopicMaxId < message.id && message.unread && !message.out) {
+                            // The last stored message prevents duplicate increments. It says nothing about
+                            // which messages were read on another device before this PTS gap was filled.
+                            int previousTop = topicTops.get(topicKey);
+                            if (previousTop < message.id && message.unread && !message.out && !message.from_scheduled) {
                                 Integer newUnread = topicsNewUnreadMessages.get(topicKey);
                                 if (newUnread == null) {
                                     newUnread = 0;
@@ -13235,7 +13468,7 @@ public class MessagesStorage extends BaseController {
                                 newUnread++;
                                 topicsNewUnreadMessages.put(topicKey, newUnread);
                             }
-                            if (currentTopicMaxId < message.id) {
+                            if (previousTop < message.id) {
                                 Integer newMessages = topicsNewMessages.get(topicKey);
                                 if (newMessages == null) {
                                     newMessages = 0;
@@ -13552,7 +13785,7 @@ public class MessagesStorage extends BaseController {
                         continue;
                     }
                     fixUnsupportedMedia(message);
-                    long topicId = MessageObject.getTopicId(currentAccount, message, getForumTypeFlags(message.dialog_id));
+                    long topicId = storedTopic(message.dialog_id, message);
 
                     state_messages.requery();
                     int messageId = message.id;
@@ -14078,7 +14311,8 @@ public class MessagesStorage extends BaseController {
 
                     state_topics_update.requery();
                     state_topics_update.bindInteger(1, newUnreadCount);
-                    state_topics_update.bindInteger(2, messageId);
+                    boolean older = messageId > 0 && messageId < topMessage;
+                    state_topics_update.bindInteger(2, older ? topMessage : messageId);
                     state_topics_update.bindInteger(3, newUnreadMentions);
                     state_topics_update.bindInteger(4, newTotalMessagesCount);
                     state_topics_update.bindLong(5, topicKey.dialogId);
@@ -14102,6 +14336,7 @@ public class MessagesStorage extends BaseController {
                         TopicsController.TopicUpdate topicUpdate = new TopicsController.TopicUpdate();
                         topicUpdate.dialogId = topicKey.dialogId;
                         topicUpdate.topicId = topicKey.topicId;
+                        topicUpdate.onlyCounters = older;
                         topicUpdate.topMessage = message;
                         topicUpdate.unreadMentions = oldMentions + newMentions;
                         topicUpdate.topMessageId = messageId;
@@ -14320,7 +14555,7 @@ public class MessagesStorage extends BaseController {
             return;
         }
         if (useQueue) {
-            storageQueue.postRunnable(() -> putMessagesInternal(messages, withTransaction, doNotUpdateDialogDate, downloadMask, ifNoLastMessage, mode, threadMessageId));
+            postForCurrentLogin(() -> putMessagesInternal(messages, withTransaction, doNotUpdateDialogDate, downloadMask, ifNoLastMessage, mode, threadMessageId));
         } else {
             putMessagesInternal(messages, withTransaction, doNotUpdateDialogDate, downloadMask, ifNoLastMessage, mode, threadMessageId);
         }
@@ -15224,7 +15459,7 @@ public class MessagesStorage extends BaseController {
                     long key = inbox.keyAt(b);
                     int messageId = inbox.get(key);
                     database.executeFast(String.format(Locale.US, "UPDATE messages_v2" + unreadIndexedBy + " SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND read_state IN(0,2) AND out = 0", key, messageId)).stepThis().dispose();
-                    deleteReadPushes(database, key, 0, messageId);
+                    deleteReadPreviews(key, 0, messageId);
                 }
             }
             if (!isEmpty(outbox)) {
@@ -15256,11 +15491,54 @@ public class MessagesStorage extends BaseController {
         }
     }
 
+    // Count only content-bit transitions. A local playback and its server echo can both
+    // reach this method. The ordinary read bit must not swallow an unplayed mention.
+    // Content receipts without a peer use the non-channel ID space. A dialog reset
+    // can leave only a topic copy. Prefer the main row (including its TTL) when present.
+    private SQLiteCursor contentReceiptRows(long scope, String ids) throws SQLiteException {
+        String where = " WHERE mid IN (" + ids + ") AND " + (scope == 0 ? "is_channel = 0" : "uid = " + scope);
+        return database.queryFinalized("SELECT uid, read_state, out, mention, mid, is_channel, ttl FROM messages_v2" + where +
+                " UNION ALL SELECT uid, MIN(read_state), MIN(out), MAX(mention), mid, is_channel, MAX(ttl) FROM messages_topics t" + where +
+                " AND NOT EXISTS (SELECT 1 FROM messages_v2 m WHERE m.mid = t.mid AND m.uid = t.uid) GROUP BY uid, mid");
+    }
+
+    private void consumeTopicMentions(long did, String ids) throws SQLiteException {
+        HashMap<Long, Integer> changes = new HashMap<>();
+        // A dialog reset may evict only the main copy. Prefer the topic index when present.
+        SQLiteCursor rows = database.queryFinalized("SELECT topic_id, NULL FROM messages_topics WHERE uid = ?1 AND mid IN (" + ids + ") " +
+                "AND mention = 1 AND out = 0 AND read_state IN (0,1) UNION ALL " +
+                "SELECT 0, m.data FROM messages_v2 m WHERE m.uid = ?1 AND m.mid IN (" + ids + ") " +
+                "AND m.mention = 1 AND m.out = 0 AND m.read_state IN (0,1) AND NOT EXISTS " +
+                "(SELECT 1 FROM messages_topics t WHERE t.uid = m.uid AND t.mid = m.mid)", did);
+        try {
+            while (rows.next()) {
+                long topic = rows.longValue(0);
+                if (topic == 0) {
+                    TLRPC.Message message = rows.tlObjectValue(1, TLRPC.Message::TLdeserialize, false);
+                    if (message == null || message.peer_id == null) continue;
+                    topic = storedTopic(did, message);
+                }
+                if (topic != 0) changes.put(topic, Utilities.getOrDefault(changes, topic, 0) + 1);
+            }
+        } finally {
+            rows.dispose();
+        }
+        for (Map.Entry<Long, Integer> change : changes.entrySet()) {
+            long topic = change.getKey();
+            database.executeFast("UPDATE topics SET unread_mentions = MAX(0, unread_mentions - " + change.getValue() +
+                    ") WHERE did = " + did + " AND topic_id = " + topic).stepThis().dispose();
+            Integer left = database.executeInt("SELECT unread_mentions FROM topics WHERE did = ? AND topic_id = ?", did, topic);
+            if (left != null) getMessagesController().getTopicsController().updateMentionsUnread(did, topic, left);
+        }
+    }
+
     private void markMessagesContentAsReadInternal(long dialogId, ArrayList<Integer> mids, int date) {
         SQLiteCursor cursor = null;
         try {
             String midsStr = TextUtils.join(",", mids);
+            consumeTopicMentions(dialogId, midsStr);
             database.executeFast(String.format(Locale.US, "UPDATE messages_v2 SET read_state = read_state | 2 WHERE mid IN (%s) AND uid = %d", midsStr, dialogId)).stepThis().dispose();
+            database.executeFast(String.format(Locale.US, "UPDATE messages_topics SET read_state = read_state | 2 WHERE mid IN (%s) AND uid = %d", midsStr, dialogId)).stepThis().dispose();
             if (date != 0) {
                 cursor = database.queryFinalized(String.format(Locale.US, "SELECT mid, ttl FROM messages_v2 WHERE mid IN (%s) AND uid = %d AND ttl > 0", midsStr, dialogId));
                 ArrayList<Integer> arrayList = null;
@@ -15333,17 +15611,17 @@ public class MessagesStorage extends BaseController {
             return;
         }
 
-        storageQueue.postRunnable(() -> {
+        postForCurrentLogin(() -> {
             if (dialogId == 0) {
                 SQLiteCursor cursor = null;
                 try {
                     LongSparseArray<ArrayList<Integer>> toDelete = new LongSparseArray<>();
                     LongSparseArray<SparseArray<ArrayList<Integer>>> toTask = new LongSparseArray<>();
-                    cursor = database.queryFinalized(String.format(Locale.US, "SELECT uid, mid, ttl FROM messages_v2 WHERE mid IN (%s) AND is_channel = 0", TextUtils.join(",", mids)));
+                    cursor = contentReceiptRows(0, TextUtils.join(",", mids));
                     while (cursor.next()) {
                         long did = cursor.longValue(0);
-                        int mid = cursor.intValue(1);
-                        int ttl = cursor.intValue(2);
+                        int mid = cursor.intValue(4);
+                        int ttl = cursor.intValue(6);
                         if (ttl <= 0 || ttl == 0x7FFFFFFF || readDate == 0 || readDate + ttl < currentDate) {
                             ArrayList<Integer> arrayList = toDelete.get(did);
                             if (arrayList == null) {
@@ -15386,7 +15664,7 @@ public class MessagesStorage extends BaseController {
 
     public void markMessagesAsRead(LongSparseIntArray inbox, LongSparseIntArray outbox, SparseIntArray encryptedMessages, boolean useQueue) {
         if (useQueue) {
-            storageQueue.postRunnable(() -> markMessagesAsReadInternal(inbox, outbox, encryptedMessages));
+            postForCurrentLogin(() -> markMessagesAsReadInternal(inbox, outbox, encryptedMessages));
         } else {
             markMessagesAsReadInternal(inbox, outbox, encryptedMessages);
         }
@@ -15431,6 +15709,39 @@ public class MessagesStorage extends BaseController {
                 }
             }
         });
+    }
+
+    // TL_updateDeleteMessages uses bucket zero for private chats and basic groups. A channel
+    // may have the same mid, and a negative uid alone cannot distinguish it from a basic group.
+    void deleteServerPushes(long bucket, List<Integer> ids) {
+        if (bucket > 0 || ids.isEmpty()) return;
+        pushPreviewVersion++;
+        String where = "mid > 0 AND mid IN (" + TextUtils.join(",", ids) + ") AND COALESCE(is_reaction, 0) != 2";
+        try {
+            if (bucket != 0) {
+                database.executeFast("DELETE FROM unread_push_messages WHERE uid = " + bucket + " AND " + where).stepThis().dispose();
+                return;
+            }
+            ArrayList<Long> matches = new ArrayList<>();
+            SQLiteCursor rows = database.queryFinalized("SELECT rowid, uid, data FROM unread_push_messages WHERE " + where);
+            try {
+                while (rows.next()) {
+                    long did = rows.longValue(1);
+                    if (DialogObject.isEncryptedDialog(did) || did == NotificationsController.globalSecretChatId) continue;
+                    TLRPC.Message row = rows.tlObjectValue(2, TLRPC.Message::TLdeserialize, false);
+                    if (row != null && row.peer_id != null && row.peer_id.channel_id == 0 && DialogObject.getPeerDialogId(row.peer_id) == did) {
+                        matches.add(rows.longValue(0));
+                    }
+                }
+            } finally {
+                rows.dispose();
+            }
+            if (!matches.isEmpty()) {
+                database.executeFast("DELETE FROM unread_push_messages WHERE rowid IN (" + TextUtils.join(",", matches) + ")").stepThis().dispose();
+            }
+        } catch (Exception e) {
+            checkSQLException(e);
+        }
     }
 
     protected void deletePushMessages(long dialogId, ArrayList<Integer> messages) {
@@ -16259,7 +16570,7 @@ public class MessagesStorage extends BaseController {
                 getUsersInternal(usersToLoad, dialogs.users);
             }
 
-            getMessagesController().getTopicsController().updateTopicsWithDeletedMessages(originalDialogId, messages);
+            if (!messages.isEmpty()) getMessagesController().getTopicsController().updateTopicsWithDeletedMessages(originalDialogId, messages);
 
             if (!dialogs.dialogs.isEmpty() || !encryptedChats.isEmpty()) {
                 getMessagesController().processDialogsUpdate(dialogs, encryptedChats, true);
@@ -16295,7 +16606,117 @@ public class MessagesStorage extends BaseController {
         return null;
     }
 
+    private static final class MissingTopicRows {
+        int total, unread, mentions;
+        TLRPC.Message newest;
+    }
+
+    // Count each message once, even if only the dialog list has cached it. A plain reply ID
+    // is not enough to identify its topic. Only deserialize rows missing from the topic index.
+    private HashMap<Long, MissingTopicRows> missingTopicRows(long did, int maxId) throws SQLiteException {
+        HashMap<Long, MissingTopicRows> result = new HashMap<>();
+        if (database.executeInt("SELECT 1 FROM topics WHERE did = ? LIMIT 1", did) == null) return result;
+        boolean needsTop = database.executeInt("SELECT 1 FROM topics WHERE did = ? AND top_message BETWEEN 1 AND ? LIMIT 1", did, maxId) != null;
+        SQLiteCursor rows = database.queryFinalized("SELECT mid, data, out, read_state, mention, date FROM messages_v2 m WHERE uid = ? " +
+                (needsTop ? "" : "AND mid BETWEEN 1 AND " + maxId + " ") +
+                "AND NOT EXISTS (SELECT 1 FROM messages_topics t WHERE t.uid = m.uid AND t.mid = m.mid)", did);
+        try {
+            while (rows.next()) {
+                TLRPC.Message message = rows.tlObjectValue(1, TLRPC.Message::TLdeserialize, false);
+                if (message == null || message.peer_id == null) continue;
+                long topic = storedTopic(did, message);
+                if (topic == 0) continue;
+                MissingTopicRows missing = result.get(topic);
+                if (missing == null) result.put(topic, missing = new MissingTopicRows());
+                int mid = rows.intValue(0);
+                int read = rows.intValue(3);
+                if (mid > 0 && mid <= maxId) {
+                    missing.total++;
+                    if (rows.intValue(2) == 0) {
+                        if ((read & 1) == 0) missing.unread++;
+                        if ((read & 2) == 0 && rows.intValue(4) != 0) missing.mentions++;
+                    }
+                } else if (mid != 0) {
+                    message.id = mid;
+                    message.date = rows.intValue(5);
+                    message.dialog_id = did;
+                    MessageObject.setUnreadFlags(message, read);
+                    if (missing.newest == null || message.date > missing.newest.date ||
+                            message.date == missing.newest.date && mid > missing.newest.id) missing.newest = message;
+                }
+            }
+        } finally {
+            rows.dispose();
+        }
+        return result;
+    }
+
+    // A range deletion may cover thousands of rows, including topics with no cached messages.
+    // Subtract only known rows for partial histories. A covered top with no newer row is conclusive.
+    private ArrayList<TopicsController.TopicUpdate> trimChannelTopics(long did, int maxId) throws SQLiteException {
+        ArrayList<TopicsController.TopicUpdate> updates = new ArrayList<>();
+        HashMap<Long, MissingTopicRows> unindexed = missingTopicRows(did, maxId);
+        SQLiteCursor rows = database.queryFinalized("SELECT t.topic_id, t.top_message, t.unread_count, t.unread_mentions, t.total_messages_count, " +
+                "COUNT(m.mid), SUM(m.out = 0 AND m.read_state IN (0,2)), SUM(m.out = 0 AND m.mention = 1 AND m.read_state IN (0,1)) " +
+                "FROM topics t LEFT JOIN messages_topics m ON m.uid = t.did AND m.topic_id = t.topic_id AND m.mid > 0 AND m.mid <= ? " +
+                "WHERE t.did = ? GROUP BY t.topic_id", maxId, did);
+        try {
+            while (rows.next()) {
+                TopicsController.TopicUpdate update = new TopicsController.TopicUpdate();
+                update.dialogId = did;
+                update.topicId = rows.longValue(0);
+                int top = rows.intValue(1);
+                update.onlyCounters = top <= 0 || top > maxId;
+                MissingTopicRows missing = unindexed.get(update.topicId);
+                int removed = rows.intValue(5) + (missing == null ? 0 : missing.total);
+                if (removed == 0 && update.onlyCounters) continue;
+                update.unreadCount = Math.max(0, rows.intValue(2) - rows.intValue(6) - (missing == null ? 0 : missing.unread));
+                update.unreadMentions = Math.max(0, rows.intValue(3) - rows.intValue(7) - (missing == null ? 0 : missing.mentions));
+                update.totalMessagesCount = Math.max(0, rows.intValue(4) - removed);
+                if (!update.onlyCounters) {
+                    SQLiteCursor newest = database.queryFinalized("SELECT mid, data, read_state, date FROM messages_topics WHERE uid = ? AND topic_id = ? " +
+                            "AND (mid > ? OR mid < 0) ORDER BY date DESC, mid DESC LIMIT 1", did, update.topicId, maxId);
+                    try {
+                        TLRPC.Message other = missing == null ? null : missing.newest;
+                        boolean indexed = newest.next();
+                        if (other != null && (!indexed || other.date > newest.intValue(3) ||
+                                other.date == newest.intValue(3) && other.id > newest.intValue(0))) {
+                            update.topMessage = other;
+                            update.topMessageId = other.id;
+                        } else if (indexed) {
+                            update.topMessageId = newest.intValue(0);
+                            update.topMessage = newest.tlObjectValue(1, TLRPC.Message::TLdeserialize, false);
+                            if (update.topMessage != null) {
+                                update.topMessage.dialog_id = did;
+                                update.topMessage.id = update.topMessageId;
+                                MessageObject.setUnreadFlags(update.topMessage, newest.intValue(2));
+                            }
+                        } else {
+                            update.totalMessagesCount = update.unreadCount = update.unreadMentions = 0;
+                        }
+                    } finally {
+                        newest.dispose();
+                    }
+                }
+                updates.add(update);
+            }
+        } finally {
+            rows.dispose();
+        }
+        for (TopicsController.TopicUpdate update : updates) {
+            database.executeFast("UPDATE topics SET unread_count = " + update.unreadCount + ", unread_mentions = " + update.unreadMentions +
+                    ", total_messages_count = " + update.totalMessagesCount + (update.onlyCounters ? "" : ", top_message = " + update.topMessageId) +
+                    " WHERE did = " + did + " AND topic_id = " + update.topicId).stepThis().dispose();
+        }
+        return updates;
+    }
+
     private ArrayList<Long> markMessagesAsDeletedInternal(long channelId, int mid, boolean deleteFiles) {
+        if (channelId <= 0 || mid <= 0) return new ArrayList<>();
+        // available_min_id only covers server messages. Negative IDs still belong to the local outbox.
+        final long owner = getUserConfig().getClientUserId();
+        final int loginTime = getUserConfig().loginTime;
+        boolean savepoint = false;
         SQLiteCursor cursor = null;
         SQLitePreparedStatement state = null;
         try {
@@ -16307,7 +16728,7 @@ public class MessagesStorage extends BaseController {
             ArrayList<Pair<Long, Integer>> idsToDelete = new ArrayList<>();
             long currentUser = getUserConfig().getClientUserId();
 
-            cursor = database.queryFinalized(String.format(Locale.US, "SELECT uid, data, read_state, out, mention FROM messages_v2 WHERE uid = %d AND mid <= %d", -channelId, mid));
+            cursor = database.queryFinalized(String.format(Locale.US, "SELECT uid, data, read_state, out, mention FROM messages_v2 WHERE uid = %d AND mid > 0 AND mid <= %d", -channelId, mid));
 
             try {
                 while (cursor.next()) {
@@ -16320,7 +16741,7 @@ public class MessagesStorage extends BaseController {
                                 unread_count = new Integer[]{0, 0};
                                 dialogsToUpdate.put(did, unread_count);
                             }
-                            if (read_state < 2) {
+                            if (read_state < 2 && cursor.intValue(4) != 0) {
                                 unread_count[1]++;
                             }
                             if (read_state == 0 || read_state == 2) {
@@ -16349,6 +16770,10 @@ public class MessagesStorage extends BaseController {
             AndroidUtilities.runOnUIThread(() -> getFileLoader().cancelLoadFiles(namesToDelete));
             getFileLoader().deleteFiles(filesToDelete, 0);
 
+            database.executeFast("SAVEPOINT clear_channel_history").stepThis().dispose();
+            savepoint = true;
+            advanceCursor("channel_clear:" + -channelId, mid);
+            ArrayList<TopicsController.TopicUpdate> topics = trimChannelTopics(-channelId, mid);
             for (int a = 0; a < dialogsToUpdate.size(); a++) {
                 long did = dialogsToUpdate.keyAt(a);
                 Integer[] counts = dialogsToUpdate.valueAt(a);
@@ -16375,8 +16800,8 @@ public class MessagesStorage extends BaseController {
             }
 
 
-            database.executeFast(String.format(Locale.US, "UPDATE chat_settings_v2 SET pinned = 0 WHERE uid = %d AND pinned <= %d", channelId, mid)).stepThis().dispose();
-            database.executeFast(String.format(Locale.US, "DELETE FROM chat_pinned_v2 WHERE uid = %d AND mid <= %d", channelId, mid)).stepThis().dispose();
+            database.executeFast(String.format(Locale.US, "UPDATE chat_settings_v2 SET pinned = 0 WHERE uid = %d AND pinned > 0 AND pinned <= %d", channelId, mid)).stepThis().dispose();
+            database.executeFast(String.format(Locale.US, "DELETE FROM chat_pinned_v2 WHERE uid = %d AND mid > 0 AND mid <= %d", -channelId, mid)).stepThis().dispose();
             int updatedCount = 0;
             cursor = database.queryFinalized("SELECT changes()");
             if (cursor.next()) {
@@ -16400,16 +16825,39 @@ public class MessagesStorage extends BaseController {
                 cursor = null;
             }
 
-            database.executeFast(String.format(Locale.US, "DELETE FROM messages_v2 WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();
-            database.executeFast(String.format(Locale.US, "DELETE FROM widget_state WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();
-            database.executeFast(String.format(Locale.US, "DELETE FROM widget_heights WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();
-            database.executeFast(String.format(Locale.US, "DELETE FROM messages_topics WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();
-            database.executeFast(String.format(Locale.US, "DELETE FROM media_v4 WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();
+            database.executeFast(String.format(Locale.US, "DELETE FROM messages_v2 WHERE uid = %d AND mid > 0 AND mid <= %d", -channelId, mid)).stepThis().dispose();
+            database.executeFast(String.format(Locale.US, "DELETE FROM widget_state WHERE uid = %d AND mid > 0 AND mid <= %d", -channelId, mid)).stepThis().dispose();
+            database.executeFast(String.format(Locale.US, "DELETE FROM widget_heights WHERE uid = %d AND mid > 0 AND mid <= %d", -channelId, mid)).stepThis().dispose();
+            database.executeFast(String.format(Locale.US, "DELETE FROM messages_topics WHERE uid = %d AND mid > 0 AND mid <= %d", -channelId, mid)).stepThis().dispose();
+            database.executeFast(String.format(Locale.US, "DELETE FROM media_v4 WHERE uid = %d AND mid > 0 AND mid <= %d", -channelId, mid)).stepThis().dispose();
+            database.executeFast(String.format(Locale.US, "DELETE FROM media_topics WHERE uid = %d AND mid > 0 AND mid <= %d", -channelId, mid)).stepThis().dispose();
+            deleteHistoryPushesInternal(-channelId, mid);
             database.executeFast(String.format(Locale.US, "UPDATE media_counts_v2 SET old = 1 WHERE uid = %d", -channelId)).stepThis().dispose();
             database.executeFast(String.format(Locale.US, "UPDATE media_counts_topics SET old = 1 WHERE uid = %d", -channelId)).stepThis().dispose();
+            database.executeFast("UPDATE dialogs SET (last_mid, last_mid_group) = (SELECT mid, group_id FROM messages_v2 WHERE uid = " +
+                    -channelId + " ORDER BY date DESC, mid DESC LIMIT 1) WHERE did = " + -channelId + " AND last_mid BETWEEN 1 AND " + mid).stepThis().dispose();
+            database.executeFast("RELEASE clear_channel_history").stepThis().dispose();
+            savepoint = false;
+            rememberCursor("channel_clear:" + -channelId, mid);
+            if (!topics.isEmpty()) {
+                loadGroupedMessagesForTopicUpdates(topics);
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (getUserConfig().getClientUserId() == owner && getUserConfig().loginTime == loginTime) {
+                        getMessagesController().getTopicsController().processUpdate(topics);
+                    }
+                });
+            }
             updateWidgets(dialogsIds);
             return dialogsIds;
         } catch (Exception e) {
+            if (savepoint) {
+                try {
+                    database.executeFast("ROLLBACK TO clear_channel_history").stepThis().dispose();
+                    database.executeFast("RELEASE clear_channel_history").stepThis().dispose();
+                } catch (Exception rollbackError) {
+                    FileLog.e(rollbackError);
+                }
+            }
             checkSQLException(e);
         } finally {
             if (cursor != null) {
@@ -17042,7 +17490,7 @@ public class MessagesStorage extends BaseController {
 
     // put messages in data base while load history
     public void putMessages(TLRPC.messages_Messages messages, long dialogId, int load_type, int max_id, boolean createDialog, int mode, long threadMessageId) {
-        storageQueue.postRunnable(() -> {
+        postForCurrentLogin(() -> {
             SQLitePreparedStatement state_messages = null;
             SQLitePreparedStatement state_messages_topics = null;
             SQLitePreparedStatement state_media = null;
@@ -17227,7 +17675,8 @@ public class MessagesStorage extends BaseController {
                     }
                     for (int a = 0; a < count; a++) {
                         TLRPC.Message message = messages.messages.get(a);
-                        if (lastMessageId == null && message != null || lastMessageId != null && lastMessageId < message.id) {
+                        if (message == null || mode == ChatMode.MODE_DEFAULT && isRemovedMessage(message)) continue;
+                        if (lastMessageId == null || lastMessageId < message.id) {
                             lastMessageId = message.id;
                             lastMessageGroupId = (message.flags & 131072) != 0 ? message.grouped_id : null;
                         }
@@ -17279,6 +17728,7 @@ public class MessagesStorage extends BaseController {
                                 }
                                 boolean oldMention = cursor.intValue(3) != 0;
                                 int readState = cursor.intValue(4);
+                                if (!message.out && (readState & 1) != 0) message.unread = false;
                                 if (oldMention != message.mentioned) {
                                     if (mentionCountUpdate == Integer.MAX_VALUE) {
                                         SQLiteCursor cursor2 = database.queryFinalized("SELECT unread_count_i FROM dialogs WHERE did = " + dialogId);
@@ -17305,6 +17755,7 @@ public class MessagesStorage extends BaseController {
                             }
                         }
 
+                        if (mode == ChatMode.MODE_DEFAULT) applyTopicRead(message, threadMessageId);
                         if (a == 0 && createDialog) {
                             int pinned = 0;
                             int mentions = 0;
@@ -17376,7 +17827,7 @@ public class MessagesStorage extends BaseController {
                             long topicId = threadMessageId;
                             if (isTopicMessage) {
                                 if (topicId == 0) {
-                                    topicId = MessageObject.getTopicId(currentAccount, message, getForumTypeFlags(message.dialog_id));
+                                    topicId = storedTopic(dialogId, message);
                                 }
                                 if (topicId == 0) {
                                     continue;
@@ -18528,6 +18979,8 @@ public class MessagesStorage extends BaseController {
             LongSparseArray<TLRPC.Message> new_dialogMessage = new LongSparseArray<>(dialogs.messages.size());
             for (int a = 0; a < dialogs.messages.size(); a++) {
                 TLRPC.Message message = dialogs.messages.get(a);
+                if (isRemovedMessage(message)) continue;
+                applyTopicRead(message, 0);
                 long did = MessageObject.getDialogId(message);
                 if (!new_dialogMessage.containsKey(did) || new_dialogMessage.get(did) != null && new_dialogMessage.get(did).date < message.date) {
                     new_dialogMessage.put(did, message);
@@ -18549,6 +19002,8 @@ public class MessagesStorage extends BaseController {
                     TLRPC.Dialog dialog = dialogs.dialogs.get(a);
                     boolean exists = false;
                     DialogObject.initDialog(dialog);
+                    if (isCleared(dialog.id, dialog.top_message) || dialog.peer != null &&
+                            !DialogObject.isEncryptedDialog(dialog.id) && isDeleted(-dialog.peer.channel_id, dialog.top_message)) continue;
                     unknownDialogsIds.remove(dialog.id);
 
                     if (check == 1) {
@@ -19154,7 +19609,7 @@ public class MessagesStorage extends BaseController {
         if (dialogs.dialogs.isEmpty()) {
             return;
         }
-        storageQueue.postRunnable(() -> {
+        postForCurrentLogin(() -> {
             putDialogsInternal(dialogs, check);
             try {
                 loadUnreadMessages();
@@ -19793,12 +20248,32 @@ public class MessagesStorage extends BaseController {
         return messageIds;
     }
 
+    // Only an explicit read-all can clear each message's state. Badge counts can be
+    // queued from the UI after a newer reaction has already reached storage.
+    void markAllReactionsAsRead(long dialogId, long topicId) {
+        if (dialogId == 0) return;
+        postForCurrentLogin(() -> {
+            try {
+                if (topicId == 0) {
+                    database.executeFast("UPDATE dialogs SET unread_reactions = 0 WHERE did = " + dialogId).stepThis().dispose();
+                    database.executeFast("UPDATE reaction_mentions SET state = 0 WHERE dialog_id = " + dialogId).stepThis().dispose();
+                }
+                String scope = topicId == 0 ? "" : " AND topic_id = " + topicId;
+                database.executeFast("UPDATE topics SET unread_reactions = 0 WHERE did = " + dialogId + scope).stepThis().dispose();
+                database.executeFast("UPDATE reaction_mentions_topics SET state = 0 WHERE dialog_id = " + dialogId + scope).stepThis().dispose();
+                getNotificationsController().removeReadReactionNotifications(dialogId, topicId, null);
+            } catch (SQLiteException e) {
+                checkSQLException(e);
+            }
+        });
+    }
+
     public void updateUnreadReactionsCount(long dialogId, long topicId, int count) {
         updateUnreadReactionsCount(dialogId, topicId, count, false);
     }
 
     public void updateUnreadReactionsCount(long dialogId, long topicId, int count, boolean increment) {
-        updateUnreadReactionsCountInternal("reaction_mentions", "reaction_mentions_topics", "unread_reactions", "unread_reactions", dialogId, topicId, count, increment);
+        updateUnreadReactionsCountInternal("unread_reactions", dialogId, topicId, count, increment, false);
     }
 
     public void updateUnreadPollVotesCount(long dialogId, long topicId, int count) {
@@ -19806,74 +20281,32 @@ public class MessagesStorage extends BaseController {
     }
 
     public void updateUnreadPollVotesCount(long dialogId, long topicId, int count, boolean increment) {
-        updateUnreadReactionsCountInternal("poll_votes_mentions", "poll_votes_mentions_topics", "unread_poll_votes", "unread_poll_votes", dialogId, topicId, count, increment);
+        updateUnreadReactionsCountInternal("unread_poll_votes", dialogId, topicId, count, increment, !increment && count == 0);
     }
 
-    private void updateUnreadReactionsCountInternal(String tableMentionsForDialogs, String tableMentionsForTopics, String mentionsCounterFieldForDialogs, String mentionsCounterFieldForTopics, long dialogId, long topicId, int count, boolean increment) {
-        storageQueue.postRunnable(() -> {
-            SQLitePreparedStatement state = null;
-            if (topicId != 0) {
-                try {
-                    int currentReactions = 0;
-                    if (increment) {
-                        SQLiteCursor cursor = database.queryFinalized(String.format(Locale.ENGLISH, "SELECT %s FROM topics WHERE did = %d AND topic_id = %d", mentionsCounterFieldForTopics, dialogId, topicId));
-                        if (cursor.next()) {
-                            currentReactions = cursor.intValue(0);
-                        }
-                        cursor.dispose();
-                    }
-                    state = database.executeFast(String.format(Locale.ENGLISH, "UPDATE topics SET %s = ? WHERE did = ? AND topic_id = ?", mentionsCounterFieldForTopics));
-                    state.bindInteger(1, Math.max(currentReactions + count, 0));
-                    state.bindLong(2, dialogId);
-                    state.bindLong(3, topicId);
-                    state.step();
-                    state.dispose();
-                    state = null;
-
-                    if (count == 0) {
-                        state = database.executeFast(String.format(Locale.ENGLISH, "UPDATE %s SET state = 0 WHERE dialog_id = ? AND topic_id = ? ", tableMentionsForTopics));
-                        state.bindLong(1, dialogId);
-                        state.bindLong(2, topicId);
-                        state.step();
-                        state.dispose();
-                        state = null;
-                    }
-                } catch (SQLiteException e) {
-                    e.printStackTrace();
-                } finally {
-                    if (state != null) {
-                        state.dispose();
-                    }
+    private void updateUnreadReactionsCountInternal(String column, long dialogId, long topicId, int count, boolean increment, boolean clearPollVotes) {
+        postForCurrentLogin(() -> {
+            boolean topic = topicId != 0;
+            String scope = topic ? " AND topic_id = " + topicId : "";
+            String value = increment ? "COALESCE(" + column + ", 0) + " + count : Integer.toString(count);
+            try {
+                database.executeFast("UPDATE " + (topic ? "topics" : "dialogs") + " SET " + column +
+                        " = MAX(0, " + value + ") WHERE did = " + dialogId + scope).stepThis().dispose();
+                if (clearPollVotes) {
+                    database.executeFast("UPDATE " + (topic ? "poll_votes_mentions_topics" : "poll_votes_mentions") +
+                            " SET state = 0 WHERE dialog_id = " + dialogId + scope).stepThis().dispose();
                 }
-            } else {
-                try {
-                    state = database.executeFast(String.format(Locale.ENGLISH, "UPDATE dialogs SET %s = ? WHERE did = ?", mentionsCounterFieldForDialogs));
-                    state.bindInteger(1, Math.max(count, 0));
-                    state.bindLong(2, dialogId);
-                    state.step();
-                    state.dispose();
-                    state = null;
-
-                    if (count == 0) {
-                        state = database.executeFast(String.format(Locale.ENGLISH, "UPDATE %s SET state = 0 WHERE dialog_id = ?", tableMentionsForDialogs));
-                        state.bindLong(1, dialogId);
-                        state.step();
-                        state.dispose();
-                        state = null;
-                    }
-                } catch (SQLiteException e) {
-                    e.printStackTrace();
-                } finally {
-                    if (state != null) {
-                        state.dispose();
-                    }
-                }
+            } catch (SQLiteException e) {
+                checkSQLException(e);
             }
         });
     }
 
     public void markMessageReactionsAsRead(long dialogId, long topicId, int messageId) {
-        executeInStorageQueue(() -> markMessageReactionsAsReadInternal("reaction_mentions", "reaction_mentions_topics", dialogId, topicId, messageId, true));
+        postForCurrentLogin(() -> {
+            if (messageId > 0) getNotificationsController().removeReadReactionNotifications(dialogId, topicId, java.util.Collections.singletonList(messageId));
+            markMessageReactionsAsReadInternal("reaction_mentions", "reaction_mentions_topics", dialogId, topicId, messageId, true);
+        });
     }
 
     public void markMessagePollVotesAsRead(long dialogId, long topicId, int messageId) {
@@ -20103,7 +20536,14 @@ public class MessagesStorage extends BaseController {
         });
     }
 
-    private void executeInStorageQueue(Runnable runnable) {
+    void postForCurrentLogin(Runnable action) {
+        UserConfig.Login login = getUserConfig().captureLogin();
+        storageQueue.postRunnable(() -> {
+            if (login.isCurrent()) action.run();
+        });
+    }
+
+    void executeInStorageQueue(Runnable runnable) {
         if (Thread.currentThread() != storageQueue) {
             storageQueue.postRunnable(runnable);
         } else {

@@ -9,7 +9,6 @@ import android.util.SparseBooleanArray;
 
 import androidx.annotation.IntDef;
 import androidx.annotation.Keep;
-import androidx.collection.LongSparseArray;
 
 import com.google.android.gms.common.ConnectionResult;
 import com.google.android.gms.common.GoogleApiAvailability;
@@ -46,9 +45,15 @@ public class PushListenerController {
     public static final int NOTIFICATION_ID = 1;
 
     public static void sendRegistrationToServer(@PushType int pushType, String token) {
-        Utilities.stageQueue.postRunnable(() -> {
+        // Serialize provider changes and RPC completions on the same thread. Persist the version
+        // with the token, so a crash cannot make an old account acknowledgement validate a new one.
+        AndroidUtilities.runOnUIThread(() -> {
+            if (pushType != ApplicationLoader.getPushProvider().getPushType()) return;
             ConnectionsManager.setRegId(token, pushType, SharedConfig.pushStringStatus);
-            if (token == null) {
+            if (TextUtils.isEmpty(token)) {
+                for (int i = 0; i < UserConfig.MAX_ACCOUNT_COUNT; i++) {
+                    NotificationCenter.getInstance(i).postNotificationName(NotificationCenter.notificationsSettingsUpdated);
+                }
                 return;
             }
             boolean sendStat = false;
@@ -56,12 +61,11 @@ public class PushListenerController {
                 sendStat = true;
                 SharedConfig.pushStatSent = false;
             }
-            SharedConfig.pushString = token;
-            SharedConfig.pushType = pushType;
+            SharedConfig.pushStringStatus = "";
+            SharedConfig.setPushToken(pushType, token);
             for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
                 UserConfig userConfig = UserConfig.getInstance(a);
-                userConfig.registeredForPush = false;
-                userConfig.saveConfig(false);
+                NotificationCenter.getInstance(a).postNotificationName(NotificationCenter.notificationsSettingsUpdated);
                 if (userConfig.getClientUserId() != 0) {
                     final int currentAccount = a;
                     if (sendStat) {
@@ -86,7 +90,7 @@ public class PushListenerController {
                         SharedConfig.saveConfig();
                         ConnectionsManager.getInstance(currentAccount).sendRequest(req, null);
                     }
-                    AndroidUtilities.runOnUIThread(() -> MessagesController.getInstance(currentAccount).registerForPush(pushType, token));
+                    MessagesController.getInstance(currentAccount).registerForPush(pushType, token);
                 }
             }
         });
@@ -111,6 +115,68 @@ public class PushListenerController {
             slot = i;
         }
         return slot;
+    }
+
+    static TLRPC.Update readHistoryUpdate(long dialogId, long channelId, int topicId, int maxId) {
+        if (maxId <= 0 || topicId < 0 || dialogId == 0 || DialogObject.isEncryptedDialog(dialogId)) return null;
+        if (channelId != 0) {
+            if (channelId < 0 || dialogId != -channelId) return null;
+            if (topicId > 0) {
+                TL_update.TL_updateReadChannelDiscussionInbox update = new TL_update.TL_updateReadChannelDiscussionInbox();
+                update.channel_id = channelId;
+                update.top_msg_id = topicId;
+                update.read_max_id = maxId;
+                return update;
+            }
+            TL_update.TL_updateReadChannelInbox update = new TL_update.TL_updateReadChannelInbox();
+            update.channel_id = channelId;
+            update.max_id = maxId;
+            update.still_unread_count = -1;
+            return update;
+        }
+        TL_update.TL_updateReadHistoryInbox update = new TL_update.TL_updateReadHistoryInbox();
+        if (dialogId > 0) {
+            update.peer = new TLRPC.TL_peerUser();
+            update.peer.user_id = dialogId;
+        } else {
+            update.peer = new TLRPC.TL_peerChat();
+            update.peer.chat_id = -dialogId;
+        }
+        if (topicId != 0) {
+            update.top_msg_id = topicId;
+            update.flags |= 2;
+        }
+        update.max_id = maxId;
+        update.still_unread_count = -1;
+        return update;
+    }
+
+    static void dispatchPush(int account, long userId, int loginTime, ArrayList<MessageObject> rows, CountDownLatch done) {
+        MessagesStorage storage = MessagesStorage.getInstance(account);
+        UserConfig.Login login = UserConfig.getInstance(account).captureLogin();
+        if (!storage.getStorageQueue().postRunnable(() -> {
+            if (!login.isCurrent() || login.userId != userId || login.time != loginTime) {
+                done.countDown();
+                return;
+            }
+            storage.filterReadNotifications(rows);
+            if (rows.isEmpty() || !login.isCurrent()) {
+                done.countDown();
+                return;
+            }
+            // Snapshot loads and receipts run on this same queue. Store previews before
+            // dispatching so a reload behind this push can never see the pre-push state.
+            for (MessageObject row : rows) {
+                if (NotificationsController.skipNotification(row, account) || row.isOauthPush || row.isStoryPush || row.isLiveStoryPush) continue;
+                storage.putPushMessage(row);
+                if (row.isReactionPush && row.getId() > 0) {
+                    SparseBooleanArray reactions = new SparseBooleanArray(1);
+                    reactions.put(row.getId(), true);
+                    MessagesController.getInstance(account).checkUnreadReactions(row.getDialogId(), NotificationsController.notificationTopic(row), reactions);
+                }
+            }
+            NotificationsController.getInstance(account).processNewMessages(rows, true, true, done);
+        })) done.countDown();
     }
 
     public static void processRemoteMessage(@PushType int pushType, String data, long time) {
@@ -361,30 +427,13 @@ public class PushListenerController {
                                 VoIPGroupNotification.hide(ApplicationLoader.applicationContext, account, call_id, msg_id);
                             }
                         } else if ("READ_HISTORY".equals(loc_key)) {
-                            int max_id = custom.getInt("max_id");
-                            final ArrayList<TLRPC.Update> updates = new ArrayList<>();
-                            if (BuildVars.LOGS_ENABLED) {
-                                FileLog.d(tag + " received read notification max_id = " + max_id + " for dialogId = " + dialogId);
+                            TLRPC.Update read = readHistoryUpdate(dialogId, channel_id, topicId, custom.getInt("max_id"));
+                            if (owner.loginTime != loginTime || owner.getClientUserId() != userId) return;
+                            if (read != null) {
+                                ArrayList<TLRPC.Update> updates = new ArrayList<>();
+                                updates.add(read);
+                                MessagesController.getInstance(account).processUpdateArray(updates, null, null, false, 0);
                             }
-                            if (channel_id != 0) {
-                                TL_update.TL_updateReadChannelInbox update = new TL_update.TL_updateReadChannelInbox();
-                                update.channel_id = channel_id;
-                                update.max_id = max_id;
-                                update.still_unread_count = 0;
-                                updates.add(update);
-                            } else {
-                                TL_update.TL_updateReadHistoryInbox update = new TL_update.TL_updateReadHistoryInbox();
-                                if (user_id != 0) {
-                                    update.peer = new TLRPC.TL_peerUser();
-                                    update.peer.user_id = user_id;
-                                } else {
-                                    update.peer = new TLRPC.TL_peerChat();
-                                    update.peer.chat_id = chat_id;
-                                }
-                                update.max_id = max_id;
-                                updates.add(update);
-                            }
-                            MessagesController.getInstance(account).processUpdateArray(updates, null, null, false, 0);
                         } else if ("READ_STORIES".equals(loc_key)) {
                             int maxId = custom.getInt("max_id");
                             NotificationsController.getInstance(currentAccount).processReadStories(dialogId, maxId);
@@ -394,13 +443,12 @@ public class PushListenerController {
                         } else if ("MESSAGE_DELETED".equals(loc_key)) {
                             String messages = custom.getString("messages");
                             String[] messagesArgs = messages.split(",");
-                            LongSparseArray<ArrayList<Integer>> deletedMessages = new LongSparseArray<>();
                             ArrayList<Integer> ids = new ArrayList<>();
-                            for (int a = 0; a < messagesArgs.length; a++) {
-                                ids.add(Utilities.parseInt(messagesArgs[a]));
+                            for (String arg : messagesArgs) {
+                                int id = Utilities.parseInt(arg);
+                                if (id > 0) ids.add(id);
                             }
-                            deletedMessages.put(-channel_id, ids);
-                            NotificationsController.getInstance(currentAccount).removeDeletedMessagesFromNotifications(deletedMessages, false);
+                            if (ids.isEmpty() || owner.loginTime != loginTime || owner.getClientUserId() != userId) return;
 
                             MessagesController.getInstance(currentAccount).deleteMessagesByPush(dialogId, ids, channel_id);
                             if (BuildVars.LOGS_ENABLED) {
@@ -409,16 +457,15 @@ public class PushListenerController {
                         } else if ("READ_REACTION".equals(loc_key)) {
                             String messages = custom.getString("messages");
                             String[] messagesArgs = messages.split(",");
-                            LongSparseArray<ArrayList<Integer>> deletedMessages = new LongSparseArray<>();
                             ArrayList<Integer> ids = new ArrayList<>();
                             SparseBooleanArray sparseBooleanArray = new SparseBooleanArray();
                             for (int a = 0; a < messagesArgs.length; a++) {
                                 int messageId = Utilities.parseInt(messagesArgs[a]);
+                                if (messageId <= 0) continue;
                                 ids.add(messageId);
                                 sparseBooleanArray.put(messageId, false);
                             }
-                            deletedMessages.put(-channel_id, ids);
-                            NotificationsController.getInstance(currentAccount).removeDeletedMessagesFromNotifications(deletedMessages, true);
+                            if (ids.isEmpty() || owner.loginTime != loginTime || owner.getClientUserId() != userId) return;
 
                             MessagesController.getInstance(currentAccount).checkUnreadReactions(dialogId, topicId, sparseBooleanArray);
                             if (BuildVars.LOGS_ENABLED) {
@@ -448,7 +495,7 @@ public class PushListenerController {
                                     currentReadValue = MessagesStorage.getInstance(currentAccount).getDialogReadMax(false, dialogId);
                                     MessagesController.getInstance(account).dialogs_read_inbox_max.put(dialogId, currentReadValue);
                                 }
-                                if (msg_id > currentReadValue) {
+                                if (scheduled || msg_id > currentReadValue) {
                                     processNotification = true;
                                 }
                             } else if (random_id != 0) {
@@ -1489,7 +1536,7 @@ public class PushListenerController {
                                             }
                                         });
                                     }
-                                    NotificationsController.getInstance(currentAccount).processNewMessages(arrayList, true, true, countDownLatch);
+                                    dispatchPush(account, userId, loginTime, arrayList, countDownLatch);
                                     handedOff = true;
                                 }
                             } else if ("CONF_CALL_MISSED".equalsIgnoreCase(loc_key)) {
@@ -1799,12 +1846,13 @@ public class PushListenerController {
                                     return;
                                 }
                                 String token = task.getResult();
-                                if (!TextUtils.isEmpty(token)) {
-                                    PushListenerController.sendRegistrationToServer(getPushType(), token);
-                                }
+                                if (TextUtils.isEmpty(token)) SharedConfig.pushStringStatus = "__FIREBASE_FAILED__";
+                                PushListenerController.sendRegistrationToServer(getPushType(), token);
                             });
                 } catch (Throwable e) {
                     FileLog.e(e);
+                    SharedConfig.pushStringStatus = "__FIREBASE_FAILED__";
+                    PushListenerController.sendRegistrationToServer(getPushType(), null);
                 }
             });
         }

@@ -123,12 +123,6 @@ private fun checkCanMarkRead(key: ChatKey) {
     check(UserConfig.selectedAccount == key.account.slot) { "请先在 Telegram 主界面切换到此账号，再标记已读。" }
 }
 
-/** A forum topic keeps its own position and count, which the native controller leaves to its caller. */
-private fun readTopicUpTo(key: ChatKey, messageId: Int, unreadLeft: Int) {
-    if (key.topicId == 0L || key.isCommentThread) return
-    MessagesStorage.getInstance(key.account.slot).updateRepliesMaxReadId(-key.dialogId, key.topicId, messageId, unreadLeft, true)
-}
-
 /** Marks the whole chat as read, including what is not loaded here. */
 internal fun nativeMarkDialogAsRead(key: ChatKey, newest: CachedMessage?) {
     checkCanMarkRead(key)
@@ -146,7 +140,6 @@ internal fun nativeMarkDialogAsRead(key: ChatKey, newest: CachedMessage?) {
     val topId = maxOf(newestId, (if (key.topicId != 0L) topic?.top_message else dialog?.top_message) ?: 0)
     check(topId > 0) { "尚无可标记已读的消息。" }
     controller.markDialogAsRead(key.dialogId, topId, topId, maxDate, false, key.topicId, 0, true, 0)
-    readTopicUpTo(key, topId, 0)
     if (key.topicId == 0L) readForumTopics(key.account.slot, key.dialogId)
     clearMentionAndReactionBadges(key.account.slot, key.dialogId, key.topicId)
 }
@@ -162,8 +155,7 @@ internal fun nativeMarkReadUpTo(key: ChatKey, message: CachedMessage, latest: Bo
         controller.markDialogAsRead(key.dialogId, 0, message.id, message.date, false, 0L, 0, true, 0)
         return
     }
-    controller.markDialogAsRead(key.dialogId, message.id, message.id, message.date, false, key.topicId, 0, latest, 0)
-    readTopicUpTo(key, message.id, unreadLeft)
+    controller.markDialogAsRead(key.dialogId, message.id, message.id, message.date, false, key.topicId, 0, latest, 0, unreadLeft)
 }
 
 /** The reader leaves the chat: the server hears now what was read in it. */

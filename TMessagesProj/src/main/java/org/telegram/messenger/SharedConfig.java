@@ -207,8 +207,9 @@ public class SharedConfig {
     public final static int SAVE_TO_GALLERY_FLAG_CHANNELS = 4;
 
     @PushListenerController.PushType
-    public static int pushType = PushListenerController.PUSH_TYPE_FIREBASE;
-    public static String pushString = "";
+    public static volatile int pushType = PushListenerController.PUSH_TYPE_FIREBASE;
+    public static volatile String pushString = "";
+    public static volatile long pushTokenVersion;
     public static String pushStringStatus = "";
     public static long pushStringGetTimeStart;
     public static long pushStringGetTimeEnd;
@@ -440,6 +441,22 @@ public class SharedConfig {
     private static boolean proxyListLoaded;
     public static ProxyInfo currentProxy;
 
+    /** Persist the provider, token and version together. Never duplicate a device token in account preferences. */
+    static void setPushToken(@PushListenerController.PushType int type, String token) {
+        synchronized (sync) {
+            if (pushType != type || !token.equals(pushString) || pushTokenVersion == 0) {
+                long next;
+                do {
+                    next = Utilities.random.nextLong();
+                } while (next == 0 || next == pushTokenVersion);
+                pushString = token;
+                pushType = type;
+                pushTokenVersion = next;
+            }
+            saveConfig();
+        }
+    }
+
     public static void saveConfig() {
         synchronized (sync) {
             try {
@@ -459,6 +476,7 @@ public class SharedConfig {
                 editor.putBoolean("walletUseFingerprintLock", walletUseFingerprintLock);
                 editor.putBoolean("allowScreenCapture", allowScreenCapture);
                 editor.putString("pushString2", pushString);
+                editor.putLong("pushTokenVersion", pushTokenVersion);
                 editor.putInt("pushType", pushType);
                 editor.putBoolean("pushStatSent", pushStatSent);
                 editor.putString("pushAuthKey", pushAuthKey != null ? Base64.encodeToString(pushAuthKey, Base64.DEFAULT) : "");
@@ -539,6 +557,7 @@ public class SharedConfig {
             allowScreenCapture = preferences.getBoolean("allowScreenCapture", false);
             lastLocalId = preferences.getInt("lastLocalId", -210000);
             pushString = preferences.getString("pushString2", "");
+            pushTokenVersion = preferences.getLong("pushTokenVersion", 0);
             pushType = preferences.getInt("pushType", PushListenerController.PUSH_TYPE_FIREBASE);
             pushStatSent = preferences.getBoolean("pushStatSent", false);
             passportConfigJson = preferences.getString("passportConfigJson", "");

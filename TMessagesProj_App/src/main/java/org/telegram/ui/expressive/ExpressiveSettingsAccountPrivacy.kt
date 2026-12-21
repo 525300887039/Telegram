@@ -36,7 +36,8 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
     var revision by remember { mutableIntStateOf(0) }
     var resetting by remember { mutableStateOf(false) }
     var confirmResetOpen by remember { mutableStateOf(false) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var statusMessage by remember(accountSlot) { mutableStateOf<String?>(null) }
+    var backgroundError by remember(accountSlot) { mutableStateOf<String?>(null) }
     var contactJoinedError by remember(accountSlot) { mutableStateOf<String?>(null) }
 
     val nc = remember(accountSlot, revision) { NotificationsController.getInstance(accountSlot) }
@@ -45,12 +46,20 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
 
     // P1-9: re-read system permission / battery state whenever the user returns from system settings.
     val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, accountSlot) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) revision++
         }
+        val center = NotificationCenter.getInstance(accountSlot)
+        val delegate = NotificationCenter.NotificationCenterDelegate { _, _, _ -> revision++ }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        center.addObserver(delegate, NotificationCenter.notificationsSettingsUpdated)
+        center.addObserver(delegate, NotificationCenter.didUpdateConnectionState)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            center.removeObserver(delegate, NotificationCenter.notificationsSettingsUpdated)
+            center.removeObserver(delegate, NotificationCenter.didUpdateConnectionState)
+        }
     }
     val notificationsAllowed = remember(revision) { hasPostNotificationsPermission(context) }
     val fullScreenIntentAllowed = remember(revision) {
@@ -59,16 +68,46 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
             context.getSystemService(android.app.NotificationManager::class.java)?.canUseFullScreenIntent() ?: true
         }.getOrDefault(true)
     }
-    val hasGooglePlayPush = remember(revision) {
-        runCatching { ApplicationLoader.getPushProvider().hasServices() }.getOrDefault(false)
+    val pushProvider = remember(revision) {
+        runCatching { ApplicationLoader.getPushProvider() }.getOrNull()
     }
-    val pushTokenPresent = remember(revision) { !SharedConfig.pushString.isNullOrBlank() }
-    val keepAliveOn = remember(accountSlot, revision) {
-        if (globalNotifyPrefs.contains("pushService")) {
-            globalNotifyPrefs.getBoolean("pushService", true)
-        } else {
-            MessagesController.getMainSettings(accountSlot).getBoolean("keepAliveService", false)
+    val pushProviderAvailable = remember(revision) {
+        pushProvider?.let { runCatching { it.hasServices() }.getOrDefault(false) } ?: false
+    }
+    val pushProviderName = remember(revision) {
+        pushProvider?.let { runCatching { it.getLogTitle() }.getOrDefault("系统推送") } ?: "系统推送"
+    }
+    val pushTokenPresent = remember(revision) {
+        !SharedConfig.pushString.isNullOrBlank() && pushProvider?.getPushType() == SharedConfig.pushType
+    }
+    val pushRegistered = remember(accountSlot, revision) { UserConfig.getInstance(accountSlot).isRegisteredForPush }
+    val registeringForPush = remember(accountSlot, revision) { MessagesController.getInstance(accountSlot).registeringForPush }
+    val pushConnectionEnabled = remember(accountSlot, revision) {
+        runCatching { ConnectionsManager.getInstance(accountSlot).isPushConnectionEnabled() }.getOrDefault(false)
+    }
+    val backgroundRestricted = remember(revision) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) false
+        else runCatching {
+            context.getSystemService(android.app.ActivityManager::class.java)?.isBackgroundRestricted ?: false
+        }.getOrDefault(false)
+    }
+    val keepAliveOn = remember(accountSlot, revision) { ApplicationLoader.isPushServiceEnabled() }
+    fun changeBackgroundSetting(key: String, enabled: Boolean) {
+        val before = globalNotifyPrefs.all[key] as? Boolean
+        val saved = globalNotifyPrefs.edit().putBoolean(key, enabled).commit()
+        if (!saved) {
+            val restore = globalNotifyPrefs.edit()
+            if (before == null) restore.remove(key) else restore.putBoolean(key, before)
+            restore.apply()
         }
+        backgroundError = when {
+            !saved -> "后台设置保存失败，请重试。"
+            runCatching {
+                if (key == "pushService") ApplicationLoader.startPushService() else ConnectionsManager.refreshPushConnections()
+            }.isFailure -> "配置已保存，当前未能应用。请重启应用后核对。"
+            else -> null
+        }
+        revision++
     }
     val ignoringBatteryOptimizations = remember(revision) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) true
@@ -125,7 +164,7 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
         item("notify-system-channel") {
             SettingsCard("系统通知权限与推送通道") {
                 val permSummary = if (notificationsAllowed) {
-                    "系统通知权限已开启，可正常接收新消息与来电提醒。"
+                    "系统允许显示应用通知。实际投递还取决于推送通道、账号注册和后台限制。"
                 } else {
                     "当前系统未开启应用通知权限，新消息与来电提醒将被系统拦截。"
                 }
@@ -168,26 +207,38 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                     }
                 }
                 HorizontalDivider()
-                val pushStatusLabel = when {
-                    hasGooglePlayPush && pushTokenPresent -> "Google FCM 推送已就绪"
-                    !hasGooglePlayPush || SharedConfig.pushStringStatus == "__NO_GOOGLE_PLAY_SERVICES__" ->
-                        "未检测到 Google Play 服务（当前使用后台保活连接）"
-                    else -> "FCM 令牌注册中（无 GMS 环境建议开启后台保活）"
+                val tokenState = when {
+                    SharedConfig.pushStringStatus.contains("FAILED", ignoreCase = true) -> "获取失败"
+                    pushTokenPresent -> "已获取"
+                    !pushProviderAvailable -> "未获取"
+                    else -> "等待获取"
+                }
+                val accountState = when {
+                    registeringForPush -> "正在注册"
+                    pushTokenPresent && pushRegistered -> "已注册"
+                    else -> "尚未确认注册"
                 }
                 Text("推送通道状态", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(pushStatusLabel, style = MaterialTheme.typography.bodyMedium)
-                SettingsSwitchRow(
-                    title = "后台长连接保活服务",
-                    subtitle = "在无 GMS 或严格后台环境下保持消息及时送达",
-                    checked = keepAliveOn,
-                    onCheckedChange = { want ->
-                        // commit() so startPushService() reads the new value and stops NotificationsService when off.
-                        globalNotifyPrefs.edit().putBoolean("pushService", want).commit()
-                        MessagesController.getMainSettings(accountSlot).edit().putBoolean("keepAliveService", want).commit()
-                        runCatching { ApplicationLoader.startPushService() }
-                        revision++
-                    }
+                Text("$pushProviderName " + if (pushProviderAvailable) "可用" else "不可用", style = MaterialTheme.typography.bodyMedium)
+                Text("设备令牌$tokenState，当前账号$accountState", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "实际送达和延迟需通过收信测试确认。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                SettingsSwitchRow(
+                    title = "后台保活服务",
+                    subtitle = "为本机所有账号请求运行后台服务，系统可能限制它的运行时间。",
+                    checked = keepAliveOn,
+                    onCheckedChange = { changeBackgroundSetting("pushService", it) }
+                )
+                SettingsSwitchRow(
+                    title = "后台网络连接",
+                    subtitle = "为本机所有账号保持 Telegram 后台连接，可能增加耗电。",
+                    checked = pushConnectionEnabled,
+                    onCheckedChange = { changeBackgroundSetting("pushConnection", it) }
+                )
+                backgroundError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
                 if (!fullScreenIntentAllowed) {
                     HorizontalDivider()
                     Text(
@@ -208,6 +259,26 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                         shape = RoundedCornerShape(14.dp)
                     ) { Text("允许全屏来电通知") }
                 }
+                if (backgroundRestricted) {
+                    HorizontalDivider()
+                    Text(
+                        "系统已对本应用启用后台限制，后台任务和保活服务可能无法运行。请在系统应用设置中解除。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.fromParts("package", context.packageName, null)
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                })
+                            }
+                            revision++
+                        },
+                        shape = RoundedCornerShape(14.dp)
+                    ) { Text("打开应用后台设置") }
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     HorizontalDivider()
                     Row(
@@ -218,8 +289,8 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text("电池优化白名单", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Text(
-                                if (ignoringBatteryOptimizations) "已忽略电池优化，后台接收更稳定"
-                                else "当前受系统省电限制，可能延迟后台通知",
+                                if (ignoringBatteryOptimizations) "已加入电池优化白名单"
+                                else "未加入电池优化白名单，省电模式下通知可能延迟",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -389,7 +460,7 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
             onDismissRequest = { confirmResetOpen = false },
             shape = RoundedCornerShape(24.dp),
             title = { Text("重置所有通知设置") },
-            text = { Text("将取消全部自定义静音/例外规则并恢复默认推送开关，是否继续？") },
+            text = { Text("将重置当前账号的通知设置和静音例外，保留本机后台服务与网络连接配置。是否继续？") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmResetOpen = false
@@ -400,7 +471,7 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                             sendExpressiveRpc(accountSlot, TL_account.resetNotifySettings())
                         }.onSuccess {
                             MessagesController.getInstance(accountSlot).enableJoined = true
-                            prefs.edit().clear().apply()
+                            MessagesController.resetNotificationSettings(accountSlot, prefs).apply()
                             MessagesStorage.getInstance(accountSlot).updateMutedDialogsFiltersCounters()
                             revision++
                             statusMessage = "已重置全部通知设置"

@@ -290,10 +290,19 @@ public class ConnectionsManager extends BaseController {
 
     public boolean isPushConnectionEnabled() {
         SharedPreferences preferences = MessagesController.getGlobalNotificationsSettings();
-        if (preferences.contains("pushConnection")) {
-            return preferences.getBoolean("pushConnection", true);
-        } else {
-            return MessagesController.getMainSettings(UserConfig.selectedAccount).getBoolean("backgroundConnection", false);
+        // An explicit device preference overrides each account's server-provided default.
+        if (preferences.contains("pushConnection")) return preferences.getBoolean("pushConnection", false);
+        return MessagesController.getMainSettings(currentAccount).getBoolean("backgroundConnection", false);
+    }
+
+    /** Apply the device override to all running connections. Future instances read it during init. */
+    public static void refreshPushConnections() {
+        ConnectionsManager[] running;
+        synchronized (ConnectionsManager.class) {
+            running = Instance.clone();
+        }
+        for (ConnectionsManager manager : running) {
+            if (manager != null) manager.setPushConnectionEnabled(manager.isPushConnectionEnabled());
         }
     }
 

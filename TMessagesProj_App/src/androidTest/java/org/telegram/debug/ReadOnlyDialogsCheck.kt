@@ -1,6 +1,7 @@
 package org.telegram.debug
 
 import org.telegram.ui.expressive.*
+import org.telegram.messenger.checkNotificationRestart
 
 import android.app.Activity
 import android.app.Instrumentation
@@ -89,6 +90,11 @@ class ReadOnlyDialogsCheck : Instrumentation() {
             check(targetContext.resources.configuration.fontScale == 2f) { "Set the test device font_scale to 2.0" }
         }
         if (layoutCheck != null) sendStatus(0, Bundle().apply { putString("stream", "Layout: starting host\n") })
+        if (chatCheck == "notification-seed" || chatCheck == "notification-restore") {
+            checkNotificationRestart(chatCheck == "notification-restore")
+            check(UserConfig.selectedAccount == selectedBefore)
+            return
+        }
         if (chatCheck == "navigation") {
             checkLauncherNavigation()
             check(UserConfig.selectedAccount == selectedBefore)

@@ -361,14 +361,14 @@ public class ApplicationLoader extends Application {
         NotificationCenter.sanitize();
     });
 
-    public static void startPushService() {
+    public static boolean isPushServiceEnabled() {
         SharedPreferences preferences = MessagesController.getGlobalNotificationsSettings();
-        boolean enabled;
-        if (preferences.contains("pushService")) {
-            enabled = preferences.getBoolean("pushService", true);
-        } else {
-            enabled = MessagesController.getMainSettings(UserConfig.selectedAccount).getBoolean("keepAliveService", false);
-        }
+        if (preferences.contains("pushService")) return preferences.getBoolean("pushService", false);
+        return MessagesController.getMainSettings(UserConfig.selectedAccount).getBoolean("keepAliveService", false);
+    }
+
+    public static void startPushService() {
+        boolean enabled = isPushServiceEnabled();
         if (enabled) {
             try {
                 applicationContext.startService(new Intent(applicationContext, NotificationsService.class));

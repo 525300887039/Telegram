@@ -75,15 +75,39 @@ internal fun ReadOnlyDialogsCheck.checkLinkPreview(activity: Activity, folder: F
     )
     var rows by mutableStateOf(listOf(row(small = false, above = false)))
     show(activity) { CachedChatBody(ChatKey(DialogAccount(0, 101, 84), -9231), Result.success(rows), store, onRefresh = {}) }
-    fun drawn() = hasDescription("链接预览图") && frame("链接预览图").let { near(screen().getPixel(it.centerX(), it.centerY()), Color.MAGENTA) }
-    await("the preview with its picture") { has("Example") && has("网页标题") && has("网页描述") && drawn() }
-    check(bounds(text).bottom <= bounds("Example").top) { "The preview stands above the text" }
-    val large = frame("链接预览图")
-    check(large.top >= bounds("网页描述").bottom && large.width() > 2 * large.height() - 4) { "A large picture is at $large" }
+    // Switching picture sizes can temporarily remove the image while the new bitmap is decoded.
+    // Read each node once per attempt so the picture and its neighbours come from the same traversal.
+    fun preview(small: Boolean = false, above: Boolean = false): Boolean {
+        val snapshot = nodes()
+        fun label(value: String) = snapshot.firstOrNull { it.text?.toString() == value }
+            ?.let { Rect().also(it::getBoundsInScreen) }
+        val picture = snapshot.firstOrNull { it.contentDescription?.toString() == "链接预览图" }
+            ?.let { Rect().also(it::getBoundsInScreen) } ?: return false
+        if (picture.isEmpty) return false
+        val message = label(text) ?: return false
+        val site = label("Example") ?: return false
+        val title = label("网页标题") ?: return false
+        val detail = label("网页描述") ?: return false
+        if (small) {
+            if (picture.width() != picture.height() || picture.left < title.right || picture.top >= detail.bottom) return false
+        } else {
+            if (picture.top < detail.bottom || picture.width() <= 2 * picture.height() - 4) return false
+            if (above) {
+                if (picture.bottom > message.top) return false
+            } else if (message.bottom > site.top) return false
+        }
+        val shot = screen()
+        return try {
+            val x = picture.centerX()
+            val y = picture.centerY()
+            x in 0 until shot.width && y in 0 until shot.height && near(shot.getPixel(x, y), Color.MAGENTA)
+        } finally { shot.recycle() }
+    }
+    await("the large picture below the description and the message") { preview() }
     runOnMainSync { rows = listOf(row(small = true, above = false)) }
-    await("a small picture beside the text") { drawn() && frame("链接预览图").let { it.width() == it.height() && it.left >= bounds("网页标题").right && it.top < bounds("网页描述").bottom } }
+    await("a small picture beside the text") { preview(small = true) }
     runOnMainSync { rows = listOf(row(small = false, above = true)) }
-    await("the preview above the text") { drawn() && frame("链接预览图").bottom <= bounds(text).top }
+    await("the preview above the text") { preview(above = true) }
 }
 
 internal fun ReadOnlyDialogsCheck.checkPicturePage(activity: Activity, folder: File, clip: File) {

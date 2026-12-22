@@ -367,7 +367,13 @@ internal fun ReadOnlyDialogsCheck.checkPinNews(activity: Activity) {
     /** How often the channel and the person look again after an event. */
     fun looks(id: Int, vararg args: Any?): Pair<Int, Int> {
         val before = onMain { news }
-        runOnMainSync { NotificationCenter.getInstance(0).postNotificationName(id, *args) }
+        // A debug build holds some of them back for a moment. Who came last hears it last.
+        val center = NotificationCenter.getInstance(0)
+        val heard = java.util.concurrent.CountDownLatch(1)
+        val listener = NotificationCenter.NotificationCenterDelegate { _, _, _ -> heard.countDown() }
+        runOnMainSync { center.addObserver(listener, id); center.postNotificationName(id, *args) }
+        check(heard.await(5, java.util.concurrent.TimeUnit.SECONDS)) { "The event did not come" }
+        runOnMainSync { center.removeObserver(listener, id) }
         settle()
         return onMain { news }.let { it.first - before.first to it.second - before.second }
     }

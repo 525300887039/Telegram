@@ -617,3 +617,25 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 - 限时视频不边下边播，下载完才播放。
 - 合并上游 13.4.6 或更新的版本时，后两处以上游的代码为准。
 - 两处上游修复都没有用真实账号验证：SIM 卡那处只检查了编译结果，机器人话题那处检查的是发送前组装好的请求。
+
+## 十五、2026-12-22 聊天页和其他页面：去掉多余的文字和空白
+
+聊天页只留消息本身，其他页面去掉说明、计数、内部编号和空卡片。设备检查在 [ChatPagesCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ChatPagesCheck.kt)，随 `fixes` 套件运行。它会把看过的页面存成 `files/viewer-*.png`，改动前后各取一份就能对比。
+
+| 现象 | 原因 | 现在的做法 | 主要文件 |
+| --- | --- | --- | --- |
+| 引用别人的消息时空出一大块 | 引用条单独占满一行，四周还有边距；气泡不管内容多少，都占满可用宽度 | 引用条只有一行，写明是谁、说了什么；引用的是选中的一段文字时最多三行。气泡的宽度由内容决定 | [ChatBubble.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBubble.kt) |
+| 每条消息下面都多出一两行 | 时间、「回复」「操作」和评论按钮各占位置 | 时间接在最后一行文字后面，放不下才另起一行；图片的时间在图片上。左滑回复，点一下打开操作，长按多选。回应和评论在同一行 | [ChatBubble.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBubble.kt)、[CachedChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt) |
+| 标题栏下面还有一条工具条 | 搜索、标为已读、刷新等一直显示 | 搜索放进标题栏，其余在「更多会话操作」里 | [ChatTopBar.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatTopBar.kt) |
+| 有人入群、退群时，提示占掉一屏 | 每条提示单独一行 | 同一天里连续的合成一条，点一下全部显示。只剩编号的空消息不显示 | [ExpressiveChatPresentation.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveChatPresentation.kt) |
+| 文件、语音和音乐各占好几行 | 名称、大小、下载按钮和进度分开放 | 放在一行里。没下载的点一下就下载，进度在图标上 | [ChatMessageMedia.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageMedia.kt)、[ChatTransfers.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatTransfers.kt) |
+| 只读频道底部和历史消息的顶端各有一条说明 | 一直写着「只读频道」「已到本机缓存起点」 | 去掉。更早的消息自动加载，中间缺消息时才显示提示 | [CachedChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt) |
+| 会话列表、联系人、资料、群管理、设置和分享页的内容要往下滑才看得到 | 每一块都有标题和说明，没有内容也留着卡片 | 没有内容就不显示那一块；标题和选项放在同一行；不常用的操作收进菜单。错误、确认和安全提示保留 | [ReadOnlyDialogs.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ReadOnlyDialogs.kt)、[ExpressiveProfile.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveProfile.kt)、[GroupManagement.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/GroupManagement.kt)、[GroupAdminTools.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/GroupAdminTools.kt)、[ExpressiveSettings.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveSettings.kt) |
+
+修改这些地方时注意：
+
+- `BubbleLayout` 会先问引用条、链接卡片、投票和回应那一行需要多宽。这几处里面不能放 `BoxWithConstraints`、`LazyRow` 之类的 `SubcomposeLayout`，否则一显示就崩溃。
+- 气泡里的新内容写成单独的 composable，不要加进 `CachedChatBody`。这次把气泡拆出去以后，正式版里寄存器最多的方法是 198 个，不再是它（改动前它是 234 个），上限是 255。
+- 标题栏里的按钮由聊天页通过 `ChatBarTools` 放进去。没有标题栏的地方，例如测试页，它们显示在消息上方。
+- 一屏能放的消息比以前多。检查里要用到「在屏幕外的消息」时，样本要留够：`checkSeenContent` 和 `checkLiveMessages` 现在各用 160 条。
+- 输入区的引用条消失以后，消息在无障碍服务里的坐标不会更新，像是 Compose 的问题。检查左滑要一打开页面就做。

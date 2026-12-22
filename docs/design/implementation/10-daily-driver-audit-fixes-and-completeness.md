@@ -598,3 +598,22 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 - GIF 要以 `groupMedia = false` 交给 `prepareSendingMedia`，路径以小写 `.gif` 结尾。带说明又放进相册的 GIF 会变成静态图。
 - `24f921c9b` 的正式版里，寄存器最多的方法是 `CachedChatBody`，234 个，上限是 255。它每多一个参数，大约多占 3 个。不改它也可能变化：`996abb64c` 是 224 个，差别是 R8 有没有删掉一个 Compose 自动生成的参数。再加参数之前，先把 `onOpen…` 这类回调合成一个 data class。
 - 发送部分只用替身发送器检查过，没有用真实账号发送。
+
+## 十四、2026-12-22 视频和图片页，以及两处上游修复
+
+打开视频就播放，视频和图片页只留必要的内容；另外从上游 13.4.6 挑了两处小修复。设备检查在 [ViewerCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ViewerCheck.kt)、[PictureCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/PictureCheck.kt) 和 [SendingAndReadingCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/SendingAndReadingCheck.kt)，随 `fixes` 套件运行。
+
+| 现象 | 原因 | 现在的做法 | 主要文件 |
+| --- | --- | --- | --- |
+| 点开视频不播放，还要再点「播放视频」 | 播放器只准备，不开始 | 点开或滑到一个视频就播放；离开应用时停下，回来后不自动继续；播完可以重播。选好还没发送的视频也用同一个播放器 | [ExpressiveVideoPlayer.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveVideoPlayer.kt) |
+| 视频和图片页上的文字和按钮太多 | 标题、类型、大小、翻页和播放按钮都排在画面周围，画面只占一部分 | 画面占满屏幕，上面只有关闭、保存、「更多」、说明、进度和相册里的序号。视频播放 3 秒后这些自动消失，点一下再出现；图片点一下只剩画面。倍速、静音、横屏、加载原图、用其他应用打开和文件信息在「更多」里 | [LocalMediaViewer.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/LocalMediaViewer.kt)、[ViewerStage.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ViewerStage.kt)、[ViewerPicture.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ViewerPicture.kt) |
+| 账号需要验证 SIM 卡时，应用会退出登录并清掉本机数据 | 服务器返回 401 `SIM_BIND_REQUIRED`，被当成登录已经失效 | 忽略这个错误，保持登录。应用里没有验证 SIM 卡的页面，要在官方应用里完成 | [ConnectionsManager.cpp](../../../TMessagesProj/jni/tgnet/ConnectionsManager.cpp) |
+| 在机器人的话题里直接发消息，消息会落到「全部」 | 直接发进话题的消息只带回复编号，没有带话题编号 | 机器人的话题带上编号，普通群的话题不变 | [SendMessagesHelper.java](../../../TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java) |
+
+修改这些地方时注意：
+
+- 用手势导航时，控件隐藏后仍留着底部的小横条。全部隐藏的话，第一次侧滑只会唤出系统栏，要滑两次才能返回。手机横屏时三键导航栏和刘海也在侧边，判断是不是手势导航要先减去它们。
+- 视频的 `TextureView` 要保持 `isOpaque = false`。画面来不及更新时，不透明的视图会露出后面的聊天。
+- 限时视频不边下边播，下载完才播放。
+- 合并上游 13.4.6 或更新的版本时，后两处以上游的代码为准。
+- 两处上游修复都没有用真实账号验证：SIM 卡那处只检查了编译结果，机器人话题那处检查的是发送前组装好的请求。

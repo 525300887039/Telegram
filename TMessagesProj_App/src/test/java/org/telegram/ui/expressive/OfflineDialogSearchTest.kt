@@ -24,27 +24,16 @@ class OfflineDialogSearchTest {
     }
 
     @Test
-    fun accountLoginQueryFolderAndUnreadArePartOfTheRequest() {
+    fun accountLoginQueryAndUnreadArePartOfTheRequest() {
         val account = DialogAccount(0, 123, 4)
-        val request = OfflineDialogQuery(account, "猫", 7, true)
-        assertTrue(request.matches(account, " 猫 ", 7, true))
-        assertFalse(request.matches(account.copy(slot = 1), "猫", 7, true))
-        assertFalse(request.matches(account.copy(userId = 222), "猫", 7, true))
-        assertFalse(request.matches(account.copy(loginTime = 5), "猫", 7, true))
-        assertFalse(request.matches(account, "", 7, true))
-        assertFalse(request.matches(account, "猫咪", 7, true))
-        assertFalse(request.matches(account, "猫", 0, true))
-        assertFalse(request.matches(account, "猫", 7, false))
-    }
-
-    @Test
-    fun onlyTheNativeCustomFolderPredicateCanIncludeAnArchivedChatOutsideArchive() {
-        assertTrue(offlineDialogInFolder(0, 0) { false })
-        assertFalse(offlineDialogInFolder(0, 1) { true })
-        assertTrue(offlineDialogInFolder(ARCHIVE_FOLDER_ID, 1) { false })
-        assertFalse(offlineDialogInFolder(ARCHIVE_FOLDER_ID, 0) { true })
-        assertFalse(offlineDialogInFolder(8, 1) { false })
-        assertTrue(offlineDialogInFolder(8, 1) { true })
+        val request = OfflineDialogQuery(account, "猫", true)
+        assertTrue(request.matches(account, " 猫 ", true))
+        assertFalse(request.matches(account.copy(slot = 1), "猫", true))
+        assertFalse(request.matches(account.copy(userId = 222), "猫", true))
+        assertFalse(request.matches(account.copy(loginTime = 5), "猫", true))
+        assertFalse(request.matches(account, "", true))
+        assertFalse(request.matches(account, "猫咪", true))
+        assertFalse(request.matches(account, "猫", false))
     }
 
     @Test
@@ -132,11 +121,11 @@ class OfflineDialogSearchTest {
     }
 
     @Test
-    fun aLateRecheckCannotOpenAfterInvalidationOrChangingFolder() = runBlocking {
+    fun aLateRecheckCannotOpenAfterInvalidationOrChangingTheFilter() = runBlocking {
         val owner = DialogAccount(0, 123, 4)
         val view = DialogListView(query = "猫")
         val row = DialogRow(-123, "猫群", 0, false)
-        val results = OfflineDialogResults(OfflineDialogQuery(owner, "猫", 0, false)).apply { rows = listOf(row) }
+        val results = OfflineDialogResults(OfflineDialogQuery(owner, "猫", false)).apply { rows = listOf(row) }
         val opened = mutableListOf<DialogRow>()
         val errors = mutableListOf<String>()
         var valid = true
@@ -155,8 +144,8 @@ class OfflineDialogSearchTest {
         }
         attempt(row) { valid = false }
         valid = true
-        attempt(row) { view.folderId = ARCHIVE_FOLDER_ID }
-        view.folderId = 0
+        attempt(row) { view.unread = true }
+        view.unread = false
         assertTrue(opened.isEmpty() && errors.isEmpty())
         val fresh = row.copy(count = 3)
         attempt(fresh) {}
@@ -172,7 +161,7 @@ class OfflineDialogSearchTest {
         val view = DialogListView(query = "猫")
         val live = DialogRow(DialogObject.makeEncryptedDialogId(9), "🔒 小王", 0, false, preview = "猫")
         val stored = DialogRow(7, "小猫", 0, false)
-        val results = OfflineDialogResults(OfflineDialogQuery(account, "猫", 0, false), setOf(live.id)).apply {
+        val results = OfflineDialogResults(OfflineDialogQuery(account, "猫", false), setOf(live.id)).apply {
             rows = listOf(stored)
         }
         val opened = mutableListOf<DialogRow>()

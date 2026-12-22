@@ -90,7 +90,7 @@ class ForumBadgeTest {
         val row = DialogRow(-120L, "群", 11, false, mentions = 3, unreadReactions = 5, badgeUnit = empty.unit)
         assertTrue(row.hasUnread)
         assertFalse(row.copy(count = 0, mentions = 0, unreadReactions = 0).hasUnread)
-        assertEquals("未读", row.unreadBadgeText)
+        assertTrue(row.pendingForum)
         assertEquals("有未读消息，话题尚未加载完整", row.unreadBadgeDescription)
         assertEquals("有消息提到你，话题尚未加载完整", row.mentionBadgeDescription)
         assertEquals("有新回应，话题尚未加载完整", row.reactionBadgeDescription)

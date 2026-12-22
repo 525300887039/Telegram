@@ -103,7 +103,6 @@ internal fun ExpressiveRootScreen(
     var realDialogs by rememberSaveable { mutableStateOf(launcherHome || !debugDemoAllowed) }
     var unread by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
-    var dialogMultiSelect by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     val dialogListPositions = rememberDialogListPositions()
@@ -502,13 +501,15 @@ internal fun ExpressiveRootScreen(
             val isExpanded = windowClass == ExpressiveWindowClass.Expanded
             val isCompact = windowClass == ExpressiveWindowClass.Compact
             val chatBar = remember { ChatBarSlot() }
+            val listBar = remember { ListBarSlot() }
             val chatTools: @Composable () -> Unit = {
                 if (destination is ExpressiveDestination.Chat || destination is ExpressiveDestination.ChannelComments) chatBar.tools?.invoke()
             }
             CompositionLocalProvider(
                 LocalExpressiveWindowClass provides windowClass,
                 LocalReducedMotion provides reducedMotion,
-                LocalChatBar provides chatBar
+                LocalChatBar provides chatBar,
+                LocalListBar provides listBar
             ) {
                 val detailTitleContent: @Composable () -> Unit = {
                     when (destination) {
@@ -579,34 +580,30 @@ internal fun ExpressiveRootScreen(
                                 if (inChat && debugDemoAllowed) {
                                     ExpressiveAvatar("林晓", 1L, PeerKind.User, size = 34.dp)
                                 }
-                                Column {
-                                    Text(
-                                        if (inChat && debugDemoAllowed) "林晓" else nav.homeTab.label,
-                                        style = MaterialTheme.typography.titleLarge,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    val connection = if (activeAccount != null && realDialogs) rememberConnectionNote(activeAccount.slot) else null
-                                    val subtitle = when {
-                                        inChat && debugDemoAllowed -> "在线 · 本地演示"
-                                        nav.homeTab != HomeTab.Chats -> ""
-                                        connection != null -> connection
-                                        realDialogs -> if (launcherHome) "" else "Expressive · 本机会话列表"
-                                        debugDemoAllowed -> "Expressive · 交互演示"
-                                        else -> ""
-                                    }
-                                    if (subtitle.isNotEmpty()) {
-                                        Text(
-                                            subtitle,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
+                                val connection = if (activeAccount != null && realDialogs) rememberConnectionNote(activeAccount.slot) else null
+                                val subtitle = when {
+                                    inChat && debugDemoAllowed -> "在线 · 本地演示"
+                                    nav.homeTab != HomeTab.Chats -> ""
+                                    connection != null -> connection
+                                    realDialogs -> if (launcherHome) "" else "Expressive · 本机会话列表"
+                                    debugDemoAllowed -> "Expressive · 交互演示"
+                                    else -> ""
                                 }
+                                HomeTitle(if (inChat && debugDemoAllowed) "林晓" else nav.homeTab.label, subtitle, listBar.title)
                             }
                         }
+                    }
+                }
+
+                // It belongs to the list, and makes way for a search and for what can be done with the chosen chats.
+                val newChat: @Composable () -> Unit = {
+                    if (nav.homeTab == HomeTab.Chats && realDialogs && launcherHome && listBar.leading == null) FloatingActionButton(
+                        onClick = { nav.homeTab = HomeTab.Contacts },
+                        shape = RoundedCornerShape(18.dp),
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    ) {
+                        Icon(ExpressiveIcons.EditSquare, contentDescription = "新建聊天", modifier = Modifier.size(22.dp))
                     }
                 }
 
@@ -615,30 +612,16 @@ internal fun ExpressiveRootScreen(
                         if (Build.VERSION.SDK_INT < 23) WindowInsets.systemBars else WindowInsets.navigationBars
                     ) else Modifier,
                     topBar = {
-                        if (!isExpanded) TopAppBar(
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = MaterialTheme.colorScheme.surface,
-                                titleContentColor = MaterialTheme.colorScheme.onSurface
-                            ),
+                        if (!isExpanded) PageBar(
+                            listBar,
                             title = { detailTitleContent() },
-                            navigationIcon = {
-                                if (inSubScreen || !launcherHome) {
-                                    TextButton(onClick = {
-                                        if (inChat) {
-                                            hideKeyboardNow()
-                                            onInChatChanged(false)
-                                        } else if (nav.canPop) {
-                                            hideKeyboardNow()
-                                            nav.pop()
-                                        } else {
-                                            callbacks.onFinishHost()
-                                        }
-                                    }) {
-                                        Text(if (inSubScreen) "返回" else "关闭")
-                                    }
-                                }
+                            leading = {
+                                if (inSubScreen) BarButton(ExpressiveIcons.Back, "返回") {
+                                    hideKeyboardNow()
+                                    if (inChat) onInChatChanged(false) else nav.pop()
+                                } else if (!launcherHome) TextButton(onClick = callbacks.onFinishHost) { Text("关闭") }
                             },
-                            actions = {
+                            tools = {
                                 chatTools()
                                 if (isCompact && !inSubScreen && nav.homeTab == HomeTab.Chats && openSavedMessages != null) {
                                     IconButton(onClick = openSavedMessages) {
@@ -676,59 +659,27 @@ internal fun ExpressiveRootScreen(
                             }
                         }
                     },
-                    floatingActionButton = {
-                        if (!inSubScreen && nav.homeTab == HomeTab.Chats && realDialogs && !dialogMultiSelect && launcherHome) {
-                            FloatingActionButton(
-                                onClick = { nav.homeTab = HomeTab.Contacts },
-                                shape = RoundedCornerShape(18.dp),
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            ) {
-                                Icon(ExpressiveIcons.EditSquare, contentDescription = "新建聊天", modifier = Modifier.size(22.dp))
-                            }
-                        }
-                    },
+                    floatingActionButton = { if (!isExpanded && !inSubScreen) newChat() },
                     containerColor = MaterialTheme.colorScheme.background
                 ) { padding ->
                     val listContent: @Composable () -> Unit = {
                         Column(Modifier.fillMaxSize()) {
-                            if (isExpanded) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 56.dp)
-                                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(
-                                            nav.homeTab.label,
-                                            style = MaterialTheme.typography.titleLarge,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        val connection = if (activeAccount != null && realDialogs) rememberConnectionNote(activeAccount.slot) else null
-                                        if (connection != null && nav.homeTab == HomeTab.Chats) {
-                                            Text(
-                                                connection,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                    if (debugDemoAllowed) {
-                                        TextButton(onClick = {
-                                            val nextDark = !dark
-                                            themeMode = if (nextDark) ExpressiveThemeMode.Dark else ExpressiveThemeMode.Light
-                                            prefs.edit().putBoolean("dark", nextDark).putString("theme_mode", themeMode.name).apply()
-                                        }) {
-                                            Text(if (dark) "浅色" else "深色")
-                                        }
+                            if (isExpanded) PaneBar(
+                                listBar,
+                                title = {
+                                    val connection = if (activeAccount != null && realDialogs) rememberConnectionNote(activeAccount.slot) else null
+                                    HomeTitle(nav.homeTab.label, connection.takeIf { nav.homeTab == HomeTab.Chats }, listBar.title)
+                                },
+                                tools = {
+                                    if (debugDemoAllowed) TextButton(onClick = {
+                                        val nextDark = !dark
+                                        themeMode = if (nextDark) ExpressiveThemeMode.Dark else ExpressiveThemeMode.Light
+                                        prefs.edit().putBoolean("dark", nextDark).putString("theme_mode", themeMode.name).apply()
+                                    }) {
+                                        Text(if (dark) "浅色" else "深色")
                                     }
                                 }
-                            }
+                            )
                             if (!inSubScreen && debugDemoAllowed && nav.homeTab == HomeTab.Chats) {
                                 Row(Modifier.padding(horizontal = 16.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     FilterChip(!realDialogs, { realDialogs = false }, label = { Text("演示") }, shape = RoundedCornerShape(16.dp))
@@ -744,7 +695,6 @@ internal fun ExpressiveRootScreen(
                                 drafts = chatDrafts,
                                 activeDialogId = (destination as? ExpressiveDestination.Chat)?.selection?.dialogId
                                     ?: (destination as? ExpressiveDestination.ChannelComments)?.selection?.dialogId,
-                                onMultiSelectChanged = { dialogMultiSelect = it },
                                 onOpenWithAnchor = { account, row, anchorId ->
                                     hideKeyboardNow()
                                     nav.openChat(ChatSelection(account, row.id, row.name, row.kind, row.avatarFile), initialAnchorId = anchorId)
@@ -954,16 +904,10 @@ internal fun ExpressiveRootScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
-                                        TextButton(onClick = {
-                                            if (inChat) {
-                                                hideKeyboardNow()
-                                                onInChatChanged(false)
-                                            } else if (nav.canPop) {
-                                                hideKeyboardNow()
-                                                nav.pop()
-                                            }
-                                        }) {
-                                            Text(if (nav.backStack.size > 2) "返回" else "关闭")
+                                        val deeper = nav.backStack.size > 2
+                                        BarButton(if (deeper) ExpressiveIcons.Back else ExpressiveIcons.Close, if (deeper) "返回" else "关闭") {
+                                            hideKeyboardNow()
+                                            if (inChat) onInChatChanged(false) else nav.pop()
                                         }
                                         Box(Modifier.weight(1f)) {
                                             detailTitleContent()
@@ -1271,7 +1215,12 @@ internal fun ExpressiveRootScreen(
                                     Text("关闭", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                                 }
                             }) else null,
-                            listPane = listContent,
+                            listPane = {
+                                Box(Modifier.fillMaxSize()) {
+                                    listContent()
+                                    if (isExpanded) Box(Modifier.align(Alignment.BottomEnd).padding(16.dp)) { newChat() }
+                                }
+                            },
                             detailPane = detailContent
                         )
                     }

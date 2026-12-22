@@ -271,8 +271,8 @@ internal fun ExpressiveAvatar(
 }
 
 internal object ExpressiveIcons {
-    private fun stroke(name: String, block: ImageVector.Builder.() -> Unit): ImageVector =
-        ImageVector.Builder(name = name, defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
+    private fun stroke(name: String, mirrored: Boolean = false, block: ImageVector.Builder.() -> Unit): ImageVector =
+        ImageVector.Builder(name = name, defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f, autoMirror = mirrored)
             .apply(block).build()
 
     private fun ImageVector.Builder.linePath(vararg segments: androidx.compose.ui.graphics.vector.PathBuilder.() -> Unit) {
@@ -321,7 +321,7 @@ internal object ExpressiveIcons {
         }
     }
     val Back: ImageVector by lazy {
-        stroke("Back") {
+        stroke("Back", mirrored = true) {
             linePath(
                 { moveTo(19f, 12f); lineTo(5f, 12f) },
                 { moveTo(11f, 6f); lineTo(5f, 12f); lineTo(11f, 18f) }

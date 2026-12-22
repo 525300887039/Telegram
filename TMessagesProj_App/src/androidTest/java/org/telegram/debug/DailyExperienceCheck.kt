@@ -122,14 +122,14 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
         }
     }
     await("dialog list mounted") { has("林晓") }
-    search("研发")
+    searchList("研发")
     await("global cloud hits") { has("公开频道与其他人") && has("云端命中(消息)：研发") }
     capture("global-search")
     tap("云端命中(消息)：研发")
     await("global anchor jump") { jumpedDialogId == 20L && jumpedAnchorId == 888 }
 
     onlineMode = false
-    search("离线词")
+    searchList("离线词")
     await("offline fallback banner") { has("离线，只搜索了本机的会话") }
     capture("global-offline")
 

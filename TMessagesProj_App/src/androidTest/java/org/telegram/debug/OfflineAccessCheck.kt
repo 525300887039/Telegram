@@ -10,7 +10,7 @@ import org.telegram.ui.expressive.*
 internal fun checkOfflineAccess() {
     val controller = MessagesController.getInstance(0)
     val account = DialogAccount(0, 0, UserConfig.getInstance(0).loginTime)
-    val request = OfflineDialogQuery(account, "猫", 0, false)
+    val request = OfflineDialogQuery(account, "猫", false)
     val uid = 923406L
     val did = -923407L
     fun user() = TLRPC.TL_user().apply { id = uid; first_name = "小猫" }
@@ -70,7 +70,9 @@ internal fun checkOfflineAccess() {
         check(hit(savedUser) == null && hit(savedChat) == null)
         check(hit(savedUser, userRow) == uid && hit(savedChat, chatRow) == did)
         check(hit(absent, userRow) == uid && hit(absent, chatRow) == did)
-        check(hit(absent, userRow, request.copy(folderId = ARCHIVE_FOLDER_ID)) == null)
+        checkNotNull(controller.dialogs_dict.get(uid)).folder_id = 1
+        check(hit(absent, userRow) == uid) { "An archived chat cannot be found" }
+        checkNotNull(controller.dialogs_dict.get(uid)).folder_id = 0
         checkNotNull(controller.dialogs_dict.get(uid)).unread_count = 0
         check(hit(absent, userRow, request.copy(unread = true)) == null)
         checkNotNull(controller.dialogs_dict.get(uid)).unread_count = 1

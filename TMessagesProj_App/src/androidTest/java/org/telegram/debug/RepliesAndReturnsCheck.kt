@@ -282,7 +282,7 @@ internal fun ReadOnlyDialogsCheck.checkOfflineDialogNames(activity: Activity) {
         runOnMainSync { release.complete(Unit) }
         settle()
         check(!has(late.name) && has(old.name))
-        tap("仅未读")
+        filterUnread()
         await("only the marked chat") { has(old.name) && !has(current.name) }
         tap(old.name)
         await("the stored dialog is being checked again") { opening.isCompleted }

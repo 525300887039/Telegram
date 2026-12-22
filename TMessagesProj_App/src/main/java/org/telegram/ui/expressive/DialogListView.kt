@@ -26,6 +26,8 @@ internal class DialogListView(
 ) {
     var folderId by mutableIntStateOf(folderId)
     var query by mutableStateOf(query)
+    /** The bar above the list is there to type in. */
+    var searching by mutableStateOf(query.isNotEmpty())
     var unread by mutableStateOf(unread)
     var searchTab by mutableStateOf(searchTab)
     var selectedIds by mutableStateOf<Set<Long>>(emptySet())
@@ -39,18 +41,19 @@ internal class DialogListView(
         return true
     }
 
-    /** How often the back key undid something. */
-    var steppedBack by mutableIntStateOf(0)
-        private set
+    fun stopSearch() {
+        searching = false
+        query = ""
+    }
 
-    /** Undoes what the list was narrowed down to, the search first and then the folder. False if nothing is left to undo. */
+    /** Undoes what the list was narrowed down to: a search, then the filter, then the folder. False if nothing is left to undo. */
     fun stepBack(): Boolean {
         when {
-            query.isNotEmpty() -> query = ""
+            searching -> stopSearch()
+            unread -> unread = false
             folderId != 0 -> folderId = 0
             else -> return false
         }
-        steppedBack++
         return true
     }
 }

@@ -1,10 +1,9 @@
 package org.telegram.ui.expressive
 
-import androidx.compose.foundation.BorderStroke
+import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -12,7 +11,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.pullToRefresh
@@ -23,15 +21,13 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import org.telegram.tgnet.ConnectionsManager
 import androidx.compose.ui.semantics.CustomAccessibilityAction
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -110,7 +106,6 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
     onViewChanged: (DialogListView?) -> Unit = {},
     drafts: ChatDraftStore? = null,
     activeDialogId: Long? = null,
-    onMultiSelectChanged: ((Boolean) -> Unit)? = null,
     onOpenWithAnchor: ((DialogAccount, DialogRow, Int) -> Unit)? = null,
     activeAccountSlot: Int = UserConfig.selectedAccount,
     onSwitchAccount: ((Int) -> Unit)? = null,
@@ -225,18 +220,21 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
         val activeFolderId = if (folders.any { it.id == view.folderId }) view.folderId else 0
         // Folders are loaded after the list is there. Until then the one that was chosen is only missing, not gone.
         SideEffect { if (activeFolderId != view.folderId && controller.dialogFiltersLoaded) view.folderId = activeFolderId }
+        // A search is for every chat, whatever folder it is started from.
+        val listedFolderId = if (view.query.isBlank()) activeFolderId else EVERY_FOLDER_ID
         val avatarCache = remember(selected, avatarEpoch) { HashMap<Long, File?>() }
-        val activeFilter = remember(selected, generation, activeFolderId) {
-            if (activeFolderId > 0) controller.dialogFilters.firstOrNull { !it.isDefault() && it.id == activeFolderId } else null
+        val activeFilter = remember(selected, generation, listedFolderId) {
+            if (listedFolderId > 0) controller.dialogFilters.firstOrNull { !it.isDefault() && it.id == listedFolderId } else null
         }
         val folderPinnedRank = remember(activeFilter, generation) {
             val sp = activeFilter?.pinnedDialogs
             if (sp == null) emptyMap() else (0 until sp.size()).associate { sp.keyAt(it) to sp.valueAt(it) }
         }
-        val rows = remember(selected, generation, activeFolderId, avatarEpoch, listBadges) {
-            val sourceDialogs = when (activeFolderId) {
+        val rows = remember(selected, generation, listedFolderId, avatarEpoch, listBadges) {
+            val sourceDialogs = when (listedFolderId) {
                 0 -> mainDialogs
                 ARCHIVE_FOLDER_ID -> archivedDialogs
+                EVERY_FOLDER_ID -> (mainDialogs + archivedDialogs).distinctBy { it.id }.sortedByDescending { it.last_message_date }
                 else -> {
                     val filter = activeFilter
                     if (filter == null) mainDialogs else {
@@ -305,8 +303,8 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                 )
             }
         }
-        val dialogActions = remember(selected, activeFolderId) { nativeDialogListActions(selected, activeFolderId) }
-        val position = listPositions.getOrPut("${selected.key}/$activeFolderId") { LazyListState() }
+        val dialogActions = remember(selected, listedFolderId) { nativeDialogListActions(selected, listedFolderId) }
+        val position = listPositions.getOrPut("${selected.key}/$listedFolderId") { LazyListState() }
         val pendingForums by rememberUpdatedState(remember(rows) {
             rows.mapNotNullTo(HashSet<Long>()) { row -> row.id.takeIf { row.pendingForum } }
         })
@@ -394,7 +392,6 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             globalSearch = globalSearch,
             offlineSearch = offlineSearch,
             onOpenGlobalMessage = onOpenWithAnchor?.let { openAnchor -> { row, msgId -> if (selected.isActive()) openAnchor(selected, row, msgId) } },
-            onMultiSelectChanged = onMultiSelectChanged,
             activeDialogId = activeDialogId,
             onRefresh = {
                 if (!controller.isLoadingDialogs(targetFolderId)) {
@@ -490,6 +487,28 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
         else -> formatDialogPreview(latest, ignoredRestrictions)
     }
 
+/** What narrows the list down. It is out of view until the list is pulled down, and as long as nothing of it is on. */
+@Composable
+private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive: DialogFolder?, archived: Boolean, onArchived: (Boolean) -> Unit) {
+    @Composable
+    fun chip(label: String, on: Boolean, icon: ImageVector?, onChange: (Boolean) -> Unit) = FilterChip(
+        selected = on,
+        onClick = { onChange(!on) },
+        label = { Text(label, maxLines = 1) },
+        leadingIcon = (if (on) ExpressiveIcons.Check else icon)?.let { { Icon(it, contentDescription = null, modifier = Modifier.size(16.dp)) } },
+        shape = RoundedCornerShape(16.dp)
+    )
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+        chip("仅未读", unread, null, onUnread)
+        if (archive != null) chip(folderChipLabel(archive), archived, ExpressiveIcons.Archive, onArchived)
+    }
+}
+
+@Composable
+private fun ListSection(title: String) = Text(
+    title, Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 4.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary
+)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun ReadOnlyDialogRows(
     rows: List<DialogRow>,
@@ -502,7 +521,6 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
     actions: DialogListActions? = null,
     globalSearch: GlobalSearchProvider? = null,
     onOpenGlobalMessage: ((DialogRow, Int) -> Unit)? = null,
-    onMultiSelectChanged: ((Boolean) -> Unit)? = null,
     activeDialogId: Long? = null,
     onRefresh: () -> Unit = {},
     isLoading: Boolean = false,
@@ -512,12 +530,12 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
     /** P2-B7: pull-to-refresh reloads the first dialog page from the server. */
     onPullRefresh: (suspend () -> Unit)? = null
 ) {
+    val context = LocalContext.current
     var pullRefreshing by remember { mutableStateOf(false) }
     val pullState = androidx.compose.material3.pulltorefresh.rememberPullToRefreshState()
     var query by view::query
     var unread by view::unread
     var selectedIds by view::selectedIds
-    var actionFeedback by remember { mutableStateOf<String?>(null) }
     var actionError by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var deleteConfirm by remember { mutableStateOf<Pair<List<DialogRow>, Boolean>?>(null) } // rows to onlyHistory
@@ -551,12 +569,6 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
             val valid = rows.map { it.id }.toSet()
             selectedIds = selectedIds.intersect(valid)
         }
-    }
-    LaunchedEffect(selectedIds.isNotEmpty()) {
-        onMultiSelectChanged?.invoke(selectedIds.isNotEmpty())
-    }
-    DisposableEffect(Unit) {
-        onDispose { onMultiSelectChanged?.invoke(false) }
     }
 
     LaunchedEffect(cloudRequest, globalSearchEpoch) {
@@ -598,134 +610,78 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
         }
     }
 
+    fun say(note: String) = Toast.makeText(context, note, Toast.LENGTH_SHORT).show()
     val selectedRows = remember(rows, selectedIds) { rows.filter { it.id in selectedIds } }
-    val multiSelectMode = actions != null && selectedIds.isNotEmpty()
-
-    if (multiSelectMode) {
-        val allPinned = selectedRows.isNotEmpty() && selectedRows.all { it.pinned }
-        val allMuted = selectedRows.isNotEmpty() && selectedRows.all { it.muted }
-        val anyUnread = selectedRows.any { it.hasUnread }
-        val archivable = selectedRows.filter { it.kind != PeerKind.Self }
-        val allArchived = archivable.isNotEmpty() && archivable.all { it.archived || selectedFolderId == ARCHIVE_FOLDER_ID }
-        Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-        ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("已选 ${selectedRows.size} 个会话", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    TextButton(enabled = !busy, onClick = { selectedIds = emptySet() }) { Text("取消选择") }
-                }
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    TextButton(
-                        enabled = !busy && selectedRows.isNotEmpty(),
-                        onClick = {
-                            busy = true; actionError = null
-                            scope.launch {
-                                try {
-                                    selectedRows.forEach { actions.pin(it.id, !allPinned) }
-                                    actionFeedback = if (allPinned) "已取消置顶" else "已置顶所选会话"
-                                    selectedIds = emptySet()
-                                    onRefresh()
-                                } catch (c: CancellationException) { throw c }
-                                catch (e: Exception) { actionError = e.message }
-                                finally { busy = false }
-                            }
-                        }
-                    ) {
-                        Icon(if (allPinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (allPinned) "取消置顶" else "置顶")
-                    }
-                    TextButton(
-                        enabled = !busy && selectedRows.isNotEmpty(),
-                        onClick = {
-                            busy = true; actionError = null
-                            scope.launch {
-                                try {
-                                    selectedRows.forEach { actions.mute(it.id, !allMuted) }
-                                    actionFeedback = if (allMuted) "已取消静音" else "已静音所选会话"
-                                    selectedIds = emptySet()
-                                    onRefresh()
-                                } catch (c: CancellationException) { throw c }
-                                catch (e: Exception) { actionError = e.message }
-                                finally { busy = false }
-                            }
-                        }
-                    ) {
-                        Icon(if (allMuted) ExpressiveIcons.Unmute else ExpressiveIcons.Mute, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (allMuted) "取消静音" else "静音")
-                    }
-                    if (archivable.isNotEmpty()) {
-                        TextButton(
-                            enabled = !busy,
-                            onClick = {
-                                busy = true; actionError = null
-                                scope.launch {
-                                    try {
-                                        actions.archive(archivable.map { it.id }, !allArchived)
-                                        actionFeedback = if (allArchived) "已移出归档" else "已归档所选会话"
-                                        selectedIds = emptySet()
-                                        onRefresh()
-                                    } catch (c: CancellationException) { throw c }
-                                    catch (e: Exception) { actionError = e.message }
-                                    finally { busy = false }
-                                }
-                            }
-                        ) {
-                            Icon(ExpressiveIcons.Archive, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (allArchived) "移出归档" else "归档")
-                        }
-                    }
-                    TextButton(
-                        enabled = !busy && selectedRows.isNotEmpty(),
-                        onClick = {
-                            busy = true; actionError = null
-                            scope.launch {
-                                try {
-                                    actions.markRead(selectedRows.map { it.id }, anyUnread)
-                                    actionFeedback = if (anyUnread) "已标为已读" else "已标为未读"
-                                    selectedIds = emptySet()
-                                    onRefresh()
-                                } catch (c: CancellationException) { throw c }
-                                catch (e: Exception) { actionError = e.message }
-                                finally { busy = false }
-                            }
-                        }
-                    ) {
-                        Icon(if (anyUnread) ExpressiveIcons.DoneAll else ExpressiveIcons.MarkUnread, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (anyUnread) "标为已读" else "标为未读")
-                    }
-                    TextButton(
-                        enabled = !busy && selectedRows.isNotEmpty(),
-                        onClick = { deleteRevoke = false; deleteConfirm = selectedRows to true }
-                    ) {
-                        Icon(ExpressiveIcons.Clear, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("清空记录")
-                    }
-                    TextButton(
-                        enabled = !busy && selectedRows.isNotEmpty(),
-                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                        onClick = { deleteRevoke = false; deleteConfirm = selectedRows to false }
-                    ) {
-                        Icon(ExpressiveIcons.Delete, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(Ex.delete)
-                    }
-                }
-            }
+    val multiSelectMode = actions != null && selectedRows.isNotEmpty()
+    /** Does it with the chosen chats. Only what cannot be seen in the list afterwards needs a [note]. */
+    fun act(note: String? = null, run: suspend DialogListActions.() -> Unit) {
+        val target = actions ?: return
+        busy = true
+        actionError = null
+        scope.launch {
+            try {
+                target.run()
+                note?.let(::say)
+                selectedIds = emptySet()
+                onRefresh()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                actionError = failure.message
+            } finally { busy = false }
         }
     }
+    val tabs = folders.filterNot { it.isArchive }
+    ListBar(
+        leading = when {
+            multiSelectMode -> ({ BarButton(ExpressiveIcons.Close, "取消选择", !busy) { selectedIds = emptySet() } })
+            view.searching -> ({ BarButton(ExpressiveIcons.Back, "关闭搜索") { view.stopSearch() } })
+            else -> null
+        },
+        title = when {
+            multiSelectMode -> ({ Text("已选 ${selectedRows.size} 个", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) })
+            view.searching -> ({ BarSearchField(query) { query = it } })
+            tabs.size > 1 -> ({ FolderTabs(tabs, selectedFolderId, onSelectFolder) })
+            else -> null
+        },
+        tools = when {
+            multiSelectMode -> ({
+                val allPinned = selectedRows.all { it.pinned }
+                val allMuted = selectedRows.all { it.muted }
+                val anyUnread = selectedRows.any { it.hasUnread }
+                val archivable = selectedRows.filter { it.kind != PeerKind.Self }
+                val allArchived = archivable.all { it.archived || selectedFolderId == ARCHIVE_FOLDER_ID }
+                var more by remember { mutableStateOf(false) }
+                BarButton(if (anyUnread) ExpressiveIcons.DoneAll else ExpressiveIcons.MarkUnread, if (anyUnread) "标为已读" else "标为未读", !busy) {
+                    act { markRead(selectedRows.map { it.id }, anyUnread) }
+                }
+                BarButton(if (allPinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin, if (allPinned) "取消置顶" else "置顶", !busy) {
+                    act { selectedRows.forEach { pin(it.id, !allPinned) } }
+                }
+                BarButton(if (allMuted) ExpressiveIcons.Unmute else ExpressiveIcons.Mute, if (allMuted) "取消静音" else "静音", !busy) {
+                    act { selectedRows.forEach { mute(it.id, !allMuted) } }
+                }
+                Box {
+                    BarButton(ExpressiveIcons.MoreVert, "更多操作", !busy) { more = true }
+                    DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+                        @Composable
+                        fun item(label: String, icon: ImageVector, tint: Color = LocalContentColor.current, onClick: () -> Unit) = DropdownMenuItem(
+                            text = { Text(label, color = tint) },
+                            leadingIcon = { Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp)) },
+                            onClick = { more = false; onClick() }
+                        )
+                        if (archivable.isNotEmpty()) item(if (allArchived) "移出归档" else "归档", ExpressiveIcons.Archive) {
+                            act(if (allArchived) "已移出归档" else "已归档") { archive(archivable.map { it.id }, !allArchived) }
+                        }
+                        item("清空记录", ExpressiveIcons.Clear) { deleteRevoke = false; deleteConfirm = selectedRows to true }
+                        item(Ex.delete, ExpressiveIcons.Delete, MaterialTheme.colorScheme.error) { deleteRevoke = false; deleteConfirm = selectedRows to false }
+                    }
+                }
+            })
+            view.searching -> null
+            else -> ({ BarButton(ExpressiveIcons.Search, "搜索") { view.searching = true } })
+        }
+    )
 
     deleteConfirm?.let { (targets, onlyHistory) ->
         val hasUser = targets.any { it.kind == PeerKind.User }
@@ -778,13 +734,13 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
                                     catch (e: Exception) { failed += row to (e.message ?: "操作失败，请重试。") }
                                 }
                                 if (failed.isEmpty()) {
-                                    actionFeedback = when {
+                                    say(when {
                                         cacheOnly == targets.size -> "已清除存在本机的消息"
                                         onlyHistory -> "已清空所选聊天记录"
                                         else -> "已删除所选会话"
-                                    }
+                                    })
                                 } else if (failed.size < targets.size) {
-                                    actionFeedback = "已处理 ${targets.size - failed.size} 个会话"
+                                    say("已处理 ${targets.size - failed.size} 个会话")
                                 }
                                 actionError = dialogFailureText(failed.map { (row, reason) -> row.name to reason })
                                 selectedIds = selectedIds.intersect(failed.map { (row, _) -> row.id }.toSet())
@@ -801,19 +757,6 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
         )
     }
 
-    actionFeedback?.let { note ->
-        Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
-        ) {
-            Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(note, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { actionFeedback = null }) { Text(Ex.gotIt) }
-            }
-        }
-    }
     actionError?.let { err ->
         Surface(
             color = MaterialTheme.colorScheme.errorContainer,
@@ -828,67 +771,16 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
         }
     }
 
-    // Clearing the search also drops focus, so the cursor and keyboard go away with the query.
-    val searchFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
-    LaunchedEffect(view.steppedBack) { if (view.steppedBack > 0) searchFocusManager.clearFocus() }
-    OutlinedTextField(
-        value = query,
-        onValueChange = { query = it },
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        singleLine = true,
-        shape = RoundedCornerShape(28.dp),
-        leadingIcon = { Icon(ExpressiveIcons.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
-        trailingIcon = if (query.isNotEmpty()) ({
-            IconButton(onClick = { query = ""; searchFocusManager.clearFocus() }) {
-                Icon(ExpressiveIcons.Close, contentDescription = "清除搜索", modifier = Modifier.size(18.dp))
-            }
-        }) else null,
-        placeholder = { Text("搜索会话、联系人与内容", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-            focusedBorderColor = MaterialTheme.colorScheme.primary,
-            unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-        )
-    )
-    Row(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        FilterChip(
-            selected = unread,
-            onClick = { unread = !unread },
-            label = { Text("仅未读") },
-            leadingIcon = if (unread) ({ Icon(ExpressiveIcons.Check, null, Modifier.size(16.dp)) }) else null,
-            shape = RoundedCornerShape(16.dp)
-        )
-        if (folders.size > 1) folders.forEach { folder ->
-            val selected = folder.id == selectedFolderId
-            FilterChip(
-                selected = selected,
-                onClick = { onSelectFolder(folder.id) },
-                label = {
-                    Text(folderChipLabel(folder), maxLines = 1)
-                },
-                leadingIcon = if (folder.isArchive) ({
-                    Icon(ExpressiveIcons.Archive, contentDescription = null, modifier = Modifier.size(16.dp))
-                }) else if (selected) ({
-                    Icon(ExpressiveIcons.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                }) else null,
-                shape = RoundedCornerShape(16.dp)
-            )
-        }
-    }
     val loadedIds = remember(rows, trimmedQuery.isNotEmpty()) {
         if (trimmedQuery.isEmpty()) emptySet<Long>() else rows.mapTo(HashSet()) { it.id }
     }
-    val offline = rememberOfflineDialogs(offlineSearch, view, selectedFolderId, loadedIds)
+    val offline = rememberOfflineDialogs(offlineSearch, view, loadedIds)
     val latestOffline by rememberUpdatedState(offline)
     val latestOnOpen by rememberUpdatedState(onOpen)
     val offlineOpenScope = key(offline, activeDialogId, multiSelectMode, tab) { rememberCoroutineScope() }
     fun openRow(row: DialogRow) {
         if (latestOffline !== offline || view.query.trim() != trimmedQuery || onOpen == null) return
+        if (trimmedQuery.isEmpty()) view.stopSearch() // Nothing was searched for, so there is nothing to come back to.
         if (trimmedQuery.isEmpty() || offlineSearch == null) {
             latestOnOpen?.invoke(row)
         } else {
@@ -899,6 +791,11 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
     }
     val filtered = remember(rows, unread, trimmedQuery, offline.rows, multiSelectMode) {
         matchingDialogRows(rows, offline.rows, trimmedQuery, unread, multiSelectMode)
+    }
+    // The server finds chats that are in the list as well.
+    val others = remember(globalPeers, filtered) {
+        val listed = filtered.mapTo(HashSet()) { it.id }
+        globalPeers.filter { it.dialogId !in listed }
     }
     var autoPagesUsed by remember(selectedFolderId, unread) { mutableIntStateOf(0) }
     LaunchedEffect(filtered.isEmpty(), hasMore, isLoading, selectedFolderId, unread, trimmedQuery) {
@@ -920,11 +817,6 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
     val showGlobalSection = globalSearch != null && cloudDialogQueryAllowed(trimmedQuery)
     // Only the "pulling or not" edge recomposes this list; the indicator lambda reads the fraction itself.
     val pulling by remember(pullState) { derivedStateOf { pullState.distanceFraction > 0f } }
-    if (pullRefreshing) {
-        LinearProgressIndicator(Modifier.fillMaxWidth())
-    } else if (pulling) {
-        LinearProgressIndicator(progress = { pullState.distanceFraction.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-    }
     @OptIn(ExperimentalMaterial3Api::class)
     val pullModifier = if (onPullRefresh == null) Modifier else Modifier.pullToRefresh(
         isRefreshing = pullRefreshing,
@@ -943,401 +835,237 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
         if (atTop && !position.isScrollInProgress) position.requestScrollToItem(0)
         onDispose { }
     }
-    LazyColumn(
-        state = position,
-        modifier = Modifier.fillMaxWidth().then(pullModifier),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp)
-    ) {
-        if (showGlobalSection && filtered.isNotEmpty()) {
-            item("section-local") {
-                Text(
-                    "会话",
-                    Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-        }
-        if (filtered.isEmpty() && !showGlobalSection && !offline.loading && !offline.failed) item("empty") {
-            Column(
-                Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+    // What another search finds is read from its top. The same results, after a chat out of them, are where they were.
+    val searched = remember { arrayOf(trimmedQuery) }
+    LaunchedEffect(trimmedQuery) {
+        if (searched[0] != trimmedQuery && trimmedQuery.isNotEmpty()) position.requestScrollToItem(0)
+        searched[0] = trimmedQuery
+    }
+    // A search goes through the archive as well.
+    val archive = folders.firstOrNull { it.isArchive && !view.searching }
+    val inArchive = selectedFolderId == ARCHIVE_FOLDER_ID
+    val filters = rememberPulledRow(position, held = unread || archive != null && inArchive)
+    Box(Modifier.fillMaxSize()) {
+        PulledRow(filters, row = {
+            DialogFilters(unread, { unread = it }, archive, inArchive) { onSelectFolder(if (it) ARCHIVE_FOLDER_ID else 0) }
+        }) {
+            LazyColumn(
+                state = position,
+                // The row is the first to take what the list does not need of a pull, and refreshing begins after it.
+                modifier = Modifier.fillMaxSize().then(pullModifier).nestedScroll(filters),
+                // The last chat can be scrolled out from under the button for a new one.
+                contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = 88.dp)
             ) {
-                Icon(
-                    if (unread && rows.isNotEmpty()) ExpressiveIcons.Check else ExpressiveIcons.Chat,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(36.dp)
-                )
-                Text(
-                    when {
-                        trimmedQuery.isNotEmpty() -> "没有匹配会话"
-                        rows.isEmpty() && isLoading -> "正在加载会话列表…"
-                        rows.isEmpty() -> "暂无会话，点击右下角开始聊天"
-                        else -> "没有匹配会话"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-        items(filtered, key = { it.id }, contentType = { "dialog" }) { row ->
-            val storedOnly = trimmedQuery.isNotEmpty() && row.id !in loadedIds
-            val isSelected = row.id in selectedIds
-            val isActiveDetail = activeDialogId != null && activeDialogId == row.id
-            val cardColor = when {
-                isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                isActiveDetail -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
-                row.pinned -> MaterialTheme.colorScheme.surfaceContainer
-                else -> MaterialTheme.colorScheme.surfaceContainerLow
-            }
-            val clickModifier = if (actions != null && !storedOnly) {
-                Modifier.combinedClickable(
-                    onClickLabel = if (multiSelectMode) "切换选中" else "打开会话",
-                    onLongClickLabel = "多选会话",
-                    onLongClick = {
-                        selectedIds = if (isSelected) selectedIds - row.id else selectedIds + row.id
-                    },
-                    onClick = {
-                        if (multiSelectMode) {
-                            selectedIds = if (isSelected) selectedIds - row.id else selectedIds + row.id
-                        } else {
-                            openRow(row)
-                        }
-                    }
-                )
-            } else if (onOpen != null) {
-                Modifier.clickable(onClickLabel = "打开会话") { openRow(row) }
-            } else Modifier
-            val a11yActions = remember(row, actions, storedOnly) {
-                if (actions == null || storedOnly) emptyList()
-                else listOf(
-                    CustomAccessibilityAction(if (row.pinned) "取消置顶会话" else "置顶会话") {
-                        scope.launch { runCatching { actions.pin(row.id, !row.pinned) }.onSuccess { onRefresh() }.onFailure { actionError = it.message } }
-                        true
-                    },
-                    CustomAccessibilityAction(if (row.hasUnread) "标为已读" else "标为未读") {
-                        scope.launch { runCatching { actions.markRead(listOf(row.id), row.hasUnread) }.onSuccess { onRefresh() }.onFailure { actionError = it.message } }
-                        true
-                    }
-                )
-            }
-            Surface(
-                shape = RoundedCornerShape(22.dp),
-                color = cardColor,
-                border = if (isSelected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .focusable()
-                    .semantics(mergeDescendants = false) {
-                        if (a11yActions.isNotEmpty()) customActions = a11yActions
-                    }
-                    .then(clickModifier)
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    if (multiSelectMode) {
-                        Surface(
-                            shape = CircleShape,
-                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
-                            modifier = Modifier.size(22.dp)
-                        ) {
-                            if (isSelected) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(ExpressiveIcons.Check, contentDescription = "已选中", tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(14.dp))
-                                }
-                            }
-                        }
-                    }
-                    Box {
-                        ExpressiveAvatar(row.name, row.id, row.kind, row.avatarFile, size = 46.dp)
-                        if (row.online) {
-                            Surface(
-                                shape = CircleShape,
-                                color = Color(0xFF34C759),
-                                border = BorderStroke(2.dp, cardColor),
-                                modifier = Modifier.size(13.dp).align(Alignment.BottomEnd).semantics { contentDescription = "在线" }
-                            ) {}
-                        }
-                    }
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                row.name,
-                                Modifier.weight(1f),
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            when (row.outState) {
-                                DialogOutState.Read -> Text("✓✓", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                DialogOutState.Sent -> Text("✓", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                DialogOutState.Sending -> Text("🕓", style = MaterialTheme.typography.labelSmall)
-                                DialogOutState.Failed -> Text("!", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
-                                DialogOutState.None -> Unit
-                            }
-                            if (row.time.isNotEmpty()) {
-                                Text(
-                                    row.time,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                        val subtitle = buildDialogSubtitle(row)
-                        if (subtitle.text.isNotEmpty() || row.pinned || row.muted || subtitle.prefix.isNotEmpty()) {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                val prefixColor = if (subtitle.prefix == Ex.draftPrefix) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
-                                Text(
-                                    buildAnnotatedString {
-                                        if (subtitle.prefix.isNotEmpty()) withStyle(SpanStyle(color = prefixColor)) { append(subtitle.prefix) }
-                                        append(subtitle.text)
-                                    },
-                                    Modifier.weight(1f),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = if (subtitle.highlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (row.pinned) Icon(ExpressiveIcons.Pin, contentDescription = "已置顶", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
-                                if (row.muted) Icon(ExpressiveIcons.Mute, contentDescription = "已静音", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
-                            }
-                        }
-                    }
-                    if (row.unreadReactions > 0) {
-                        Badge(containerColor = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.semantics { contentDescription = row.reactionBadgeDescription }) { Text("❤") }
-                    }
-                    if (row.mentions > 0) {
-                        Badge(containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.semantics { contentDescription = row.mentionBadgeDescription }) { Text("@", fontWeight = FontWeight.Bold) }
-                    }
-                    if (row.count > 0) {
-                        Badge(
-                            containerColor = if (row.muted) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.primary,
-                            contentColor = if (row.muted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.semantics { contentDescription = row.unreadBadgeDescription }
-                        ) { Text(row.unreadBadgeText, fontWeight = FontWeight.SemiBold) }
-                    } else if (row.marked) {
-                        Badge(
-                            containerColor = if (row.muted) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.semantics { contentDescription = "已标为未读" }
+                if (showGlobalSection && filtered.isNotEmpty()) item("section-local") { ListSection("会话") }
+                val waiting = offline.loading || offline.failed || rows.isEmpty() && isLoading
+                if (filtered.isEmpty() && !showGlobalSection && !waiting) item("empty") {
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            if (unread && rows.isNotEmpty()) ExpressiveIcons.Check else ExpressiveIcons.Chat,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(36.dp)
                         )
-                    }
-                }
-            }
-        }
-        if (!multiSelectMode && (offline.loading || offline.failed || offline.next != null)) {
-            item("offline-search-more") {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                    when {
-                        offline.loading -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        offline.failed -> {
-                            Text("会话查找失败", style = MaterialTheme.typography.bodySmall)
-                            TextButton(onClick = offline::more) { Text(Ex.retry) }
-                        }
-                        else -> TextButton(onClick = offline::more) { Text("更多会话") }
-                    }
-                }
-            }
-        }
-        if (trimmedQuery.isEmpty()) {
-            if (isLoading) {
-                item("dialogs-paging-loading") {
-                    Row(
-                        Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                    }
-                }
-            } else if (hasMore) {
-                item("dialogs-paging-more") {
-                    Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
-                        TextButton(onClick = onLoadMore) {
-                            Text("加载更多会话")
-                        }
-                    }
-                }
-            }
-        }
-        if (showGlobalSection) {
-            if (globalOffline) {
-                item("global-offline") {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("离线，只搜索了本机的会话", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            TextButton(onClick = { globalSearchEpoch++ }) { Text(Ex.retry) }
-                        }
-                    }
-                }
-            } else {
-                if (globalLoading) {
-                    item("global-loading") {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        }
-                    }
-                }
-                globalError?.let { err ->
-                    item("global-error") {
-                        Surface(
-                            color = MaterialTheme.colorScheme.errorContainer,
-                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                        ) {
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                                TextButton(onClick = { globalSearchEpoch++ }) { Text(Ex.retry) }
-                            }
-                        }
-                    }
-                }
-                if (globalPeers.isNotEmpty()) {
-                    item("section-peers") {
                         Text(
-                            "公开频道与其他人",
-                            Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    items(globalPeers, key = { "peer:${it.dialogId}" }) { peer ->
-                        Surface(
-                            shape = RoundedCornerShape(20.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth().clickable {
-                                if (view.found === cloud && cloud?.isFor(view.query.trim(), view.searchTab) == true) onOpen?.invoke(peer.toDialogRow())
-                            }
-                        ) {
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                ExpressiveAvatar(peer.name, peer.dialogId, peer.kind, peer.avatarFile, size = 40.dp)
-                                Column(Modifier.weight(1f)) {
-                                    Text(peer.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (peer.subtitle.isNotBlank()) {
-                                        Text(peer.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                item("section-cloud-messages") {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        GlobalSearchTab.entries.forEach { tab ->
-                            FilterChip(
-                                selected = searchTab == tab,
-                                onClick = { searchTab = tab },
-                                label = { Text(tab.label) },
-                                shape = RoundedCornerShape(14.dp)
-                            )
-                        }
-                    }
-                }
-                if (!globalLoading && globalError == null && globalMessages.isEmpty()) {
-                    item("global-messages-empty") {
-                        Text(
-                            "没有匹配的${searchTab.label}",
-                            Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                            style = MaterialTheme.typography.bodySmall,
+                            when {
+                                trimmedQuery.isNotEmpty() -> "没有匹配会话"
+                                unread && rows.isNotEmpty() -> "没有未读会话"
+                                selectedFolderId != 0 -> "这里还没有会话"
+                                else -> "暂无会话，点击右下角开始聊天"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-                items(globalMessages, key = { "gmsg:${it.dialogId}:${it.messageId}" }) { hit ->
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth().clickable {
-                            if (view.found !== cloud || cloud?.isFor(view.query.trim(), view.searchTab) != true) return@clickable
-                            val row = hit.toDialogRow()
-                            if (onOpenGlobalMessage != null) onOpenGlobalMessage(row, hit.messageId)
-                            else onOpen?.invoke(row)
-                        }
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            ExpressiveAvatar(hit.dialogName, hit.dialogId, hit.kind, hit.avatarFile, size = 40.dp)
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(hit.dialogName, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (hit.time.isNotEmpty()) {
-                                        Text(hit.time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
+                items(filtered, key = { it.id }, contentType = { "dialog" }) { row ->
+                    val storedOnly = trimmedQuery.isNotEmpty() && row.id !in loadedIds
+                    val chosen = row.id in selectedIds
+                    fun choose() { selectedIds = if (chosen) selectedIds - row.id else selectedIds + row.id }
+                    val offered = remember(row, actions, storedOnly) {
+                        if (actions == null || storedOnly) emptyList()
+                        else listOf(
+                            CustomAccessibilityAction(if (row.pinned) "取消置顶会话" else "置顶会话") {
+                                scope.launch { runCatching { actions.pin(row.id, !row.pinned) }.onSuccess { onRefresh() }.onFailure { actionError = it.message } }
+                                true
+                            },
+                            CustomAccessibilityAction(if (row.hasUnread) "标为已读" else "标为未读") {
+                                scope.launch { runCatching { actions.markRead(listOf(row.id), row.hasUnread) }.onSuccess { onRefresh() }.onFailure { actionError = it.message } }
+                                true
+                            }
+                        )
+                    }
+                    val press = when {
+                        actions != null && !storedOnly -> Modifier.combinedClickable(
+                            onClickLabel = if (multiSelectMode) "切换选中" else "打开会话",
+                            onLongClickLabel = "多选会话",
+                            onLongClick = ::choose,
+                            onClick = { if (multiSelectMode) choose() else openRow(row) }
+                        )
+                        onOpen != null -> Modifier.clickable(onClickLabel = "打开会话") { openRow(row) }
+                        else -> Modifier
+                    }
+                    DialogListRow(row, chosen, open = activeDialogId == row.id && !multiSelectMode, Modifier.semantics { if (offered.isNotEmpty()) customActions = offered }.then(press))
+                }
+                if (!multiSelectMode && (offline.loading || offline.failed || offline.next != null)) {
+                    item("offline-search-more") {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                            when {
+                                offline.loading -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                offline.failed -> {
+                                    Text("会话查找失败", style = MaterialTheme.typography.bodySmall)
+                                    TextButton(onClick = offline::more) { Text(Ex.retry) }
                                 }
-                                Text(hit.snippet, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                else -> TextButton(onClick = offline::more) { Text("更多会话") }
                             }
                         }
                     }
                 }
-                if (!globalReachedEnd && globalNextCursor != null) {
-                    item("global-load-more") {
-                        Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
-                            FilledTonalButton(
-                                enabled = !globalLoadingMore,
-                                onClick = {
-                                    val cursor = globalNextCursor ?: return@FilledTonalButton
-                                    if (view.found !== cloud || cloud?.isFor(view.query.trim(), view.searchTab) != true) return@FilledTonalButton
-                                    globalLoadingMore = true
-                                    cloudScope.launch {
-                                        try {
-                                            val page = globalSearch.searchMessages(trimmedQuery, tab, cursor)
-                                            currentCoroutineContext().ensureActive()
-                                            view.found?.takeIf { it === cloud && it.isFor(view.query.trim(), view.searchTab) && it.nextCursor == cursor }?.let {
-                                                view.found = it.copy(
-                                                    messages = (it.messages + page.items).distinctBy { hit -> hit.dialogId to hit.messageId },
-                                                    nextCursor = page.nextCursor,
-                                                    reachedEnd = page.reachedEnd
-                                                )
-                                            }
-                                        } catch (c: CancellationException) { throw c }
-                                        catch (e: Exception) { globalError = e.message }
-                                        finally { globalLoadingMore = false }
-                                    }
-                                },
-                                shape = RoundedCornerShape(16.dp)
+                if (trimmedQuery.isEmpty()) {
+                    if (isLoading) {
+                        item("dialogs-paging-loading") {
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(if (globalLoadingMore) "正在加载…" else "更多结果")
+                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            }
+                        }
+                    } else if (hasMore) {
+                        item("dialogs-paging-more") {
+                            Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                                TextButton(onClick = onLoadMore) {
+                                    Text("加载更多会话")
+                                }
+                            }
+                        }
+                    }
+                }
+                if (showGlobalSection) {
+                    if (globalOffline) {
+                        item("global-offline") {
+                            Row(Modifier.fillMaxWidth().padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("离线，只搜索了本机的会话", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                TextButton(onClick = { globalSearchEpoch++ }) { Text(Ex.retry) }
+                            }
+                        }
+                    } else {
+                        if (globalLoading) {
+                            item("global-loading") {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                }
+                            }
+                        }
+                        globalError?.let { err ->
+                            item("global-error") {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                        TextButton(onClick = { globalSearchEpoch++ }) { Text(Ex.retry) }
+                                    }
+                                }
+                            }
+                        }
+                        if (others.isNotEmpty()) {
+                            item("section-peers") { ListSection("公开频道与其他人") }
+                            items(others, key = { "peer:${it.dialogId}" }) { peer ->
+                                FoundRow(peer.name, "", peer.subtitle, peer.dialogId, peer.kind, peer.avatarFile) {
+                                    if (view.found === cloud && cloud?.isFor(view.query.trim(), view.searchTab) == true) onOpen?.invoke(peer.toDialogRow())
+                                }
+                            }
+                        }
+                        item("section-cloud-messages") {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                GlobalSearchTab.entries.forEach { tab ->
+                                    FilterChip(
+                                        selected = searchTab == tab,
+                                        onClick = { searchTab = tab },
+                                        label = { Text(tab.label) },
+                                        shape = RoundedCornerShape(14.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (!globalLoading && globalError == null && globalMessages.isEmpty()) {
+                            item("global-messages-empty") {
+                                Text(
+                                    "没有匹配的${searchTab.label}",
+                                    Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        items(globalMessages, key = { "gmsg:${it.dialogId}:${it.messageId}" }) { hit ->
+                            FoundRow(hit.dialogName, hit.time, hit.snippet, hit.dialogId, hit.kind, hit.avatarFile, lines = 2) {
+                                if (view.found !== cloud || cloud?.isFor(view.query.trim(), view.searchTab) != true) return@FoundRow
+                                val row = hit.toDialogRow()
+                                if (onOpenGlobalMessage != null) onOpenGlobalMessage(row, hit.messageId) else onOpen?.invoke(row)
+                            }
+                        }
+                        if (!globalReachedEnd && globalNextCursor != null) {
+                            item("global-load-more") {
+                                Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                                    FilledTonalButton(
+                                        enabled = !globalLoadingMore,
+                                        onClick = {
+                                            val cursor = globalNextCursor ?: return@FilledTonalButton
+                                            if (view.found !== cloud || cloud?.isFor(view.query.trim(), view.searchTab) != true) return@FilledTonalButton
+                                            globalLoadingMore = true
+                                            cloudScope.launch {
+                                                try {
+                                                    val page = globalSearch.searchMessages(trimmedQuery, tab, cursor)
+                                                    currentCoroutineContext().ensureActive()
+                                                    view.found?.takeIf { it === cloud && it.isFor(view.query.trim(), view.searchTab) && it.nextCursor == cursor }?.let {
+                                                        view.found = it.copy(
+                                                            messages = (it.messages + page.items).distinctBy { hit -> hit.dialogId to hit.messageId },
+                                                            nextCursor = page.nextCursor,
+                                                            reachedEnd = page.reachedEnd
+                                                        )
+                                                    }
+                                                } catch (c: CancellationException) { throw c }
+                                                catch (e: Exception) { globalError = e.message }
+                                                finally { globalLoadingMore = false }
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(16.dp)
+                                    ) {
+                                        Text(if (globalLoadingMore) "正在加载…" else "更多结果")
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        // Over the list, which does not move for it. Without a track there is nothing but what the pull has come to.
+        if (pullRefreshing) LinearProgressIndicator(Modifier.fillMaxWidth(), trackColor = Color.Transparent)
+        else if (pulling) LinearProgressIndicator(
+            progress = { pullState.distanceFraction.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth(), trackColor = Color.Transparent, drawStopIndicator = {}
+        )
     }
 }

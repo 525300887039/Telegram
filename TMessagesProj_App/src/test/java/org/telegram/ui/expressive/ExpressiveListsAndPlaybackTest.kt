@@ -72,17 +72,23 @@ class ExpressiveListsAndPlaybackTest {
 
     @Test
     fun backUndoesWhatTheListWasNarrowedDownTo() {
-        val view = DialogListView(folderId = 4, query = "猫")
+        val view = DialogListView(folderId = 4, query = "猫", unread = true)
         view.selectedIds = setOf(1L, 2L)
         assertTrue(view.cancelSelection())
         assertTrue(view.selectedIds.isEmpty())
         assertFalse(view.cancelSelection())
+        assertTrue("the field is there for a query that was kept", view.searching)
         assertTrue(view.stepBack())
-        assertEquals("" to 4, view.query to view.folderId)
+        assertEquals("" to false, view.query to view.searching)
+        assertTrue(view.unread)
+        assertTrue(view.stepBack())
+        assertEquals(false to 4, view.unread to view.folderId)
         assertTrue(view.stepBack())
         assertEquals(0, view.folderId)
         assertFalse("now back leaves the app", view.stepBack())
-        assertEquals(2, view.steppedBack)
+        view.searching = true
+        assertTrue("an empty search is closed as well", view.stepBack())
+        assertFalse(view.searching)
     }
 
     @Test

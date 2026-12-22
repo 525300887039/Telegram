@@ -132,7 +132,7 @@ foreach ($s in $suites) {
     }
     if ($s -eq 'fixes') {
         $parts = @($out -cmatch '^Fixes:')
-        if ($parts.Count -ne 61 -or @($parts | Sort-Object -Unique).Count -ne 61) { throw 'Expected 61 distinct fixes' }
+        if ($parts.Count -ne 62 -or @($parts | Sort-Object -Unique).Count -ne 62) { throw 'Expected 62 distinct fixes' }
     }
     if ($s -eq 'transfers') {
         $transfer = @($out -cmatch '^Transfers: seed in PID ')
@@ -179,7 +179,7 @@ foreach ($s in $suites) {
 - A6 另核对 `business` 中的长日志和交接标记冲突，`transfers` 中的相册失败、单项重试、缩略图迟到、同路径上传的取消和失败回调、删除查库期间前序组失败及媒体确认迟到，以及 `fixes` 中两个普通论坛话题和主会话草稿的隔离。论坛测试使用本地保存和请求序列化，第二台设备仍需单独验收。
 - 可选的 [`stability`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/StabilityCheck.kt) 不计入上面的 13 项。确认没有通话、设备仍满足第 4 节条件后，在 `foreach` 前加一行 `$suites += 'stability'`。同一进程播放本地视频 180 轮，期间重建 Activity 36 次。保留该项的 `$out` 核对 `Soak:` 输出：基线、每 15 轮及请求 GC 后共 14 个样本，都应有 `players=0 videoFds=0`。总 FD 和内存另看趋势。
 - [第一阶段可靠性回归 `reliability`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/DailyDriverCheck.kt) 独立于常规 13 项。执行日常主力候选版验收时，在 `foreach` 前加一行 `$suites += 'reliability'`。使用临时 SQLite 和本机草稿，覆盖部分提交、密聊序列化、回执、附件与评论确认。`transfers` 和 `transfer-restore` 另验证进程重启前后附件与下一条文字的归属。第一阶段候选提交 `28bef2b5` 已在 `emulator-5586` 上完成这三套以及 `business` 的复验，结果见[第一阶段复验记录](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)。
-- 可选的 [`fixes`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/AuditFixesCheck.kt#L68) 也不计入常规 13 项。在 `foreach` 前加一行 `$suites += 'fixes'` 即可执行。`7a374a931` 登记了 54 个分项，覆盖 12 月 15–17 日的外链、键盘、阅读、输入、发送、媒体、通知、登录和频道修复，含最近表情、分享卡片、回复原文、入群和清缓存。2026-12-22 加了查看页 3 项、机器人话题 1 项，聊天页和其他页面的排版 2 项，以及点在消息文字上 1 项，现在是 61 项。只跑名称里含某段文字的分项时加 `-e part <文字>`，例如 `-e part viewer`，此时的 PASS 只代表这几项。第一阶段候选提交已在 `emulator-5586` 上逐项通过 54 项。设备验收时保留分项输出，核对最后的 `PASS cached chat fixes:` 及中途的失败记录。详见[第一阶段复验记录](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)和[日常可用性盘点](daily-use-review-2026-12-20.md)。
+- 可选的 [`fixes`](../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/AuditFixesCheck.kt#L68) 也不计入常规 13 项。在 `foreach` 前加一行 `$suites += 'fixes'` 即可执行。`7a374a931` 登记了 54 个分项，覆盖 12 月 15–17 日的外链、键盘、阅读、输入、发送、媒体、通知、登录和频道修复，含最近表情、分享卡片、回复原文、入群和清缓存。2026-12-22 加了查看页 3 项、机器人话题 1 项，聊天页和其他页面的排版 2 项，以及点在消息文字上 1 项；12 月 23 日加了会话列表 1 项，现在是 62 项。只跑名称里含某段文字的分项时加 `-e part <文字>`，例如 `-e part viewer`，此时的 PASS 只代表这几项。第一阶段候选提交已在 `emulator-5586` 上逐项通过 54 项。设备验收时保留分项输出，核对最后的 `PASS cached chat fixes:` 及中途的失败记录。详见[第一阶段复验记录](evidence/telegram-tablet-tb321fu/13.4.4-phase1-28bef2b.md)和[日常可用性盘点](daily-use-review-2026-12-20.md)。
 - 在 MuMu 上改用 `afatDebug` 的两个 APK，并给每一项加 `-e ime known-mumu-no-keyboard-window`。它的输入法没有系统键盘窗口，`fixture` 和 `business` 会跳过键盘位置检查，输出中出现 `SKIPPED` 属于正常。
 - MuMu 的音频输出比实际时间快一倍：`dumpsys media.audio_flinger` 标称 48000 Hz，每秒却消耗约 95500 帧。有声音的视频和音乐在它上面按两倍速度播放，不要当成应用的问题。
 

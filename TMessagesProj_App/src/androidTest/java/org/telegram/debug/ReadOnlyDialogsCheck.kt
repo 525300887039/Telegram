@@ -196,8 +196,8 @@ class ReadOnlyDialogsCheck : Instrumentation() {
             }
         }
         await("initial fixture") { has("Alpha 000") }
-        search(" aLpHa ")
-        tap("仅未读")
+        searchList(" aLpHa ")
+        filterUnread()
         await("unread chip selected") { unreadSelected() }
         repeat(4) {
             val bounds = Rect().also { nodes().last { it.isScrollable }.getBoundsInScreen(it) }
@@ -223,24 +223,24 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         check(anchor.first is Long && (anchor.first as Long) > 0) { "List did not scroll: $anchor" }
         tap("账号 2")
         await("second account") { has("Twin") }
-        check(searchText().isEmpty() && !unreadSelected()) { "Account state leaked" }
+        check(listQuery().isEmpty() && !unreadSelected()) { "Account state leaked" }
         check(nodes().count { it.text?.toString() == "Twin" } == 2) { "Duplicate names lost" }
         check(nodes().filter { it.text?.toString() == "Twin" }.none { it.isClickable || it.parent?.isClickable == true })
-        tap("仅未读")
+        filterUnread()
         await("unread filter") { !has("Read") && hasDescription("已标为未读") }
         runOnMainSync { rows = rows + (b.key to listOf(DialogRow(0, "Twin", 0, false), DialogRow(1, "Twin", 9, false))) }
         await("live fixture update") {
             nodes().count { it.text?.toString() == "Twin" } == 1 && hasDescription("9 条未读") && !hasDescription("已标为未读")
         }
-        search("Twin")
+        searchList("Twin")
         tap("账号 1")
         await("account scroll restored to $anchor") { renderedAccount == a && point() == anchor }
-        await("query/filter restored") { searchText() == " aLpHa " && unreadSelected() }
+        await("query/filter restored") { listQuery() == " aLpHa " && unreadSelected() }
         runOnMainSync { visible = false }
         await("tab hidden") { !has("仅未读") }
         runOnMainSync { visible = true }
         await("tab scroll restored") { has("仅未读") && point() == anchor }
-        await("tab query/filter restored") { searchText() == " aLpHa " && unreadSelected() }
+        await("tab query/filter restored") { listQuery() == " aLpHa " && unreadSelected() }
         runOnMainSync { rows = rows + (a.key to (listOf(DialogRow(-1, "Alpha new", 2, false)) + rows.getValue(a.key))) }
         settle()
         await("insertion keeps viewport anchor") { point() == anchor }
@@ -255,9 +255,9 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         await("fallback account") { has("Twin") }
         tap("账号 1")
         await("same identity re-added cleanly") { has("Alpha new") }
-        check(searchText().isEmpty() && !unreadSelected()) { "Logged-out state restored" }
+        check(listQuery().isEmpty() && !unreadSelected()) { "Logged-out state restored" }
         tap("账号 2")
-        await("other account state retained") { has("Twin") && searchText() == "Twin" && unreadSelected() }
+        await("other account state retained") { has("Twin") && listQuery() == "Twin" && unreadSelected() }
         val replacement = DialogAccount(1, 303)
         runOnMainSync {
             rows = rows + (replacement.key to listOf(DialogRow(0, "Gamma", 0, false)))
@@ -266,7 +266,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         settle()
         tap("账号 2")
         await("slot replacement") { has("Gamma") }
-        check(searchText().isEmpty() && !unreadSelected() && !has("Twin")) { "Slot inherited previous user state" }
+        check(listQuery().isEmpty() && !unreadSelected() && !has("Twin")) { "Slot inherited previous user state" }
         runOnMainSync { accounts = emptyList() }
         await("all accounts logged out") { has("尚未登录账号，无法显示真实会话") }
         check(!has("Gamma") && !has("Twin"))
@@ -321,7 +321,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
         await("IME hidden") { uiAutomation.windows.none { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
         check(has("发送")) { "Back left chat instead of hiding the IME" }
-        tap("返回")
+        tapDescription("返回")
         await("back at list") { has("林晓") && !has("发送") }
         val longName = "项目讨论 العربية עברית · 很长的会话名称用于检查省略与未读徽标"
         runOnMainSync {
@@ -390,8 +390,11 @@ class ReadOnlyDialogsCheck : Instrumentation() {
     internal fun hasDescription(text: String) = nodes().any { it.contentDescription?.toString() == text }
     private fun firstAlpha() = nodes().firstOrNull { it.isVisibleToUser && it.text?.startsWith("Alpha ") == true }?.text?.toString()
     internal fun searchText() = nodes().first { it.className == "android.widget.EditText" }.text?.toString().orEmpty()
+    /** What the chat list is searched for. Nothing while its search is closed. */
+    internal fun listQuery() = nodes().firstOrNull { it.className == "android.widget.EditText" }?.text?.toString().orEmpty()
+    internal fun filterUnread() { pullFilters(); tap("仅未读") }
     private fun unreadSelected(): Boolean {
-        var node: AccessibilityNodeInfo? = nodes().first { it.text?.toString() == "仅未读" }
+        var node: AccessibilityNodeInfo? = nodes().firstOrNull { it.text?.toString() == "仅未读" }
         while (node != null) {
             node.refresh()
             if (node.isClickable || node.isCheckable) return node.isChecked || node.isSelected

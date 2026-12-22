@@ -7,6 +7,8 @@ import org.telegram.tgnet.TLRPC
 import java.io.File
 
 internal const val ARCHIVE_FOLDER_ID = -1
+/** Every chat, the archived ones among them. No folder to choose, but what a search goes through. */
+internal const val EVERY_FOLDER_ID = -2
 
 @Immutable
 internal data class DialogFolder(
@@ -80,7 +82,6 @@ internal data class DialogRow(
     /** Kept for readers of the old row model, where forum meant that the numbers count topics. */
     val forum: Boolean get() = badgeUnit == DialogBadgeUnit.Topics
     val pendingForum: Boolean get() = badgeUnit == DialogBadgeUnit.UnknownTopics
-    val unreadBadgeText: String get() = if (pendingForum) "未读" else count.toString()
     val unreadBadgeDescription: String get() = when (badgeUnit) {
         DialogBadgeUnit.Items -> "$count 条未读"
         DialogBadgeUnit.Topics -> "$count 个话题未读"

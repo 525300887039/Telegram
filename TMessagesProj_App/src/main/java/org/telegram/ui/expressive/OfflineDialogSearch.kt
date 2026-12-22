@@ -214,8 +214,6 @@ internal fun resolveOfflineDialogs(
     controller.putChats(batch.chats.values.filterTo(ArrayList()) { controller.getChat(it.id) == null && permittedChat(it) }, true)
     controller.putEncryptedChats(batch.encrypted, true)
     val listBadges = DialogListBadges(instance, batch.storedEvidence)
-    val filter = if (request.folderId > 0) controller.dialogFilters.firstOrNull { it.id == request.folderId } else null
-    val allUnreadOnly = request.folderId == 0 && controller.isAllChatsUnreadOnly()
     val needle = request.text.trim().removePrefix("@")
     val rows = dialogs.mapNotNull { stored ->
         val id = stored.id
@@ -235,10 +233,6 @@ internal fun resolveOfflineDialogs(
         if (chat != null && (!permittedChat(chat) || diskChat != null && !permittedChat(diskChat))) return@mapNotNull null
         if (user != null && (!permittedUser(user) || diskUser != null && !permittedUser(diskUser))) return@mapNotNull null
         val badges = listBadges.badges(dialog, chat)
-        if (allUnreadOnly && !listBadges.isUnread(dialog)) return@mapNotNull null
-        if (!offlineDialogInFolder(request.folderId, dialog.folder_id) {
-            filter != null && listBadges.includes(filter, dialog)
-        }) return@mapNotNull null
         val kind = when {
             id == account.userId -> PeerKind.Self
             chat == null -> PeerKind.User

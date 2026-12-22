@@ -87,6 +87,7 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("links: the preview shows the picture of the page") { checkLinkPreview(activity, folder, ChatDraftStore(prefs)) }
         part("chat pages: filled with messages") { checkChatPages(activity, folder, clip(folder, "said.m4a"), ChatDraftStore(prefs)) }
         part("chat pages: a tap on the words is for the message") { checkTapsOnWords(activity, ChatDraftStore(prefs)) }
+        part("chat list: one bar and then chats, the rest when it is asked for") { checkChatListPage(activity) }
         part("other pages: what they are for comes first") { checkLeanPages(activity) }
         part("viewer: a video plays when it is opened, with little else to see") { checkVideoOpens(activity, folder, clip(folder, "opened.mp4"), ChatDraftStore(prefs)) }
         part("viewer: a file says what it is, and a GIF goes round") { checkOtherPages(activity, folder, clip(folder, "sound.m4a")) }
@@ -487,7 +488,7 @@ private fun ReadOnlyDialogsCheck.checkUnreadBadges(activity: Activity) {
         ))
     }
     await("badges") { has("没有未读") && hasDescription("2 条提及") && hasDescription("1 个未读回应") }
-    tap("仅未读")
+    filterUnread()
     await("unread only") { has("只有提及") && has("只有回应") && !has("没有未读") }
 }
 

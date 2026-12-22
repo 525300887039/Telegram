@@ -120,10 +120,11 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
             }
         }
     }
-    await("all folder rows") { has("林晓") && has("工作 · 1 未读") && has("归档 · 1 未读") }
+    await("all folder rows") { has("林晓") && has("工作") && hasDescription("1 个会话未读") && !has("归档 · 1 未读") }
     capture("folders")
-    tap("工作 · 1 未读")
+    tap("工作")
     await("work folder active") { selectedFolderId == 2 && has("产品协作群") && !has("林晓") }
+    pullFilters()
     tap("归档 · 1 未读")
     await("archive folder active") { selectedFolderId == ARCHIVE_FOLDER_ID && has("归档通知频道") && !has("产品协作群") }
 

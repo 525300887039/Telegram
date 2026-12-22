@@ -129,7 +129,7 @@ internal fun ReadOnlyDialogsCheck.checkLeanPages(activity: Activity) {
         DialogRow(3, "没有消息的频道", 0, false, kind = PeerKind.Channel)
     )
     page("chats", "林晓") { ReadOnlyDialogRows(chats, folders = listOf(DialogFolder(0, "全部", 2), DialogFolder(3, "工作", 1))) }
-    check(oneLine("仅未读", "工作 · 1 未读")) { "The filter has a line of its own" }
+    check(!has("仅未读") && has("工作")) { "The filter is there without being asked for" }
     check(box("产品协作群").top - box("林晓").top <= dp(70)) { "Chats are ${box("产品协作群").top - box("林晓").top} px apart" }
     check(!has("点击查看消息") && !has("频道") && nodes().none { it.text?.startsWith("会话 · ") == true }) { "Words without a meaning in the list" }
     page("contacts", "林晓") {

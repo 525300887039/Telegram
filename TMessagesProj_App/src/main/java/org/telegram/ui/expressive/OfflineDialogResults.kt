@@ -34,9 +34,9 @@ internal fun invalidatesOfflineDialogs(id: Int, slot: Int, selected: Int, args: 
             MessagesController.UPDATE_MASK_REACTIONS_READ)
 }
 
-internal data class OfflineDialogQuery(val account: DialogAccount, val text: String, val folderId: Int, val unread: Boolean) {
-    fun matches(owner: DialogAccount, query: String, folder: Int, onlyUnread: Boolean): Boolean =
-        account == owner && text == query.trim() && folderId == folder && unread == onlyUnread
+internal data class OfflineDialogQuery(val account: DialogAccount, val text: String, val unread: Boolean) {
+    fun matches(owner: DialogAccount, query: String, onlyUnread: Boolean): Boolean =
+        account == owner && text == query.trim() && unread == onlyUnread
 }
 
 internal class OfflineDialogSearch(
@@ -46,12 +46,6 @@ internal class OfflineDialogSearch(
     val recheckLoaded: suspend (OfflineDialogQuery, DialogRow) -> DialogRow? = recheck,
     val find: suspend (OfflineDialogQuery, OfflineDialogCursor?) -> OfflineDialogPage
 )
-
-internal fun offlineDialogInFolder(folder: Int, storedFolder: Int, includes: () -> Boolean): Boolean = when (folder) {
-    0 -> storedFolder == 0
-    ARCHIVE_FOLDER_ID -> storedFolder == 1
-    else -> folder > 0 && includes()
-}
 
 /** Live rows win even when only the stored username matched, or a badge was cleared during the lookup. */
 internal fun matchingDialogRows(
@@ -86,7 +80,7 @@ internal class OfflineDialogResults(
         val loaded = row.id in loadedIds
         val tab = view.searchTab
         fun valid() = search.current() && view.selectedIds.isEmpty() && view.searchTab == tab && (loaded || row in rows) &&
-            query.matches(search.account, view.query, view.folderId, view.unread)
+            query.matches(search.account, view.query, view.unread)
         if (!valid()) return
         opening?.cancel()
         opening = scope.launch {
@@ -125,10 +119,10 @@ internal class OfflineDialogResults(
 /** Each change gets fresh state, including A → B → A. A late page can never replace the active list. */
 @Composable
 internal fun rememberOfflineDialogs(
-    search: OfflineDialogSearch?, view: DialogListView, folderId: Int, loadedIds: Set<Long>
+    search: OfflineDialogSearch?, view: DialogListView, loadedIds: Set<Long>
 ): OfflineDialogResults {
     val text = view.query.trim()
-    val request = if (search != null && text.isNotEmpty()) OfflineDialogQuery(search.account, text, folderId, view.unread) else null
+    val request = if (search != null && text.isNotEmpty()) OfflineDialogQuery(search.account, text, view.unread) else null
     val result = remember(view, search, request, loadedIds) { OfflineDialogResults(request, loadedIds) }
     LaunchedEffect(result, result.attempt) {
         if (request == null || search == null) return@LaunchedEffect
@@ -138,11 +132,11 @@ internal fun rememberOfflineDialogs(
                 if (!search.current()) return@LaunchedEffect
                 val page = search.find(request, result.next)
                 currentCoroutineContext().ensureActive()
-                if (!search.current() || !request.matches(search.account, view.query, folderId, view.unread)) return@LaunchedEffect
+                if (!search.current() || !request.matches(search.account, view.query, view.unread)) return@LaunchedEffect
                 check(page.next == null || page.next != result.next)
                 if (page.rows.isNotEmpty()) result.rows = (result.rows + page.rows).distinctBy { it.id }
                 result.next = page.next
-                // A whole page may already be loaded or outside the folder. Keep going until there is a new hit.
+                // A whole page may already be loaded. Keep going until there is a new hit.
             } while (page.next != null && page.rows.none { it.id !in loadedIds })
         } catch (cancelled: CancellationException) {
             throw cancelled

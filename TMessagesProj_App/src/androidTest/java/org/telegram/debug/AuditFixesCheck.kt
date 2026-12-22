@@ -86,6 +86,7 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("pictures: in their place before they are here, and then sharp") { checkPicturePlaces(activity, folder, ChatDraftStore(prefs)) }
         part("links: the preview shows the picture of the page") { checkLinkPreview(activity, folder, ChatDraftStore(prefs)) }
         part("chat pages: filled with messages") { checkChatPages(activity, folder, clip(folder, "said.m4a"), ChatDraftStore(prefs)) }
+        part("chat pages: a tap on the words is for the message") { checkTapsOnWords(activity, ChatDraftStore(prefs)) }
         part("other pages: what they are for comes first") { checkLeanPages(activity) }
         part("viewer: a video plays when it is opened, with little else to see") { checkVideoOpens(activity, folder, clip(folder, "opened.mp4"), ChatDraftStore(prefs)) }
         part("viewer: a file says what it is, and a GIF goes round") { checkOtherPages(activity, folder, clip(folder, "sound.m4a")) }

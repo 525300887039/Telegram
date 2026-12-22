@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.foundation.layout.*
@@ -257,4 +258,110 @@ internal fun ReadOnlyDialogsCheck.checkChatPages(activity: Activity, folder: Fil
         check(!has(PAPER.name)) { "Every post has the name of the channel" }
         check(nodes().none { it.className == "android.widget.EditText" } && nodes().none { it.text?.contains("只读频道") == true }) { "There is a place for a composer" }
     })
+}
+
+/** Much in a message can be tapped. Its words are the message itself, however close to them a name, a link or a button stands. */
+internal fun ReadOnlyDialogsCheck.checkTapsOnWords(activity: Activity, store: ChatDraftStore) {
+    val led = java.util.Collections.synchronizedList(ArrayList<String>())
+    val wrong = ArrayList<String>()
+    val actions = ChatMessageActions(canReact = { true }, setReactions = { _, _ -> led += "a reaction" }, votePoll = { _, _ -> led += "a vote" })
+    fun dp(size: Int) = size * activity.resources.displayMetrics.density
+    fun box(shows: (String) -> Boolean) = Rect().also { place -> nodes().first { node -> node.text?.toString()?.let(shows) == true }.getBoundsInScreen(place) }
+    fun box(text: String) = box { it == text }
+    fun chat(dialogId: Long, rows: List<CachedMessage>, shows: String, mode: ChatBottomBarMode = ChatBottomBarMode.Normal) {
+        show(activity) {
+            CachedChatBody(ChatKey(DialogAccount(0, 101, 86), dialogId), Result.success(rows), store, business = ChatBusiness({ NativeDraft() }, { null }, { _, _, _ -> }, {}),
+                messageActions = actions, bottomBarMode = mode, onOpenUrl = { led += it }, onOpenPeer = { id, _ -> led += "$id" }, onOpenComments = { led += "comments" }, onRefresh = {})
+        }
+        await("the chat with $shows") { has(shows) }
+        settle()
+    }
+    // Only a finger gets more room than what it is meant for, so it has to say that it is one.
+    val finger = arrayOf(MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER })
+    fun outcome() = if (has("消息操作")) "the menu" else if (has("已选 1 条消息")) "the selection" else led.firstOrNull()
+    fun touch(x: Float, y: Float, hold: Boolean = false) {
+        val down = SystemClock.uptimeMillis()
+        val at = arrayOf(MotionEvent.PointerCoords().apply { this.x = x; this.y = y; pressure = 1f; size = 1f })
+        for (action in intArrayOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            if (action == MotionEvent.ACTION_UP) SystemClock.sleep(if (hold) 900 else 60)
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1, finger, at, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            try { sendPointerSync(event) } finally { event.recycle() }
+        }
+    }
+    /** What a finger does that comes down there. */
+    fun expect(result: String, place: String, x: Float, y: Float, hold: Boolean = false) {
+        led.clear()
+        touch(x, y, hold)
+        val until = SystemClock.uptimeMillis() + 2_000
+        while (outcome() == null && SystemClock.uptimeMillis() < until) SystemClock.sleep(50)
+        val got = outcome()
+        if (got != result) wrong += "$place gives $got, not $result"
+        if (got == "the menu") tap("取消") else if (got == "the selection") tapDescription("退出多选")
+        await("the page after $place") { !has("消息操作") && !has("已选 1 条消息") }
+        settle()
+    }
+
+    val links = "两个小链接在下一行\n1 和 2"
+    fun link(at: Int) = TLRPC.TL_messageEntityTextUrl().apply { offset = at; length = 1; url = "https://example.com/" + links[at] }
+    chat(GROUP - 300, listOf(
+        said(4, WANG, "按钮上面的最后一行").copy(reactions = listOf(MessageReactionChip("👍", 3)), hasComments = true, commentsCount = 3),
+        said(3, CHEN, "引用下面的第一行").answering(1, "原作者", "原来的话"),
+        said(2, CHEN, links).also { it.source!!.entities.addAll(listOf(link(10), link(14))) },
+        said(1, LIN, "名字下面的第一行")
+    ), shows = "名字下面的第一行")
+    keepShot("taps")
+    val name = box(LIN.name)
+    val first = box("名字下面的第一行")
+    expect("9311", "the name", name.exactCenterX(), name.exactCenterY())
+    expect("the menu", "the line below the name", first.left + dp(8), first.top + dp(8))
+    val linked = box(links)
+    val line = linked.height() / 2f
+    expect("https://example.com/1", "the link", linked.left + dp(4), linked.top + line * 1.5f)
+    expect("the menu", "the line above the link", linked.left + dp(4), linked.top + line * 0.7f)
+    expect("the selection", "the link held down", linked.left + dp(4), linked.top + line * 1.5f, hold = true)
+    val answer = box("引用下面的第一行")
+    expect("the menu", "the line below the quote", answer.left + dp(8), answer.top + dp(8))
+    val last = box("按钮上面的最后一行")
+    val comments = box("3 条评论")
+    val reaction = box { "👍" in it }
+    expect("comments", "the button", comments.exactCenterX(), comments.exactCenterY())
+    expect("the menu", "the line above the button", comments.exactCenterX(), last.bottom - dp(6))
+    expect("the menu", "the line above the reaction", reaction.exactCenterX(), last.bottom - dp(6))
+    expect("the selection", "the button held down", comments.exactCenterX(), comments.exactCenterY(), hold = true)
+    expect("the selection", "the reaction held down", reaction.exactCenterX(), reaction.exactCenterY(), hold = true)
+    // While messages are chosen, a tap on what is in them chooses as well.
+    led.clear()
+    touch(first.left + dp(8), first.exactCenterY(), hold = true)
+    await("the first one chosen") { has("已选 1 条消息") }
+    settle()
+    box(links).let { touch(it.left + dp(4), it.top + it.height() * 0.75f) }
+    await("the one with the links chosen") { has("已选 2 条消息") }
+    box("3 条评论").let { touch(it.exactCenterX(), it.exactCenterY()) }
+    await("the one with the button chosen") { has("已选 3 条消息") }
+    if (led.isNotEmpty()) wrong += "choosing messages leads to $led"
+    tapDescription("退出多选")
+    await("the page after choosing") { !has("已选 3 条消息") }
+    box { "👍" in it }.let { expect("a reaction", "the reaction", it.exactCenterX(), it.exactCenterY()) }
+
+    val poll = CachedPoll("周五聚餐去哪儿？", isQuiz = false, closed = false, multipleChoice = false, revotingDisabled = false, totalVoters = 5,
+        options = listOf(CachedPollOption("火锅", byteArrayOf(1), 3, chosen = true, correct = false), CachedPollOption("烧烤", byteArrayOf(2), 2, chosen = false, correct = false)))
+    chat(GROUP - 301, listOf(said(1, LIN, "").with(CachedMedia(MediaKind.Poll, "周五聚餐去哪儿？", "投票 · 5 票", poll = poll))), shows = "撤回投票")
+    val back = box("撤回投票")
+    expect("the menu", "the option above taking the vote back", back.exactCenterX(), box("烧烤").bottom + dp(4))
+    expect("the selection", "taking the vote back, held down,", back.exactCenterX(), back.exactCenterY(), hold = true)
+    expect("a vote", "taking the vote back", back.exactCenterX(), back.exactCenterY())
+
+    // Where one cannot write, there is no answer to begin.
+    runOnMainSync { MessagesController.getInstance(0).putChat(TLRPC.TL_channel().apply { id = -CHANNEL; title = PAPER.name; broadcast = true }, true) }
+    for (mode in listOf(ChatBottomBarMode.Normal, ChatBottomBarMode.JoinChannel)) {
+        chat(CHANNEL, listOf(posted(1, "明天停更一天。")), shows = "明天停更一天。", mode)
+        tap("明天停更一天。")
+        await("the menu of a post") { has("消息操作") && has("复制文字") }
+        for (word in listOf("回复此消息", "引用部分文字回复")) if (has(word)) wrong += "$mode: the menu has $word"
+        tap("多选消息")
+        await("the selection of a post") { has("已选 1 条消息") }
+        if (hasDescription("回复")) wrong += "$mode: the selection can be answered"
+        tapDescription("退出多选")
+    }
+    check(wrong.isEmpty()) { wrong.joinToString("; ") }
 }

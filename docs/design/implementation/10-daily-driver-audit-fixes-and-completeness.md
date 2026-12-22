@@ -631,9 +631,13 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 | 文件、语音和音乐各占好几行 | 名称、大小、下载按钮和进度分开放 | 放在一行里。没下载的点一下就下载，进度在图标上 | [ChatMessageMedia.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageMedia.kt)、[ChatTransfers.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatTransfers.kt) |
 | 只读频道底部和历史消息的顶端各有一条说明 | 一直写着「只读频道」「已到本机缓存起点」 | 去掉。更早的消息自动加载，中间缺消息时才显示提示 | [CachedChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt) |
 | 会话列表、联系人、资料、群管理、设置和分享页的内容要往下滑才看得到 | 每一块都有标题和说明，没有内容也留着卡片 | 没有内容就不显示那一块；标题和选项放在同一行；不常用的操作收进菜单。错误、确认和安全提示保留 | [ReadOnlyDialogs.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ReadOnlyDialogs.kt)、[ExpressiveProfile.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveProfile.kt)、[GroupManagement.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/GroupManagement.kt)、[GroupAdminTools.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/GroupAdminTools.kt)、[ExpressiveSettings.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveSettings.kt) |
+| 点在消息的文字上，却打开了旁边的链接、资料或评论，甚至发出回应、撤回投票 | 系统给手指的可点范围最少是 48 dp。名字、引用条、链接和回应按钮只有 20 dp 左右高，多出来的部分压在上下的文字上 | 这些控件放在 `TouchBesideWords` 里，可点范围只到周围的空隙 | [ChatMessageSwipe.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageSwipe.kt)、[ChatBubble.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBubble.kt) |
+| 按住链接、回应、评论按钮或投票选项，松手就触发了它 | 它们只认识点击，不认识长按 | `heldAsMessage`：按住它们和按住消息一样，进入多选。多选时点它们只是勾选这条消息 | [ChatMessageSwipe.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageSwipe.kt)、[CachedChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt) |
+| 不能发言的频道里，菜单仍有「回复此消息」「引用部分文字回复」 | 菜单只看有没有正在发送的内容 | 菜单、多选栏和左滑用同一个判断：能发言才能回复 | [CachedChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt) |
 
 修改这些地方时注意：
 
+- 消息里新增能点的小控件时，也放进 `TouchBesideWords`。检查误触要用标明是手指的触点（`TOOL_TYPE_FINGER`）：别的触点系统不会扩大范围，检查会一直通过。
 - `BubbleLayout` 会先问引用条、链接卡片、投票和回应那一行需要多宽。这几处里面不能放 `BoxWithConstraints`、`LazyRow` 之类的 `SubcomposeLayout`，否则一显示就崩溃。
 - 气泡里的新内容写成单独的 composable，不要加进 `CachedChatBody`。这次把气泡拆出去以后，正式版里寄存器最多的方法是 198 个，不再是它（改动前它是 234 个），上限是 255。
 - 标题栏里的按钮由聊天页通过 `ChatBarTools` 放进去。没有标题栏的地方，例如测试页，它们显示在消息上方。

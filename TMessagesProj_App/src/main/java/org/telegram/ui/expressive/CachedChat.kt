@@ -1299,6 +1299,15 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     screen.contactCard?.let { contact ->
         SharedContactDialog(contact, openPeer?.let { open -> { id -> open(id, 0) } }, onFeedback = { screen.feedback = it }, onDismiss = { screen.contactCard = null })
     }
+    val isReadOnlyChannel = remember(target, business, business?.permissionState?.revision, business?.permissionState?.ready) {
+        if (business == null || business.permissionState?.ready == false || target.dialogId >= 0) false
+        else {
+            val chat = org.telegram.messenger.MessagesController.getInstance(target.account.slot).getChat(-target.dialogId)
+            chat != null && org.telegram.messenger.ChatObject.isChannelAndNotMegaGroup(chat) && !org.telegram.messenger.ChatObject.canPost(chat)
+        }
+    }
+    // Where one cannot write, there is no answer to begin.
+    val canAnswer = bottomBarMode == ChatBottomBarMode.Normal && !isReadOnlyChannel && draft.submission.isEmpty()
     if (messageActions != null) {
         val mediaCaptionLimit = serverCaptionLimit(target.account.slot)
         val actionRow = screen.actionTarget?.let { chosen -> displayItems.firstOrNull { it.containsMessage(chosen.id) }?.messages ?: listOf(chosen) }.orEmpty()
@@ -1306,7 +1315,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             account = target.account,
             selectedMessage = screen.actionTarget,
             actions = messageActions,
-            canReply = draft.submission.isEmpty(),
+            canReply = canAnswer,
             onReply = { save(draft.withReply(it.id)) },
             onFeedback = { screen.feedback = it; screen.actionError = null },
             onRefresh = onRefresh,
@@ -1380,13 +1389,6 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             onCancelJump = ::interruptNavigation,
             onCloudJump = if (secretDialog || !chatInView || onJumpToMessage == null) null else ::jumpToSearchMessage
         )
-    }
-    val isReadOnlyChannel = remember(target, business, business?.permissionState?.revision, business?.permissionState?.ready) {
-        if (business == null || business.permissionState?.ready == false || target.dialogId >= 0) false
-        else {
-            val chat = org.telegram.messenger.MessagesController.getInstance(target.account.slot).getChat(-target.dialogId)
-            chat != null && org.telegram.messenger.ChatObject.isChannelAndNotMegaGroup(chat) && !org.telegram.messenger.ChatObject.canPost(chat)
-        }
     }
     val collapseReadOnlyComposer = isReadOnlyChannel &&
         draft.text.isEmpty() && draft.replyId == 0 && !draft.hasAttachments && draft.submission.isEmpty()
@@ -1473,8 +1475,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     )
                 }
                 val marked = item.containsMessage(focusedMatchId) || item.containsMessage(screen.highlightMessageId)
-                val canReply = message.replyable && !message.service && !multiSelectMode &&
-                    draft.submission.isEmpty() && !screen.sendReviewActive && composerShown
+                val canReply = canAnswer && message.replyable && !message.service && !multiSelectMode && !screen.sendReviewActive
                 if (message.service) ServiceNote(item, marked, bubbleMaxWidth)
                 else Row(
                     // The whole line answers a swipe: a bubble can be too small for a finger to start there.
@@ -1551,7 +1552,11 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                             multiSelectMode && selectable -> { _ -> toggleSelection() }
                             else -> { reaction -> ownReactions.toggle(reactionHost, reaction, messageActions.maxReactions()) }
                         },
-                        onComments = if (message.hasComments && onOpenComments != null) ({ leaveSearch(); onOpenComments(message) }) else null,
+                        onComments = when {
+                            !message.hasComments || onOpenComments == null -> null
+                            multiSelectMode && selectable -> ({ toggleSelection() })
+                            else -> ({ leaveSearch(); onOpenComments(message) })
+                        },
                         retryEnabled = screen.retrying == null,
                         onRetry = if (business == null) null else { failed ->
                             if (screen.retrying == null && failed.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) {
@@ -1601,7 +1606,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                     transfer = transfer
                                 )
                                 if (chips != null) FlowRow(
-                                    Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                    Modifier.padding(horizontal = 4.dp, vertical = 2.dp).heldAsMessage(onHold),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) { chips() }
                             }
@@ -1639,10 +1644,11 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                             else -> showViewer(opened)
                                         }
                                     },
-                                    onEntity = entityClickHandler,
+                                    onEntity = if (multiSelectMode && selectable) ({ _ -> toggleSelection() }) else entityClickHandler,
                                     onVote = messageActions?.votePoll?.let { vote ->
                                         { optionBytes ->
-                                            scope.launch {
+                                            if (multiSelectMode && selectable) toggleSelection()
+                                            else scope.launch {
                                                 runCatching { vote(message, optionBytes) }
                                                     .onSuccess {
                                                         screen.feedback = if (optionBytes.isEmpty()) "已撤回投票" else "已提交投票"
@@ -1815,7 +1821,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         val chosen = displayItems.firstOrNull { it.containsMessage(selectedMessages.firstOrNull()?.id) }?.takeIf { it.allIds.containsAll(screen.selectedIds) }?.lead
         ChatSelectionBar(
             screen, selectedMessages, messageActions, chosen,
-            onReply = if (chosen?.replyable == true && draft.submission.isEmpty() && bottomBarMode == ChatBottomBarMode.Normal && !collapseReadOnlyComposer) ({
+            onReply = if (canAnswer && chosen?.replyable == true) ({
                 save(draft.withReply(chosen.id)); screen.selectedIds = emptySet()
             }) else null
         )

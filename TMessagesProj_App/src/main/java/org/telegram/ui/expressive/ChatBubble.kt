@@ -141,13 +141,15 @@ internal fun MessageBody(
     val statsOnPicture = picture && !textLast && chips == null
     val words = remember(message.id, media) { WordsLayout() }
     BubbleLayout(words) {
-        if (sender.isNotEmpty()) PeerName(sender, onSender, onHold)
-        if (message.forwarded.isNotBlank()) PeerName("转发自 ${message.forwarded}", onOrigin, onHold)
-        if (message.replyPreview.isNotBlank()) {
-            val quote = !message.source?.reply_to?.quote_text.isNullOrBlank()
-            ReplyBar(message.replySender, message.replyPreview, if (quote) 3 else 1, onReplied, onHold, Modifier.layoutId(BubblePart.Fill))
+        TouchBesideWords {
+            if (sender.isNotEmpty()) PeerName(sender, onSender, onHold)
+            if (message.forwarded.isNotBlank()) PeerName("转发自 ${message.forwarded}", onOrigin, onHold)
+            if (message.replyPreview.isNotBlank()) {
+                val quote = !message.source?.reply_to?.quote_text.isNullOrBlank()
+                ReplyBar(message.replySender, message.replyPreview, if (quote) 3 else 1, onReplied, onHold, Modifier.layoutId(BubblePart.Fill))
+            }
+            if (text && !textLast) MessageText(message, onEntity, onHold)
         }
-        if (text && !textLast) MessageText(message, onEntity)
         when {
             picture -> Box(Modifier.layoutId(BubblePart.Lead)) {
                 if (album != null) CachedAlbumGrid(album.items, onMedia, transfer)
@@ -162,31 +164,38 @@ internal fun MessageBody(
                 val url = (message.source?.media as? org.telegram.tgnet.TLRPC.TL_messageMediaWebPage)?.webpage?.url?.let(::normalizeEntityUrl)
                 LinkPreviewCard(media, if (url != null && onEntity != null) ({ onEntity(MessageEntityClick.Url(url)) }) else null, onHold, Modifier.layoutId(BubblePart.Fill))
             }
-            media != null -> Box(if (media.poll != null) Modifier.layoutId(BubblePart.Fill) else if (textLast) Modifier else Modifier.layoutId(BubblePart.Words)) {
+            media != null -> Box(if (media.poll != null) Modifier.layoutId(BubblePart.Fill).heldAsMessage(onHold) else if (textLast) Modifier else Modifier.layoutId(BubblePart.Words)) {
                 CachedMediaContent(media, { onMedia(message.id) }, audioEnabled, onVote, accountSlot, message.source, onHold, transfer?.let { { it(message) } },
                     words = words.takeIf { !textLast })
             }
         }
-        if (textLast) MessageText(message, onEntity, Modifier.layoutId(BubblePart.Words), words)
-        if (chips != null) Row(
-            Modifier.layoutId(BubblePart.Fill), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            FlowRow(Modifier.weight(1f, fill = false), Arrangement.spacedBy(6.dp), Arrangement.spacedBy(4.dp)) { chips() }
-            Box(Modifier.padding(start = 8.dp)) { stats() }
-        } else if (!statsOnPicture) Box(Modifier.layoutId(BubblePart.Tail)) { stats() }
+        TouchBesideWords {
+            if (textLast) MessageText(message, onEntity, onHold, Modifier.layoutId(BubblePart.Words), words)
+            if (chips != null) Row(
+                Modifier.layoutId(BubblePart.Fill).heldAsMessage(onHold), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                FlowRow(Modifier.weight(1f, fill = false), Arrangement.spacedBy(6.dp), Arrangement.spacedBy(4.dp)) { chips() }
+                Box(Modifier.padding(start = 8.dp)) { stats() }
+            } else if (!statsOnPicture) Box(Modifier.layoutId(BubblePart.Tail)) { stats() }
+        }
     }
 }
 
 /** The text of a message. What the sender covered up in it shows at a tap. */
 @Composable
-private fun MessageText(message: CachedMessage, onEntity: ((MessageEntityClick) -> Unit)?, modifier: Modifier = Modifier, words: WordsLayout? = null) {
+private fun MessageText(
+    message: CachedMessage, onEntity: ((MessageEntityClick) -> Unit)?, onHold: (() -> Unit)?, modifier: Modifier = Modifier, words: WordsLayout? = null
+) {
     val accent = MaterialTheme.colorScheme.primary
     var revealed by remember(message.id) { mutableStateOf(false) }
     val covered = message.hasTextSpoiler && !revealed
     val text = remember(message.text, message.entities, accent, onEntity, covered) {
         cachedRichText(message.text, message.entities, accent, onEntity, onReveal = if (covered) ({ revealed = true }) else null)
     }
-    Text(text, modifier, style = MaterialTheme.typography.bodyLarge, onTextLayout = { words?.result = it })
+    Text(
+        text, if (text.hasLinkAnnotations(0, text.length)) modifier.heldAsMessage(onHold) else modifier,
+        style = MaterialTheme.typography.bodyLarge, onTextLayout = { words?.result = it }
+    )
 }
 
 /** What a message answers, in one line. A tap leads there. */

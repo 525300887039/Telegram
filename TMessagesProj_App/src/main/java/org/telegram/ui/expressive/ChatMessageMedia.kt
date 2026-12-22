@@ -239,10 +239,12 @@ private fun PollContent(media: CachedMedia, poll: CachedPoll, onVotePoll: ((List
                     onVotePoll?.invoke(chosen)
                 }
             ) { Text(if (pendingChoices.isEmpty()) "选择选项" else "提交投票（${pendingChoices.size}）") }
-            if (interaction.canRetract) Text(
-                "撤回投票", Modifier.clip(RoundedCornerShape(8.dp)).clickable { onVotePoll?.invoke(emptyList()) }.padding(horizontal = 8.dp, vertical = 4.dp),
-                style = MaterialTheme.typography.labelLarge, color = colors.primary
-            )
+            if (interaction.canRetract) TouchBesideWords {
+                Text(
+                    "撤回投票", Modifier.clip(RoundedCornerShape(8.dp)).clickable { onVotePoll?.invoke(emptyList()) }.padding(horizontal = 8.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.labelLarge, color = colors.primary
+                )
+            }
         }
         if (interaction.showResults && poll.solution.isNotBlank()) {
             Text("解析：${poll.solution}", style = MaterialTheme.typography.bodySmall, color = colors.primary)

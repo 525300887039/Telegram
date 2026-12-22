@@ -1,13 +1,20 @@
 package org.telegram.ui.expressive
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 
@@ -46,4 +53,41 @@ internal fun Modifier.swipeToReply(enabled: Boolean, consumeOnly: Boolean, key: 
             )
         } finally { translation = 0f }
     }.graphicsLayer { translationX = translation }
+}
+
+/**
+ * For what can be tapped close to the words of a message. The system gives a finger 48 dp for everything smaller than that, which would be half of
+ * the lines above and below, where a tap is meant for the message. What is in here gets no more than the gaps around it.
+ */
+@Composable
+internal fun TouchBesideWords(content: @Composable () -> Unit) {
+    val usual = LocalViewConfiguration.current
+    val close = remember(usual) {
+        object : ViewConfiguration by usual {
+            override val minimumTouchTargetSize = DpSize(usual.minimumTouchTargetSize.width, 30.dp)
+        }
+    }
+    CompositionLocalProvider(LocalViewConfiguration provides close, content = content)
+}
+
+/** For parts of a message that only know a tap, like links: held down, they are the message, as everything else in it is. */
+@Composable
+internal fun Modifier.heldAsMessage(onHold: (() -> Unit)?): Modifier {
+    if (onHold == null) return this
+    val haptic = LocalHapticFeedback.current
+    val latestHold by rememberUpdatedState(onHold)
+    return pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            // If no part of it took the finger, the message is waiting for this already.
+            if (!down.isConsumed || awaitLongPressOrCancellation(down.id) == null) return@awaitEachGesture
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            latestHold()
+            // The part that took the finger must not see a tap in the end of this.
+            do {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                event.changes.forEach { it.consume() }
+            } while (event.changes.any { it.pressed })
+        }
+    }
 }

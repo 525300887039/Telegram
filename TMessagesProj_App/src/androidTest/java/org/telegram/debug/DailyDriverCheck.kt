@@ -18,6 +18,7 @@ import org.telegram.messenger.ChatObject
 import org.telegram.messenger.DialogObject
 import org.telegram.messenger.MessagesController
 import org.telegram.messenger.NotificationCenter
+import org.telegram.messenger.TopicsController
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.NativeByteBuffer
 import org.telegram.tgnet.TLRPC
@@ -103,6 +104,8 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
             check(session.canSubmit)
             session.staged.forEach { File(it.path).delete() }
         }
+        progress("sharing to a forum asks for the topic, also when the topics come in later")
+        checkShareTopics(activity, account)
         progress("secret search has only a local match even when a jump callback is installed")
         store.write(secret, LocalChatDraft())
         show(activity) {
@@ -314,6 +317,47 @@ private fun ReadOnlyDialogsCheck.checkChannelPollPermissions(
         await("channel poll disposed") { has("投票权限核对结束") }
         runOnMainSync { permissions.close() }
     }
+}
+
+/** Sharing to a forum asks for the topic, and the topics may come in only while that question is on the screen. Nothing is sent. */
+private fun ReadOnlyDialogsCheck.checkShareTopics(activity: Activity, account: DialogAccount) {
+    val controller = MessagesController.getInstance(account.slot)
+    val topics = controller.topicsController
+    val forum = TLRPC.TL_channel().apply {
+        id = 9_411_070; access_hash = 1; title = "示例论坛"; megagroup = true; forum = true
+        photo = TLRPC.TL_chatPhotoEmpty(); default_banned_rights = TLRPC.TL_chatBannedRights()
+    }
+    val none = "暂无可用话题，请加载后重试。"
+    val names = setOf("综合", "出行", "美食", "读书", "旧活动", "管理")
+    fun topic(id: Int, name: String, build: TLRPC.TL_forumTopic.() -> Unit = {}) = TLRPC.TL_forumTopic().apply { this.id = id; title = name; build() }
+    fun arrive(vararg news: TLRPC.TL_forumTopic) =
+        runOnMainSync { topics.processTopics(forum.id, arrayListOf(*news), null, false, TopicsController.LOAD_TYPE_LOAD_UNKNOWN, -1) }
+    fun offered() = nodes().mapNotNull { it.text?.toString() }.filterTo(HashSet()) { it in names }
+    fun share(): ShareSession {
+        val pending = ExpressivePendingShare("周末去哪里", emptyList(), null, preselectedDialogId = -forum.id, preselectedAccountKey = account.key)
+        val session = ShareSession(pending, account)
+        show(activity) {
+            key(session) { ExpressiveShareSheetScreen(account, pending, session, { true }, { error("Unexpected send") }, {}) }
+        }
+        await("the question for the topic") { has("示例论坛 · 选择话题") }
+        return session
+    }
+    runOnMainSync { controller.putChat(forum, false) }
+    val cancelled = share()
+    await("none is known, and this device was searched for them") { has(none) && has("加载更多话题") && onMain { topics.getTopics(forum.id) != null } }
+    arrive(topic(1, "综合"), topic(12, "出行"), topic(13, "美食"), topic(14, "旧活动") { closed = true }, topic(15, "管理") { hidden = true })
+    await("the open ones, as soon as they come in") { offered() == setOf("综合", "出行", "美食") && !has(none) }
+    runOnMainSync { checkNotNull(topics.findTopic(forum.id, 13)).closed = true }
+    arrive(topic(16, "读书"))
+    await("one was closed meanwhile, and one is new") { offered() == setOf("综合", "出行", "读书") }
+    tap(Ex.cancel)
+    await("without a topic nothing is chosen") { has("请选择会话") }
+    check(onMain { cancelled.targets.isEmpty() })
+    val session = share()
+    await("those that are known already") { offered() == setOf("综合", "出行", "读书") }
+    tap("出行")
+    await("the topic is chosen") { has("发送（1）") && has("示例论坛 · 出行（${-forum.id}） · 话题 #12\n已选择") }
+    check(onMain { session.canSubmit && session.results.isEmpty() && session.targets.single().let { it.dialogId == -forum.id && it.initialTopicId == 12L } })
 }
 
 private fun checkDraftRecovery(key: ChatKey, store: ChatDraftStore, file: DraftAttachment, prefs: SharedPreferences) {

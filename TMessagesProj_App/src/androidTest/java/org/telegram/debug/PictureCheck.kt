@@ -9,6 +9,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import androidx.compose.runtime.*
+import org.telegram.messenger.FileLoader
+import org.telegram.messenger.NotificationCenter
 import org.telegram.tgnet.TLRPC
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -217,4 +219,50 @@ internal fun ReadOnlyDialogsCheck.checkPicturePage(activity: Activity, folder: F
             down > page.height() * 0.65f || across > page.width() * 0.9f
         } finally { shot.recycle() }
     }
+}
+
+/** A page shows the copy that is here until the original of the same photo comes. Nothing is loaded: the test puts the file there and tells of it. */
+internal fun ReadOnlyDialogsCheck.checkOriginalPicture(activity: Activity, folder: File) {
+    val number = System.nanoTime()
+    fun size(kind: Char, width: Int, height: Int) = TLRPC.TL_photoSize().apply {
+        type = kind.toString(); w = width; h = height
+        location = TLRPC.TL_fileLocationToBeDeprecated().apply { volume_id = -number; local_id = kind.code }
+    }
+    val smaller = size('x', 1280, 720)
+    val original = size('y', 2560, 1440)
+    val here = picture(File(folder, "smaller.png"), 1280, 720)
+    val arrived = FileLoader.getInstance(0).getPathToAttach(original, true)
+    check(!arrived.exists()) { "Refuse to overwrite a cached media file" }
+    fun photo(id: Int, timer: Int = 0) = CachedMessage(id, "", id, mine = timer > 0, replyable = true, secretMediaTtlSeconds = timer,
+        source = TLRPC.TL_message().apply {
+            this.id = id
+            media = TLRPC.TL_messageMediaPhoto().apply { photo = TLRPC.TL_photo().apply { this.id = number; sizes.add(smaller); sizes.add(original) } }
+        },
+        media = CachedMedia(MediaKind.Photo, "图 $id", file = here, image = here, secretTtlSeconds = timer))
+    val label = "全屏本机图片"
+    val offer = "加载原图"
+    fun shows(color: Int): Boolean {
+        val page = frame(label)
+        val shot = screen()
+        return try { near(shot.getPixel(page.centerX(), page.centerY()), color) } finally { shot.recycle() }
+    }
+    fun tell(name: String, file: File) = runOnMainSync { NotificationCenter.getInstance(0).postNotificationName(NotificationCenter.fileLoaded, name, file) }
+    try {
+        show(activity) { LocalMediaViewer(listOf(photo(5, timer = 30)), 5, onClose = {}) }
+        await("the timed picture") { hasDescription(label) && has("限时媒体 · 30秒") }
+        settle()
+        check(!has(offer)) { "The original of a timed picture is offered" }
+        show(activity) { LocalMediaViewer(listOf(photo(6)), 6, onClose = {}) }
+        await("the copy that is here, and the offer") { hasDescription(label) && has(offer) && shows(Color.MAGENTA) }
+        arrived.parentFile?.mkdirs()
+        picture(arrived, 2560, 1440, Color.CYAN)
+        // The original is there from now on, but only its own name says so.
+        for (name in listOf(FileLoader.getAttachFileName(smaller), "${-number - 1}_${'y'.code}.jpg")) {
+            tell(name, here)
+            settle()
+            check(has(offer) && shows(Color.MAGENTA)) { "The page looked for its original again because $name came" }
+        }
+        tell(FileLoader.getAttachFileName(original), arrived)
+        await("the original") { hasDescription(label) && !has(offer) && shows(Color.CYAN) }
+    } finally { arrived.delete() }
 }

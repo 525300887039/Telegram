@@ -46,7 +46,7 @@ import java.util.concurrent.TimeUnit
 private fun account() = DialogAccount(0, 0, UserConfig.getInstance(0).loginTime)
 
 /** Works with the database of the account, after everything that was asked of it before. */
-private fun <T> onStorage(work: SQLiteDatabase.() -> T): T {
+internal fun <T> onStorage(work: SQLiteDatabase.() -> T): T {
     val storage = MessagesStorage.getInstance(0)
     var result: Result<T>? = null
     val done = CountDownLatch(1)
@@ -54,7 +54,7 @@ private fun <T> onStorage(work: SQLiteDatabase.() -> T): T {
     check(done.await(10, TimeUnit.SECONDS)) { "The database is busy" }
     return checkNotNull(result).getOrThrow()
 }
-private fun forget(vararg rows: String) = onStorage { rows.forEach { executeFast("DELETE FROM $it").stepThis().dispose() } }
+internal fun forget(vararg rows: String) = onStorage { rows.forEach { executeFast("DELETE FROM $it").stepThis().dispose() } }
 
 private fun channelPost(channel: Long, id: Int, text: String = "消息 $id", build: TLRPC.Message.() -> Unit = {}) = TLRPC.TL_message().apply {
     this.id = id; date = 1_700_000_000 + id * 60; message = text; flags = 256

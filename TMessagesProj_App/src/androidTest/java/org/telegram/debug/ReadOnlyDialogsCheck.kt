@@ -112,7 +112,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
             fixtureMounted = true
             when (chatCheck) {
                 "fixture", "restore" -> checkCachedChat(activity, chatCheck == "restore")
-                "history" -> { checkHistoryRaces(); checkCachedHistory(activity) }
+                "history" -> { checkHistoryRaces(); checkCachedExistence(); checkCachedHistory(activity) }
                 "business" -> checkMediaBusiness(activity)
                 "transfers" -> checkMediaTransfers(activity)
                 "transfer-restore" -> checkMediaTransferRestore()

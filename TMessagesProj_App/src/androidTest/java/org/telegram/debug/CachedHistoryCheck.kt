@@ -16,7 +16,10 @@ import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.font.FontWeight
 import kotlinx.coroutines.*
 import org.telegram.SQLite.SQLiteDatabase
+import org.telegram.messenger.DialogObject
 import org.telegram.messenger.FileLoader
+import org.telegram.messenger.LocalMessageArchive
+import org.telegram.messenger.SharedConfig
 import org.telegram.tgnet.NativeByteBuffer
 import org.telegram.tgnet.TLRPC
 import java.io.File
@@ -145,6 +148,8 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
             }
             withContext(Dispatchers.Main) { rows.map { enrichCachedMessage(it, key.account.slot) } }
         }
+        // As in a chat, what lies beyond the window is only looked for.
+        val exists: suspend (CacheQuery) -> Boolean = { query -> withContext(Dispatchers.IO) { hasCachedMessages(db, key, query) } }
         progress("keyset ordering, ties, cross-dialog/topic replies and protected previews")
         check(readCachedMessages(db, key.copy(topicId = 10)).single().let { it.replyPreview == "History 5" && !it.replyMissing }) { "The original is in the chat, only not in this topic" }
         fun elsewhere() = readCachedMessages(db, key).first { it.id == 230 }
@@ -177,7 +182,7 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
         ), Color.Blue)
         check(annotated.spanStyles.any { it.item.fontWeight == FontWeight.Bold && it.start == 0 && it.end == 2 })
         check(annotated.getLinkAnnotations(0, annotated.length).single().item is LinkAnnotation.Url)
-        val history = CachedHistory(read)
+        val history = CachedHistory(read, exists = exists)
         runBlocking {
             history.open(); check(history.failure == null) { history.failure.toString() }
             check(history.messages.size == 100 && history.messages.first().id == 235 && history.messages.last().id == 136)
@@ -285,7 +290,7 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
         check(saved.anchor != 0)
         runOnMainSync { mounted = false; checkNotNull(composeView(activity.window.decorView)).setContent { Text("重新打开缓存") } }
         check(store.flush())
-        val restored = CachedHistory(read)
+        val restored = CachedHistory(read, exists = exists)
         runBlocking { restored.open(saved.anchor) }
         check(restored.messages.size <= 100 && restored.messages.first().id == saved.anchor)
         val restoredPosition = LazyListState()
@@ -309,7 +314,7 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
         }
         capture("restored")
         progress("explicit notification anchor is consumed once, even when still in the latest page")
-        val jump = CachedHistory(read)
+        val jump = CachedHistory(read, exists = exists)
         runBlocking { jump.open(190) }
         check(jump.hasNewer && jump.messages.first().id == 190)
         val jumpPosition = LazyListState()
@@ -336,5 +341,93 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
         runOnMainSync { checkNotNull(composeView(activity.window.decorView)).setContent { Text("检查完成") } }
         store.flush(); prefs.edit().clear().commit()
         db.close(); dbFile.delete(); picture.delete(); voice.delete()
+    }
+}
+
+/**
+ * Whether the cache goes on beyond a window is answered without reading it, and a read has to agree. The rows are in the database of the
+ * signed-out account, which has the tables of every kind of chat, and are taken out again.
+ */
+internal fun ReadOnlyDialogsCheck.checkCachedExistence() {
+    sendStatus(0, Bundle().apply { putString("stream", "History: what lies beyond the window, in every kind of chat and in the archive\n") })
+    val account = DialogAccount.of(0)
+    val group = ChatKey(account, -9_400_031)
+    val topic = ChatKey(account, -9_400_032, 20)
+    val comments = ChatKey(account, -9_400_033, 30, isCommentThread = true)
+    val secret = ChatKey(account, DialogObject.makeEncryptedDialogId(9_400_034))
+    val empty = ChatKey(account, -9_400_035)
+    // From the oldest to the newest. The first two came within one second, and so did the last two: only the ids tell which of them is an end.
+    // The ids of a secret chat fall.
+    val start = 1_700_000_000
+    val times = listOf(start, start, start + 1, start + 2, start + 2)
+    val ids = listOf(11, 12, 13, 14, 15)
+    val chats = mapOf(group to ids, topic to ids, comments to ids, secret to ids.map { -it })
+    val archive = LocalMessageArchive.getInstance(0)
+    val antiDelete = SharedConfig.antiDeleteEnabled
+    val repeatViewOnce = SharedConfig.repeatViewOnceEnabled
+    fun message(id: Int, date: Int) = TLRPC.TL_message().apply {
+        this.id = id; this.date = date; message = "消息 $id"; flags = 256
+        peer_id = TLRPC.TL_peerChannel().apply { channel_id = -group.dialogId }
+        from_id = TLRPC.TL_peerUser().apply { user_id = 7 }
+    }
+    fun clear() {
+        for (key in chats.keys) for (table in listOf("messages_v2", "messages_topics", "messages_holes", "messages_holes_topics")) forget("$table WHERE uid = ${key.dialogId}")
+        archive.writableDatabase.delete("archived_messages", "dialog_id = ?", arrayOf(group.dialogId.toString()))
+    }
+    fun exists(key: ChatKey, query: CacheQuery) = runBlocking { cachedMessagesExist(key, query) }
+    fun expect(label: String, key: ChatKey, query: CacheQuery, wanted: Boolean) {
+        val found = exists(key, query)
+        val read = onStorage { readCachedMessages(this, key, query).isNotEmpty() }
+        check(found == wanted && read == wanted) { "$label in $key: $found, and a read says $read" }
+    }
+    clear()
+    try {
+        SharedConfig.antiDeleteEnabled = false
+        SharedConfig.repeatViewOnceEnabled = false
+        onStorage {
+            for ((key, own) in chats) {
+                own.forEachIndexed { at, id -> put(key.dialogId, message(id, times[at]), key.topicId) }
+                // Another topic, and the comments of another post, go on in both directions.
+                if (key.topicId != 0L) for ((id, date) in listOf(1 to start - 9, 99 to start + 9)) put(key.dialogId, message(id, date), key.topicId + 1)
+            }
+            executeFast("INSERT INTO messages_topics(mid, uid, topic_id, read_state, date, out, ttl, data) " +
+                "SELECT mid, uid, thread_reply_id, read_state, date, out, ttl, data FROM messages_v2 WHERE uid = ${topic.dialogId}").stepThis().dispose()
+        }
+        expect("anything", empty, CacheQuery(limit = 1), wanted = false)
+        for ((key, own) in chats) {
+            expect("anything", key, CacheQuery(limit = 1), wanted = true)
+            own.forEachIndexed { at, id ->
+                val cursor = CacheCursor(times[at], id)
+                expect("older than $id", key, CacheQuery(before = cursor, limit = 1), wanted = at > 0)
+                expect("newer than $id", key, CacheQuery(after = cursor, limit = 1), wanted = at < own.lastIndex)
+            }
+            // The history as a chat has it. All of the window is on this device, so nobody is asked for it.
+            val history = nativeCachedHistory(key, CloudHistoryLoader({ true }) { _, _, _ -> error("Unexpected request") })
+            fun window(label: String, wanted: List<Int>, newer: Boolean) = check(history.failure == null && history.messages.map { it.id } == wanted && history.hasNewer == newer) {
+                "$label in $key: ${history.messages.map { it.id }}, newer ${history.hasNewer}, ${history.failure}"
+            }
+            runBlocking { history.open(own[2]) }
+            window("opened in the middle", own.take(3).reversed(), newer = true)
+            runBlocking { history.refresh() }
+            window("read again in the middle", own.take(3).reversed(), newer = true)
+            runBlocking { history.open() }
+            window("opened at the end", own.reversed(), newer = false)
+            runBlocking { history.refresh() }
+            window("read again at the end", own.reversed(), newer = false)
+            if (key == secret) check(!history.hasOlder) { "There is nothing before the first message, and no server to ask" }
+        }
+        val beforeFirst = CacheQuery(before = CacheCursor(times.first(), ids.first()), limit = 1)
+        val afterLast = CacheQuery(after = CacheCursor(times.last(), ids.last()), limit = 1)
+        archive.archiveMessage(group.dialogId, message(10, start - 1), LocalMessageArchive.REASON_REMOTE_DELETE)
+        check(!exists(group, beforeFirst)) { "The archive counts although it is off" }
+        SharedConfig.antiDeleteEnabled = true
+        check(exists(group, beforeFirst)) { "What was taken back before the first message is only in the archive, and was not found" }
+        check(!exists(group, afterLast)) { "The archive has nothing after the last message" }
+        SharedConfig.antiDeleteEnabled = false
+        check(exists(group.copy(account = account.copy(userId = 1)), afterLast)) { "Nobody could look, and that was taken for the end" }
+    } finally {
+        SharedConfig.antiDeleteEnabled = antiDelete
+        SharedConfig.repeatViewOnceEnabled = repeatViewOnce
+        clear()
     }
 }

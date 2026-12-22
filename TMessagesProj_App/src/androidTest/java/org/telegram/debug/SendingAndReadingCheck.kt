@@ -28,6 +28,7 @@ import org.telegram.messenger.FileLoader
 import org.telegram.messenger.MessageObject
 import org.telegram.messenger.MessagesController
 import org.telegram.messenger.MessagesStorage
+import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.SendMessagesHelper
 import org.telegram.messenger.UserConfig
 import org.telegram.tgnet.TLRPC
@@ -344,6 +345,75 @@ internal fun ReadOnlyDialogsCheck.checkNamedPin(activity: Activity) {
             for (table in listOf("chat_pinned_v2", "chat_pinned_count")) storage.database.executeFast("DELETE FROM $table WHERE uid = ${key.dialogId}").stepThis().dispose()
         }
     }
+}
+
+/**
+ * A chat looks for its pinned message again when that may be another one. It does not for the rest of what it hears, which is a lot: every
+ * new message, wherever it is, is also news of the chat list.
+ */
+internal fun ReadOnlyDialogsCheck.checkPinNews(activity: Activity) {
+    val account = DialogAccount.of(0)
+    val channel = ChatKey(account, -9_400_021)
+    val person = ChatKey(account, 9_400_022)
+    val otherChannel = 9_400_023L
+    var news = 0 to 0
+    show(activity) {
+        val ofChannel = rememberPinNews(channel)
+        val ofPerson = rememberPinNews(person)
+        SideEffect { news = ofChannel to ofPerson }
+        val pin = rememberPinnedMessage(channel, ofChannel, fetch = { error("Unexpected request") })
+        Text(if (pin == null) "没有置顶" else "置顶 ${pin.id}：${pin.text}")
+    }
+    /** How often the channel and the person look again after an event. */
+    fun looks(id: Int, vararg args: Any?): Pair<Int, Int> {
+        val before = onMain { news }
+        runOnMainSync { NotificationCenter.getInstance(0).postNotificationName(id, *args) }
+        settle()
+        return onMain { news }.let { it.first - before.first to it.second - before.second }
+    }
+    fun expect(label: String, wanted: Pair<Int, Int>, id: Int, vararg args: Any?) {
+        val found = looks(id, *args)
+        check(found == wanted) { "$label: $found instead of $wanted" }
+    }
+    val inChannel = 1 to 0
+    val withPerson = 0 to 1
+    val nowhere = 0 to 0
+    try {
+        await("nothing is pinned") { has("没有置顶") }
+        // The database tells of both by itself.
+        runOnMainSync {
+            keepPinnedMessages(channel, TLRPC.TL_messages_channelMessages().apply {
+                count = 1
+                messages.add(TLRPC.TL_message().apply {
+                    id = 233; date = 233; message = "频道介绍"; flags = 256
+                    peer_id = TLRPC.TL_peerChannel().apply { channel_id = -channel.dialogId }
+                    from_id = peer_id
+                })
+            })
+        }
+        await("pinned while the chat is open") { has("置顶 233：频道介绍") }
+        MessagesStorage.getInstance(0).updatePinnedMessages(channel.dialogId, arrayListOf(233), false, -1, 0, false, null)
+        await("taken down while the chat is open") { has("没有置顶") }
+
+        expect("a pin in the channel", inChannel, NotificationCenter.didLoadPinnedMessages, channel.dialogId, arrayListOf(5), true, null, null, 0, 1, true)
+        expect("a pin with the person", withPerson, NotificationCenter.didLoadPinnedMessages, person.dialogId, arrayListOf(5), true, null, null, 0, 1, true)
+        expect("the pins that came with the data of the channel", inChannel, NotificationCenter.pinnedInfoDidLoad, channel.dialogId, ArrayList<Int>(), HashMap<Int, MessageObject>(), 0, true)
+        expect("the data of the channel", inChannel, NotificationCenter.chatInfoDidLoad, TLRPC.TL_channelFull().apply { id = -channel.dialogId }, 0, false, false)
+        expect("the data of another channel", nowhere, NotificationCenter.chatInfoDidLoad, TLRPC.TL_channelFull().apply { id = otherChannel }, 0, false, false)
+        expect("the data of the person", withPerson, NotificationCenter.userInfoDidLoad, person.dialogId, TLRPC.TL_userFull())
+        expect("the data of somebody else", nowhere, NotificationCenter.userInfoDidLoad, person.dialogId + 1, TLRPC.TL_userFull())
+        expect("an edited message", inChannel, NotificationCenter.replaceMessagesObjects, channel.dialogId, ArrayList<MessageObject>())
+        expect("a deleted message", inChannel, NotificationCenter.messagesDeleted, arrayListOf(5), -channel.dialogId, false)
+        expect("a deleted message of another channel", nowhere, NotificationCenter.messagesDeleted, arrayListOf(5), otherChannel, false)
+        check(looks(NotificationCenter.messagesDeleted, arrayListOf(5), 0L, false).second == 1) { "Only channels are named with a deleted message. This one can be the person's." }
+        expect("the messages of the channel are gone", inChannel, NotificationCenter.removeAllMessagesFromDialog, channel.dialogId, false, null)
+        expect("the other side has cleared the history", withPerson, NotificationCenter.historyCleared, person.dialogId, 50)
+
+        expect("a new message", nowhere, NotificationCenter.didReceiveNewMessages, channel.dialogId, ArrayList<MessageObject>(), false, 0)
+        expect("the chat list", nowhere, NotificationCenter.dialogsNeedReload)
+        expect("a voice message was played", nowhere, NotificationCenter.messagesReadContent, channel.dialogId, arrayListOf(5))
+        expect("names, pictures and who is online", nowhere, NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_ALL)
+    } finally { forget("chat_pinned_v2 WHERE uid = ${channel.dialogId}", "chat_pinned_count WHERE uid = ${channel.dialogId}") }
 }
 
 internal fun ReadOnlyDialogsCheck.checkPinnedBar(activity: Activity, store: ChatDraftStore) {

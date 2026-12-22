@@ -81,7 +81,7 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("pictures: a tap opens them, a long press selects the message") { checkPicturesOpen(activity, folder, ChatDraftStore(prefs)) }
         part("pictures: in their place before they are here, and then sharp") { checkPicturePlaces(activity, folder, ChatDraftStore(prefs)) }
         part("links: the preview shows the picture of the page") { checkLinkPreview(activity, folder, ChatDraftStore(prefs)) }
-        part("viewer: a picture has the whole page") { checkPicturePage(activity, folder, clip(folder, "viewer.mp4")) }
+        part("viewer: a picture has the whole page") { checkPicturePage(activity, folder, clip(folder, "viewer.mp4")); checkOriginalPicture(activity, folder) }
         part("reactions: a pick shows at once, goes to the right message and goes back if it is refused") { checkReactions(activity, folder, ChatDraftStore(prefs)) }
         part("search in a chat: ready to type, and the list stays at the result that was chosen") { checkSearchStaysPut(activity, ChatDraftStore(prefs)) }
         part("opening a chat: at the first new message, and only what was in view is read") { checkChatOpening(activity, ChatDraftStore(prefs)) }
@@ -110,7 +110,7 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("reply to a notification of a locked app: kept as a draft") { checkReplyKept { label, condition -> await(label, condition) } }
         part("sending: an album, a GIF and long screenshots, each the way it is meant") { checkPicturesGoOut() }
         part("forwarding: the list goes on, and a search has every chat") { checkForwardList(activity); checkStoredChatNames(folder) }
-        part("pinned message: what it says, also when it was never loaded") { checkStoredPins(folder); checkNamedPin(activity); checkPinnedBar(activity, ChatDraftStore(prefs)) }
+        part("pinned message: what it says, also when it was never loaded") { checkStoredPins(folder); checkNamedPin(activity); checkPinNews(activity); checkPinnedBar(activity, ChatDraftStore(prefs)) }
         part("names over a message: lead to whoever it is") { checkNamesLead(activity, ChatDraftStore(prefs)) }
         part("views and votes: of what is in view, and from the database") { checkStoredCounts(folder); checkLiveMessages(activity, ChatDraftStore(prefs)) }
         part("headphones: without them it stops") { checkHeadphonesOff(activity, clip(folder, "noisy.mp4")) }

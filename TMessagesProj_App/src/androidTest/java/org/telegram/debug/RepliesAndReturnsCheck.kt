@@ -343,9 +343,14 @@ internal fun ReadOnlyDialogsCheck.checkComingBack(activity: Activity, store: Cha
         await("the message that the link leads to") { "消息 60" in inView() && visit().arrived }
         SystemClock.sleep(1_000)
         repeat(2) { scroll() }
+        await("the list at rest") { inView().let { SystemClock.sleep(300); it == inView() } }
         val place = inView()
         check(place.isNotEmpty() && "消息 60" !in place) { "Still at the message: $place" }
-        await("its place is kept") { "消息 ${store.read(key).anchor}" in place }
+        // Kept is the lowest row in view, however little of it: its text can already be below the edge.
+        val lowest = place.maxOf { it.removePrefix("消息 ").toInt() }
+        fun kept() = store.read(key).anchor
+        runCatching { await("its place is kept") { kept() in lowest..lowest + 1 } }
+            .onFailure { error("${it.message}: ${kept()}, with $place in view") }
         for (pause in listOf(0L, 2_500L)) { // A short look away counts as none at all.
             awayAndBack(pause)
             await("back where it was left, after $pause ms") { inView() == place }

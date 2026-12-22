@@ -11,6 +11,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -236,16 +239,11 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         item("folders-header") {
-            SettingsCard("管理对话文件夹") {
-                Text(
-                    "创建、编辑、排序或删除云端会话文件夹；同步后将自动显示在聊天列表顶部筛选栏。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 feedback?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 }
@@ -266,75 +264,55 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
                         )
                     },
                     shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
+                    modifier = Modifier.fillMaxWidth()
                 ) { Text("新建文件夹") }
             }
         }
 
-        if (customFilters.isEmpty()) {
-            item("folders-empty") {
-                SettingsCard("已有文件夹") {
-                    Text(
-                        "当前还没有自定义对话文件夹，点击上方「新建文件夹」创建第一个。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        } else {
+        if (customFilters.isNotEmpty()) {
             itemsIndexed(customFilters, key = { _, f -> f.id }) { idx, filter ->
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Row(Modifier.fillMaxWidth().padding(start = 14.dp, top = 6.dp, end = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
                             Text(
                                 filter.name.orEmpty().ifBlank { "未命名文件夹" },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
+                                overflow = TextOverflow.Ellipsis
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                TextButton(enabled = !busy && idx > 0, onClick = { swapOrder(idx, -1) }) { Text("上移") }
-                                TextButton(enabled = !busy && idx < customFilters.lastIndex, onClick = { swapOrder(idx, +1) }) { Text("下移") }
-                            }
-                        }
-                        Text(
-                            describeFilterFlags(filter.flags),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (filter.alwaysShow.isNotEmpty() || filter.neverShow.isNotEmpty()) {
                             Text(
-                                "固定包含 ${filter.alwaysShow.size} 个 · 固定排除 ${filter.neverShow.size} 个会话",
-                                style = MaterialTheme.typography.labelSmall,
+                                listOfNotNull(
+                                    describeFilterFlags(filter.flags),
+                                    "固定包含 ${filter.alwaysShow.size} 个".takeIf { filter.alwaysShow.isNotEmpty() },
+                                    "固定排除 ${filter.neverShow.size} 个".takeIf { filter.neverShow.isNotEmpty() }
+                                ).joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(enabled = !busy, onClick = { deleteCandidate = filter }) {
-                                Text("删除", color = MaterialTheme.colorScheme.error)
+                        @Composable
+                        fun tool(icon: ImageVector, label: String, modifier: Modifier = Modifier, enabled: Boolean = true, tint: Color = LocalContentColor.current, onClick: () -> Unit) =
+                            IconButton(onClick, Modifier.size(40.dp), enabled = enabled && !busy) {
+                                Icon(icon, contentDescription = label, modifier = modifier.size(20.dp), tint = if (enabled && !busy) tint else LocalContentColor.current)
                             }
-                            FilledTonalButton(
-                                enabled = !busy,
-                                shape = RoundedCornerShape(14.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                onClick = {
-                                    editingDraft = FolderEditDraft(
-                                        existing = filter,
-                                        id = filter.id,
-                                        title = filter.name.orEmpty(),
-                                        flags = filter.flags,
-                                        includeDialogIds = filter.alwaysShow.toSet(),
-                                        excludeDialogIds = filter.neverShow.toSet()
-                                    )
-                                }
-                            ) { Text(Ex.edit) }
+                        tool(ExpressiveIcons.ArrowDown, "上移", Modifier.rotate(180f), enabled = idx > 0) { swapOrder(idx, -1) }
+                        tool(ExpressiveIcons.ArrowDown, "下移", enabled = idx < customFilters.lastIndex) { swapOrder(idx, +1) }
+                        tool(ExpressiveIcons.Edit, Ex.edit) {
+                            editingDraft = FolderEditDraft(
+                                existing = filter,
+                                id = filter.id,
+                                title = filter.name.orEmpty(),
+                                flags = filter.flags,
+                                includeDialogIds = filter.alwaysShow.toSet(),
+                                excludeDialogIds = filter.neverShow.toSet()
+                            )
                         }
+                        tool(ExpressiveIcons.Delete, "删除", tint = MaterialTheme.colorScheme.error) { deleteCandidate = filter }
                     }
                 }
             }

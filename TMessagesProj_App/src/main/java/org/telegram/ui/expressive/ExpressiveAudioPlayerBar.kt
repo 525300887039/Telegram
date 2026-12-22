@@ -2,7 +2,6 @@ package org.telegram.ui.expressive
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -152,9 +151,10 @@ internal fun playWithQueue(slot: Int, start: MessageObject, queue: AudioQueue?) 
 
 /** P2-B2: plays a voice / audio bubble through MediaController (notification controls, proximity, queue). */
 @Composable
-internal fun NativeMessageAudioPlayer(accountSlot: Int, source: TLRPC.Message, isVoice: Boolean) {
+internal fun NativeMessageAudioPlayer(accountSlot: Int, source: TLRPC.Message, media: CachedMedia, words: WordsLayout? = null) {
     val globalState = rememberGlobalAudioState()
     val queue = LocalAudioQueue.current
+    val isVoice = media.kind == MediaKind.Voice
     // A reload brings a new source that knows the message was played; the old one would report it once more.
     val messageObject = remember(accountSlot, source) { MessageObject(accountSlot, source, false, false) }
     // Bubbles that are not playing see a constant idle state and skip the per-tick progress updates.
@@ -168,41 +168,37 @@ internal fun NativeMessageAudioPlayer(accountSlot: Int, source: TLRPC.Message, i
     val isThis = global.active
     var dragProgress by remember(source.id) { mutableStateOf<Float?>(null) }
     val mc = MediaController.getInstance()
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilledTonalButton(
-                onClick = {
-                    if (isThis && global.playing) mc.pauseMessage(mc.playingMessageObject)
-                    else if (isThis) mc.playMessage(mc.playingMessageObject)
-                    else playWithQueue(accountSlot, messageObject, queue)
-                },
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                shape = RoundedCornerShape(14.dp)
-            ) { Text(if (isThis && global.playing) "暂停" else "播放") }
-            val total = if (isThis) global.durationSec else messageObject.duration.toInt()
-            val pos = if (isThis) global.positionSec else 0
-            Text(
-                String.format(Locale.ROOT, "%d:%02d / %d:%02d", pos / 60, pos % 60, total / 60, total % 60),
-                style = MaterialTheme.typography.labelMedium
-            )
-            Spacer(Modifier.weight(1f))
-            if (isThis) {
-                TextButton(onClick = { mc.setPlaybackSpeed(!isVoice, nextPlaybackSpeed(global.speed)) }) {
-                    Text(formatPlaybackSpeed(global.speed))
-                }
-            }
+    val total = formatClock(if (isThis) global.durationSec else messageObject.duration.toInt())
+    val bars = remember(media.waveform, source.id) { if (isVoice) decodeTelegramWaveform(media.waveform, source.id) else emptyList() }
+    PlayerRow(
+        label = if (isThis && global.playing) "暂停" else "播放",
+        playing = isThis && global.playing,
+        onToggle = {
+            if (isThis && global.playing) mc.pauseMessage(mc.playingMessageObject)
+            else if (isThis) mc.playMessage(mc.playingMessageObject)
+            else playWithQueue(accountSlot, messageObject, queue)
+        },
+        title = if (isVoice) null else media.title,
+        time = if (isThis) "${formatClock(global.positionSec)} / $total" else total,
+        modifier = Modifier.widthIn(max = 280.dp),
+        speed = if (isThis) formatPlaybackSpeed(global.speed) else null,
+        onSpeed = { mc.setPlaybackSpeed(!isVoice, nextPlaybackSpeed(global.speed)) },
+        words = words,
+        progress = when {
+            isVoice -> ({ Waveform(bars, if (isThis) global.progress else 0f, seeks = isThis, onSeek = { mc.seekToProgress(mc.playingMessageObject, it) }) })
+            isThis -> ({
+                Slider(
+                    value = dragProgress ?: global.progress,
+                    onValueChange = { dragProgress = it },
+                    onValueChangeFinished = {
+                        dragProgress?.let { mc.seekToProgress(mc.playingMessageObject, it) }
+                        dragProgress = null
+                    }
+                )
+            })
+            else -> null
         }
-        if (isThis) {
-            Slider(
-                value = dragProgress ?: global.progress,
-                onValueChange = { dragProgress = it },
-                onValueChangeFinished = {
-                    dragProgress?.let { mc.seekToProgress(mc.playingMessageObject, it) }
-                    dragProgress = null
-                }
-            )
-        }
-    }
+    )
 }
 
 /** P2-B2: mini player shown at the top of the app while any voice / audio message plays. */

@@ -161,7 +161,7 @@ internal fun PinnedMessageBar(text: String?, onJump: () -> Unit, onShowAll: (() 
         ) {
             Icon(ExpressiveIcons.Pin, contentDescription = "置顶消息", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
             Text(
-                if (text == null) "置顶消息" else "置顶：${text.replace('\n', ' ')}",
+                text?.replace('\n', ' ') ?: "置顶消息",
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.bodySmall,
                 maxLines = 1,

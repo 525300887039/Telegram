@@ -104,7 +104,6 @@ internal fun ReadOnlyDialogsCheck.checkAdaptivePerf(activity: Activity) {
                             onSelectTab = {},
                             tabsEnabled = true,
                             hasDetail = activeSelection != null,
-                            onNewChat = {},
                             listPane = {
                                 Column(Modifier.fillMaxSize()) {
                                     ReadOnlyDialogRows(
@@ -136,7 +135,7 @@ internal fun ReadOnlyDialogsCheck.checkAdaptivePerf(activity: Activity) {
             }
         }
     }
-    await("expanded empty detail card shown") { has("选择一个会话开始交流") && has("新建聊天") && has("消息") }
+    await("expanded empty detail card shown") { has("选择一个会话") && has("消息") }
     capture("expanded-empty")
 
     runOnMainSync { activeSelection = ChatSelection(account, 1L, longGroup, PeerKind.Group) }

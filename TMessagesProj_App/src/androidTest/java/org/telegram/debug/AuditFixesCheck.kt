@@ -85,6 +85,8 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("pictures: a tap opens them, a long press selects the message") { checkPicturesOpen(activity, folder, ChatDraftStore(prefs)) }
         part("pictures: in their place before they are here, and then sharp") { checkPicturePlaces(activity, folder, ChatDraftStore(prefs)) }
         part("links: the preview shows the picture of the page") { checkLinkPreview(activity, folder, ChatDraftStore(prefs)) }
+        part("chat pages: filled with messages") { checkChatPages(activity, folder, clip(folder, "said.m4a"), ChatDraftStore(prefs)) }
+        part("other pages: what they are for comes first") { checkLeanPages(activity) }
         part("viewer: a video plays when it is opened, with little else to see") { checkVideoOpens(activity, folder, clip(folder, "opened.mp4"), ChatDraftStore(prefs)) }
         part("viewer: a file says what it is, and a GIF goes round") { checkOtherPages(activity, folder, clip(folder, "sound.m4a")) }
         part("viewer: what is on top of a white page can be read") { checkWhitePage(activity, folder) }
@@ -364,10 +366,11 @@ private fun ReadOnlyDialogsCheck.checkSeenContent(activity: Activity, store: Cha
         source = TLRPC.TL_message().apply { this.id = id; message = "消息 $id"; build() }
     )
     fun TLRPC.Message.unreadMention() { mentioned = true; media_unread = true }
-    val rows = (60 downTo 1).map { id ->
+    // A screen holds more than twenty of these, so what must not be on it yet is further away than that.
+    val rows = (160 downTo 1).map { id ->
         when (id) {
-            60, 40, 20, 5 -> message(id) { unreadMention() }
-            59 -> message(id, mine = true) {
+            160, 110, 60, 5 -> message(id) { unreadMention() }
+            159 -> message(id, mine = true) {
                 reactions = TLRPC.TL_messageReactions().apply {
                     recent_reactions.add(TLRPC.TL_messagePeerReaction().apply {
                         peer_id = TLRPC.TL_peerUser().apply { user_id = 7 }
@@ -377,7 +380,7 @@ private fun ReadOnlyDialogsCheck.checkSeenContent(activity: Activity, store: Cha
                     })
                 }
             }
-            58 -> message(id) { // A voice message counts once it is played, not when it scrolls by.
+            158 -> message(id) { // A voice message counts once it is played, not when it scrolls by.
                 unreadMention()
                 media = TLRPC.TL_messageMediaDocument().apply {
                     document = TLRPC.TL_document().apply {
@@ -398,35 +401,35 @@ private fun ReadOnlyDialogsCheck.checkSeenContent(activity: Activity, store: Cha
                 onContentSeen = { seen, opened -> reports.add(Report(SystemClock.uptimeMillis(), seen.map { it.id }, opened)) }, onRefresh = {})
         }
     }
-    fun scrollTo(id: Int) = runOnMainSync { position.requestScrollToItem(60 - id) }
-    await("newest messages") { has("消息 60") && has("消息 59") && has("消息 58") }
+    fun scrollTo(id: Int) = runOnMainSync { position.requestScrollToItem(160 - id) }
+    await("newest messages") { has("消息 160") && has("消息 159") && has("消息 158") }
     SystemClock.sleep(SEEN_DWELL_MS * 3)
     check(reports.isEmpty()) { "Reported under a full-screen call: ${seen()}" }
 
     val uncovered = SystemClock.uptimeMillis()
     runOnMainSync { underCall = false }
-    await("what is on screen is reported") { seen() == sortedSetOf(59, 60) }
+    await("what is on screen is reported") { seen() == sortedSetOf(159, 160) }
     check(reports.first().at - uncovered >= SEEN_DWELL_MS) { "Reported after only ${reports.first().at - uncovered} ms" }
     check(reports.none { it.opened })
     SystemClock.sleep(SEEN_DWELL_MS * 2)
-    check(seen() == sortedSetOf(59, 60)) { "Reported off screen: ${seen()}" }
+    check(seen() == sortedSetOf(159, 160)) { "Reported off screen: ${seen()}" }
 
-    scrollTo(40)
+    scrollTo(110)
     SystemClock.sleep(SEEN_DWELL_MS / 3)
-    scrollTo(33)
+    scrollTo(103)
     SystemClock.sleep(SEEN_DWELL_MS * 3)
-    check(has("消息 33") && !has("消息 40")) { "The list did not move on" }
-    check(40 !in seen()) { "A message that only passed by was reported" }
-    scrollTo(40)
-    await("a message that stays is reported") { 40 in seen() }
+    check(has("消息 103") && !has("消息 110")) { "The list did not move on" }
+    check(110 !in seen()) { "A message that only passed by was reported" }
+    scrollTo(110)
+    await("a message that stays is reported") { 110 in seen() }
 
     runOnMainSync { foreground = false }
-    scrollTo(20)
+    scrollTo(60)
     SystemClock.sleep(SEEN_DWELL_MS * 3)
-    check(has("消息 20") && 20 !in seen()) { "Reported in the background" }
+    check(has("消息 60") && 60 !in seen()) { "Reported in the background" }
     runOnMainSync { foreground = true }
-    await("reported after coming back") { 20 in seen() }
-    check(58 !in seen() && 5 !in seen()) { "Reported too much: ${seen()}" }
+    await("reported after coming back") { 60 in seen() }
+    check(158 !in seen() && 5 !in seen()) { "Reported too much: ${seen()}" }
 }
 
 private fun ReadOnlyDialogsCheck.checkViewerPages(activity: Activity, folder: File) {
@@ -484,7 +487,7 @@ private fun ReadOnlyDialogsCheck.checkUnreadBadges(activity: Activity) {
     }
     await("badges") { has("没有未读") && hasDescription("2 条提及") && hasDescription("1 个未读回应") }
     tap("仅未读")
-    await("unread only") { has("未读 · 2") && has("只有提及") && has("只有回应") && !has("没有未读") }
+    await("unread only") { has("只有提及") && has("只有回应") && !has("没有未读") }
 }
 
 // ---- Block list ----
@@ -497,13 +500,13 @@ private fun ReadOnlyDialogsCheck.checkBlockedList(activity: Activity) {
     fun reveal(text: String) {
         repeat(30) {
             if (has(text)) return
-            nodes().last { it.isScrollable }.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            nodes().lastOrNull { it.isScrollable }?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) // It may all fit.
             settle()
         }
         error("Cannot find $text")
     }
     show(activity) { ExpressivePrivacySettingsScreen(0) {} }
-    await("privacy settings") { nodes().any { it.isScrollable } }
+    await("privacy settings") { has("应用密码锁") }
     try {
         reveal("读取失败，点按重试") // Nobody is signed in, so the list cannot be read.
         publish { loadingBlockedPeers = true }

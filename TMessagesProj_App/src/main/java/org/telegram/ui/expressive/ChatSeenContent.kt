@@ -41,7 +41,7 @@ internal fun unseenContent(
     val out = HashMap<Any, Map<String, CachedMessage>>()
     for (item in items) {
         val names = LinkedHashMap<String, CachedMessage>()
-        for (row in if (item is ChatDisplayItem.Album) item.items else listOf(item.lead)) {
+        for (row in item.messages) {
             // A cached copy can predate a server mention or reaction. Bind evidence to this exact row,
             // never a replacement for a missing, deleted or merely requested message.
             val evidence = unreadFromJump?.takeIf {

@@ -18,7 +18,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -157,10 +156,7 @@ private fun ProfileAboutRow(about: String, onOpenUrl: (String) -> Unit) {
             }
         }
     }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text("简介", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(annotated, style = MaterialTheme.typography.bodyMedium)
-    }
+    Text(annotated, Modifier.fillMaxWidth().padding(vertical = 6.dp), style = MaterialTheme.typography.bodyMedium)
 }
 
 internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapshot {
@@ -182,7 +178,7 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
                 SecretChatState.Discarded -> "私密聊天已结束"
                 SecretChatState.Missing -> "私密聊天"
             }
-            selection.kind == PeerKind.Self -> "个人云端收藏"
+            selection.kind == PeerKind.Self -> ""
             user?.bot == true -> "机器人"
             else -> user?.let { runCatching { LocaleController.formatUserStatus(slot, it) }.getOrNull() }.orEmpty().ifBlank { "私聊" }
         }
@@ -558,20 +554,12 @@ internal fun ExpressiveProfileScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         state = listState,
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         item("hero") {
-            Surface(
-                shape = RoundedCornerShape(26.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    Modifier.fillMaxWidth().padding(18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     Box(
                         Modifier.then(
                             if (snapshot.highResAvatarFile != null) Modifier.clickable(onClickLabel = "查看大图头像") { avatarPreviewOpen = true }
@@ -583,129 +571,77 @@ internal fun ExpressiveProfileScreen(
                             snapshot.selection.dialogId,
                             snapshot.selection.kind,
                             snapshot.highResAvatarFile ?: snapshot.selection.avatarFile,
-                            size = 76.dp
+                            size = 64.dp
                         )
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            snapshot.selection.name,
-                            style = MaterialTheme.typography.headlineSmall,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (snapshot.badge.isNotBlank()) {
-                            Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                                Text(
-                                    snapshot.badge,
-                                    Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                            }
-                        }
-                    }
-                    if (snapshot.statusText.isNotBlank()) {
-                        Text(snapshot.statusText, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    FlowRow(
-                        Modifier.fillMaxWidth().padding(top = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilledTonalButton(
-                            enabled = !busy,
-                            modifier = Modifier.heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(18.dp),
-                            onClick = {
-                                busy = true; error = null
-                                scope.launch {
-                                    try {
-                                        val nextMuted = !muted
-                                        actions.toggleMute(nextMuted)
-                                        muted = nextMuted
-                                        feedback = if (nextMuted) "已静音通知" else "已开启通知"
-                                        onRefresh()
-                                    } catch (c: CancellationException) { throw c }
-                                    catch (e: Exception) { error = e.message }
-                                    finally { busy = false }
+                    Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                snapshot.selection.name,
+                                Modifier.weight(1f, fill = false),
+                                style = MaterialTheme.typography.titleLarge,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (snapshot.badge.isNotBlank()) {
+                                Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                                    Text(
+                                        snapshot.badge,
+                                        Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
                                 }
                             }
-                        ) {
-                            Icon(if (muted) ExpressiveIcons.Unmute else ExpressiveIcons.Mute, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (muted) "取消静音" else "静音")
                         }
-                        FilledTonalButton(
-                            modifier = Modifier.heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(18.dp),
-                            onClick = actions.openSearch
-                        ) {
-                            Icon(ExpressiveIcons.Search, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("搜索消息")
+                        if (snapshot.statusText.isNotBlank()) {
+                            Text(snapshot.statusText, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        if (snapshot.canCall) {
-                            FilledTonalButton(
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(18.dp),
-                                onClick = { actions.startCall(false) }
-                            ) {
-                                Icon(ExpressiveIcons.Phone, null, Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("语音通话")
-                            }
+                    }
+                }
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    ProfileAction(if (muted) "取消静音" else "静音", if (muted) ExpressiveIcons.Unmute else ExpressiveIcons.Mute, enabled = !busy) {
+                        busy = true; error = null
+                        scope.launch {
+                            try {
+                                val nextMuted = !muted
+                                actions.toggleMute(nextMuted)
+                                muted = nextMuted
+                                feedback = if (nextMuted) "已静音通知" else "已开启通知"
+                                onRefresh()
+                            } catch (c: CancellationException) { throw c }
+                            catch (e: Exception) { error = e.message }
+                            finally { busy = false }
                         }
-                        if (snapshot.canVideoCall) {
-                            FilledTonalButton(
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(18.dp),
-                                onClick = { actions.startCall(true) }
-                            ) {
-                                Icon(ExpressiveIcons.Video, null, Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("视频通话")
-                            }
+                    }
+                    ProfileAction("搜索消息", ExpressiveIcons.Search, onClick = actions.openSearch)
+                    if (snapshot.canCall) ProfileAction("语音通话", ExpressiveIcons.Phone) { actions.startCall(false) }
+                    if (snapshot.canVideoCall) ProfileAction("视频通话", ExpressiveIcons.Video) { actions.startCall(true) }
+                    val profileSel = snapshot.selection
+                    val secretEligible = remember(profileSel) {
+                        profileSel.dialogId > 0 && profileSel.dialogId != profileSel.account.userId && !isSecretDialog(profileSel.dialogId) &&
+                            runCatching { MessagesController.getInstance(profileSel.account.slot).getUser(profileSel.dialogId) }.getOrNull()
+                                ?.let { !it.bot && !it.deleted && !it.self } == true
+                    }
+                    if (secretEligible) {
+                        val profileContext = androidx.compose.ui.platform.LocalContext.current
+                        val startSecret = rememberSecretChatStarter(profileSel.account.slot) { encDialogId ->
+                            actions.openChat(encDialogId, secretChatTitle(profileSel.account.slot, encDialogId))
                         }
-                        val profileSel = snapshot.selection
-                        val secretEligible = remember(profileSel) {
-                            profileSel.dialogId > 0 && profileSel.dialogId != profileSel.account.userId && !isSecretDialog(profileSel.dialogId) &&
-                                runCatching { MessagesController.getInstance(profileSel.account.slot).getUser(profileSel.dialogId) }.getOrNull()
-                                    ?.let { !it.bot && !it.deleted && !it.self } == true
-                        }
-                        if (secretEligible) {
-                            val profileContext = androidx.compose.ui.platform.LocalContext.current
-                            val startSecret = rememberSecretChatStarter(profileSel.account.slot) { encDialogId ->
-                                actions.openChat(encDialogId, secretChatTitle(profileSel.account.slot, encDialogId))
-                            }
-                            FilledTonalButton(
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(18.dp),
-                                onClick = { startSecret(profileContext, profileSel.dialogId) }
-                            ) {
-                                Text("🔒 私密聊天")
-                            }
-                        }
-                        if (snapshot.canManageGroup) {
-                            FilledTonalButton(
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(18.dp),
-                                onClick = actions.openGroupManagement
-                            ) {
-                                Icon(ExpressiveIcons.Shield, null, Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("群管理")
-                            }
-                        }
-                        if (snapshot.isBroadcastChannel) {
-                            FilledTonalButton(
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(18.dp),
-                                onClick = actions.openReactionRank
-                            ) {
-                                Icon(ExpressiveIcons.Trophy, null, Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Reaction 排行")
-                            }
+                        ProfileAction("🔒 私密聊天", null) { startSecret(profileContext, profileSel.dialogId) }
+                    }
+                    if (snapshot.canManageGroup) ProfileAction("群管理", ExpressiveIcons.Shield, onClick = actions.openGroupManagement)
+                    if (snapshot.isBroadcastChannel) ProfileAction("回应排行", ExpressiveIcons.Trophy, onClick = actions.openReactionRank)
+                    if (snapshot.selection.kind != PeerKind.Self && snapshot.canLeave) {
+                        if (isSecretProfile) ProfileAction("结束并删除私密聊天", ExpressiveIcons.Delete, danger = true) { dangerConfirm = "leave" }
+                        if (snapshot.selection.kind == PeerKind.User) {
+                            ProfileAction(if (blocked) "解除屏蔽" else "屏蔽用户", ExpressiveIcons.Block, danger = !blocked) { dangerConfirm = if (blocked) "unblock" else "block" }
+                        } else if (!isSecretProfile) {
+                            ProfileAction(if (snapshot.isBroadcastChannel) "取消订阅频道" else "退出群组", ExpressiveIcons.Delete, danger = true) { dangerConfirm = "leave" }
                         }
                     }
                 }
@@ -729,14 +665,19 @@ internal fun ExpressiveProfileScreen(
             }
         }
 
-        item("info-card") {
+        val openMembers = actions.openMembers.takeIf { !snapshot.canManageGroup && !snapshot.isBroadcastChannel && snapshot.selection.dialogId < 0 }
+        val somethingToSay = snapshot.username.isNotBlank() || snapshot.phone.isNotBlank() || snapshot.about.isNotBlank() || snapshot.inviteLink.isNotBlank() ||
+            snapshot.commonChatsCount > 0 || snapshot.linkedChatId != 0L || openMembers != null
+        if (somethingToSay) item("info-card") {
             Surface(
-                shape = RoundedCornerShape(22.dp),
+                shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("基础资料", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)) {
+                    if (snapshot.about.isNotBlank()) {
+                        ProfileAboutRow(snapshot.about, actions.openUrl)
+                    }
                     if (snapshot.username.isNotBlank()) {
                         ProfileInfoRow("用户名", snapshot.username, onClick = {
                             runCatching { actions.copyText(snapshot.username) }
@@ -749,9 +690,6 @@ internal fun ExpressiveProfileScreen(
                                 .onSuccess { feedback = "已复制手机号" }
                         })
                     }
-                    if (snapshot.about.isNotBlank()) {
-                        ProfileAboutRow(snapshot.about, actions.openUrl)
-                    }
                     if (snapshot.inviteLink.isNotBlank()) {
                         ProfileInfoRow("链接", snapshot.inviteLink, onClick = {
                             runCatching { actions.copyText(snapshot.inviteLink) }
@@ -759,131 +697,43 @@ internal fun ExpressiveProfileScreen(
                         })
                     }
                     if (snapshot.commonChatsCount > 0) {
-                        ProfileInfoRow("共同群组", "${snapshot.commonChatsCount} 个 · 点击查看", onClick = { commonChatsOpen = true })
+                        ProfileInfoRow("共同群组", "${snapshot.commonChatsCount} 个", onClick = { commonChatsOpen = true })
                     }
-                    if (!snapshot.canManageGroup && !snapshot.isBroadcastChannel && snapshot.selection.dialogId < 0) {
-                        actions.openMembers?.let { open ->
-                            ProfileInfoRow("成员", "查看成员列表（只读）", onClick = open)
-                        }
-                    }
+                    openMembers?.let { ProfileInfoRow("成员", "查看成员", onClick = it) }
                     if (snapshot.linkedChatId != 0L) {
-                        FilledTonalButton(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            onClick = { actions.openLinkedChat(snapshot.linkedChatId, snapshot.linkedChatTitle) }
-                        ) {
-                            Icon(ExpressiveIcons.Comment, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("进入关联讨论群：${snapshot.linkedChatTitle}")
-                        }
-                    }
-                    if (snapshot.username.isBlank() && snapshot.phone.isBlank() && snapshot.about.isBlank() &&
-                        snapshot.inviteLink.isBlank() && snapshot.commonChatsCount == 0 && snapshot.linkedChatId == 0L) {
-                        Text("暂无更多公开资料", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        ProfileInfoRow(if (snapshot.isBroadcastChannel) "讨论群" else "关联频道", snapshot.linkedChatTitle, onClick = {
+                            actions.openLinkedChat(snapshot.linkedChatId, snapshot.linkedChatTitle)
+                        })
                     }
                 }
             }
         }
 
-        if (snapshot.selection.kind != PeerKind.Self && snapshot.canLeave) {
-            item("danger-card") {
-                Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (isSecretProfile) {
-                            OutlinedButton(
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(16.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                                onClick = { dangerConfirm = "leave" }
-                            ) {
-                                Icon(ExpressiveIcons.Delete, null, Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("结束并删除私密聊天")
-                            }
-                        }
-                        if (snapshot.selection.kind == PeerKind.User) {
-                            OutlinedButton(
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(16.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    contentColor = if (blocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                                ),
-                                onClick = { dangerConfirm = if (blocked) "unblock" else "block" }
-                            ) {
-                                Icon(ExpressiveIcons.Block, null, Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(if (blocked) "解除屏蔽" else "屏蔽用户")
-                            }
-                        } else if (!isSecretProfile) {
-                            OutlinedButton(
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(16.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                                onClick = { dangerConfirm = "leave" }
-                            ) {
-                                Icon(ExpressiveIcons.Delete, null, Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(if (snapshot.isBroadcastChannel) "取消订阅频道" else "退出群组")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        item("shared-media-header") {
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("共享媒体", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                if (!isSecretProfile) {
-                    FlowRow(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        SharedMediaTab.entries.forEach { tab ->
-                            val c = counts[tab]
-                            val label = if (c != null && c > 0) "${tab.label} · $c" else tab.label
-                            FilterChip(
-                                selected = activeTab == tab,
-                                onClick = { activeTab = tab },
-                                label = { Text(label) },
-                                shape = RoundedCornerShape(14.dp)
-                            )
-                        }
-                    }
+        // A secret chat has no list of its media on the server.
+        if (!isSecretProfile) item("shared-media-header") {
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SharedMediaTab.entries.forEach { tab ->
+                    val c = counts[tab]
+                    val label = if (c != null && c > 0) "${tab.label} · $c" else tab.label
+                    FilterChip(
+                        selected = activeTab == tab,
+                        onClick = { activeTab = tab },
+                        label = { Text(label) },
+                        shape = RoundedCornerShape(14.dp)
+                    )
                 }
             }
         }
 
         if (isSecretProfile) {
-            item("media-secret-notice") {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        "端到端加密私密聊天不提供云端共享媒体索引，请在对话内查看媒体消息。",
-                        Modifier.padding(18.dp),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
+            // Nothing to list.
         } else if (mediaLoading) {
             item("media-loading") {
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text("正在加载${activeTab.label}…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         } else if (mediaError != null) {
@@ -894,7 +744,7 @@ internal fun ExpressiveProfileScreen(
                     contentColor = MaterialTheme.colorScheme.onErrorContainer,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(mediaError.orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                         TextButton(onClick = { mediaReloadEpoch++ }) { Text(Ex.retry) }
                     }
@@ -902,54 +752,48 @@ internal fun ExpressiveProfileScreen(
             }
         } else if (mediaItems.isEmpty()) {
             item("media-empty") {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        "暂无共享${activeTab.label}",
-                        Modifier.padding(18.dp),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    "没有${activeTab.label}",
+                    Modifier.fillMaxWidth().padding(12.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
-        } else if (!isSecretProfile) {
+        } else {
             items(mediaItems, key = { "${it.tab}:${it.messageId}" }) { item ->
+                val message = item.cachedMessage
+                // P2-B7: download straight from the list.
+                val requested = downloadingIds[item.messageId] == true
+                fun download(message: CachedMessage) {
+                    downloadingIds[item.messageId] = true
+                    runCatching { startViewerDownload(snapshot.selection.account.slot, message) }
+                        .onFailure { downloadingIds[item.messageId] = false }
+                }
+                // A tap anywhere on the row does what its button does.
+                val (label, open) = when {
+                    message != null && item.cachedFile != null -> Ex.view to { viewerItem = item }
+                    message != null && item.tab != SharedMediaTab.Links -> (if (requested) "下载中" else "下载") to { download(message) }
+                    item.tab == SharedMediaTab.Links && item.url.isNotBlank() -> Ex.open to { actions.openUrl(item.url) }
+                    else -> null to {}
+                }
                 Surface(
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(16.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().clickable(enabled = label != null && !(requested && item.cachedFile == null), onClick = open)
                 ) {
                     Row(
-                        Modifier.fillMaxWidth().padding(12.dp),
+                        Modifier.fillMaxWidth().padding(start = 8.dp, top = 6.dp, end = 4.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         SharedItemPicture(item, snapshot.selection.account.slot)
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(Modifier.weight(1f)) {
                             Text(item.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (item.subtitle.isNotBlank()) {
                                 Text(item.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            if (item.tab == SharedMediaTab.Media && item.cachedFile == null) {
-                                Text("未下载到本机，点击「下载」可直接获取", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
                         }
-                        if (item.cachedFile != null && item.cachedMessage != null) {
-                            TextButton(onClick = { viewerItem = item }) { Text(Ex.view) }
-                        } else if (item.tab != SharedMediaTab.Links && item.cachedMessage != null) {
-                            // P2-B7: download straight from the list.
-                            val requested = downloadingIds[item.messageId] == true
-                            TextButton(enabled = !requested, onClick = {
-                                downloadingIds[item.messageId] = true
-                                runCatching { startViewerDownload(snapshot.selection.account.slot, item.cachedMessage) }
-                                    .onFailure { downloadingIds[item.messageId] = false }
-                            }) { Text(if (requested) "下载中" else "下载") }
-                        } else if (item.tab == SharedMediaTab.Links && item.url.isNotBlank()) {
-                            TextButton(onClick = { actions.openUrl(item.url) }) { Text(Ex.open) }
-                        }
+                        if (label != null) TextButton(enabled = !(requested && item.cachedFile == null), onClick = open) { Text(label) }
                         TextButton(onClick = { actions.jumpToMessage(item.messageId) }) { Text(Ex.locate) }
                     }
                 }
@@ -1021,11 +865,38 @@ private fun SharedItemPicture(item: SharedMediaItem, slot: Int) {
 
 @Composable
 private fun ProfileInfoRow(label: String, value: String, onClick: (() -> Unit)? = null) {
-    Column(
-        Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+    Row(
+        Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).heightIn(min = 40.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, style = MaterialTheme.typography.bodyMedium)
+        Text(label, Modifier.widthIn(min = 56.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+/** One of the things to do with a chat. They stand in lines that wrap, each as wide as its words. */
+@Composable
+private fun ProfileAction(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector?,
+    enabled: Boolean = true,
+    danger: Boolean = false,
+    onClick: () -> Unit
+) {
+    FilledTonalButton(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(16.dp),
+        colors = if (danger) ButtonDefaults.filledTonalButtonColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh, contentColor = MaterialTheme.colorScheme.error
+        ) else ButtonDefaults.filledTonalButtonColors(),
+        contentPadding = PaddingValues(horizontal = 14.dp)
+    ) {
+        icon?.let {
+            Icon(it, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(label)
     }
 }

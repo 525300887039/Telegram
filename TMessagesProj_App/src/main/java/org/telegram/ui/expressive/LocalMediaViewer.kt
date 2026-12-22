@@ -12,10 +12,8 @@ import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -29,15 +27,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
@@ -392,7 +386,7 @@ private fun MediaPage(
                     AnimatedVideoFrameView(file, accountSlot, active, preserveNativeSize = true, fallbackImage = media.image, contentDescription = media.title, modifier = Modifier.sizeIn(maxWidth = 280.dp, maxHeight = 280.dp).aspectRatio(1f))
                 }
                 file != null && (media.kind == MediaKind.Voice || media.kind == MediaKind.Audio) -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    LocalPlayback(file, waveform = media.waveform, isVoice = media.kind == MediaKind.Voice)
+                    LocalPlayback(file, media.waveform, media.kind == MediaKind.Voice, seconds = media.durationSeconds)
                 }
                 else -> ViewerFile(row, accountSlot, media, export)
             }
@@ -435,7 +429,7 @@ private fun ViewerFile(row: CachedMessage, accountSlot: Int, media: CachedMedia,
                 thumb, contentDescription = media.title, modifier = Modifier.pictureBounds(pictureRatio(thumb.width, thumb.height) ?: 1f, 200.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop
             )
             if (media.file == null) {
-                Text("文件未在本机缓存。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("文件还没下载", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 ViewerFileDownload(row, accountSlot)
             } else {
                 Text("此文件暂不支持内置预览。", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -516,7 +510,13 @@ internal fun HeadphonesOffEffect(playing: Boolean, pause: () -> Unit) {
 
 /** A player for sound from a file, shared by audio cards and the viewer. It never marks media as listened. */
 @Composable
-internal fun LocalPlayback(file: File, waveform: ByteArray? = null, isVoice: Boolean = false) {
+internal fun LocalPlayback(
+    file: File, waveform: ByteArray? = null, isVoice: Boolean = false, modifier: Modifier = Modifier,
+    title: String? = null,
+    /** How long it is, as far as that is known without opening the file. */
+    seconds: Int = 0,
+    words: WordsLayout? = null
+) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val audio = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
@@ -550,7 +550,7 @@ internal fun LocalPlayback(file: File, waveform: ByteArray? = null, isVoice: Boo
     fun play() {
         if (!active || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) { pause(); return }
         if (!file.isFile || file.length() == 0L) {
-            release(); error = "本机文件已移除，恢复后重试"; audio.abandonAudioFocus(focus); return
+            release(); error = "文件已移除，恢复后重试"; audio.abandonAudioFocus(focus); return
         }
         if (audio.requestAudioFocus(focus, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             error = "音频被占用，请重试"; return
@@ -572,103 +572,54 @@ internal fun LocalPlayback(file: File, waveform: ByteArray? = null, isVoice: Boo
         while (playing) {
             delay(200)
             if (org.telegram.messenger.SharedConfig.appLocked || org.telegram.messenger.SharedConfig.isWaitingForPasscodeEnter) { pause(); audio.abandonAudioFocus(focus) }
-            else if (!file.isFile) { release(); error = "本机文件已移除，恢复后重试"; audio.abandonAudioFocus(focus) }
+            else if (!file.isFile) { release(); error = "文件已移除，恢复后重试"; audio.abandonAudioFocus(focus) }
             else progress = runCatching { player?.currentPosition ?: progress }.getOrDefault(progress)
         }
     }
-    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-    val fraction = if (duration > 0) (progress.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
-    val activeColor = MaterialTheme.colorScheme.primary
-    val inactiveColor = MaterialTheme.colorScheme.outlineVariant
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(34.dp)
-                .semantics { contentDescription = if (isVoice) "语音波形进度" else "音频波形进度" }
-                .pointerInput(prepared, duration) {
-                    detectTapGestures { tap ->
-                        if (prepared && duration > 0 && size.width > 0) {
-                            val nextMs = ((tap.x / size.width).coerceIn(0f, 1f) * duration).toInt()
-                            progress = nextMs
-                            runCatching { player?.seekTo(nextMs) }
+    val whole = if (duration > 0) duration else seconds * 1000
+    Column(modifier) {
+        PlayerRow(
+            label = if (preparing) "准备播放" else if (error != null) "重试播放" else if (playing) "暂停播放" else if (prepared) "继续播放" else "播放",
+            playing = playing,
+            enabled = active && !preparing,
+            onToggle = {
+                if (playing) { pause(); audio.abandonAudioFocus(focus) }
+                else if (prepared) play()
+                else {
+                    release(); error = null
+                    try {
+                        check(file.isFile && file.length() > 0)
+                        val created = MediaPlayer(); player = created; preparing = true
+                        created.setAudioStreamType(AudioManager.STREAM_MUSIC)
+                        created.setOnPreparedListener {
+                            if (player === it) {
+                                preparing = false; prepared = true; duration = it.duration.coerceAtLeast(1)
+                                if (progress > 0) it.seekTo(progress.coerceAtMost(duration))
+                                if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) play()
+                            }
                         }
-                    }
+                        created.setOnCompletionListener { playing = false; progress = 0; it.seekTo(0); audio.abandonAudioFocus(focus) }
+                        created.setOnErrorListener { _, _, _ -> release(); error = "无法播放，文件可能损坏或格式不受支持"; audio.abandonAudioFocus(focus); true }
+                        java.io.FileInputStream(file).use { created.setDataSource(it.fd) }; created.prepareAsync()
+                    } catch (_: Exception) { release(); error = "无法读取文件，恢复后重试"; audio.abandonAudioFocus(focus) }
                 }
-        ) {
-            Canvas(Modifier.fillMaxSize()) {
-                val count = bars.size
-                if (count == 0) return@Canvas
-                val step = size.width / count
-                val barW = (step * 0.58f).coerceAtLeast(2.dp.toPx())
-                val radius = CornerRadius(barW / 2f, barW / 2f)
-                bars.forEachIndexed { idx, amp ->
-                    val h = (size.height * amp).coerceAtLeast(4.dp.toPx())
-                    val x = idx * step + (step - barW) / 2f
-                    val y = (size.height - h) / 2f
-                    val played = (idx.toFloat() / count.toFloat()) <= fraction && progress > 0
-                    drawRoundRect(
-                        color = if (played) activeColor else inactiveColor,
-                        topLeft = Offset(x, y),
-                        size = Size(barW, h),
-                        cornerRadius = radius
-                    )
-                }
+            },
+            title = title,
+            time = if (prepared) "${playbackTime(progress)} / ${playbackTime(whole)}" else if (whole > 0) playbackTime(whole) else "",
+            speed = if (prepared && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) formatPlaybackSpeed(speed) else null,
+            onSpeed = {
+                speed = nextPlaybackSpeed(speed)
+                if (playing) applySpeed(player, speed)
+            },
+            words = words,
+            progress = {
+                Waveform(bars, if (duration > 0) (progress.toFloat() / duration).coerceIn(0f, 1f) else 0f, seeks = prepared && duration > 0, onSeek = {
+                    progress = (it * duration).toInt()
+                    runCatching { player?.seekTo(progress) }
+                })
             }
-        }
-        if (prepared) {
-            Text("${playbackTime(progress)} / ${playbackTime(duration)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilledTonalButton(enabled = active && !preparing, shape = RoundedCornerShape(16.dp), onClick = {
-            if (playing) { pause(); audio.abandonAudioFocus(focus) }
-            else if (prepared) play()
-            else {
-                release(); error = null
-                try {
-                    check(file.isFile && file.length() > 0)
-                    val created = MediaPlayer(); player = created; preparing = true
-                    created.setAudioStreamType(AudioManager.STREAM_MUSIC)
-                    created.setOnPreparedListener {
-                        if (player === it) {
-                            preparing = false; prepared = true; duration = it.duration.coerceAtLeast(1)
-                            if (progress > 0) it.seekTo(progress.coerceAtMost(duration))
-                            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) play()
-                        }
-                    }
-                    created.setOnCompletionListener { playing = false; progress = 0; it.seekTo(0); audio.abandonAudioFocus(focus) }
-                    created.setOnErrorListener { _, _, _ -> release(); error = "无法播放，文件可能损坏或格式不受支持"; audio.abandonAudioFocus(focus); true }
-                    java.io.FileInputStream(file).use { created.setDataSource(it.fd) }; created.prepareAsync()
-                } catch (_: Exception) { release(); error = "无法读取本机文件，恢复后重试"; audio.abandonAudioFocus(focus) }
-            }
-        }) {
-            Icon(if (playing) ExpressiveIcons.Pause else ExpressiveIcons.Play, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(if (preparing) "准备播放…" else if (error != null) "重试播放" else if (playing) "暂停播放" else if (prepared) "继续播放" else "播放本机音频")
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val speedLabel = when {
-                speed >= 1.9f -> "2×"
-                speed >= 1.4f -> "1.5×"
-                else -> "1×"
-            }
-            OutlinedButton(
-                onClick = {
-                    val nextSpeed = when {
-                        speed < 1.25f -> 1.5f
-                        speed < 1.75f -> 2.0f
-                        else -> 1.0f
-                    }
-                    speed = nextSpeed
-                    if (playing) applySpeed(player, nextSpeed)
-                },
-                shape = RoundedCornerShape(14.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-            ) {
-                Text(speedLabel, style = MaterialTheme.typography.labelMedium)
-            }
-        }
+        )
+        error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     }
 }
 

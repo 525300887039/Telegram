@@ -280,7 +280,7 @@ internal fun ChatScheduledQueueDialog(
         shape = RoundedCornerShape(26.dp),
         title = {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("定时发送队列 (${items.size})", fontWeight = FontWeight.SemiBold)
+                Text(if (items.isEmpty()) "定时消息" else "定时消息（${items.size}）", fontWeight = FontWeight.SemiBold)
                 TextButton(enabled = !loading && busyId == null, onClick = { reload() }) { Text("刷新") }
             }
         },
@@ -292,14 +292,9 @@ internal fun ChatScheduledQueueDialog(
                 error?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
-                if (loading && items.isNotEmpty()) Text("正在刷新定时消息…", style = MaterialTheme.typography.bodySmall)
-                if (loading && items.isEmpty()) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Text("正在加载定时消息…", style = MaterialTheme.typography.bodySmall)
-                    }
-                } else if (items.isEmpty()) {
-                    Text("当前会话没有待发送的定时消息。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (loading) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                if (items.isEmpty()) {
+                    if (!loading) Text("没有定时消息", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
                     items.forEach { item ->
                         Surface(

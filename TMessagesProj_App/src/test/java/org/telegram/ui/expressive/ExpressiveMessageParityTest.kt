@@ -65,8 +65,8 @@ class ExpressiveMessageParityTest {
         fun label(vararg rows: CachedMessage) = outgoingLabel(rows.toList(), false, false)
         assertEquals("2 项失败", label(lead, failed, failed.copy(id = -25)))
         assertEquals("1 项失败 · 1 项待核对 · 1 项发送中", label(sending, pending, lead, failed))
-        assertEquals("已发送 ✓", label(lead, lead.copy(id = 13, unread = true)))
-        assertEquals("已读 ✓✓", label(lead, lead.copy(id = 13)))
+        assertEquals("已发送", label(lead, lead.copy(id = 13, unread = true)))
+        assertEquals("已读", label(lead, lead.copy(id = 13)))
         assertEquals("等待网络", outgoingLabel(listOf(sending), false, true))
         assertEquals("1 项等待网络", outgoingLabel(listOf(lead, sending), false, true))
         assertEquals("等待上传进度", transferLabel(true, null))
@@ -275,7 +275,7 @@ class ExpressiveMessageParityTest {
         val results = listOf(
             describeMediaFallback(pollMedia) to "测验：今天星期几？",
             describeMediaFallback(diceMedia) to "🎲 掷出 6",
-            describeMediaFallback(storyMedia) to "动态故事 #42",
+            describeMediaFallback(storyMedia) to "动态",
             describeMediaFallback(giveawayMedia) to "抽奖赠品（5 份）",
             describeMediaFallback(resultsMedia) to "抽奖结果（3 位中奖）",
             describeMediaFallback(paidMedia) to "付费内容（250 Stars）",

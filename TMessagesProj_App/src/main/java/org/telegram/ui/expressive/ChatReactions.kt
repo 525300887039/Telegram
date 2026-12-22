@@ -12,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -210,33 +211,28 @@ internal suspend fun nativeReactionUsers(key: ChatKey, message: CachedMessage, o
 
 // ---- On the screen ----
 
-/** The reactions under a message. A tap joins one or takes the own one back. */
+/** The reactions to a message. A tap joins one or takes the own one back. */
 @Composable
-internal fun MessageReactionRow(account: DialogAccount, chips: List<MessageReactionChip>, onToggle: ((ReactionOption) -> Unit)?, modifier: Modifier = Modifier) {
-    FlowRow(
-        modifier.padding(top = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        chips.forEach { chip ->
-            // Stars are paid for, which this app does not do.
-            val toggle = if (chip.paid || onToggle == null) Modifier else Modifier.clickable(
-                onClickLabel = if (chip.chosen) "取消回应" else "同样回应"
-            ) { onToggle(chip.reaction) }
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = if (chip.chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-                contentColor = if (chip.chosen) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                modifier = toggle.semantics { selected = chip.chosen }
-            ) {
-                ReactionText(
-                    account,
-                    listOf(chip.reaction to chip.count.toString()),
-                    Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Medium
-                )
-            }
+internal fun ReactionChips(account: DialogAccount, chips: List<MessageReactionChip>, onToggle: ((ReactionOption) -> Unit)?) {
+    chips.forEach { chip ->
+        val shape = RoundedCornerShape(12.dp)
+        // Stars are paid for, which this app does not do.
+        val toggle = if (chip.paid || onToggle == null) Modifier else Modifier.clip(shape).clickable(
+            onClickLabel = if (chip.chosen) "取消回应" else "同样回应"
+        ) { onToggle(chip.reaction) }
+        Surface(
+            shape = shape,
+            color = if (chip.chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = if (chip.chosen) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+            modifier = toggle.semantics { selected = chip.chosen }
+        ) {
+            ReactionText(
+                account,
+                listOf(chip.reaction to chip.count.toString()),
+                Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium
+            )
         }
     }
 }

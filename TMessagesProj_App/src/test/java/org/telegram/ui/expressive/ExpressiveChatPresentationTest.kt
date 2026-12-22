@@ -37,7 +37,7 @@ class ExpressiveChatPresentationTest {
         assertTrue(typing.highlighted)
         assertEquals("正在输入…", typing.text)
 
-        assertEquals("个人云端收藏", formatChatHeaderSubtitle(kind = PeerKind.Self).text)
+        assertEquals("", formatChatHeaderSubtitle(kind = PeerKind.Self).text)
         assertEquals("机器人", formatChatHeaderSubtitle(kind = PeerKind.User, isBot = true, userStatus = "在线").text)
         assertEquals("在线", formatChatHeaderSubtitle(kind = PeerKind.User, userStatus = "在线").text)
         assertEquals("120 位订阅者", formatChatHeaderSubtitle(kind = PeerKind.Channel, membersCount = 120).text)

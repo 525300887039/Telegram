@@ -95,7 +95,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
         check(actual == ids.toList()) { "期望跳转 ${ids.toList()}，实际为 $actual" }
     }
     fun cloud(query: String) {
-        if (!hasDescription("关闭搜索")) tap("搜索")
+        if (!hasDescription("关闭搜索")) tapDescription("搜索")
         await("会话搜索框") { hasDescription("关闭搜索") }
         search(query)
         runOnMainSync {
@@ -112,11 +112,11 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
         settle()
     }
     try {
-        await("精简会话栏") { has("搜索") && hasDescription("更多会话操作") }
-        check(!has("拉取云端") && !has("刷新缓存"))
+        await("精简会话栏") { hasDescription("搜索") && hasDescription("更多会话操作") }
+        check(!has("重新加载"))
         tapDescription("更多会话操作")
-        await("缓存操作位于更多菜单") { has("拉取云端") && has("刷新缓存") }
-        tap("刷新缓存")
+        await("重新加载位于更多菜单") { has("重新加载") }
+        tap("重新加载")
         cloud("旧")
         cloud("猫")
         deliver(delayed.getValue("旧"))
@@ -138,7 +138,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
         cloud("迟")
         tapDescription("关闭搜索")
         deliver(delayed.getValue("迟"))
-        check(has("搜索") && !hasDescription("关闭搜索"))
+        check(hasDescription("搜索") && !hasDescription("关闭搜索"))
         expectJumps(matches.first().id, matches.last().id)
         cloud("慢")
         await("定位正在等待历史数据") { opening.started.isCompleted }
@@ -146,8 +146,8 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
         deliver(opening)
         expectJumps(matches.first().id, matches.last().id)
         cloud("链")
-        await("跨会话引用") { has("回复：另一会话") }
-        tap("回复：另一会话")
+        await("跨会话引用") { has("另一会话") }
+        tap("另一会话")
         await("正在解析新的原文") { onMain { pendingLink == (-9555L to 33) } }
         deliver(delayed.getValue("链"))
         check(onMain { pendingLink == (-9555L to 33) }) { "旧搜索取消了新链接" }
@@ -168,17 +168,17 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
         check(onMain { pendingLink == (-9566L to 22) }) { "旧搜索覆盖了顶部原帖" }
         expectJumps(matches.first().id, matches.last().id)
         cloud("选")
-        val bubble = generateSequence(nodes().first { it.text?.toString() == "回复：另一会话" }) { it.parent }
+        val bubble = generateSequence(nodes().first { it.text?.toString() == "另一会话" }) { it.parent }
             .first { it.isLongClickable }
         check(bubble.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK))
         await("搜索期间长按选择") { has("已选 1 条消息") }
         deliver(delayed.getValue("选"))
         check(has("已选 1 条消息") && !hasDescription("关闭搜索"))
         expectJumps(matches.first().id, matches.last().id)
-        tap("退出多选")
+        tapDescription("退出多选")
         cloud("题")
         runOnMainSync { target = other }
-        await("切换话题退出搜索") { has("全部") && has("搜索") && !hasDescription("关闭搜索") }
+        await("切换话题退出搜索") { has("全部") && hasDescription("搜索") && !hasDescription("关闭搜索") }
         deliver(delayed.getValue("题"))
         expectJumps(matches.first().id, matches.last().id)
 
@@ -196,7 +196,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
             requests.filter { it.pinnedOnly }.map { it.offsetId to it.limit } == listOf(0 to 100, pins[99].id to 100) })
         expectJumps(matches.first().id, matches.last().id)
         tap(pins.last().preview)
-        await("选中置顶后回到会话") { has("搜索") && !has("全部置顶消息 · 101") }
+        await("选中置顶后回到会话") { hasDescription("搜索") && !has("全部置顶消息 · 101") }
         expectJumps(matches.first().id, matches.last().id, pins.last().id)
         check(store.read(chat).sameContent(original) && store.read(other).sameContent(otherDraft))
     } finally {
@@ -212,7 +212,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
                 }
             }
         }
-        await("还原输入框 $direction") { has("搜索") && !has("全部") && has(original.text) }
+        await("还原输入框 $direction") { hasDescription("搜索") && !has("全部") && has(original.text) }
         settle()
         fun gesture(dp: Int, cancel: Boolean = false) {
             val density = activity.resources.displayMetrics.density
@@ -247,19 +247,19 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
         }
         val distance = if (direction == LayoutDirection.Ltr) -112 else 112
         gesture(-distance)
-        check(store.read(chat).sameContent(original) && !has("取消回复")) { "反向滑动误回复 $direction" }
+        check(store.read(chat).sameContent(original) && !hasDescription("取消回复")) { "反向滑动误回复 $direction" }
         gesture(distance, cancel = true)
-        check(store.read(chat).sameContent(original) && !has("取消回复")) { "取消手势后误回复 $direction" }
+        check(store.read(chat).sameContent(original) && !hasDescription("取消回复")) { "取消手势后误回复 $direction" }
         gesture(0)
         await("长按选择 $direction") { has("已选 1 条消息") }
         gesture(distance)
         check(store.read(chat).sameContent(original)) { "多选期间草稿被修改 $direction" }
         await("横滑不能取消多选 $direction") { has("已选 1 条消息") }
-        tap("退出多选")
+        tapDescription("退出多选")
         gesture(distance)
-        await("松手回复并保留原稿 $direction") { has("取消回复") && store.read(chat).sameContent(original.copy(replyId = message.id)) }
-        tap("取消回复")
-        await("取消回复仍有原稿 $direction") { !has("取消回复") && has(original.text) && store.read(chat).sameContent(original) }
+        await("松手回复并保留原稿 $direction") { hasDescription("取消回复") && store.read(chat).sameContent(original.copy(replyId = message.id)) }
+        tapDescription("取消回复")
+        await("取消回复仍有原稿 $direction") { !hasDescription("取消回复") && has(original.text) && store.read(chat).sameContent(original) }
     }
     check(store.read(other).sameContent(otherDraft))
 }

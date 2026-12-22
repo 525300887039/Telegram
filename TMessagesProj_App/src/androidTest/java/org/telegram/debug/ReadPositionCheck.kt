@@ -221,7 +221,7 @@ internal fun ReadOnlyDialogsCheck.checkHistoryPages(activity: Activity, store: C
     runOnMainSync { offline.position.requestScrollToItem(95) }
     await("offline: what is cached follows") { onMain { offline.history.messages.size == 200 } }
     runOnMainSync { offline.position.requestScrollToItem(99) }
-    await("offline: the missing part is marked") { has("部分历史消息尚未缓存，可拉取云端历史加载") && has("消息 301") && has("消息 100") }
+    await("offline: the missing part is marked") { has("部分消息未加载") && has("消息 301") && has("消息 100") }
 
     val left = FixtureChat(chatKey(302), 1..400)
     store.write(left.key, LocalChatDraft(anchor = 100, offset = 0))

@@ -138,7 +138,7 @@ internal fun ChatSearchBar(
                         Icon(ExpressiveIcons.Close, contentDescription = "关闭搜索", modifier = Modifier.size(18.dp))
                     }
                 },
-                placeholder = { Text("搜索本会话已加载消息…", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                placeholder = { Text("搜索本会话", maxLines = 1, overflow = TextOverflow.Ellipsis) }
             )
             if (filtering) {
                 androidx.compose.runtime.key(actions.generation) {
@@ -147,6 +147,9 @@ internal fun ChatSearchBar(
             }
             if (query.isNotBlank() || filters.active) {
                 val canStep = matches > if (focused < 0) 0 else 1
+                val cloud = onCloudJump != null && !isSecretDialog(key.dialogId)
+                // Until somebody asks the server, its button is all there is to that.
+                val unasked = state.pending == null && state.error == null && !state.started && state.hits.isEmpty()
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         when {
@@ -160,10 +163,11 @@ internal fun ChatSearchBar(
                     Spacer(Modifier.width(8.dp))
                     TextButton(enabled = canStep, onClick = { actions.stepLocal(true, onStep) }) { Text("更早一条") }
                     TextButton(enabled = canStep, onClick = { actions.stepLocal(false, onStep) }) { Text("较新一条") }
+                    if (cloud && unasked) TextButton(enabled = state.hasMore, onClick = { if (currentCloudJump != null) actions.load(onCancelJump) }) { Text("云端搜索") }
                 }
                 if (isSecretDialog(key.dialogId)) {
                     Text("私密聊天仅搜索已加载的本机消息", style = MaterialTheme.typography.labelMedium)
-                } else if (onCloudJump != null) {
+                } else if (cloud && !unasked) {
                     ChatCloudMatches(
                         state,
                         onLoad = { if (currentCloudJump != null) actions.load(onCancelJump) },
@@ -194,8 +198,7 @@ private fun ChatCloudMatches(
             "云端 ${state.cursor + 1} / ${state.hits.size} · ${title.joinToString(" · ")}"
         }
         !state.hasMore -> "云端无匹配"
-        state.started -> "本页没有可显示的消息"
-        else -> "未加载的历史可搜索云端"
+        else -> "本页没有可显示的消息"
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
@@ -209,9 +212,7 @@ private fun ChatCloudMatches(
                 TextButton(onClick = onLoad) { Text("重试") }
                 if (current != null) TextButton(onClick = onCancel) { Text("返回结果") }
             }
-            current == null -> TextButton(onClick = onLoad, enabled = state.hasMore) {
-                Text(if (state.started && state.hasMore) "加载更多" else "云端搜索")
-            }
+            current == null -> if (state.hasMore) TextButton(onClick = onLoad) { Text("加载更多") }
             else -> Row(Modifier.widthIn(max = 210.dp).horizontalScroll(rememberScrollState())) {
                 TextButton(
                     enabled = state.cursor < state.hits.lastIndex || state.hasMore,

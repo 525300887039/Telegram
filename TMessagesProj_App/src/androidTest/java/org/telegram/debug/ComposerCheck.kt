@@ -214,7 +214,7 @@ internal fun ReadOnlyDialogsCheck.checkCtrlEnter(activity: Activity, store: Chat
     val message = nodes().first { it.text?.toString() == "消息 1" }
     check(generateSequence(message) { it.parent }.first { it.isLongClickable }.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK))
     await("selecting messages") { has("已选 1 条消息") }
-    tap("退出多选")
+    tapDescription("退出多选")
     await("composer is back") { nodes().any { it.className == "android.widget.EditText" } && searchText() == "还没写完" }
     settle()
     check(chat.sent.size == 1 && chat.draft.let { it.submission.isEmpty() && it.text == "还没写完" }) { "The shortcut was used again: ${chat.draft}" }

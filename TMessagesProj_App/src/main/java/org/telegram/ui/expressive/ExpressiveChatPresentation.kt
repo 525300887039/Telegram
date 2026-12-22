@@ -17,6 +17,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.telegram.tgnet.TLRPC
 import java.util.Calendar
 import java.util.Locale
 import kotlin.math.abs
@@ -29,8 +30,7 @@ internal sealed interface ChatDisplayItem {
     val messages: List<CachedMessage>
     val oldestGap: Boolean
 
-    fun containsMessage(id: Int?): Boolean = id != null &&
-        (lead.id == id || this is Album && items.any { it.id == id })
+    fun containsMessage(id: Int?): Boolean = id != null && messages.any { it.id == id }
 
     @Immutable
     data class Single(val message: CachedMessage) : ChatDisplayItem {
@@ -52,7 +52,25 @@ internal sealed interface ChatDisplayItem {
         override val messages: List<CachedMessage> get() = items
         override val oldestGap: Boolean get() = items.any { it.olderGap }
     }
+
+    /** People who came and went one after the other, the oldest first. Its key is that one, which stays when others follow. */
+    @Immutable
+    data class Notices(val items: List<CachedMessage>) : ChatDisplayItem {
+        override val key: Any get() = items.first().id
+        override val lead: CachedMessage get() = items.last()
+        override val allIds: List<Int> get() = items.map { it.id }
+        override val messages: List<CachedMessage> get() = items
+        override val oldestGap: Boolean get() = items.first().olderGap
+    }
 }
+
+/** Says only that somebody came or went. */
+private val CachedMessage.comingOrGoing: Boolean
+    get() = service && when (source?.action) {
+        is TLRPC.TL_messageActionChatAddUser, is TLRPC.TL_messageActionChatDeleteUser, is TLRPC.TL_messageActionChatJoinedByLink,
+        is TLRPC.TL_messageActionChatJoinedByRequest, is TLRPC.TL_messageActionChatJoinedViaCommunity -> true
+        else -> false
+    }
 
 /** The message that carries the reactions of a row. For an album that is its first one, as in the official apps. */
 internal fun List<CachedMessage>.reactionHost(): CachedMessage = firstOrNull { it.reactions.isNotEmpty() } ?: first()
@@ -60,6 +78,7 @@ internal fun List<CachedMessage>.reactionHost(): CachedMessage = firstOrNull { i
 /**
  * Merges consecutive photo/video messages sharing a non-zero Telegram `grouped_id` into
  * a single mosaic Album card while preserving newest-first ordering for `reverseLayout = true`.
+ * People who come and go on one day share a row too, and a message of which only the number is left has none.
  */
 internal fun buildChatDisplayItems(messages: List<CachedMessage>): List<ChatDisplayItem> {
     if (messages.isEmpty()) return emptyList()
@@ -71,6 +90,17 @@ internal fun buildChatDisplayItems(messages: List<CachedMessage>): List<ChatDisp
     var i = 0
     while (i < messages.size) {
         val current = messages[i]
+        if (current.gone) { i++; continue }
+        if (current.comingOrGoing) {
+            var end = i + 1
+            while (end < messages.size && messages[end].comingOrGoing && !messages[end - 1].olderGap &&
+                chatDayBucket(messages[end].date) == chatDayBucket(current.date)) end++
+            if (end - i > 1) {
+                out.add(ChatDisplayItem.Notices(messages.subList(i, end).reversed()))
+                i = end
+                continue
+            }
+        }
         val gid = current.source?.grouped_id ?: 0L
         if (gid != 0L && albumMedia(current)) {
             val run = ArrayList<CachedMessage>(4)
@@ -161,7 +191,7 @@ internal fun groupedBubbleShape(
 internal fun ChatDateDivider(label: String) {
     if (label.isEmpty()) return
     Box(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
@@ -170,7 +200,7 @@ internal fun ChatDateDivider(label: String) {
         ) {
             Text(
                 text = label,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontWeight = FontWeight.Medium
@@ -257,24 +287,6 @@ internal fun CachedAlbumGrid(
                 }
             }
         }
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            val cachedCount = items.count { it.media?.file != null }
-            Text(
-                text = "相册 · ${items.size} 项（已缓存 $cachedCount 项）",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            TextButton(
-                onClick = { onOpenItem(items.first().id) },
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-            ) {
-                Text("浏览相册", style = MaterialTheme.typography.labelSmall)
-            }
-        }
     }
 }
 
@@ -316,13 +328,8 @@ private fun AlbumMediaTile(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(22.dp)
                 )
-                Text(
-                    text = when {
-                        message.secretMediaTtlSeconds > 0 -> "阅后即焚 · 点击查看"
-                        media?.spoiler == true -> "剧透媒体 · 点击查看"
-                        media?.file == null -> "未缓存"
-                        else -> "加载中…"
-                    },
+                if (maskedTile) Text(
+                    text = if (message.secretMediaTtlSeconds > 0) "阅后即焚 · 点按查看" else "剧透内容 · 点按查看",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

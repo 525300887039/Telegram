@@ -597,7 +597,10 @@ internal suspend fun loadPermissionMetadata(
 
 @Composable internal fun PermissionStatus(permissions: ChatPermissions) {
     val scope = rememberCoroutineScope()
-    if (permissions.waitingForConnection || permissions.loading) {
+    // The answer is usually here before anyone could read this, and the messages would only jump.
+    var slow by remember(permissions) { mutableStateOf(false) }
+    LaunchedEffect(permissions, permissions.loading) { if (permissions.loading) { delay(1_500); slow = true } else slow = false }
+    if (permissions.waitingForConnection || permissions.loading && slow) {
         Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
             Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!permissions.waitingForConnection) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)

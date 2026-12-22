@@ -787,7 +787,7 @@ internal fun ChatEmojiStickerPanel(
                     )
                 } else if (stickers.isEmpty()) {
                     Text(
-                        "本机尚无已缓存贴纸，正在后台同步或请稍后重试。",
+                        "还没有贴纸",
                         Modifier.padding(12.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -834,7 +834,7 @@ internal fun ChatEmojiStickerPanel(
                     OutlinedTextField(
                         value = gifSearchQuery,
                         onValueChange = { gifSearchQuery = it.take(64) },
-                        placeholder = { Text(if (provider.searchOnlineGifs == null) "搜索本机动图…" else "搜索动图（@gif）…") },
+                        placeholder = { Text("搜索动图") },
                         singleLine = true,
                         shape = RoundedCornerShape(18.dp),
                         trailingIcon = if (gifSearchQuery.isNotEmpty()) ({
@@ -853,13 +853,10 @@ internal fun ChatEmojiStickerPanel(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else if (onlineGifLoading && displayGifs.isEmpty()) {
-                    Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Text("正在搜索 @gif 动图…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                    CircularProgressIndicator(Modifier.padding(12.dp).size(16.dp), strokeWidth = 2.dp)
                 } else if (displayGifs.isEmpty()) {
                     Text(
-                        onlineGifError ?: if (gifSearchQuery.isBlank() && provider.searchOnlineGifs != null) "本机尚无最近 GIF，输入关键词可搜索在线动图。" else "没有找到匹配的 GIF。",
+                        onlineGifError ?: if (gifSearchQuery.isBlank() && provider.searchOnlineGifs != null) "输入关键词搜索动图" else "没有找到动图",
                         Modifier.padding(12.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

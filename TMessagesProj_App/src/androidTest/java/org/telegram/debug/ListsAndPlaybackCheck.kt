@@ -402,8 +402,8 @@ internal fun ReadOnlyDialogsCheck.checkFailedSticker(activity: Activity, store: 
         media = CachedMedia(MediaKind.Sticker, "贴纸", isSticker = true, stickerEmoji = "🙂")
     )
     show(activity) { CachedChatBody(key, Result.success(listOf(sticker)), store, business = business, onRefresh = {}) }
-    await("a way to try again") { has("重试原消息") }
-    tap("重试原消息")
+    await("a way to try again") { has("重试") }
+    tap("重试")
     await("the sticker goes out again") { again.toList() == listOf(-5) }
     runOnMainSync {
         val actions = nativeChatMessageActions(key, activity)

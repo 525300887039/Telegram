@@ -487,8 +487,8 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
                 source = TLRPC.TL_message().apply { id = -31; dialog_id = key.dialogId; random_id = 567; params = hashMapOf("expressive_submission" to "failed-media") },
                 media = CachedMedia(MediaKind.Document, "原附件", file = file), sendState = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR))
         }
-        await("failed media retry action") { has("重试原消息") }
-        tap("重试原消息"); await("retry original media identity") { retries == listOf(-31) }; check(sends == 1)
+        await("failed media retry action") { has("重试") }
+        tap("重试"); await("retry original media identity") { retries == listOf(-31) }; check(sends == 1)
         progress("mixed album: show both failures, retry only the chosen original message")
         fun photo(mid: Int, time: Int, failed: Boolean) = CachedMessage(mid, "", time, true, false,
             source = TLRPC.TL_message().apply {
@@ -497,31 +497,36 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
             }, media = CachedMedia(MediaKind.Photo, "原图", file = image, image = image),
             sendState = if (failed) MessageObject.MESSAGE_SEND_STATE_SEND_ERROR else MessageObject.MESSAGE_SEND_STATE_SENT)
         runOnMainSync { rows = listOf(photo(-34, 3, true), photo(-33, 2, true), photo(31, 1, false)) }
-        await("per-member retry actions") { has("单独重试第 3 项") && has("单独重试第 2 项") && has("2 项失败") }
-        check(!has("单独重试第 1 项") && !has("已读 ✓✓") && !has("已发送 ✓"))
-        tap("单独重试第 3 项")
+        await("per-member retry actions") { has("重试第 3 项") && has("重试第 2 项") && has("2 项失败") }
+        check(!has("重试第 1 项") && !hasDescription("已读") && !hasDescription("已发送"))
+        tap("重试第 3 项")
         await("only selected failed item") { retries == listOf(-31, -34) }
         check(sends == 1)
         progress("same transfer controls: start once, progress, cancel, network failure, retry, upload cancel review")
         var state by mutableStateOf(TransferState())
         var starts = 0; var cancels = 0
         var upload by mutableStateOf(false)
-        val transfer = MediaTransfer({ state }, { starts++; state = TransferState(true, .25f) }, { cancels++; state = TransferState() })
+        var refused: String? = null
+        val told = mutableListOf<String>()
+        val transfer = MediaTransfer({ state }, { refused?.let { error(it) }; starts++; state = TransferState(true, .25f) }, { cancels++; state = TransferState() })
         runOnMainSync { checkNotNull(composeView(activity.window.decorView)).setContent {
-            MaterialExpressiveTheme { Column(Modifier.fillMaxSize().systemBarsPadding()) { MediaTransferActions(transfer, upload, {}) } }
+            MaterialExpressiveTheme { Column(Modifier.fillMaxSize().systemBarsPadding()) { MediaTransferActions(transfer, upload, TransferBadge("1.2 MB"), {}) { told += it } } }
         } }
-        await("download action") { has("下载 / 重试下载") }
-        tap("下载 / 重试下载"); await("download progress") { has("下载中 25%") }; check(starts == 1); capture("download")
-        tap("取消下载"); await("download stopped") { has("下载 / 重试下载") }; check(cancels == 1)
-        tap("下载 / 重试下载"); await("restart download") { has("下载中 25%") }
+        await("download action") { hasDescription("下载 1.2 MB") && has("1.2 MB") }
+        refused = "请先解锁"
+        tapDescription("下载 1.2 MB"); await("a download that cannot start says why") { told.toList() == listOf("请先解锁") && hasDescription("下载失败，点按重试") }
+        refused = null
+        tapDescription("下载失败，点按重试"); await("download progress") { hasDescription("下载中 25% · 点按取消") && has("25%") }; check(starts == 1); capture("download")
+        tapDescription("下载中 25% · 点按取消"); await("download stopped") { hasDescription("下载 1.2 MB") }; check(cancels == 1)
+        tapDescription("下载 1.2 MB"); await("restart download") { has("25%") }
         runOnMainSync { state = TransferState(error = "离线失败，重试保留原媒体") }
-        await("failure surfaced") { has("离线失败，重试保留原媒体") }
-        tap("下载 / 重试下载"); await("retry same media") { has("下载中 25%") }; check(starts == 3)
+        await("failure surfaced") { hasDescription("下载失败，点按重试") && has("重试") }
+        tapDescription("下载失败，点按重试"); await("retry same media") { has("25%") }; check(starts == 3)
         runOnMainSync { upload = true; state = TransferState(true, .6f) }
-        await("upload progress") { has("上传中 60%") }; capture("upload")
-        tap("取消本次发送"); await("upload cancel review") { has("确认取消发送") }
+        await("upload progress") { hasDescription("上传中 60% · 点按取消") }; capture("upload")
+        tapDescription("上传中 60% · 点按取消"); await("upload cancel review") { has("确认取消发送") }
         tap("继续发送"); await("keep upload") { !has("确认取消发送") }; check(cancels == 1)
-        tap("取消本次发送"); await("upload cancel again") { has("确认取消发送") }; tap("确认取消发送")
+        tapDescription("上传中 60% · 点按取消"); await("upload cancel again") { has("确认取消发送") }; tap("确认取消发送")
         await("upload canceled") { cancels == 2 && !has("确认取消发送") }
         progress("unsent albums resume once after their predecessor fails")
         checkUnsentAlbumRecovery(key.account.slot)
@@ -725,25 +730,26 @@ private fun ReadOnlyDialogsCheck.checkNativeUploadAttempt(activity: Activity, ke
         fun current() = getUploadAttempt(source.id, key.dialogId, source.random_id)
     }
     fun mount() = show(activity) {
-        NativeUploadActions(key, message, sender, {})
+        NativeUploadActions(key, message, sender, TransferBadge(""), {})
         val download by rememberTransferState(slot, path) { TransferState() }
         if (download.running) Text("独立下载进度")
     }
+    fun canCancel() = nodes().any { it.contentDescription?.endsWith("点按取消") == true }
     fun progress(done: Long, total: Long, encrypted: Boolean = false) =
         center.postNotificationName(NotificationCenter.fileUploadProgressChanged, path, done, total, encrypted, sender.ticket)
     try {
         runOnMainSync { sender.start() }
         mount()
-        await("upload waiting on its own attempt") { has("等待上传进度") && has("取消本次发送") }
+        await("upload waiting on its own attempt") { hasDescription("等待上传进度 · 点按取消") }
         runOnMainSync {
             progress(0, 10)
             progress(8, 10, true)
             center.postNotificationName(NotificationCenter.fileLoadProgressChanged, path, 4L, 10L)
         }
-        await("same-name download stays separate") { has("独立下载进度") && has("等待上传进度") && !has("上传中 0%") }
+        await("same-name download stays separate") { has("独立下载进度") && hasDescription("等待上传进度 · 点按取消") }
         runOnMainSync { progress(10, 10) }
-        await("last bytes without upload completion") { has("等待上传确认") }
-        tap("取消本次发送")
+        await("last bytes without upload completion") { hasDescription("等待上传确认 · 点按取消") }
+        tapDescription("等待上传确认 · 点按取消")
         await("cancel pending at completion") { has("确认取消发送") }
         runBlocking(Dispatchers.Main) {
             val original = checkNotNull(sender.current())
@@ -763,12 +769,12 @@ private fun ReadOnlyDialogsCheck.checkNativeUploadAttempt(activity: Activity, ke
             check(sender.current() === original)
         }
         await("uploaded file closes cancellation while the message waits") {
-            has("上传完成，等待确认") && !has("确认取消发送") && !has("取消本次发送") && !has("已发送 ✓")
+            hasDescription("等待确认") && !has("确认取消发送") && !canCancel() && !hasDescription("已发送")
         }
         show(activity) { Text("滚出列表") }
         await("upload row disposed") { has("滚出列表") }
         mount()
-        await("upload completion survives remount") { has("上传完成，等待确认") && !has("取消本次发送") }
+        await("upload completion survives remount") { hasDescription("等待确认") && !canCancel() }
         runOnMainSync {
             val old = sender.ticket
             sender.clear()
@@ -783,7 +789,7 @@ private fun ReadOnlyDialogsCheck.checkNativeUploadAttempt(activity: Activity, ke
             center.postNotificationName(NotificationCenter.fileUploadFailed, path, false, sender.ticket)
             check(sender.waitingOn(path) == 0)
         }
-        await("a file failure alone does not offer message retry") { has("上传已停止，请核对原消息的发送状态。") && !has("重试原消息") }
+        await("a file failure alone does not offer message retry") { !hasDescription("等待确认") && !canCancel() && !has("重试") }
         runBlocking(Dispatchers.Main) {
             sender.clear(); sender.start()
             val beforeRetry = checkNotNull(sender.current())

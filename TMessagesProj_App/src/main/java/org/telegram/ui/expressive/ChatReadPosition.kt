@@ -27,8 +27,7 @@ private fun CachedMessage.delivered(secret: Boolean): Boolean =
 /** Newest delivered message: secret chats use negative local ids, cloud chats positive server ids. */
 internal fun List<CachedMessage>.newestReadable(secret: Boolean): CachedMessage? = firstOrNull { it.delivered(secret) }
 
-internal fun ChatDisplayItem.newestReadable(secret: Boolean): CachedMessage? =
-    if (this is ChatDisplayItem.Album) items.lastOrNull { it.delivered(secret) } else lead.takeIf { it.delivered(secret) }
+internal fun ChatDisplayItem.newestReadable(secret: Boolean): CachedMessage? = messages.lastOrNull { it.delivered(secret) }
 
 /** How many messages of others came after [readUpTo], counting no further than [upTo]. */
 internal fun List<CachedMessage>.unreadAfter(readUpTo: Int, secret: Boolean, upTo: Int? = null): Int = count {
@@ -221,11 +220,11 @@ internal suspend fun LazyListState.showFromTop(index: Int, animate: Boolean = fa
 @Composable
 internal fun UnreadDivider() {
     Surface(
-        Modifier.fillMaxWidth().padding(vertical = 6.dp),
-        shape = RoundedCornerShape(14.dp),
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
         contentColor = MaterialTheme.colorScheme.onPrimaryContainer
     ) {
-        Text("以下为新消息", Modifier.padding(vertical = 4.dp), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
+        Text("以下为新消息", Modifier.padding(vertical = 2.dp), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
     }
 }

@@ -34,10 +34,10 @@ internal fun LockedReplyBanner(
     }
     AlertDialog(
         onDismissRequest = { opened = false },
-        title = { Text("未发送的通知回复 · #${first.replyId}") },
+        title = { Text("未发送的通知回复") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (first.topicId != 0L) Text("原话题 #${first.topicId}" + if (sameTopic) "" else " · 此处仅可复制，不能转入其他话题。")
+                if (!sameTopic) Text("这是另一个话题的回复，在这里只能复制。")
                 SelectionContainer { Text(first.text) }
                 if (replies.size > 1) TextButton(onClick = { index = (index + 1) % replies.size }) { Text("下一条") }
                 if (draft.hasInput) Text("当前已有草稿。可长按复制，或处理完草稿再放入输入框。")

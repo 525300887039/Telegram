@@ -184,34 +184,41 @@ internal fun SQLiteCursor.message(column: Int): TLRPC.Message? = byteBufferValue
     try { TLRPC.Message.TLdeserialize(buffer, buffer.readInt32(false), false) } finally { buffer.reuse() }
 }
 
+/** A message in a line about it: what it says, and whose it is. */
+private class QuotedMessage(val text: String, val senderId: Long)
+
 /** The [CachedMessage.preview] of the message with this [id], or null when the cache does not have it. Storage queue only. */
-internal fun cachedPreview(database: SQLiteDatabase, spec: CachedMessagesSqlSpec, id: Int, ignoredRestrictions: Set<String>): String? {
+internal fun cachedPreview(database: SQLiteDatabase, spec: CachedMessagesSqlSpec, id: Int, ignoredRestrictions: Set<String>): String? =
+    cachedQuote(database, spec, id, ignoredRestrictions)?.text
+
+private fun cachedQuote(database: SQLiteDatabase, spec: CachedMessagesSqlSpec, id: Int, ignoredRestrictions: Set<String>): QuotedMessage? {
     val cursor = database.queryFinalized("SELECT data, ttl FROM ${spec.replyTable} WHERE ${spec.replyScope} AND mid = ?", *(spec.replyArgsPrefix + id).toTypedArray())
     try {
         if (!cursor.next()) return null
-        val source = cursor.message(0) ?: return "原消息无法读取 #$id"
-        return cachedMessage(source, id, source.date, source.out, cursor.intValue(1), ignoredRestrictions).preview
+        val source = cursor.message(0) ?: return QuotedMessage("原消息无法读取", 0L)
+        return QuotedMessage(cachedMessage(source, id, source.date, source.out, cursor.intValue(1), ignoredRestrictions).preview, DialogObject.getPeerDialogId(source.from_id))
     } finally { cursor.dispose() }
 }
 
-/** What the message says that is [replied] to, if this device has it. Storage queue only. */
-private fun repliedPreview(database: SQLiteDatabase, key: ChatKey, spec: CachedMessagesSqlSpec, replied: PeerLink, ignoredRestrictions: Set<String>): String? {
+/** The message that is [replied] to, if this device has it. Storage queue only. */
+private fun repliedMessage(database: SQLiteDatabase, key: ChatKey, spec: CachedMessagesSqlSpec, replied: PeerLink, ignoredRestrictions: Set<String>): QuotedMessage? {
     // One from another topic is only among all the messages of the chat.
     val places = listOfNotNull(spec.takeIf { replied.dialogId == key.dialogId }, cachedMessagesSqlSpec(ChatKey(key.account, replied.dialogId)))
-    return places.distinct().firstNotNullOfOrNull { cachedPreview(database, it, replied.messageId, ignoredRestrictions) }
+    return places.distinct().firstNotNullOfOrNull { cachedQuote(database, it, replied.messageId, ignoredRestrictions) }
 }
 
 /**
- * What the message [replyId] says by the copy that came from the server: see [nativeLoadReplies]. It is kept with the reply [id]. Among
+ * The message [replyId] by the copy that came from the server: see [nativeLoadReplies]. It is kept with the reply [id]. Among
  * the messages of the chat it would stand without those around it. Storage queue only.
  */
-private fun fetchedPreview(database: SQLiteDatabase, spec: CachedMessagesSqlSpec, id: Int, replyId: Int, ignoredRestrictions: Set<String>): String? {
+private fun fetchedMessage(database: SQLiteDatabase, spec: CachedMessagesSqlSpec, id: Int, replyId: Int, ignoredRestrictions: Set<String>): QuotedMessage? {
     if (!hasTableColumn(database, spec.table, "replydata")) return null
     val cursor = database.queryFinalized("SELECT replydata FROM ${spec.table} WHERE ${spec.scope} AND mid = ? AND reply_to_message_id = ?",
         *(spec.args + id + replyId).toTypedArray())
     try {
         val source = (if (cursor.next()) cursor.message(0) else null) ?: return null
-        return if (source is TLRPC.TL_messageEmpty) "原消息已删除" else cachedMessage(source, replyId, source.date, source.out, 0, ignoredRestrictions).preview
+        return if (source is TLRPC.TL_messageEmpty) QuotedMessage("原消息已删除", 0L)
+        else QuotedMessage(cachedMessage(source, replyId, source.date, source.out, 0, ignoredRestrictions).preview, DialogObject.getPeerDialogId(source.from_id))
     } finally { cursor.dispose() }
 }
 
@@ -325,19 +332,21 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
         row.id.takeIf { olderId != null && row.id > olderId && missingBetween(olderId, row.id) }
     }.toSet()
     // Look up each referenced message once.
-    val originals = HashMap<PeerLink, String>()
+    val notHere = QuotedMessage("", 0L)
+    val originals = HashMap<PeerLink, QuotedMessage>()
     return messages.map { original ->
         val row = original.copy(olderGap = original.id in gaps)
         val header = row.source?.reply_to
         val replied = row.replied(key.dialogId)
         if (header == null || replied == null || isThreadRootOnly(header, key)) return@map row
         val quoted = header.reply_to_scheduled || !header.quote_text.isNullOrBlank()
-        val text = if (quoted) null else
-            originals.getOrPut(replied) { repliedPreview(database, key, spec, replied, ignoredRestrictions).orEmpty() }.ifEmpty { null }
-                ?: fetchedPreview(database, spec, row.id, replied.messageId, ignoredRestrictions)
+        val found = if (header.reply_to_scheduled) null else
+            originals.getOrPut(replied) { repliedMessage(database, key, spec, replied, ignoredRestrictions) ?: notHere }.takeIf { it !== notHere }
+                ?: fetchedMessage(database, spec, row.id, replied.messageId, ignoredRestrictions)
         row.copy(
-            replyPreview = formatSpecialReplyPreview(header, replied.messageId, text),
-            replyMissing = text == null && !quoted && !header.reply_to_ephemeral
+            replyPreview = formatSpecialReplyPreview(header, replied.messageId, if (quoted) null else found?.text),
+            replySenderId = found?.senderId ?: 0L,
+            replyMissing = found == null && !quoted && !header.reply_to_ephemeral
         )
     }
 }
@@ -389,10 +398,8 @@ private fun loadCachedPeers(slot: Int, rows: List<CachedMessage>) {
     rows.forEach { row ->
         val source = row.source ?: return@forEach
         MessagesStorage.addUsersAndChatsFromMessage(source, users, chats, null)
-        listOfNotNull(source.reply_to?.reply_to_peer_id, source.reply_to?.reply_from?.from_id).forEach { peer ->
-            val id = DialogObject.getPeerDialogId(peer)
-            if (id > 0) users.add(id) else chats.add(-id)
-        }
+        val replied = listOfNotNull(source.reply_to?.reply_to_peer_id, source.reply_to?.reply_from?.from_id).map(DialogObject::getPeerDialogId)
+        (replied + row.replySenderId).forEach { id -> if (id > 0) users.add(id) else if (id < 0) chats.add(-id) }
     }
     loadStoredPeers(slot, users, chats)
 }

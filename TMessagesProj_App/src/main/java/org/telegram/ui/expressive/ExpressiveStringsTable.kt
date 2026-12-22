@@ -40,7 +40,6 @@ internal object Ex {
     val you: String get() = exs(R.string.ex_you, "你")
     val settingsAppearance: String get() = exs(R.string.ex_settings_appearance, "外观与主题")
     val settingsChatMedia: String get() = exs(R.string.ex_settings_chat_media, "聊天与媒体体验")
-    val settingsAccount: String get() = exs(R.string.ex_settings_account, "账号中心")
     val fontSize: String get() = exs(R.string.ex_font_size, "字体大小")
     val bubbleColor: String get() = exs(R.string.ex_bubble_color, "我的气泡颜色")
     val chatBackground: String get() = exs(R.string.ex_chat_background, "聊天背景")

@@ -124,14 +124,14 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         item("proxy-master") {
-            SettingsCard("代理连接") {
+            SettingsCard(null) {
                 SettingsSwitchRow(
                     title = "启用代理",
-                    subtitle = current?.let { "${it.address}:${it.port}" } ?: "暂无已选代理，请先添加或选择代理",
+                    subtitle = current?.let { "${it.address}:${it.port}" }.orEmpty(),
                     checked = proxyEnabled,
                     onCheckedChange = { want ->
                         if (want) {
@@ -151,7 +151,7 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
                 if (current == null || current.secret.isNullOrEmpty()) {
                     SettingsSwitchRow(
                         title = "通话使用代理",
-                        subtitle = "仅对 SOCKS5 代理生效，可隐藏通话对方可见的真实 IP",
+                        subtitle = "只对 SOCKS5 有效，对方看不到你的 IP",
                         checked = callsEnabled && proxyEnabled,
                         onCheckedChange = { on ->
                             if (proxyEnabled && current != null) {
@@ -185,17 +185,7 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
             }
         }
 
-        if (proxies.isEmpty()) {
-            item("proxy-empty") {
-                SettingsCard("代理列表") {
-                    Text(
-                        "当前尚未保存任何代理服务器。点击上方「添加代理」可配置 SOCKS5 或 MTProto 代理，或粘贴 t.me/proxy 链接。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        } else {
+        if (proxies.isNotEmpty()) {
             items(proxies, key = { "${System.identityHashCode(it)}:${it.address}:${it.port}" }) { info ->
                 val isCurrent = current === info
                 val isMtproto = !info.secret.isNullOrEmpty()
@@ -223,7 +213,7 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
                         revision++
                     }
                 ) {
-                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(start = 14.dp, top = 8.dp, end = 14.dp)) {
                         Row(
                             Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -618,6 +608,9 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
         rescan()
     }
 
+    val sharedWithOthers = remember(accountSlot) {
+        (0 until UserConfig.MAX_ACCOUNT_COUNT).any { it != accountSlot && UserConfig.getInstance(it).isClientActivated }
+    }
     val totalBytes = sizes.values.sum()
     val selectedBytes = selectedBuckets.sumOf { sizes[it] ?: 0L }
 
@@ -657,32 +650,30 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item("storage-cache") {
-            SettingsCard("存储与缓存清理") {
+            SettingsCard("媒体缓存") {
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Text(
-                            if (scanning) "正在统计缓存…" else "媒体缓存约 ${AndroidUtilities.formatFileSize(totalBytes)}",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            "媒体缓存目录由登录账号共享，多账号同时登录时会暂停清理以保护其他账号。云端聊天记录与本机草稿附件不受影响",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        if (scanning) "正在统计…" else "约 ${AndroidUtilities.formatFileSize(totalBytes)}",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
                     IconButton(onClick = { if (!scanning && !clearing) rescan() }) {
                         Icon(ExpressiveIcons.Refresh, contentDescription = "重新扫描", modifier = Modifier.size(20.dp))
                     }
                 }
+                if (sharedWithOthers) Text(
+                    "登录了多个账号时不能清理，以免删掉其他账号的文件。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 if (scanning || clearing) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
@@ -740,49 +731,44 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
         }
 
         item("storage-autodownload") {
-            SettingsCard("自动下载媒体") {
+            SettingsCard("自动下载") {
                 SettingsSwitchRow(
-                    title = "使用移动数据时自动下载",
-                    subtitle = "依据推荐中等媒体预设自动缓存图片与短视频",
+                    title = "移动数据",
+                    subtitle = "图片和短视频",
                     checked = mobileEnabled,
                     onCheckedChange = { toggleDownloadPreset(0) }
                 )
-                HorizontalDivider()
                 SettingsSwitchRow(
-                    title = "连接 Wi-Fi 时自动下载",
-                    subtitle = "在 Wi-Fi 下自动预载图片、视频与常见文档",
+                    title = "Wi-Fi",
+                    subtitle = "图片、视频和常见文件",
                     checked = wifiEnabled,
                     onCheckedChange = { toggleDownloadPreset(1) }
                 )
-                HorizontalDivider()
                 SettingsSwitchRow(
-                    title = "漫游时自动下载",
-                    subtitle = "仅在低流量预设范围内自动下载媒体",
+                    title = "漫游",
+                    subtitle = "按低流量预设",
                     checked = roamingEnabled,
                     onCheckedChange = { toggleDownloadPreset(2) }
                 )
                 TextButton(
                     onClick = { confirmResetDownloadOpen = true },
                     modifier = Modifier.align(Alignment.End)
-                ) { Text("恢复默认自动下载设置") }
+                ) { Text("恢复默认") }
             }
         }
 
         item("storage-streaming") {
-            SettingsCard("流媒体播放") {
+            SettingsCard(null) {
                 SettingsSwitchRow(
-                    title = "边下边播媒体",
-                    subtitle = "视频和音频未完整下载前允许即时播放",
+                    title = "边下边播",
                     checked = streamMedia,
                     onCheckedChange = {
                         SharedConfig.toggleStreamMedia()
                         settingsGen++
                     }
                 )
-                HorizontalDivider()
                 SettingsSwitchRow(
-                    title = "流式播放全部视频",
-                    subtitle = "尽量避免等待大视频文件全部缓存",
+                    title = "所有视频都尝试边下边播",
                     checked = streamAllVideo,
                     onCheckedChange = {
                         SharedConfig.toggleStreamAllVideo()

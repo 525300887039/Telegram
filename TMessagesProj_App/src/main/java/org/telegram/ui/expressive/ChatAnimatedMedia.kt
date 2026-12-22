@@ -340,14 +340,7 @@ internal fun StickerBubbleView(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh
             ) {
-                Column(
-                    Modifier.padding(16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(media.stickerEmoji.ifBlank { "🎭" }, style = MaterialTheme.typography.headlineMedium)
-                    Text("贴纸缓存中", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                Text(media.stickerEmoji.ifBlank { "🎭" }, Modifier.padding(16.dp), style = MaterialTheme.typography.headlineMedium)
             }
         }
     }
@@ -412,11 +405,12 @@ internal fun FramelessStickerBubbleContainer(
     message: CachedMessage,
     accountSlot: Int,
     mine: Boolean,
-    timeLabel: String,
+    stats: @Composable () -> Unit,
     selected: Boolean,
     onOpenViewer: (() -> Unit)?,
     onLongPress: () -> Unit,
-    onClickAction: (() -> Unit)?
+    onClickAction: (() -> Unit)?,
+    transfer: (@Composable (CachedMessage) -> Unit)? = null
 ) {
     Box(
         modifier = Modifier
@@ -433,17 +427,13 @@ internal fun FramelessStickerBubbleContainer(
     ) {
         val media = message.media ?: return@Box
         StickerBubbleView(media, accountSlot, onOpen = null)
+        if (transfer != null) Box(Modifier.align(Alignment.Center)) { transfer(message) }
         Surface(
             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier.align(if (mine) Alignment.BottomEnd else Alignment.BottomStart).padding(2.dp)
         ) {
-            Text(
-                timeLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-            )
+            Box(Modifier.padding(horizontal = 6.dp, vertical = 1.dp)) { stats() }
         }
     }
 }

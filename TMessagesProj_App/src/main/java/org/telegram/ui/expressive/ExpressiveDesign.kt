@@ -184,6 +184,9 @@ internal fun formatBubbleDateTime(epochSeconds: Int): String {
     return cached.format(Date(epochSeconds * 1000L))
 }
 
+/** The time of a message. The day stands above the first one of it. */
+internal fun formatMessageTime(epochSeconds: Int): String = cachedDateFormat("HH:mm").format(Date(epochSeconds * 1000L))
+
 internal fun formatDialogTime(epochSeconds: Int): String {
     if (epochSeconds <= 0) return ""
     val target = Calendar.getInstance().apply { timeInMillis = epochSeconds * 1000L }
@@ -639,6 +642,22 @@ internal object ExpressiveIcons {
                 curveTo(19f, 16.3f, 15.8f, 19.2f, 12f, 20.5f)
                 curveTo(8.2f, 19.2f, 5f, 16.3f, 5f, 12f); lineTo(5f, 6.2f); close()
             })
+        }
+    }
+    val Eye: ImageVector by lazy {
+        stroke("Eye") {
+            linePath(
+                { moveTo(2.5f, 12f); curveTo(6.5f, 4.8f, 17.5f, 4.8f, 21.5f, 12f); curveTo(17.5f, 19.2f, 6.5f, 19.2f, 2.5f, 12f); close() },
+                { moveTo(12f, 9.2f); arcTo(2.8f, 2.8f, 0f, true, true, 11.99f, 9.2f); close() }
+            )
+        }
+    }
+    val Clock: ImageVector by lazy {
+        stroke("Clock") {
+            linePath(
+                { moveTo(12f, 3.5f); arcTo(8.5f, 8.5f, 0f, true, true, 11.99f, 3.5f); close() },
+                { moveTo(12f, 7.5f); lineTo(12f, 12.3f); lineTo(15.3f, 14.2f) }
+            )
         }
     }
     val Comment: ImageVector by lazy {

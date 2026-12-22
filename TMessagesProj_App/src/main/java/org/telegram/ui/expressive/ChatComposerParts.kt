@@ -55,7 +55,7 @@ internal fun CloudDraftBanner(canImport: Boolean, onImport: () -> Unit, onClear:
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
-                "检测到含格式/引用的云端草稿（不阻止发新消息）",
+                "云端有一份带格式的草稿",
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -289,7 +289,6 @@ internal fun NativeDraftDialog(
         text = {
             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(snapshot?.text?.ifEmpty { "暂无文字" }.orEmpty())
-                if (snapshot?.replyId != 0) Text("回复消息 #${snapshot?.replyId}")
                 if (snapshot?.simple == false) {
                     Text(
                         "该云端草稿含富文本、引用或特效，可按纯文本导入或清空云端草稿。",
@@ -331,10 +330,8 @@ internal fun ConfirmSendDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(if (key.isCommentThread) "确认发布评论" else "发送到当前会话") },
         text = {
-            Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
-                Text(destination)
-                if (key.isCommentThread) Text("讨论串 #${key.topicId}")
-                else Text("账号 ${key.account.slot + 1} · 会话 ${key.dialogId}" + if (key.topicId != 0L) " · 话题 ${key.topicId}" else "")
+            Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(destination, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (options != SendOptions()) {
                     Text(options.summary(), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
                 }
@@ -345,9 +342,8 @@ internal fun ConfirmSendDialog(
                 }
                 if (restriction != null) Text(restriction, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 else attachmentNote(attachments, review)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                Text(draft.text)
-                if (draft.replyId != 0) Text("回复消息 #${draft.replyId}")
-                Text("确认后将提交给 Telegram。发送结果请在会话中核对。")
+                if (draft.text.isNotEmpty()) Text(draft.text)
+                if (draft.replyId != 0) Text("作为回复发送", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
             }
         },
         confirmButton = {

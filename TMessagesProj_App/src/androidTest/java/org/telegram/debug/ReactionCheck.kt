@@ -5,6 +5,8 @@ import org.telegram.ui.expressive.*
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.view.KeyEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.runtime.*
 import kotlinx.coroutines.CompletableDeferred
 import org.telegram.tgnet.TLRPC
@@ -53,12 +55,18 @@ internal fun ReadOnlyDialogsCheck.checkReactions(activity: Activity, folder: Fil
     await("the note leaves by itself") { !has("这个会话不接受这个回应。") }
 
     next(listOf(row(7, "", likes = 5, media = sticker)))
-    await("a sticker has reactions and a menu") { has("👍 5") && has("操作") }
+    await("a sticker has reactions") { has("👍 5") }
     tap("👍 5")
     await("joined on the sticker") { has("👍 6") && sent.toList() == listOf(7 to listOf("👍")) }
     answer.complete(Unit)
     settle()
     check(has("👍 6")) { "The reaction went away once it was taken" }
+    check(nodes().first { it.isLongClickable }.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) { "The sticker cannot be held down" }
+    await("held down, it is selected") { has("已选 1 条消息") }
+    tapDescription("更多操作")
+    await("the way to its menu") { has("消息操作") && !has("已选 1 条消息") }
+    sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+    await("the menu is closed") { !has("消息操作") }
 
     // Telegram keeps those of an album on its first message.
     next(listOf(row(22, "", media = picture, group = 5), row(21, "相册", likes = 8, media = picture, group = 5)))
@@ -67,16 +75,16 @@ internal fun ReadOnlyDialogsCheck.checkReactions(activity: Activity, folder: Fil
     await("joined on the album") { has("👍 9") && sent.toList() == listOf(21 to listOf("👍")) }
     answer.complete(Unit)
     next(listOf(row(22, "", media = picture, group = 5), row(21, "相册", media = picture, group = 5)))
-    await("without reactions") { !has("👍 9") && has("操作") }
-    tap("操作")
+    await("without reactions") { !has("👍 9") && has("相册") }
+    tap("相册")
     await("the menu offers some") { has("消息操作") && has("🎉") }
     tap("🎉")
     await("picked for the album") { has("🎉 1") && !has("消息操作") && sent.toList() == listOf(21 to listOf("🎉")) }
     answer.complete(Unit)
 
     next(listOf(row(40, "看看是谁", likes = 2).apply { source!!.reactions = TLRPC.TL_messageReactions().apply { can_see_list = true } }))
-    await("a message that tells who reacted") { has("👍 2") && has("操作") }
-    tap("操作")
+    await("a message that tells who reacted") { has("👍 2") && has("看看是谁") }
+    tap("看看是谁")
     await("the way to them") { has("查看回应的人") }
     tap("查看回应的人")
     await("the first page") { has("回应的人（2）") && has("甲") && has("加载更多") }

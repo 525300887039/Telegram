@@ -104,7 +104,7 @@ internal fun ReadOnlyDialogsCheck.checkCompactOperations(activity: Activity) {
                 val expected = if (reply) original.withReply(message.id) else original
                 check(store.read(chat).sameContent(expected)) { "$step 草稿或回复对象已变" }
                 visible(original.text)
-                check(has("取消回复") == reply && !has("发送") && !hasDescription("发送")) { "$step 回复栏或发送状态异常" }
+                check(hasDescription("取消回复") == reply && !has("发送") && !hasDescription("发送")) { "$step 回复栏或发送状态异常" }
             }
 
             draft(index > 0)
@@ -115,7 +115,10 @@ internal fun ReadOnlyDialogsCheck.checkCompactOperations(activity: Activity) {
                 val action = reply.actionList.single { it.label?.toString() == "回复此消息" }
                 check(reply.performAction(action.id)) { "$step 无法执行读屏回复" }
                 settle()
-            } else click("回复")
+            } else {
+                click(message.text)
+                click("回复此消息")
+            }
             draft(true)
 
             val search = visible("搜索", button = true).screenBounds()
@@ -132,7 +135,7 @@ internal fun ReadOnlyDialogsCheck.checkCompactOperations(activity: Activity) {
             })) { "$step 搜索输入失败" }
             visible("命中 1 / 1")
             click("关闭搜索")
-            check(!hasDescription("关闭搜索") && has("搜索")) { "$step 搜索未关闭" }
+            check(!hasDescription("关闭搜索") && hasDescription("搜索")) { "$step 搜索未关闭" }
             draft(true)
 
             runOnMainSync { failed = true }

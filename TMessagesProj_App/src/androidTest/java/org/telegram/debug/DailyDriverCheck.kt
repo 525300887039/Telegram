@@ -356,7 +356,8 @@ private fun ReadOnlyDialogsCheck.checkShareTopics(activity: Activity, account: D
     val session = share()
     await("those that are known already") { offered() == setOf("综合", "出行", "读书") }
     tap("出行")
-    await("the topic is chosen") { has("发送（1）") && has("示例论坛 · 出行（${-forum.id}） · 话题 #12\n已选择") }
+    await("the topic is chosen") { has("发送（1）") && has("示例论坛 · 出行 · 已选择") }
+    keepShot("share")
     check(onMain { session.canSubmit && session.results.isEmpty() && session.targets.single().let { it.dialogId == -forum.id && it.initialTopicId == 12L } })
 }
 

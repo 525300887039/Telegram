@@ -12,7 +12,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -661,27 +660,7 @@ internal fun GroupManagementScreen(
         )
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        // Role & permission summary banner
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(ExpressiveIcons.Shield, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                    Text("${selection.name} · ${perms.role.label}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    PermissionBadge("封禁/禁言", perms.canBlockUsers)
-                    PermissionBadge("审批申请", perms.canAddUsers)
-                    if (perms.isForum) PermissionBadge("管理话题", perms.canManageTopics)
-                    PermissionBadge("发布消息", perms.canPost)
-                }
-            }
-        }
-
+    Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // Section chips
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             availableSections.forEach { item ->
@@ -721,11 +700,11 @@ internal fun GroupManagementScreen(
                     singleLine = true,
                     shape = RoundedCornerShape(24.dp),
                     leadingIcon = { Icon(ExpressiveIcons.Search, null, Modifier.size(18.dp)) },
+                    trailingIcon = if (perms.canAddUsers) ({
+                        IconButton(onClick = { addMembersOpen = true }) { Icon(ExpressiveIcons.Add, contentDescription = "添加成员", modifier = Modifier.size(20.dp)) }
+                    }) else null,
                     placeholder = { Text("搜索成员姓名或用户名") }
                 )
-                if (perms.canAddUsers) {
-                    FilledTonalButton(onClick = { addMembersOpen = true }) { Text("添加成员") }
-                }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     MemberFilter.entries.forEach { f ->
                         FilterChip(
@@ -745,7 +724,7 @@ internal fun GroupManagementScreen(
                         }
                     }
                 }
-                LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     if (!membersLoading && members.isEmpty()) {
                         item("empty-members") {
                             Text("暂无匹配的群成员", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -762,18 +741,19 @@ internal fun GroupManagementScreen(
                             )
                         ) {
                             Row(
-                                Modifier.fillMaxWidth().padding(12.dp),
+                                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                ExpressiveAvatar(member.name, member.userId, PeerKind.User, member.avatarFile, size = 42.dp)
+                                ExpressiveAvatar(member.name, member.userId, PeerKind.User, member.avatarFile, size = 40.dp)
                                 Column(Modifier.weight(1f)) {
                                     Text(member.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(member.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    // What the role says already is not worth a line.
+                                    if (member.subtitle != member.role.label) {
+                                        Text(member.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
                                 }
-                                if (actionable) {
-                                    TextButton(onClick = { memberSheet = member }) { Text("管理") }
-                                } else {
+                                if (member.role != ManageRole.Member) {
                                     Text(member.role.label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                                 }
                             }
@@ -818,7 +798,7 @@ internal fun GroupManagementScreen(
                             }
                         }
                     }
-                    LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         if (!requestsLoading && requests.isEmpty()) {
                             item("empty-requests") {
                                 Text("暂无待审批的加入申请", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -830,20 +810,23 @@ internal fun GroupManagementScreen(
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                FlowRow(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(Modifier.widthIn(max = 420.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         ExpressiveAvatar(req.name, req.userId, PeerKind.User, req.avatarFile, size = 40.dp)
-                                        Column(Modifier.weight(1f)) {
+                                        Column(Modifier.weight(1f, fill = false)) {
                                             Text(req.name, style = MaterialTheme.typography.titleSmall)
                                             if (req.about.isNotBlank()) {
                                                 Text(req.about, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                             }
                                             if (req.date > 0) {
-                                                Text("申请时间：${formatDialogTime(req.date)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                Text(formatDialogTime(req.date), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
                                         }
                                     }
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                                    Row(Modifier.align(Alignment.CenterVertically), verticalAlignment = Alignment.CenterVertically) {
                                         OutlinedButton(
                                             enabled = !busy,
                                             onClick = {
@@ -915,7 +898,7 @@ internal fun GroupManagementScreen(
                 if (perms.canCreateTopic || perms.canManageTopics) {
                     FilledTonalButton(onClick = { createTopicOpen = true }) { Text("新建话题") }
                 }
-                LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     if (topics.isEmpty()) {
                         item("empty-topics") {
                             Text("暂无已加载话题", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -927,48 +910,37 @@ internal fun GroupManagementScreen(
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(topic.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                                    if (topic.pinned) Text("置顶", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                    if (topic.closed) Text("已关闭", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
-                                    if (topic.unreadCount > 0) Badge { Text(topic.unreadCount.toString()) }
-                                }
-                                if (perms.canManageTopics) {
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        TextButton(enabled = !busy, onClick = { renameTopicTarget = topic; renameTopicText = topic.title }) {
-                                            Text("重命名")
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 14.dp, end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(topic.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                                if (topic.pinned) Text("置顶", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                if (topic.closed) Text("已关闭", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                                if (topic.unreadCount > 0) Badge { Text(topic.unreadCount.toString()) }
+                                if (perms.canManageTopics) Box {
+                                    var open by remember { mutableStateOf(false) }
+                                    fun change(done: String, action: suspend () -> Unit) {
+                                        open = false; busy = true; error = null
+                                        scope.launch {
+                                            try {
+                                                action()
+                                                topics = provider.loadTopics()
+                                                feedback = done
+                                            } catch (c: CancellationException) { throw c }
+                                            catch (e: Exception) { error = e.message }
+                                            finally { busy = false }
                                         }
-                                        TextButton(
-                                            enabled = !busy,
-                                            onClick = {
-                                                busy = true; error = null
-                                                scope.launch {
-                                                    try {
-                                                        provider.toggleTopicClosed(topic.id, !topic.closed)
-                                                        topics = provider.loadTopics()
-                                                        feedback = if (topic.closed) "已重新开放话题" else "已关闭话题"
-                                                    } catch (c: CancellationException) { throw c }
-                                                    catch (e: Exception) { error = e.message }
-                                                    finally { busy = false }
-                                                }
-                                            }
-                                        ) { Text(if (topic.closed) "重新开放" else "关闭话题") }
-                                        TextButton(
-                                            enabled = !busy,
-                                            onClick = {
-                                                busy = true; error = null
-                                                scope.launch {
-                                                    try {
-                                                        provider.toggleTopicPinned(topic.id, !topic.pinned)
-                                                        topics = provider.loadTopics()
-                                                        feedback = if (topic.pinned) "已取消置顶话题" else "已置顶话题"
-                                                    } catch (c: CancellationException) { throw c }
-                                                    catch (e: Exception) { error = e.message }
-                                                    finally { busy = false }
-                                                }
-                                            }
-                                        ) { Text(if (topic.pinned) "取消置顶" else "置顶话题") }
+                                    }
+                                    IconButton(enabled = !busy, onClick = { open = true }) { Icon(ExpressiveIcons.MoreVert, contentDescription = "管理话题 ${topic.title}") }
+                                    DropdownMenu(open, { open = false }) {
+                                        DropdownMenuItem({ Text("重命名") }, { open = false; renameTopicTarget = topic; renameTopicText = topic.title })
+                                        DropdownMenuItem({ Text(if (topic.closed) "重新开放" else "关闭话题") }, {
+                                            change(if (topic.closed) "已重新开放话题" else "已关闭话题") { provider.toggleTopicClosed(topic.id, !topic.closed) }
+                                        })
+                                        DropdownMenuItem({ Text(if (topic.pinned) "取消置顶" else "置顶话题") }, {
+                                            change(if (topic.pinned) "已取消置顶话题" else "已置顶话题") { provider.toggleTopicPinned(topic.id, !topic.pinned) }
+                                        })
                                     }
                                 }
                             }
@@ -977,20 +949,5 @@ internal fun GroupManagementScreen(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun PermissionBadge(label: String, granted: Boolean) {
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = if (granted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
-    ) {
-        Text(
-            if (granted) "$label · 允许" else "$label · 仅只读",
-            Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-            style = MaterialTheme.typography.labelSmall,
-            color = if (granted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
-        )
     }
 }

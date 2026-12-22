@@ -24,7 +24,7 @@ internal fun formatChatHeaderSubtitle(
         return ChatHeaderSubtitle(typing, highlighted = true)
     }
     return when (kind) {
-        PeerKind.Self -> ChatHeaderSubtitle("个人云端收藏")
+        PeerKind.Self -> ChatHeaderSubtitle("")
         PeerKind.User -> ChatHeaderSubtitle(
             if (isBot) "机器人" else userStatus?.takeIf { it.isNotBlank() } ?: "私聊"
         )

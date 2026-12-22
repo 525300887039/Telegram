@@ -76,19 +76,19 @@ internal data class LinkPicture(val small: Boolean, val video: Boolean)
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun LinkPreviewCard(media: CachedMedia, onOpen: (() -> Unit)?, onLongPress: (() -> Unit)?) {
+internal fun LinkPreviewCard(media: CachedMedia, onOpen: (() -> Unit)?, onLongPress: (() -> Unit)?, modifier: Modifier = Modifier) {
     val accent = MaterialTheme.colorScheme.primary
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier
     ) {
         Column(
             Modifier
                 .then(if (onOpen == null) Modifier else Modifier.combinedClickable(onClickLabel = "打开网页", onLongClick = onLongPress, onClick = onOpen))
                 .drawBehind { drawRect(accent, size = Size(3.dp.toPx(), size.height)) }
-                .padding(start = 13.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(start = 11.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {

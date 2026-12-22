@@ -118,9 +118,8 @@ internal fun rememberPicture(file: File?, stamp: Long, maxPx: Int, attempt: Int 
 internal fun pictureRatio(width: Int, height: Int): Float? =
     if (width > 0 && height > 0) (width.toFloat() / height).coerceIn(0.5f, 3f) else null
 
-/** As wide as there is room, in the shape [ratio], but no taller than [tallest]. */
-internal fun Modifier.pictureBounds(ratio: Float, tallest: Dp = 320.dp): Modifier =
-    fillMaxWidth().wrapContentWidth(Alignment.Start).heightIn(max = tallest).aspectRatio(ratio)
+/** As large as there is room, in the shape [ratio], but no taller than [tallest]. */
+internal fun Modifier.pictureBounds(ratio: Float, tallest: Dp = 320.dp): Modifier = heightIn(max = tallest).aspectRatio(ratio)
 
 /**
  * A photo or a video's cover in a chat. It has its place from the start: first with the preview that came inside the message,
@@ -136,20 +135,23 @@ internal fun MessagePicture(
     tallest: Dp = 320.dp,
     video: Boolean = media.kind == MediaKind.Video,
     description: String = media.title,
-    transfer: (@Composable () -> Unit)? = null
+    transfer: (@Composable () -> Unit)? = null,
+    /** A picture that is narrower is cut. */
+    leastRatio: Float = 0.5f
 ) {
     var attempt by remember(media.image) { mutableIntStateOf(0) }
     val picture = rememberPicture(media.image, media.imageStamp, 1024, attempt)
     val preview = rememberInlinePreview(media.preview)
     val bitmap = picture.bitmap ?: preview
     val ratio = pictureRatio(media.width, media.height) ?: picture.bitmap?.let { pictureRatio(it.width, it.height) } ?: (4f / 3f)
+    val shape = RoundedCornerShape(if (leastRatio > 0.5f) 14.dp else 16.dp)
     Box(
-        modifier.pictureBounds(ratio, tallest).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest)
+        modifier.pictureBounds(ratio.coerceAtLeast(leastRatio), tallest).clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHighest)
             .semantics { contentDescription = description }
             .then(
                 // The picture covers most of the bubble, so it also passes the bubble's long press on.
                 if (onOpen == null) Modifier
-                else Modifier.combinedClickable(onClickLabel = "打开本机媒体", onLongClick = onLongPress, onClick = onOpen)
+                else Modifier.combinedClickable(onClickLabel = "打开", onLongClick = onLongPress, onClick = onOpen)
             ),
         contentAlignment = Alignment.Center
     ) {
@@ -162,16 +164,17 @@ internal fun MessagePicture(
             contentScale = ContentScale.Crop
         )
         when {
-            picture.failed -> TextButton(onClick = { attempt++ }) { Text("图片缓存不可用，点击重试") }
+            picture.failed -> TextButton(onClick = { attempt++ }) { Text("图片无法显示，点按重试") }
             video -> PlayMark()
             bitmap == null && transfer == null -> Icon(ExpressiveIcons.Image, null, Modifier.size(28.dp), MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        if (video && media.durationSeconds > 0) PictureNote(formatClock(media.durationSeconds), Modifier.align(Alignment.BottomStart).padding(6.dp))
         if (transfer != null) Box(Modifier.align(if (video) Alignment.TopStart else Alignment.Center).padding(8.dp)) { transfer() }
     }
 }
 
 @Composable
-private fun PlayMark() {
+internal fun PlayMark() {
     Surface(Modifier.size(44.dp), shape = CircleShape, color = Color.Black.copy(alpha = 0.5f), contentColor = Color.White) {
         Box(contentAlignment = Alignment.Center) { Icon(ExpressiveIcons.Play, null, Modifier.size(22.dp)) }
     }

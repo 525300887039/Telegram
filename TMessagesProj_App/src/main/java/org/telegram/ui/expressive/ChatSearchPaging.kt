@@ -46,8 +46,7 @@ internal fun localChatMatches(key: ChatKey, rows: List<ChatDisplayItem>, query: 
             message.replyPreview.contains(needle, ignoreCase = true) || message.media?.title?.contains(needle, ignoreCase = true) == true
     }
     return rows.mapIndexedNotNull { index, row ->
-        val found = if (row is ChatDisplayItem.Album) row.items.any(::matches) else matches(row.lead)
-        if (found) index else null
+        if (row.messages.any(::matches)) index else null
     }
 }
 

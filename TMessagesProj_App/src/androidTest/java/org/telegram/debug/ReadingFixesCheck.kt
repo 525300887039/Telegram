@@ -49,8 +49,8 @@ internal fun ReadOnlyDialogsCheck.checkPicturesOpen(activity: Activity, folder: 
     await("while selecting, a tap selects") { has("已选 2 条消息") }
     tapDescription("图 1")
     await("and deselects") { has("已选 1 条消息") && !hasDescription(CLOSE_VIEWER) }
-    tap("退出多选")
-    await("selection closed") { !has("退出多选") }
+    tapDescription("退出多选")
+    await("selection closed") { !hasDescription("退出多选") }
 }
 
 internal fun ReadOnlyDialogsCheck.checkSearchStaysPut(activity: Activity, store: ChatDraftStore) {
@@ -72,7 +72,7 @@ internal fun ReadOnlyDialogsCheck.checkSearchStaysPut(activity: Activity, store:
     await("search box has the focus") { nodes().firstOrNull { it.className == "android.widget.EditText" }?.isFocused == true }
     search("关键")
     await("the loaded messages are searched") { has("命中 1 / 1") && has("关键 99") }
-    tap("回复：更早的内容") // A hit of the cloud search moves the list the same way.
+    tap("更早的内容") // A hit of the cloud search moves the list the same way.
     await("jump") { has("消息 20") && has("命中 2 条") }
     SystemClock.sleep(1500)
     check(has("消息 20") && !has("关键 38")) { "The list went back to the local match" }
@@ -145,14 +145,14 @@ private fun ReadOnlyDialogsCheck.checkCommentReturn(activity: Activity, store: C
     settle()
     runOnMainSync { initialPosition.requestScrollToItem(4, 13) }
     val place = ChatReadingPlace(thread, 96, 13)
-    await("an offset inside a comment") { current() == place && has("回复：更早的评论") }
-    tap("回复：更早的评论")
+    await("an offset inside a comment") { current() == place && has("更早的评论") }
+    tap("更早的评论")
     await("the earlier comment in this discussion") { has("消息 20") && onMain { nav.current !== source } }
     runOnMainSync {
         store.write(thread, store.read(thread).copy(anchor = 20, offset = 0))
         nav.pop()
     }
-    await("same comment and offset despite the other visit") { current() == place && has("回复：更早的评论") }
+    await("same comment and offset despite the other visit") { current() == place && has("更早的评论") }
     await("评论中的频道链接") { has(postLink) }
     val bounds = Rect().also { nodes().first { it.text?.toString() == postLink }.getBoundsInScreen(it) }
     val down = SystemClock.uptimeMillis()
@@ -208,12 +208,12 @@ private fun ReadOnlyDialogsCheck.checkOriginCancellationAndEmptyTopic(activity: 
             check(result is ExpressiveDestination.ChannelComments && result.channelMessageId == 42 && result.commentId == 88)
         }
     }
-    await("置顶与最新消息入口") { hasDescription("置顶消息") && has("最新消息") && has("消息 100") }
+    await("置顶与最新消息入口") { hasDescription("置顶消息") && hasDescription("滚动到底部") && has("消息 100") }
     begin("https://t.me/news/42?comment=88")
     tapDescription("置顶消息")
     check(onMain { origins.pending == null }) { "跳转到已可见的置顶时旧链接仍可生效" }
     begin("https://t.me/c/9876/42?comment=88")
-    tap("最新消息")
+    tapDescription("滚动到底部")
     await("拉取最新消息前已取消原请求") { onMain { !newer && origins.pending == null } }
     runOnMainSync { loaded.requestScrollToItem(6, 9) }
     await("本地回底部入口") { hasDescription("滚动到底部") }
@@ -342,14 +342,8 @@ internal fun ReadOnlyDialogsCheck.checkChannelProfile(activity: Activity) {
     check(visitor.username == "@sample_channel" && visitor.inviteLink == "https://t.me/sample_channel") { "Public name: ${visitor.username} / ${visitor.inviteLink}" }
     var snapshot by mutableStateOf(visitor)
     show(activity) { ExpressiveProfileScreen(snapshot, ProfileActions(), SharedMediaRepository()) }
-    fun scrollTo(text: String) = repeat(10) {
-        if (has(text)) return@repeat
-        nodes().last { it.isScrollable }.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-        settle()
-    }
-    await("profile") { has("@sample_channel") }
-    scrollTo("共享媒体")
-    check(has("共享媒体") && !has("取消订阅频道")) { "A visitor is offered to leave" }
+    await("profile") { has("@sample_channel") && has("搜索消息") }
+    check(!has("取消订阅频道")) { "A visitor is offered to leave" }
     channel.left = false
     val member = profile()
     runOnMainSync { snapshot = member }

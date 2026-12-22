@@ -349,7 +349,7 @@ internal fun ExpressiveCreateGroupScreen(
                 )
                 if (contacts.isEmpty()) {
                     Text(
-                        "暂无已同步联系人，可直接创建超级群组后再邀请成员。",
+                        "还没有联系人，可以先建群再邀请。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -414,12 +414,7 @@ internal fun ExpressiveCreateChannelScreen(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        SettingsCard("频道信息") {
-            Text(
-                "频道适合向无限数量的订阅者广播消息、视频与文件。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+        SettingsCard(null) {
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it.take(128); error = null },

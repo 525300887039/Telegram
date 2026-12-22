@@ -62,7 +62,6 @@ internal class ChatMessageActions(
     val forwardTargets: () -> List<ForwardTarget> = { emptyList() },
     val forwardMessage: suspend (CachedMessage, ForwardTarget) -> Unit = { _, _ -> error("不支持转发") },
     val canCopy: (CachedMessage) -> Boolean = { true },
-    val privacyCopyAllowed: (CachedMessage) -> Boolean = { false },
     val canPin: (CachedMessage) -> Boolean = { false },
     /** (message, unpin, oneSide, notify) */
     val pinMessage: suspend (CachedMessage, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> error("不支持置顶") },
@@ -585,17 +584,6 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 listOf(self) + mapped.filter { it.dialogId != self.dialogId }
             }
         },
-        privacyCopyAllowed = { message ->
-            val chat = currentChat()
-            val source = message.source
-            chat?.noforwards == true && source != null &&
-                runCatching {
-                    PrivacyControls.canIgnoreNoForwards(
-                        PrivacyControls.ProtectedContentAction.COPY,
-                        MessageObject(key.account.slot, source, false, false)
-                    )
-                }.getOrDefault(false)
-        },
         canCopy = { message ->
             val chat = currentChat()
             val source = message.source
@@ -836,15 +824,15 @@ internal fun MessageActionDialogs(
                                 modal = MessageActionModal.ReactionUsers(host)
                             }
                         }
+                        if (canReply && msg.replyable) ActionSheetItem(ExpressiveIcons.Reply, "回复此消息") {
+                            onReply(msg)
+                            closeAll()
+                        }
                         if (hasCopyableText && actions.canCopy(msg)) {
-                            val privacyBypass = actions.privacyCopyAllowed(msg)
-                            ActionSheetItem(
-                                ExpressiveIcons.Copy,
-                                if (privacyBypass) "复制文字（隐私控制已放行本机复制）" else "复制文字"
-                            ) {
+                            ActionSheetItem(ExpressiveIcons.Copy, "复制文字") {
                                 runCatching { actions.copyText(msg) }
                                     .onSuccess {
-                                        onFeedback(if (privacyBypass) "已复制（隐私控制已放行本机复制）" else "已复制到剪贴板")
+                                        onFeedback("已复制")
                                         closeAll()
                                     }
                                     .onFailure { dialogError = it.message }
@@ -886,16 +874,10 @@ internal fun MessageActionDialogs(
                                 }
                             }
                         }
-                        if (canReply && msg.replyable) {
-                            ActionSheetItem(ExpressiveIcons.Reply, "回复此消息") {
-                                onReply(msg)
-                                closeAll()
-                            }
-                            if (onQuoteReply != null && !msg.source?.message.isNullOrBlank()) {
-                                ActionSheetItem(ExpressiveIcons.Reply, "引用部分文字回复") {
-                                    dialogError = null
-                                    modal = MessageActionModal.Quote(msg)
-                                }
+                        if (canReply && msg.replyable && onQuoteReply != null && !msg.source?.message.isNullOrBlank()) {
+                            ActionSheetItem(ExpressiveIcons.Reply, "引用部分文字回复") {
+                                dialogError = null
+                                modal = MessageActionModal.Quote(msg)
                             }
                         }
                         if (msg.media?.file != null && actions.canExportMedia(msg)) {

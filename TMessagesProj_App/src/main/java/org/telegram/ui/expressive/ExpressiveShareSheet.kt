@@ -396,11 +396,15 @@ internal fun ExpressiveShareSheetScreen(
         LazyColumn(
             state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             item("share-preview") {
-                SettingsCard("分享内容 · 账号 ${account.slot + 1}（${account.userId}）") {
+                // It matters who sends it if there is more than one.
+                val sender = remember(account) {
+                    if (UserConfig.getActivatedAccountsCount() > 1) UserObject.getUserName(UserConfig.getInstance(account.slot).currentUser) else null
+                }
+                SettingsCard(sender?.let { "用「$it」发送" }) {
                     if (staging) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -432,7 +436,6 @@ internal fun ExpressiveShareSheetScreen(
                         value = session.caption,
                         onValueChange = { session.caption = it },
                         label = { Text(if (session.source.uris.isEmpty()) "分享文本" else "附带说明（可选）") },
-                        minLines = 2,
                         maxLines = 5,
                         enabled = !session.locked,
                         shape = RoundedCornerShape(16.dp),
@@ -464,15 +467,13 @@ internal fun ExpressiveShareSheetScreen(
             items(selected, key = { "selected:${it.shareKey.storageKey}" }) { target ->
                 val status = session.results[target.shareKey]
                 val state = when (status?.status) {
-                    ShareStatus.Submitted -> "已提交到本机发送队列"
+                    ShareStatus.Submitted -> "已提交"
                     ShareStatus.Failed -> "未提交 · ${status.reason}"
                     ShareStatus.Uncertain -> "待核对，请查看会话，避免重复发送"
                     null -> if (sending) "正在核对" else "已选择"
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("${target.name}（${target.dialogId}）" +
-                        (if (target.initialTopicId > 0) " · 话题 #${target.initialTopicId}" else "") + "\n$state",
-                        Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Text("${target.name} · $state", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                     if (!session.locked) TextButton(onClick = {
                         unselect(target)
                     }) { Text("移除") }
@@ -481,10 +482,7 @@ internal fun ExpressiveShareSheetScreen(
             if (session.locked) return@LazyColumn
             if (loadingDialogs) {
                 item("share-loading") {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Text("正在加载会话列表…", style = MaterialTheme.typography.bodySmall)
-                    }
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp) }
                 }
             }
             item("share-search") {
@@ -517,25 +515,18 @@ internal fun ExpressiveShareSheetScreen(
                     }
                 ) {
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         if (!forum) Checkbox(checked = isPicked, onCheckedChange = null)
                         ExpressiveAvatar(target.name, target.dialogId, target.kind, target.avatarFile, size = 40.dp)
-                        Column(Modifier.weight(1f)) {
-                            Text(target.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                when (target.kind) {
-                                    PeerKind.Self -> "个人收藏"
-                                    PeerKind.User -> "私聊"
-                                    PeerKind.Group -> if (forum) "群组 · 选择话题" else "群组"
-                                    PeerKind.Channel -> "频道"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        Text(target.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (target.kind == PeerKind.Group || target.kind == PeerKind.Channel) Text(
+                            if (forum) "选择话题" else if (target.kind == PeerKind.Group) "群组" else "频道",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }

@@ -35,7 +35,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
     progress("Header subtitle formatter and multi-attachment draft migration")
     val typingHeader = formatChatHeaderSubtitle(PeerKind.User, printing = "林晓 正在输入…", userStatus = "在线")
     check(typingHeader.text == "林晓 正在输入…" && typingHeader.highlighted)
-    check(formatChatHeaderSubtitle(PeerKind.Self).text == "个人云端收藏")
+    check(formatChatHeaderSubtitle(PeerKind.Self).text.isEmpty())
     check(formatChatHeaderSubtitle(PeerKind.User, isBot = true).text == "机器人")
     check(formatChatHeaderSubtitle(PeerKind.Group, membersCount = 42, onlineCount = 7).text == "42 位成员 · 7 人在线")
     check(formatChatHeaderSubtitle(PeerKind.Channel, membersCount = 1280).text == "1280 位订阅者")
@@ -123,14 +123,14 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
     }
     await("dialog list mounted") { has("林晓") }
     search("研发")
-    await("global cloud hits") { has("全局联系人与公开频道 (1)") && has("云端命中(消息)：研发") }
+    await("global cloud hits") { has("公开频道与其他人") && has("云端命中(消息)：研发") }
     capture("global-search")
     tap("云端命中(消息)：研发")
     await("global anchor jump") { jumpedDialogId == 20L && jumpedAnchorId == 888 }
 
     onlineMode = false
     search("离线词")
-    await("offline fallback banner") { has("离线状态 · 仅展示本机会话") }
+    await("offline fallback banner") { has("离线，只搜索了本机的会话") }
     capture("global-offline")
 
     progress("Message multi-select batch actions, pinned bar, anti-delete badge, reaction rank & emoji panel")
@@ -183,7 +183,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
         }
     }
     await("chat mounted with pinned bar and badges") {
-        has("置顶：置顶公告内容") && hasDescription("更多会话操作") && nodes().any { it.text?.toString()?.contains("已防撤回") == true }
+        hasDescription("置顶消息") && has("置顶公告内容") && hasDescription("更多会话操作") && nodes().any { it.text?.toString()?.contains("已防撤回") == true }
     }
     capture("chat-features")
 
@@ -192,28 +192,28 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
     tap("回应排行")
     await("reaction rank callback") { rankOpened }
 
-    tap("置顶：置顶公告内容")
+    tapDescription("置顶消息")
     settle()
 
-    // Enter multi-select from single-message action menu
-    tap("操作")
+    // A tap on a message opens its menu, and the menu starts the selection.
+    tap("最新一条消息 #release")
     await("action menu with multi-select") { has("多选消息") }
     tap("多选消息")
-    await("multi-select batch bar") { has("已选 1 条消息") && has("批量复制") && has("批量转发") && has("批量删除") }
+    await("multi-select batch bar") { has("已选 1 条消息") && hasDescription("复制") && hasDescription("转发") && hasDescription("删除") }
     capture("multi-select")
 
-    tap("批量复制")
-    await("batch copy feedback") { has("已批量复制 1 条消息") }
+    tapDescription("复制")
+    await("batch copy feedback") { has("已复制 1 条消息") }
     val clip = (targetContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
         .primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
     check(clip.contains("最新一条消息") || clip.contains("第二条普通消息") || clip.contains("置顶公告内容"))
 
     // Re-enter multi-select and verify batch forward & delete confirmations
-    tap("操作")
+    tap("最新一条消息 #release")
     await("action menu again") { has("多选消息") }
     tap("多选消息")
-    await("batch bar again") { has("批量转发") }
-    tap("批量转发")
+    await("batch bar again") { hasDescription("转发") }
+    tapDescription("转发")
     await("batch forward picker") { has("收藏消息") }
     tap("收藏消息")
     // P2-B5: the advanced forward dialog selects targets with checkboxes and sends with one button.
@@ -221,11 +221,11 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
     tap("转发（1）")
     await("batch forward done") { forwardedCount == 1 }
 
-    tap("操作")
+    tap("最新一条消息 #release")
     await("action menu for delete") { has("多选消息") }
     tap("多选消息")
-    await("batch bar for delete") { has("批量删除") }
-    tap("批量删除")
+    await("batch bar for delete") { hasDescription("删除") }
+    tapDescription("删除")
     await("batch delete confirm") { has("确认批量删除") }
     tap("确认批量删除")
     await("batch delete done") { deletedIds.size == 1 }

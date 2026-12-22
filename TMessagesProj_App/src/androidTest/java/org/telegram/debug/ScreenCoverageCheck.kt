@@ -207,9 +207,9 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
             }
         }
     }
-    await("members section ready") { has("林晓") && has("管理") }
+    await("members section ready") { has("林晓") && has("陈越") }
     capture("management")
-    tap("管理")
+    tap("林晓")
     await("member action sheet") { has("禁言 1 小时") }
     tap("禁言 1 小时")
     await("mute confirm") { has("确认执行") }
@@ -224,15 +224,17 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     await("request approved and removed") { approvedUserId == 88L && !has("新同学王明") }
 
     tap("话题")
-    await("topics loaded") { has("版本发布") && has("关闭话题") }
+    await("topics loaded") { has("版本发布") && hasDescription("管理话题 版本发布") }
+    tapDescription("管理话题 版本发布")
+    await("topic menu") { has("关闭话题") }
     tap("关闭话题")
-    await("topic closed badge") { has("已关闭") && has("重新开放") }
+    await("topic closed badge") { has("已关闭") }
 
     // Switch role to read-only Member -> management actions must hide
     runOnMainSync {
         rolePerms = ManagePermissions(role = ManageRole.Member, isForum = true)
     }
-    await("member read-only hides topic controls") { !has("关闭话题") && !has("重新开放") }
+    await("member read-only hides topic controls") { has("版本发布") && !hasDescription("管理话题 版本发布") }
 
     progress("Expressive Contacts search & sort")
     var openedContactId = 0L
@@ -361,7 +363,7 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     await("confirm-before-send toggled in fixture") { settingsState.confirmBeforeSend }
     scrollAttempts = 0
     while (!has("去广告模式") && scrollAttempts++ < 4) scrollDown()
-    await("enhancements visible") { has("本分支增强功能") && has("去广告模式") }
+    await("enhancements visible") { has("增强功能") && has("去广告模式") }
     tap("去广告模式")
     await("ad-free toggled in fixture") { settingsState.adFreeEnabled }
     scrollAttempts = 0
@@ -369,8 +371,8 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     tap("极速")
     await("download boost updated") { settingsState.downloadSpeedBoostMode == SharedConfig.DOWNLOAD_SPEED_BOOST_EXTREME }
     scrollAttempts = 0
-    while (!has("展开") && scrollAttempts++ < 4) scrollDown()
-    tap("展开")
+    while (!has("隐私控制面板") && scrollAttempts++ < 4) scrollDown()
+    tap("隐私控制面板")
     scrollAttempts = 0
     while (!has("防撤回（保留已删消息）") && scrollAttempts++ < 4) scrollDown()
     await("privacy panel expanded") { has("防撤回（保留已删消息）") }

@@ -411,6 +411,13 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         check(node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) { "Cannot tap description $text" }
         settle()
     }
+    /** Runs what a screen reader offers for the part of the page that says [text], or for what that is a part of. */
+    internal fun actOn(text: String, action: String) {
+        val (node, found) = generateSequence(nodes().first { it.text?.toString() == text }) { it.parent }
+            .firstNotNullOf { node -> node.actionList.firstOrNull { it.label?.toString() == action }?.let { node to it } }
+        check(node.performAction(found.id)) { "Cannot run $action on $text" }
+        settle()
+    }
     internal fun search(text: String) {
         val node = nodes().first { it.className == "android.widget.EditText" }
         val setOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {

@@ -253,12 +253,16 @@ internal fun GroupSettingsPanel(selection: ChatSelection, onDeleted: () -> Unit,
             }
         }
     }
-    Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         message?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
         if (!canChangeInfo) {
             Text("当前角色无权修改群组资料。", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        SettingsCard("基础资料") {
+        // There is something to save once something was changed.
+        fun save(label: String, changed: Boolean, action: () -> Unit): (@Composable () -> Unit)? = if (!changed) null else ({
+            IconButton(onClick = action, enabled = !busy) { Icon(ExpressiveIcons.Check, contentDescription = label, tint = MaterialTheme.colorScheme.primary) }
+        })
+        SettingsCard(null) {
             val pickImage = LocalImageUriPicker.current
             if (pickImage != null) {
                 val appContext = LocalContext.current.applicationContext
@@ -270,62 +274,58 @@ internal fun GroupSettingsPanel(selection: ChatSelection, onDeleted: () -> Unit,
                     }
                 }) { Text("更换群头像") }
             }
-            OutlinedTextField(title, { title = it.take(128) }, label = { Text("名称") }, singleLine = true, enabled = canChangeInfo && !busy, modifier = Modifier.fillMaxWidth())
-            TextButton(enabled = canChangeInfo && !busy && title.isNotBlank() && title != chat.title, onClick = {
-                run("修改名称") {
-                    if (isChannel) adminRpc(slot, TLRPC.TL_channels_editTitle().apply { channel = controller.getInputChannel(chatId); this.title = title.trim() })
-                    else adminRpc(slot, TLRPC.TL_messages_editChatTitle().apply { chat_id = chatId; this.title = title.trim() })
-                }
-            }) { Text("保存名称") }
-            OutlinedTextField(about, { about = it.take(255) }, label = { Text("简介") }, enabled = canChangeInfo && !busy, modifier = Modifier.fillMaxWidth())
-            TextButton(enabled = canChangeInfo && !busy && about != full?.about.orEmpty(), onClick = {
-                run("修改简介") { adminRpc(slot, TLRPC.TL_messages_editChatAbout().apply { peer = controller.getInputPeer(selection.dialogId); this.about = about.trim() }) }
-            }) { Text("保存简介") }
+            OutlinedTextField(title, { title = it.take(128) }, label = { Text("名称") }, singleLine = true, enabled = canChangeInfo && !busy, modifier = Modifier.fillMaxWidth(),
+                trailingIcon = save("保存名称", canChangeInfo && title.isNotBlank() && title != chat.title) {
+                    run("修改名称") {
+                        if (isChannel) adminRpc(slot, TLRPC.TL_channels_editTitle().apply { channel = controller.getInputChannel(chatId); this.title = title.trim() })
+                        else adminRpc(slot, TLRPC.TL_messages_editChatTitle().apply { chat_id = chatId; this.title = title.trim() })
+                    }
+                })
+            OutlinedTextField(about, { about = it.take(255) }, label = { Text("简介") }, enabled = canChangeInfo && !busy, modifier = Modifier.fillMaxWidth(),
+                trailingIcon = save("保存简介", canChangeInfo && about != full?.about.orEmpty()) {
+                    run("修改简介") { adminRpc(slot, TLRPC.TL_messages_editChatAbout().apply { peer = controller.getInputPeer(selection.dialogId); this.about = about.trim() }) }
+                })
             if (isChannel && isCreator) {
                 val usernameError = validatePublicUsername(username)
                 OutlinedTextField(
                     username, { username = it.take(32) }, label = { Text("公开用户名（留空 = 私有）") }, singleLine = true,
-                    isError = usernameError != null, supportingText = { usernameError?.let { Text(it) } },
-                    enabled = !busy, modifier = Modifier.fillMaxWidth()
-                )
-                TextButton(enabled = !busy && usernameError == null && username.removePrefix("@") != chat.username.orEmpty(), onClick = {
-                    run("修改用户名") {
-                        val res = sendExpressiveRpc(slot, TLRPC.TL_channels_updateUsername().apply {
-                            channel = controller.getInputChannel(chatId)
-                            this.username = username.trim().removePrefix("@")
-                        })
-                        check(res is TLRPC.TL_boolTrue) { "服务器拒绝了该用户名。" }
-                        chat.username = username.trim().removePrefix("@")
-                        controller.putChat(chat, false)
+                    isError = usernameError != null, supportingText = usernameError?.let { { Text(it) } },
+                    enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                    trailingIcon = save("保存用户名", usernameError == null && username.removePrefix("@") != chat.username.orEmpty()) {
+                        run("修改用户名") {
+                            val res = sendExpressiveRpc(slot, TLRPC.TL_channels_updateUsername().apply {
+                                channel = controller.getInputChannel(chatId)
+                                this.username = username.trim().removePrefix("@")
+                            })
+                            check(res is TLRPC.TL_boolTrue) { "服务器拒绝了该用户名。" }
+                            chat.username = username.trim().removePrefix("@")
+                            controller.putChat(chat, false)
+                        }
                     }
-                }) { Text("保存用户名") }
+                )
             }
         }
-        if (isChannel && chat.megagroup && ChatObject.canBlockUsers(chat)) {
-            SettingsCard("慢速模式") {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SLOWMODE_CHOICES.forEach { sec ->
-                        FilterChip(
-                            selected = (full?.slowmode_seconds ?: 0) == sec,
-                            enabled = !busy,
-                            onClick = { run("设置慢速模式") { adminRpc(slot, TLRPC.TL_channels_toggleSlowMode().apply { channel = controller.getInputChannel(chatId); seconds = sec }) } },
-                            label = { Text(formatSlowmodeChoice(sec)) }
-                        )
-                    }
+        val canSlow = isChannel && chat.megagroup && ChatObject.canBlockUsers(chat)
+        val canExpire = canChangeInfo || ChatObject.canUserDoAdminAction(chat, ChatObject.ACTION_DELETE_MESSAGES)
+        if (canSlow || canExpire) SettingsCard(null) {
+            if (canSlow) SettingsChoices("慢速模式") {
+                SLOWMODE_CHOICES.forEach { sec ->
+                    FilterChip(
+                        selected = (full?.slowmode_seconds ?: 0) == sec,
+                        enabled = !busy,
+                        onClick = { run("设置慢速模式") { adminRpc(slot, TLRPC.TL_channels_toggleSlowMode().apply { channel = controller.getInputChannel(chatId); seconds = sec }) } },
+                        label = { Text(formatSlowmodeChoice(sec)) }
+                    )
                 }
             }
-        }
-        if (canChangeInfo || ChatObject.canUserDoAdminAction(chat, ChatObject.ACTION_DELETE_MESSAGES)) {
-            SettingsCard("消息自动删除") {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    HISTORY_TTL_CHOICES.forEach { period ->
-                        FilterChip(
-                            selected = (full?.ttl_period ?: 0) == period,
-                            enabled = !busy,
-                            onClick = { run("设置自动删除") { adminRpc(slot, TLRPC.TL_messages_setHistoryTTL().apply { peer = controller.getInputPeer(selection.dialogId); this.period = period }) } },
-                            label = { Text(formatHistoryTtlChoice(period)) }
-                        )
-                    }
+            if (canExpire) SettingsChoices("消息自动删除") {
+                HISTORY_TTL_CHOICES.forEach { period ->
+                    FilterChip(
+                        selected = (full?.ttl_period ?: 0) == period,
+                        enabled = !busy,
+                        onClick = { run("设置自动删除") { adminRpc(slot, TLRPC.TL_messages_setHistoryTTL().apply { peer = controller.getInputPeer(selection.dialogId); this.period = period }) } },
+                        label = { Text(formatHistoryTtlChoice(period)) }
+                    )
                 }
             }
         }
@@ -443,28 +443,28 @@ internal fun InviteLinksPanel(selection: ChatSelection, modifier: Modifier = Mod
         finally { loading = false }
     }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("邀请链接", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-            FilledTonalButton(onClick = { createOpen = true }) { Text("新建链接") }
-        }
+        FilledTonalButton(onClick = { createOpen = true }) { Text("新建链接") }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         message?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyColumn(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             items(links, key = { it.link }) { invite ->
                 Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(invite.title?.takeIf { it.isNotBlank() } ?: invite.link, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            listOfNotNull(
-                                if (invite.permanent) "主链接" else null,
-                                if (invite.revoked) "已吊销" else null,
-                                if (invite.request_needed) "需审批" else null,
-                                if (invite.usage_limit > 0) "已用 ${invite.usage}/${invite.usage_limit}" else "已用 ${invite.usage}",
-                                if (invite.expire_date > 0) "到期 ${formatDialogTime(invite.expire_date)}" else null
-                            ).joinToString(" · "),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    // On a narrow screen the buttons go below.
+                    FlowRow(Modifier.padding(start = 12.dp, end = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(Modifier.align(Alignment.CenterVertically).padding(vertical = 6.dp)) {
+                            Text(invite.title?.takeIf { it.isNotBlank() } ?: invite.link, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                listOfNotNull(
+                                    if (invite.permanent) "主链接" else null,
+                                    if (invite.revoked) "已吊销" else null,
+                                    if (invite.request_needed) "需审批" else null,
+                                    if (invite.usage_limit > 0) "已用 ${invite.usage}/${invite.usage_limit}" else "已用 ${invite.usage}",
+                                    if (invite.expire_date > 0) "到期 ${formatDialogTime(invite.expire_date)}" else null
+                                ).joinToString(" · "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         Row {
                             TextButton(onClick = { runCatching { copyTextToClipboard(context, invite.link) }; message = "已复制链接" }) { Text(Ex.copy) }
                             if (!invite.revoked && !invite.permanent) {

@@ -200,7 +200,7 @@ private fun VideoPlayer(
     fun togglePlay() {
         when {
             !latestPlayable || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter -> player.pause()
-            file != null && !file.isFile -> { player.pause(); error = "本机文件已移除，恢复后重试" }
+            file != null && !file.isFile -> { player.pause(); error = "文件已移除，恢复后重试" }
             error != null -> {
                 // Read it again from scratch, and go on where it broke off, unless that is (nearly) the end: then start over.
                 error = null
@@ -235,7 +235,7 @@ private fun VideoPlayer(
                 if (isPlaying) pauseOtherAudio()
             }
             override fun onPlayerError(failure: PlaybackException) {
-                error = if (file != null && !file.isFile) "本机文件已移除，恢复后重试" else "播放失败，可重试"
+                error = if (file != null && !file.isFile) "文件已移除，恢复后重试" else "播放失败，可重试"
                 if (latestPlayable) viewer.controls = true
             }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {

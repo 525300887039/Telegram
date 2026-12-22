@@ -851,28 +851,33 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
             unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
         )
     )
-    if (folders.size > 1) {
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            folders.forEach { folder ->
-                val selected = folder.id == selectedFolderId
-                FilterChip(
-                    selected = selected,
-                    onClick = { onSelectFolder(folder.id) },
-                    label = {
-                        Text(folderChipLabel(folder), maxLines = 1)
-                    },
-                    leadingIcon = if (folder.isArchive) ({
-                        Icon(ExpressiveIcons.Archive, contentDescription = null, modifier = Modifier.size(16.dp))
-                    }) else if (selected) ({
-                        Icon(ExpressiveIcons.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                    }) else null,
-                    shape = RoundedCornerShape(16.dp)
-                )
-            }
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        FilterChip(
+            selected = unread,
+            onClick = { unread = !unread },
+            label = { Text("仅未读") },
+            leadingIcon = if (unread) ({ Icon(ExpressiveIcons.Check, null, Modifier.size(16.dp)) }) else null,
+            shape = RoundedCornerShape(16.dp)
+        )
+        if (folders.size > 1) folders.forEach { folder ->
+            val selected = folder.id == selectedFolderId
+            FilterChip(
+                selected = selected,
+                onClick = { onSelectFolder(folder.id) },
+                label = {
+                    Text(folderChipLabel(folder), maxLines = 1)
+                },
+                leadingIcon = if (folder.isArchive) ({
+                    Icon(ExpressiveIcons.Archive, contentDescription = null, modifier = Modifier.size(16.dp))
+                }) else if (selected) ({
+                    Icon(ExpressiveIcons.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                }) else null,
+                shape = RoundedCornerShape(16.dp)
+            )
         }
     }
     val loadedIds = remember(rows, trimmedQuery.isNotEmpty()) {
@@ -894,28 +899,6 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
     }
     val filtered = remember(rows, unread, trimmedQuery, offline.rows, multiSelectMode) {
         matchingDialogRows(rows, offline.rows, trimmedQuery, unread, multiSelectMode)
-    }
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        FilterChip(
-            selected = unread,
-            onClick = { unread = !unread },
-            label = { Text("仅未读") },
-            leadingIcon = if (unread) ({ Icon(ExpressiveIcons.Check, null, Modifier.size(16.dp)) }) else null,
-            shape = RoundedCornerShape(16.dp)
-        )
-        Spacer(Modifier.weight(1f))
-        val unreadTotal = remember(rows) { rows.count { it.hasUnread } }
-        Text(
-            if (trimmedQuery.isNotEmpty()) "本机 · ${filtered.size}" else if (unread) "未读 · $unreadTotal" else "会话 · ${rows.size}",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
     }
     var autoPagesUsed by remember(selectedFolderId, unread) { mutableIntStateOf(0) }
     LaunchedEffect(filtered.isEmpty(), hasMore, isLoading, selectedFolderId, unread, trimmedQuery) {
@@ -963,13 +946,13 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
     LazyColumn(
         state = position,
         modifier = Modifier.fillMaxWidth().then(pullModifier),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         if (showGlobalSection && filtered.isNotEmpty()) {
             item("section-local") {
                 Text(
-                    "本机会话命中 (${filtered.size})",
+                    "会话",
                     Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary
@@ -1012,7 +995,7 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
             }
             val clickModifier = if (actions != null && !storedOnly) {
                 Modifier.combinedClickable(
-                    onClickLabel = if (multiSelectMode) "切换选中" else "阅读本机缓存",
+                    onClickLabel = if (multiSelectMode) "切换选中" else "打开会话",
                     onLongClickLabel = "多选会话",
                     onLongClick = {
                         selectedIds = if (isSelected) selectedIds - row.id else selectedIds + row.id
@@ -1026,7 +1009,7 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
                     }
                 )
             } else if (onOpen != null) {
-                Modifier.clickable(onClickLabel = "阅读本机缓存") { openRow(row) }
+                Modifier.clickable(onClickLabel = "打开会话") { openRow(row) }
             } else Modifier
             val a11yActions = remember(row, actions, storedOnly) {
                 if (actions == null || storedOnly) emptyList()
@@ -1054,7 +1037,7 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
                     .then(clickModifier)
             ) {
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -1114,7 +1097,7 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
                                 Text(
                                     buildAnnotatedString {
                                         if (subtitle.prefix.isNotEmpty()) withStyle(SpanStyle(color = prefixColor)) { append(subtitle.prefix) }
-                                        append(subtitle.text.ifEmpty { if (row.kind == PeerKind.Channel) "频道" else "点击查看消息" })
+                                        append(subtitle.text)
                                     },
                                     Modifier.weight(1f),
                                     style = MaterialTheme.typography.bodyMedium,
@@ -1155,12 +1138,12 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
                     when {
-                        offline.loading -> Text("正在查找本机会话…", style = MaterialTheme.typography.bodySmall)
+                        offline.loading -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                         offline.failed -> {
-                            Text("本机会话查找失败", style = MaterialTheme.typography.bodySmall)
+                            Text("会话查找失败", style = MaterialTheme.typography.bodySmall)
                             TextButton(onClick = offline::more) { Text(Ex.retry) }
                         }
-                        else -> TextButton(onClick = offline::more) { Text("加载更多本机会话") }
+                        else -> TextButton(onClick = offline::more) { Text("更多会话") }
                     }
                 }
             }
@@ -1174,8 +1157,6 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(8.dp))
-                        Text("正在加载更多会话…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             } else if (hasMore) {
@@ -1201,7 +1182,7 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text("离线状态 · 仅展示本机会话", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("离线，只搜索了本机的会话", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             TextButton(onClick = { globalSearchEpoch++ }) { Text(Ex.retry) }
                         }
                     }
@@ -1212,10 +1193,9 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.Center
                         ) {
                             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                            Text("正在搜索云端联系人与消息…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
@@ -1241,7 +1221,7 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
                 if (globalPeers.isNotEmpty()) {
                     item("section-peers") {
                         Text(
-                            "全局联系人与公开频道 (${globalPeers.size})",
+                            "公开频道与其他人",
                             Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
@@ -1272,32 +1252,24 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
                     }
                 }
                 item("section-cloud-messages") {
-                    Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            "云端消息命中 (${globalMessages.size})",
-                            Modifier.padding(horizontal = 8.dp),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            GlobalSearchTab.entries.forEach { tab ->
-                                FilterChip(
-                                    selected = searchTab == tab,
-                                    onClick = { searchTab = tab },
-                                    label = { Text(tab.label) },
-                                    shape = RoundedCornerShape(14.dp)
-                                )
-                            }
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        GlobalSearchTab.entries.forEach { tab ->
+                            FilterChip(
+                                selected = searchTab == tab,
+                                onClick = { searchTab = tab },
+                                label = { Text(tab.label) },
+                                shape = RoundedCornerShape(14.dp)
+                            )
                         }
                     }
                 }
                 if (!globalLoading && globalError == null && globalMessages.isEmpty()) {
                     item("global-messages-empty") {
                         Text(
-                            "云端暂无匹配的${searchTab.label}",
+                            "没有匹配的${searchTab.label}",
                             Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1360,7 +1332,7 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
                                 },
                                 shape = RoundedCornerShape(16.dp)
                             ) {
-                                Text(if (globalLoadingMore) "正在加载…" else "加载更多云端结果")
+                                Text(if (globalLoadingMore) "正在加载…" else "更多结果")
                             }
                         }
                     }

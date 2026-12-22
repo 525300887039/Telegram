@@ -159,20 +159,15 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item("notify-system-channel") {
-            SettingsCard("系统通知权限与推送通道") {
-                val permSummary = if (notificationsAllowed) {
-                    "系统允许显示应用通知。实际投递还取决于推送通道、账号注册和后台限制。"
-                } else {
-                    "当前系统未开启应用通知权限，新消息与来电提醒将被系统拦截。"
-                }
-                Text(
-                    permSummary,
+            SettingsCard("后台与推送") {
+                if (!notificationsAllowed) Text(
+                    "系统没有允许本应用发通知，新消息和来电不会提醒。",
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (notificationsAllowed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
+                    color = MaterialTheme.colorScheme.error
                 )
                 if (!notificationsAllowed) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -207,43 +202,49 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                         ) { Text("系统通知设置") }
                     }
                 }
-                HorizontalDivider()
-                val tokenState = when {
-                    SharedConfig.pushStringStatus.contains("FAILED", ignoreCase = true) -> "获取失败"
-                    pushTokenPresent -> "已获取"
-                    !pushProviderAvailable -> "未获取"
-                    else -> "等待获取"
-                }
-                val accountState = when {
-                    registeringForPush -> "正在注册"
-                    pushTokenPresent && pushRegistered -> "已注册"
-                    else -> "尚未确认注册"
-                }
-                Text("推送通道状态", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("$pushProviderName " + if (pushProviderAvailable) "可用" else "不可用", style = MaterialTheme.typography.bodyMedium)
-                Text("设备令牌$tokenState，当前账号$accountState", style = MaterialTheme.typography.bodySmall)
-                Text(
-                    "实际送达和延迟需通过收信测试确认。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                val troubles = listOfNotNull(
+                    "$pushProviderName 不可用".takeIf { !pushProviderAvailable },
+                    when {
+                        SharedConfig.pushStringStatus.contains("FAILED", ignoreCase = true) -> "设备令牌获取失败"
+                        !pushTokenPresent -> "设备令牌未获取"
+                        else -> null
+                    },
+                    when {
+                        registeringForPush -> "当前账号正在注册"
+                        pushTokenPresent && pushRegistered -> null
+                        else -> "当前账号尚未确认注册"
+                    }
                 )
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("推送通道状态", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text(
+                        troubles.joinToString("，").ifEmpty { "正常" },
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.End
+                    )
+                }
                 SettingsSwitchRow(
                     title = "后台保活服务",
-                    subtitle = "为本机所有账号请求运行后台服务，系统可能限制它的运行时间。",
+                    subtitle = "对所有账号生效，系统可能限制运行时间",
                     checked = keepAliveOn,
                     onCheckedChange = { changeBackgroundSetting("pushService", it) }
                 )
                 SettingsSwitchRow(
                     title = "后台网络连接",
-                    subtitle = "为本机所有账号保持 Telegram 后台连接，可能增加耗电。",
+                    subtitle = "对所有账号生效，可能增加耗电",
                     checked = pushConnectionEnabled,
                     onCheckedChange = { changeBackgroundSetting("pushConnection", it) }
                 )
                 backgroundError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
                 if (!fullScreenIntentAllowed) {
-                    HorizontalDivider()
                     Text(
-                        "Android 14+ 已限制全屏来电通知：锁屏时来电可能只显示为普通通知。",
+                        "系统没有允许全屏来电，锁屏时来电只显示普通通知。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
@@ -261,9 +262,8 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                     ) { Text("允许全屏来电通知") }
                 }
                 if (backgroundRestricted) {
-                    HorizontalDivider()
                     Text(
-                        "系统已对本应用启用后台限制，后台任务和保活服务可能无法运行。请在系统应用设置中解除。",
+                        "系统限制了本应用在后台运行，通知可能不及时。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
@@ -280,86 +280,73 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                         shape = RoundedCornerShape(14.dp)
                     ) { Text("打开应用后台设置") }
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    HorizontalDivider()
-                    Row(
-                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("电池优化白名单", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            Text(
-                                if (ignoringBatteryOptimizations) "已加入电池优化白名单"
-                                else "未加入电池优化白名单，省电模式下通知可能延迟",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        if (!ignoringBatteryOptimizations) {
-                            FilledTonalButton(
-                                onClick = {
-                                    val opened = runCatching {
-                                        val reqPerm = "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
-                                        if (context.packageManager.checkPermission(reqPerm, context.packageName) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                                            context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                                data = Uri.parse("package:${context.packageName}")
-                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            })
-                                            true
-                                        } else false
-                                    }.getOrDefault(false)
-                                    if (!opened) {
-                                        runCatching {
-                                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            })
-                                        }.onFailure {
-                                            runCatching {
-                                                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                                    data = Uri.fromParts("package", context.packageName, null)
-                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                })
-                                            }
-                                        }
-                                    }
-                                    revision++
-                                },
-                                shape = RoundedCornerShape(14.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                            ) { Text("去设置") }
-                        }
+                if (!ignoringBatteryOptimizations) Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("电池优化", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text(
+                            "未加入白名单，省电模式下通知可能延迟",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
+                    FilledTonalButton(
+                        onClick = {
+                            val opened = runCatching {
+                                val reqPerm = "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+                                if (context.packageManager.checkPermission(reqPerm, context.packageName) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                    context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                        data = Uri.parse("package:${context.packageName}")
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    })
+                                    true
+                                } else false
+                            }.getOrDefault(false)
+                            if (!opened) {
+                                runCatching {
+                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    })
+                                }.onFailure {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                            data = Uri.fromParts("package", context.packageName, null)
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        })
+                                    }
+                                }
+                            }
+                            revision++
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) { Text("去设置") }
                 }
             }
         }
 
         item("notify-global") {
-            SettingsCard("全局消息通知") {
+            SettingsCard("消息通知") {
                 SettingsSwitchRow(
-                    title = "私聊消息通知",
-                    subtitle = "开启或暂停所有私聊的新消息提醒",
+                    title = "私聊",
                     checked = privateOn,
                     onCheckedChange = { toggleGlobalType(NotificationsController.TYPE_PRIVATE, privateOn) }
                 )
-                HorizontalDivider()
                 SettingsSwitchRow(
-                    title = "群组消息通知",
-                    subtitle = "开启或暂停所有群组的新消息提醒",
+                    title = "群组",
                     checked = groupOn,
                     onCheckedChange = { toggleGlobalType(NotificationsController.TYPE_GROUP, groupOn) }
                 )
-                HorizontalDivider()
                 SettingsSwitchRow(
-                    title = "频道消息通知",
-                    subtitle = "开启或暂停所有关注频道的推送提醒",
+                    title = "频道",
                     checked = channelOn,
                     onCheckedChange = { toggleGlobalType(NotificationsController.TYPE_CHANNEL, channelOn) }
                 )
-                HorizontalDivider()
                 SettingsSwitchRow(
-                    title = "表情回应通知",
-                    subtitle = "当他人对你的消息作出表情回应时提醒",
+                    title = "对我的消息的回应",
                     checked = reactionsOn,
                     onCheckedChange = { want ->
                         prefs.edit()
@@ -371,35 +358,39 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                         revision++
                     }
                 )
+                SettingsSwitchRow(
+                    title = "置顶消息",
+                    checked = pinnedMessages,
+                    onCheckedChange = { toggleBooleanPref("PinnedMessages", it) }
+                )
+                SettingsSwitchRow(
+                    title = "联系人加入 Telegram",
+                    subtitle = contactJoinedError.orEmpty(),
+                    checked = contactJoined,
+                    onCheckedChange = ::setContactJoined
+                )
             }
         }
 
         item("notify-inapp") {
-            SettingsCard("应用内提醒与角标") {
+            SettingsCard("使用应用时") {
                 SettingsSwitchRow(
-                    title = "应用内提示音",
-                    subtitle = "在前台使用时播放收到消息的提示音",
+                    title = "提示音",
                     checked = inAppSound,
                     onCheckedChange = { toggleBooleanPref("EnableInAppSounds", it) }
                 )
-                HorizontalDivider()
                 SettingsSwitchRow(
-                    title = "应用内振动",
-                    subtitle = "在前台收到消息时触发触觉振动",
+                    title = "振动",
                     checked = inAppVibrate,
                     onCheckedChange = { toggleBooleanPref("EnableInAppVibrate", it) }
                 )
-                HorizontalDivider()
                 SettingsSwitchRow(
-                    title = "应用内横幅",
-                    subtitle = "使用应用时，其他聊天的新消息在屏幕上方弹出",
+                    title = "其他聊天的新消息从上方弹出",
                     checked = inAppPopup,
                     onCheckedChange = { toggleBooleanPref("EnableInAppPopup", it) }
                 )
-                HorizontalDivider()
                 SettingsSwitchRow(
-                    title = "聊天内提示音",
-                    subtitle = "停留在当前会话界面时播放轻量提示音",
+                    title = "正在看的聊天的提示音",
                     checked = inChatSound,
                     onCheckedChange = { want ->
                         toggleBooleanPref("EnableInChatSound", want) {
@@ -407,10 +398,8 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                         }
                     }
                 )
-                HorizontalDivider()
                 SettingsSwitchRow(
                     title = "桌面图标未读角标",
-                    subtitle = "在桌面应用图标上显示未读会话数量",
                     checked = badgeNumber,
                     onCheckedChange = { want ->
                         nc.showBadgeNumber = want
@@ -419,34 +408,15 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
                         revision++
                     }
                 )
-                HorizontalDivider()
-                SettingsSwitchRow(
-                    title = "联系人加入 Telegram 提醒",
-                    subtitle = contactJoinedError ?: "通讯录好友新注册 Telegram 时接收通知",
-                    checked = contactJoined,
-                    onCheckedChange = ::setContactJoined
-                )
-                HorizontalDivider()
-                SettingsSwitchRow(
-                    title = "置顶消息提醒",
-                    subtitle = "群组或频道置顶重要消息时发送通知",
-                    checked = pinnedMessages,
-                    onCheckedChange = { toggleBooleanPref("PinnedMessages", it) }
-                )
             }
         }
 
         item("notify-reset") {
-            SettingsCard("重置") {
+            Column {
                 statusMessage?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 }
-                OutlinedButton(
-                    onClick = { confirmResetOpen = true },
-                    enabled = !resetting,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
-                ) {
+                TextButton(onClick = { confirmResetOpen = true }, enabled = !resetting) {
                     Text(
                         if (resetting) "正在重置通知设置…" else "重置所有通知设置",
                         color = MaterialTheme.colorScheme.error
@@ -566,49 +536,20 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        item("sessions-link-desktop") {
-            Button(
-                onClick = { scannerOpen = true },
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
-            ) { Text("关联桌面端 / 网页端（扫描二维码）") }
-        }
         item("sessions-header") {
-            SettingsCard("在线设备与登录会话") {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        if (loading) "正在获取登录设备…" else "共 ${sessions.size} 台已登录设备",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    TextButton(onClick = { if (!loading) loadSessions() }) {
-                        Text("刷新")
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Button(onClick = { scannerOpen = true }, shape = RoundedCornerShape(16.dp), modifier = Modifier.weight(1f)) { Text("扫码登录电脑版或网页版") }
+                    IconButton(onClick = { if (!loading) loadSessions() }) {
+                        if (loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        else Icon(ExpressiveIcons.Refresh, contentDescription = "刷新", modifier = Modifier.size(20.dp))
                     }
-                }
-                if (loading) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
                 error?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
-                if (otherSessions.isNotEmpty()) {
-                    OutlinedButton(
-                        onClick = { confirmTerminateAll = true },
-                        enabled = !resettingAll && busyHash == null,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                    ) {
-                        Text(
-                            if (resettingAll) "正在断开其他设备…" else "终止所有其他设备（${otherSessions.size} 台）",
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
                 }
             }
         }
@@ -627,7 +568,7 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
 
         if (otherSessions.isNotEmpty()) {
             item("session-others") {
-                SettingsCard("其他活跃设备") {
+                SettingsCard("其他设备（${otherSessions.size}）") {
                     otherSessions.forEachIndexed { idx, auth ->
                         if (idx > 0) HorizontalDivider()
                         SessionRow(
@@ -638,17 +579,27 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
                             onTerminate = { confirmSingle = auth }
                         )
                     }
+                    OutlinedButton(
+                        onClick = { confirmTerminateAll = true },
+                        enabled = !resettingAll && busyHash == null,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (resettingAll) "正在断开其他设备…" else "终止所有其他设备",
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
         } else if (!loading && error == null) {
             item("session-only-this") {
-                SettingsCard("其他活跃设备") {
-                    Text(
-                        "当前没有其他已登录的 Telegram 设备。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    "没有其他设备登录",
+                    Modifier.padding(horizontal = 16.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
@@ -754,20 +705,12 @@ private fun SessionRow(
                 }
             ).joinToString(" · ").ifBlank { "未知设备" }
             Text(device, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            val platformLine = listOfNotNull(
-                auth.platform?.takeIf { it.isNotBlank() },
-                auth.system_version?.takeIf { it.isNotBlank() }
-            ).joinToString(" ")
-            if (platformLine.isNotBlank()) {
-                Text(platformLine, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            val locationLine = listOfNotNull(
-                auth.country?.takeIf { it.isNotBlank() },
-                auth.region?.takeIf { it.isNotBlank() },
-                auth.ip?.takeIf { it.isNotBlank() }
-            ).joinToString(" · ")
-            if (locationLine.isNotBlank()) {
-                Text(locationLine, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val where = listOf(
+                listOf(auth.platform, auth.system_version).filterNot { it.isNullOrBlank() }.joinToString(" "),
+                auth.country.orEmpty(), auth.region.orEmpty(), auth.ip.orEmpty()
+            ).filter { it.isNotBlank() }.joinToString(" · ")
+            if (where.isNotEmpty()) {
+                Text(where, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (activeStr.isNotBlank()) {
                 Text(
@@ -1017,18 +960,13 @@ internal fun ExpressivePrivacySettingsScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item("privacy-passcode") {
             SettingsCard("应用密码锁") {
-                Text(
-                    if (hasPasscode) {
-                        val modeLabel = if (SharedConfig.passcodeType == SharedConfig.PASSCODE_TYPE_PIN) "4 位 PIN 码" else "自定义密码"
-                        "已开启（$modeLabel）"
-                    } else {
-                        "未开启应用锁。开启后支持 PIN、密码及系统生物识别保护。"
-                    },
+                if (hasPasscode) Text(
+                    "已开启（${if (SharedConfig.passcodeType == SharedConfig.PASSCODE_TYPE_PIN) "4 位 PIN 码" else "自定义密码"}）",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1063,7 +1001,6 @@ internal fun ExpressivePrivacySettingsScreen(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         SettingsSwitchRow(
                             title = "使用生物识别解锁",
-                            subtitle = "允许使用指纹或系统面容快速解锁",
                             checked = useBiometric,
                             onCheckedChange = { want ->
                                 SharedConfig.useFingerprintLock = want
@@ -1074,7 +1011,6 @@ internal fun ExpressivePrivacySettingsScreen(
                     }
                     SettingsSwitchRow(
                         title = "允许截屏与最近任务预览",
-                        subtitle = "关闭时将在应用及最近任务缩略图中屏蔽截屏内容",
                         checked = allowScreenCapture,
                         onCheckedChange = { want ->
                             SharedConfig.allowScreenCapture = want
@@ -1083,8 +1019,7 @@ internal fun ExpressivePrivacySettingsScreen(
                             revision++
                         }
                     )
-                    Text("自动锁定时间", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SettingsChoices("自动锁定") {
                         listOf(
                             0 to "关闭",
                             60 to "1 分钟",
@@ -1121,15 +1056,15 @@ internal fun ExpressivePrivacySettingsScreen(
                 error?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
-                CORE_PRIVACY_ITEMS.forEachIndexed { idx, item ->
-                    if (idx > 0) HorizontalDivider()
+                CORE_PRIVACY_ITEMS.forEach { item ->
                     val existingRules = contactsController.getPrivacyRules(item.rulesType)
                     val level = parsePrivacyLevel(existingRules)
                     val savingThis = savingRuleType == item.rulesType || level == null
-                    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    // On a narrow screen the choices go below the title.
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            Modifier.align(Alignment.CenterVertically),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(item.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
@@ -1174,8 +1109,8 @@ internal fun ExpressivePrivacySettingsScreen(
 
         item("privacy-blocked") {
             SettingsCard(if (blockedTotal < 0 && blockedIds.isEmpty()) "黑名单管理" else "黑名单管理（${maxOf(blockedTotal, blockedIds.size)}）") {
-                Text(
-                    if (blockedFooter == BlockedListFooter.Empty) "黑名单为空。" else "被屏蔽的用户无法联系你，也看不到你的上线时间。",
+                if (blockedFooter == BlockedListFooter.Empty) Text(
+                    "黑名单为空。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

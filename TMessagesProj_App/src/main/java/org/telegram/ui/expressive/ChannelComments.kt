@@ -125,7 +125,7 @@ internal fun ColumnScope.ChannelCommentsScreen(
     }
 
     val previewText = anchor?.postPreview?.takeIf { it.isNotBlank() }
-        ?: destination.postPreview.ifBlank { "频道消息 #${destination.channelMessageId}" }
+        ?: destination.postPreview.ifBlank { "频道帖子" }
 
     val post = CommentPost(destination.selection.dialogId, destination.channelMessageId, previewText)
     if (loading || error != null) CommentPostHeader(post, onOpenPeer)
@@ -137,8 +137,6 @@ internal fun ColumnScope.ChannelCommentsScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-            Spacer(Modifier.width(8.dp))
-            Text("正在连接关联讨论评论区…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         return
     }
@@ -207,7 +205,7 @@ internal fun ColumnScope.ChannelCommentsScreen(
         position = position,
         business = remember(target, destination.channelMessageId) {
             nativeChatBusiness(target, metadata, permissions,
-                commentPost = "${destination.selection.name} · 帖子 #${destination.channelMessageId}\n${previewText.take(96)}")
+                commentPost = "${destination.selection.name} 的评论区\n${previewText.take(96)}")
         },
         cloudHistory = cloudHistory,
         onLoadCloudLatest = { scope.launch { if (cloudHistory.load(0, 100)) history.refresh() } },
@@ -240,15 +238,14 @@ internal data class CommentPost(val dialogId: Long, val id: Int, val preview: St
 internal fun CommentPostHeader(post: CommentPost, onOpenPeer: ((Long, Int) -> Unit)?) {
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+        modifier = Modifier.fillMaxWidth()
             .clickable(enabled = onOpenPeer != null && post.id > 0, onClickLabel = "查看频道原帖") {
                 onOpenPeer?.invoke(post.dialogId, post.id)
             }
     ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text("频道原帖", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-            Text(post.preview, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Row(Modifier.padding(horizontal = 14.dp, vertical = 7.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+            Text("频道原帖", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            Text(post.preview.replace('\n', ' '), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

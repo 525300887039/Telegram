@@ -146,17 +146,17 @@ internal fun ReadOnlyDialogsCheck.checkCachedChat(activity: Activity, restore: B
     await("oversize draft rejected visibly") { has("草稿最多 4096 字符，原内容已保留") }
     check(store.read(root).text == "main draft")
     search("main draft")
-    tap("回复")
+    actOn("Message 80", "回复此消息")
     await("reply saved") { store.read(root).replyId != 0 }
     val reply = store.read(root).replyId
     tap("话题甲")
-    await("empty topic draft") { searchText().isEmpty() && !has("取消回复") }
+    await("empty topic draft") { searchText().isEmpty() && !hasDescription("取消回复") }
     search("topic draft")
     tap("账号二")
     await("empty other account draft") { searchText().isEmpty() }
     search("other draft")
     tap("会话一")
-    await("main draft restored") { searchText() == "main draft" && has("取消回复") }
+    await("main draft restored") { searchText() == "main draft" && hasDescription("取消回复") }
     check(store.read(root).replyId == reply)
     runOnMainSync {
         val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
@@ -209,8 +209,8 @@ internal fun ReadOnlyDialogsCheck.checkCachedChat(activity: Activity, restore: B
     File(targetContext.filesDir, "cached-chat.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
     image.recycle()
     runOnMainSync { empty = true }
-    await("missing reply source retained") { has("回复源不在当前缓存") && searchText() == "main draft" }
-    tap("取消回复")
+    await("missing reply source retained") { has("原消息不在这一页") && searchText() == "main draft" }
+    tapDescription("取消回复")
     check(store.read(root).replyId == 0)
     runOnMainSync { empty = false }
     // Unmount before seeding the explicit process-restart check, so no scroll observer overwrites it.

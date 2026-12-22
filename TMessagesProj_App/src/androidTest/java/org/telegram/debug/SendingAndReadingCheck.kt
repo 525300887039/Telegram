@@ -464,9 +464,9 @@ internal fun ReadOnlyDialogsCheck.checkPinnedBar(activity: Activity, store: Chat
     await("something is pinned") { has("置顶消息") }
     check(nodes().none { it.text?.contains("4321") == true || it.contentDescription?.contains("4321") == true }) { "It shows a number" }
     runOnMainSync { text = "活动公告\n周六见" }
-    await("what it says, in one line") { has("置顶：活动公告 周六见") }
+    await("what it says, in one line") { has("活动公告 周六见") }
     runOnMainSync { rows = listOf(post(4322), post(4321, "改过的公告")) }
-    await("the message itself knows better") { has("置顶：改过的公告") }
+    await("the message itself knows better") { has("改过的公告") && !has("活动公告 周六见") }
 }
 
 internal fun ReadOnlyDialogsCheck.checkNamesLead(activity: Activity, store: ChatDraftStore) {
@@ -497,8 +497,8 @@ internal fun ReadOnlyDialogsCheck.checkNamesLead(activity: Activity, store: Chat
     tap("乙")
     await("while selecting, a tap selects") { has("已选 2 条消息") }
     check(opened.size == 2) { "Selecting opened $opened" }
-    tap("退出多选")
-    await("selection closed") { !has("退出多选") }
+    tapDescription("退出多选")
+    await("selection closed") { !hasDescription("退出多选") }
 }
 
 internal fun checkStoredCounts(folder: File) {
@@ -527,11 +527,12 @@ internal fun ReadOnlyDialogsCheck.checkLiveMessages(activity: Activity, store: C
     val views = Collections.synchronizedList(ArrayList<Int>())
     val option = CachedPollOption("海边", byteArrayOf(1), 3, chosen = false, correct = false)
     fun poll(closed: Boolean) = CachedMedia(MediaKind.Poll, "去哪里？", poll = CachedPoll("去哪里？", false, closed, false, false, 3, listOf(option)))
-    val rows = (60 downTo 1).map { id ->
+    // A screen holds more than twenty of these, so what must not be on it is further away than that.
+    val rows = (160 downTo 1).map { id ->
         when (id) {
-            60 -> post(id, media = poll(closed = false))
-            59 -> post(id, media = poll(closed = true))
-            58 -> post(id)
+            160 -> post(id, media = poll(closed = false))
+            159 -> post(id, media = poll(closed = true))
+            158 -> post(id)
             else -> post(id) { flags = TLRPC.MESSAGE_FLAG_HAS_VIEWS; this.views = 12_345 }
         }
     }
@@ -547,16 +548,16 @@ internal fun ReadOnlyDialogsCheck.checkLiveMessages(activity: Activity, store: C
     SystemClock.sleep(3_500)
     check(votes.isEmpty() && views.isEmpty()) { "Counted under a full-screen call" }
     runOnMainSync { underCall = false }
-    await("asks how the votes stand") { 60 in votes }
+    await("asks how the votes stand") { 160 in votes }
     val firstAsked = SystemClock.uptimeMillis()
-    runOnMainSync { position.requestScrollToItem(60 - 40) }
-    await("what is in view is seen") { 40 in views && nodes().any { it.text?.contains(" · 1.2万 浏览") == true } }
-    runOnMainSync { position.requestScrollToItem(60 - 20) }
-    await("and what comes into view") { 20 in views }
-    runOnMainSync { position.requestScrollToItem(60 - 40) }
+    runOnMainSync { position.requestScrollToItem(160 - 110) }
+    await("what is in view is seen") { 110 in views && has("1.2万") && hasDescription("浏览") }
+    runOnMainSync { position.requestScrollToItem(160 - 60) }
+    await("and what comes into view") { 60 in views }
+    runOnMainSync { position.requestScrollToItem(160 - 110) }
     SystemClock.sleep(3_500)
     check(views.size == views.toSet().size) { "Counted twice: ${views.groupBy { it }.filter { it.value.size > 1 }.keys}" }
-    check(1 !in views && 58 !in views && 60 !in views && 59 !in votes && 58 !in votes) { "Asked too much: views $views, votes $votes" }
+    check(1 !in views && 158 !in views && 160 !in views && 159 !in votes && 158 !in votes) { "Asked too much: views $views, votes $votes" }
     check(votes.size == 1 || SystemClock.uptimeMillis() - firstAsked > 25_000) { "Asked again at once: $votes" }
 }
 
@@ -585,19 +586,19 @@ private class HeadphoneContext(base: Context) : ContextWrapper(base) {
 
 internal fun ReadOnlyDialogsCheck.checkHeadphonesOff(activity: Activity, clip: File) {
     val film = CachedMessage(31, "", 1, false, true, source = TLRPC.TL_message().apply { id = 31 }, media = CachedMedia(MediaKind.Video, "视频", file = clip))
-    fun plays() = videoPlays() || has("暂停播放")
+    fun plays() = videoPlays() || hasDescription("暂停播放")
     for ((start, player) in listOf<Pair<String?, @Composable () -> Unit>>(
         null to { ExpressiveExoVideo(0, film, active = true, modifier = Modifier.width(380.dp)) }, // It starts by itself.
-        "播放本机音频" to { LocalPlayback(clip) }
+        "播放" to { LocalPlayback(clip) }
     )) {
         val context = HeadphoneContext(activity)
         show(activity) { CompositionLocalProvider(LocalContext provides context) { player() } }
-        if (start != null) { await("a player") { has(start) }; press(start) }
+        if (start != null) { await("a player") { hasDescription(start) }; pressDescription(start) }
         await("it plays") { plays() && context.listeners.isNotEmpty() }
         SystemClock.sleep(500)
         runOnMainSync { context.listeners.toList().forEach { it.onReceive(context, Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY)) } }
-        await("without the headphones it stops") { (has("继续播放") || hasDescription("继续播放")) && !plays() }
-        if (has("继续播放")) press("继续播放") else pressDescription("继续播放")
+        await("without the headphones it stops") { hasDescription("继续播放") && !plays() }
+        pressDescription("继续播放")
         await("and goes on when asked to") { plays() && context.listeners.isNotEmpty() }
         show(activity) { Text("会话") }
         await("nobody listens once it is closed") { context.listeners.isEmpty() }

@@ -105,7 +105,7 @@ internal fun PicturePage(row: CachedMessage, accountSlot: Int, viewer: ViewerSta
     }
     Box(Modifier.fillMaxSize()) {
         PictureStage(original.file ?: media.file ?: media.image, media, viewer)
-        if (media.file == null && photo != null) PageDownload(row, accountSlot, "图片未在本机缓存", start = inView && !timed, Modifier.align(Alignment.Center))
+        if (media.file == null && photo != null) PageDownload(row, accountSlot, "图片还没下载", start = inView && !timed, Modifier.align(Alignment.Center))
         val size = original.size
         val progress = if (size != null && original.file == null && media.file != null) offerOriginal(row, accountSlot, size, viewer, inView) else null
         ViewerFooter(viewer, row.caption, progress?.let { { Text(it, style = MaterialTheme.typography.labelMedium) } })
@@ -167,7 +167,7 @@ internal fun GifPage(row: CachedMessage, accountSlot: Int, active: Boolean, view
                 modifier = Modifier.aspectRatio(ratio).clearAndSetSemantics {}
             )
         }
-        if (file == null) PageDownload(row, accountSlot, "动图未在本机缓存", start = false, Modifier.align(Alignment.Center))
+        if (file == null) PageDownload(row, accountSlot, "动图还没下载", start = false, Modifier.align(Alignment.Center))
         else if (inView) OfferInMenu(viewer, if (stopped) "继续播放动图" else "暂停动图") { stopped = !stopped }
         ViewerFooter(viewer, row.caption)
     }

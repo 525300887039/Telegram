@@ -173,7 +173,7 @@ internal fun ReadOnlyDialogsCheck.checkOtherPages(activity: Activity, folder: Fi
     press("用系统应用打开")
     await("it is opened") { done.toList() == listOf("open 1") }
     turnPage()
-    await("something to listen to") { has(sound.name) && has("播放本机音频") && has("2 / 2") }
+    await("something to listen to") { has(sound.name) && hasDescription("播放") && has("2 / 2") }
     keepShot("sound")
     pressDescription("保存到本地")
     await("it is saved") { done.toList() == listOf("open 1", "save 2") && has("已保存") }

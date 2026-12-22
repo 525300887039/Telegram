@@ -237,8 +237,7 @@ internal fun ExpressiveReactionRankScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                if (isLoading) "正在拉取历史 · 已统计 $checkedMessages 条"
-                else "已统计 $checkedMessages 条消息 · Top ${rankedResults.size}",
+                "已统计 $checkedMessages 条消息",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -264,22 +263,12 @@ internal fun ExpressiveReactionRankScreen(
 
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             if (rankedResults.isEmpty() && !isLoading) {
                 item("rank-empty") {
-                    Column(
-                        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 40.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(ExpressiveIcons.Trophy, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(36.dp))
-                        Text("该范围内暂无带回应的消息", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (selectedRange == RankRangeOption.Loaded) {
-                            Text("可切换上方「近 7 天 / 近 30 天」拉取更多历史排行", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
+                    Text("这段时间没有带回应的消息", Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             itemsIndexed(rankedResults, key = { _, res -> res.message.messageId }) { index, res ->
@@ -299,7 +288,7 @@ internal fun ExpressiveReactionRankScreen(
                     modifier = Modifier.fillMaxWidth().clickable { onJumpToMessage(msg.messageId) }
                 ) {
                     Row(
-                        Modifier.fillMaxWidth().padding(14.dp),
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
@@ -317,7 +306,7 @@ internal fun ExpressiveReactionRankScreen(
                         }
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
-                                msg.text.ifBlank { "媒体 / 附件消息 #${msg.messageId}" },
+                                msg.text.ifBlank { "图片、视频或文件" },
                                 style = MaterialTheme.typography.bodyMedium,
                                 maxLines = 3,
                                 overflow = TextOverflow.Ellipsis

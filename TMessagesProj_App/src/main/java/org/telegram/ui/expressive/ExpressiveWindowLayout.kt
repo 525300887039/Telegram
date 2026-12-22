@@ -3,7 +3,6 @@ package org.telegram.ui.expressive
 import android.content.Context
 import android.provider.Settings
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -58,7 +57,6 @@ internal fun ExpressiveAdaptiveShell(
     onSelectTab: (HomeTab) -> Unit,
     tabsEnabled: Boolean,
     hasDetail: Boolean,
-    onNewChat: (() -> Unit)? = null,
     onOpenSavedMessages: (() -> Unit)? = null,
     savedMessagesSelected: Boolean = false,
     railHeader: (@Composable () -> Unit)? = null,
@@ -98,7 +96,12 @@ internal fun ExpressiveAdaptiveShell(
                     if (hasDetail) {
                         detail(detailPane)
                     } else {
-                        ExpandedEmptyDetailCard(onNewChat, onOpenSavedMessages)
+                        Text(
+                            "选择一个会话",
+                            Modifier.align(Alignment.Center),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -149,64 +152,6 @@ private fun ExpressiveNavRail(
                 icon = { Icon(ExpressiveIcons.Bookmark, contentDescription = "收藏消息", modifier = Modifier.size(22.dp)) },
                 label = { Text("收藏", maxLines = 1) }
             )
-        }
-    }
-}
-
-@Composable
-internal fun ExpandedEmptyDetailCard(
-    onNewChat: (() -> Unit)? = null,
-    onOpenSavedMessages: (() -> Unit)? = null
-) {
-    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Surface(
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.widthIn(max = 380.dp)
-        ) {
-            Column(
-                Modifier.padding(28.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                    Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
-                        Icon(ExpressiveIcons.Chat, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(28.dp))
-                    }
-                }
-                Text("选择一个会话开始交流", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "在左侧列表中点选任意会话、联系人或搜索结果，此处将保持草稿与阅读进度连续展示。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (onNewChat != null || onOpenSavedMessages != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (onOpenSavedMessages != null) {
-                            FilledTonalButton(
-                                onClick = onOpenSavedMessages,
-                                shape = RoundedCornerShape(18.dp),
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) {
-                                Icon(ExpressiveIcons.Bookmark, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("收藏消息")
-                            }
-                        }
-                        if (onNewChat != null) {
-                            FilledTonalButton(
-                                onClick = onNewChat,
-                                shape = RoundedCornerShape(18.dp),
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) {
-                                Icon(ExpressiveIcons.EditSquare, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("新建聊天")
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }

@@ -1,25 +1,15 @@
 package org.telegram.ui.expressive
 
 import android.os.Build
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
@@ -175,6 +165,11 @@ internal data class CachedMessage(val id: Int, val text: String, val date: Int, 
     val replyToDialogId: Long = 0L,
     /** This device does not have the message that this one replies to. */
     val replyMissing: Boolean = false,
+    /** Whose message this one replies to, where that is known. */
+    val replySenderId: Long = 0L,
+    val replySender: String = "",
+    /** Only its number is left. */
+    val gone: Boolean = false,
     val antiDeleted: Boolean = false,
     val hasComments: Boolean = false,
     val commentsCount: Int = 0,
@@ -201,7 +196,7 @@ internal fun isOutgoingMessageRead(id: Int, readState: Int, outboxMaxId: Int, en
     else id > 0 && ((readState and 1) != 0 || (outboxMaxId > 0 && id <= outboxMaxId))
 
 internal enum class OutgoingStatus(val label: String) {
-    Pending("待核对"), Sending("发送中"), Editing("编辑中"), Failed("发送失败"), Sent("已发送 ✓"), Read("已读 ✓✓")
+    Pending("待核对"), Sending("发送中"), Editing("编辑中"), Failed("发送失败"), Sent("已发送"), Read("已读")
 }
 
 internal fun CachedMessage.outgoingStatus(secret: Boolean): OutgoingStatus = when (sendState) {
@@ -464,7 +459,7 @@ internal fun describeMediaFallback(media: TLRPC.MessageMedia?): String {
             val emoji = media.emoticon?.takeIf { it.isNotBlank() } ?: "🎲"
             if (media.value > 0) "$emoji 掷出 ${media.value}" else "$emoji 动态表情"
         }
-        is TLRPC.TL_messageMediaStory -> "动态故事 #${media.id}"
+        is TLRPC.TL_messageMediaStory -> "动态"
         is TLRPC.TL_messageMediaGiveaway -> "抽奖赠品（${media.quantity} 份）"
         is TLRPC.TL_messageMediaGiveawayResults -> "抽奖结果（${media.winners_count} 位中奖）"
         is TLRPC.TL_messageMediaPaidMedia -> "付费内容（${media.stars_amount} Stars）"
@@ -528,7 +523,7 @@ internal fun cachedMessage(
         else -> null
     }
     val service = message is TLRPC.TL_messageService
-    if (hidden != null) return CachedMessage(id, hidden, date, mine, false, service = service, sendState = message.send_state)
+    if (hidden != null) return CachedMessage(id, hidden, date, mine, false, service = service, sendState = message.send_state, gone = message is TLRPC.TL_messageEmpty)
     val secretTtl = (message.media?.ttl_seconds ?: 0).coerceAtLeast(0)
     val autoDelete = maxOf(ttl, message.ttl_period).coerceAtLeast(0)
     val rich = if (message.message.isNullOrBlank()) message.rich_message?.let(::RichMessageText)?.takeIf { it.text.isNotBlank() } else null
@@ -598,15 +593,16 @@ internal fun enrichCachedMessage(row: CachedMessage, account: Int): CachedMessag
         header.from_name?.takeIf { it.isNotBlank() } ?: name(DialogObject.getPeerDialogId(header.from_id))
     }.orEmpty()
     val text = if (row.service && source != null) serviceMessageText(account, source) else row.text
-    // What is from another chat says who it is from.
-    val elsewhere = row.replyToDialogId != 0L && row.replyToDialogId != source?.dialog_id && row.replyPreview.isNotEmpty()
-    val replyPreview = if (!elsewhere) row.replyPreview else {
-        val from = source?.reply_to?.reply_from
-        val author = from?.from_name?.takeIf { it.isNotBlank() }
-            ?: listOf(DialogObject.getPeerDialogId(from?.from_id), row.replyToDialogId).map(::title).firstOrNull { it.isNotBlank() } ?: "其他会话"
-        "$author：${row.replyPreview}"
-    }
-    return row.copy(text = text, sender = if (row.mine) "我" else name(row.senderId), forwarded = forwarded, replyPreview = replyPreview)
+    // What is from another chat always says who it is from.
+    val elsewhere = row.replyToDialogId != 0L && row.replyToDialogId != source?.dialog_id
+    val from = source?.reply_to?.reply_from
+    val replySender = if (row.replyPreview.isEmpty()) "" else from?.from_name?.takeIf { it.isNotBlank() }
+        ?: listOf(DialogObject.getPeerDialogId(from?.from_id), row.replySenderId, if (elsewhere) row.replyToDialogId else 0L)
+            // A channel does not have to say that it quotes itself.
+            .filter { it != 0L && !(source?.post == true && it == source.dialog_id) }
+            .firstNotNullOfOrNull { id -> (if (id == UserConfig.getInstance(account).clientUserId) "我" else title(id)).ifBlank { null } }
+        ?: if (elsewhere) "其他会话" else ""
+    return row.copy(text = text, sender = if (row.mine) "我" else name(row.senderId), forwarded = forwarded, replySender = replySender)
 }
 
 /** Resolve the selected account's path database explicitly: getPathToAttach uses selectedAccount internally. */
@@ -693,9 +689,8 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 meta.isSticker -> listOfNotNull(AndroidUtilities.formatFileSize(document.size)).joinToString(" · ")
                 meta.isGif -> listOfNotNull(AndroidUtilities.formatFileSize(document.size), "GIF").joinToString(" · ")
                 else -> listOfNotNull(
-                    if (meta.durationSeconds > 0) String.format(Locale.ROOT, "%d:%02d", meta.durationSeconds / 60, meta.durationSeconds % 60) else null,
-                    AndroidUtilities.formatFileSize(document.size),
-                    document.mime_type
+                    if (meta.durationSeconds > 0) formatClock(meta.durationSeconds) else null,
+                    if (meta.isVoice) null else AndroidUtilities.formatFileSize(document.size)
                 ).joinToString(" · ")
             }
             val thumbs = document.thumbs.orEmpty()
@@ -777,8 +772,8 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
         }
         is TLRPC.TL_messageMediaStory -> CachedMedia(
             kind = MediaKind.Story,
-            title = "动态故事 #${media.id}",
-            detail = if (media.via_mention) "在故事中提及了此会话" else "分享了动态故事"
+            title = "动态",
+            detail = if (media.via_mention) "提到了这个会话" else ""
         )
         is TLRPC.TL_messageMediaGiveaway -> CachedMedia(
             kind = MediaKind.Giveaway,
@@ -839,7 +834,9 @@ internal fun cachedRichText(
     entities: List<TLRPC.MessageEntity>,
     accent: Color,
     onEntityClick: ((MessageEntityClick) -> Unit)? = null,
-    revealSpoilers: Boolean = false
+    revealSpoilers: Boolean = false,
+    /** A tap on what is covered up. */
+    onReveal: (() -> Unit)? = null
 ): AnnotatedString = buildAnnotatedString {
     append(text)
     for (entity in entities) {
@@ -915,344 +912,8 @@ internal fun cachedRichText(
             }
         }
     }
-}
-
-@Composable internal fun SpoilerAwareRichText(
-    messageId: Int,
-    text: String,
-    entities: List<TLRPC.MessageEntity>,
-    hasTextSpoiler: Boolean,
-    onEntityClick: ((MessageEntityClick) -> Unit)? = null
-) {
-    val accent = MaterialTheme.colorScheme.primary
-    var revealed by remember(messageId) { mutableStateOf(false) }
-    val annotated = remember(text, entities, accent, onEntityClick, revealed) {
-        cachedRichText(text, entities, accent, onEntityClick, revealSpoilers = revealed)
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(annotated, style = MaterialTheme.typography.bodyLarge)
-        if (hasTextSpoiler) {
-            TextButton(
-                onClick = { revealed = !revealed },
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                modifier = Modifier.heightIn(min = 28.dp)
-            ) {
-                Text(if (revealed) "隐藏剧透内容" else "显示剧透内容", style = MaterialTheme.typography.labelSmall)
-            }
-        }
-    }
-}
-
-@Composable internal fun CachedMessageContent(
-    message: CachedMessage,
-    onOpenMedia: (() -> Unit)? = null,
-    audioEnabled: Boolean = true,
-    /** Goes to the message that this one replies to. */
-    onOpenReply: (() -> Unit)? = null,
-    /** Goes to where a forwarded message comes from. */
-    onOpenOrigin: (() -> Unit)? = null,
-    onEntityClick: ((MessageEntityClick) -> Unit)? = null,
-    onVotePoll: ((List<ByteArray>) -> Unit)? = null,
-    accountSlot: Int = 0,
-    onLongPressMedia: (() -> Unit)? = null,
-    /** How the file is coming along; only for media that shows it on its picture ([CachedMedia.transferOnPicture]). */
-    transfer: (@Composable () -> Unit)? = null
-) {
-    if (message.forwarded.isNotBlank()) PeerName("转发自 ${message.forwarded}", onOpenOrigin, onLongPressMedia)
-    if (message.replyPreview.isNotBlank()) ReplyBar(message.replyPreview, onOpenReply, onLongPressMedia)
-    // A link preview stands below the text and other media above it, unless the sender turned that around.
-    val textFirst = (message.media?.kind == MediaKind.WebPage) != (message.source?.invert_media == true)
-    if (textFirst) CachedMessageText(message, onEntityClick)
-    val webUrl = ((message.source?.media as? TLRPC.TL_messageMediaWebPage)?.webpage?.url)?.let(::normalizeEntityUrl)
-    message.media?.let { media ->
-        if (media.kind == MediaKind.WebPage) {
-            // P1-5: tapping a link-preview card opens its URL.
-            LinkPreviewCard(media, if (webUrl != null && onEntityClick != null) ({ onEntityClick(MessageEntityClick.Url(webUrl)) }) else null, onLongPressMedia)
-        } else {
-            CachedMediaContent(media, onOpenMedia, audioEnabled, onVotePoll, accountSlot, sourceForPlayback = message.source, onLongPress = onLongPressMedia, transfer = transfer)
-        }
-    }
-    if (!textFirst) CachedMessageText(message, onEntityClick)
-}
-
-@Composable private fun CachedMessageText(message: CachedMessage, onEntityClick: ((MessageEntityClick) -> Unit)?) {
-    if (message.hasText) SpoilerAwareRichText(
-        messageId = message.id,
-        text = message.text,
-        entities = message.entities,
-        hasTextSpoiler = message.hasTextSpoiler && !message.service,
-        onEntityClick = onEntityClick
-    )
-}
-
-/** P1-8: round video message — circular preview with duration badge. */
-@Composable
-private fun RoundVideoBubble(media: CachedMedia, onOpen: (() -> Unit)?) {
-    val cover = media.image ?: media.file
-    val preview = rememberInlinePreview(media.preview)
-    val decoded by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, cover, media.imageStamp) {
-        value = cover?.let { f -> runCatching { ExpressiveBitmapCache.getOrDecode(f, 360, decoder = ::decodePanelPreview) }.getOrNull() }
-    }
-    val bitmap = decoded ?: preview
-    Box(
-        Modifier.size(200.dp).clip(androidx.compose.foundation.shape.CircleShape)
-            .then(if (onOpen != null) Modifier.clickable(onClick = onOpen) else Modifier),
-        contentAlignment = Alignment.Center
-    ) {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerHighest) {}
-        bitmap?.let { img ->
-            Image(img, contentDescription = "圆形视频", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        }
-        Icon(ExpressiveIcons.Video, contentDescription = null, tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f), modifier = Modifier.size(32.dp))
-        Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.55f),
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp)
-        ) {
-            val d = media.durationSeconds
-            Text(
-                (if (media.file == null) "↓ " else "") + String.format(Locale.ROOT, "%d:%02d", d / 60, d % 60),
-                Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                style = MaterialTheme.typography.labelSmall,
-                color = androidx.compose.ui.graphics.Color.White
-            )
-        }
-    }
-}
-
-/** Plays via MediaController only for real activated-account server documents; synthetic/local fixtures use LocalPlayback. */
-internal fun shouldUseNativeAudioPlayer(
-    source: TLRPC.Message?,
-    hasLocalFile: Boolean,
-    accountActivated: Boolean
-): Boolean = accountActivated &&
-    hasLocalFile &&
-    source != null &&
-    source.id > 0 &&
-    (source.media?.document?.id ?: 0L) > 0L
-
-@Composable internal fun CachedMediaContent(
-    media: CachedMedia,
-    onOpen: (() -> Unit)? = null,
-    audioEnabled: Boolean = true,
-    onVotePoll: ((List<ByteArray>) -> Unit)? = null,
-    accountSlot: Int = 0,
-    sourceForPlayback: TLRPC.Message? = null,
-    onLongPress: (() -> Unit)? = null,
-    transfer: (@Composable () -> Unit)? = null
-) {
-    if (media.isSticker && media.secretTtlSeconds == 0 && !media.spoiler) {
-        StickerBubbleView(media, accountSlot, onOpen)
-        return
-    }
-    if (media.isRound && media.secretTtlSeconds == 0 && !media.spoiler) {
-        RoundVideoBubble(media, onOpen)
-        return
-    }
-    if (media.isGif && media.secretTtlSeconds == 0) {
-        var spoilerRevealed by remember(media.file, media.image, media.title) { mutableStateOf(false) }
-        if (media.spoiler && !spoilerRevealed) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                modifier = Modifier.fillMaxWidth().clickable { spoilerRevealed = true }
-            ) {
-                Box(Modifier.fillMaxWidth().padding(vertical = 26.dp), contentAlignment = Alignment.Center) {
-                    Text("剧透 GIF · 点击揭开预览", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                }
-            }
-        } else {
-            GifBubbleView(media, accountSlot, onOpen, onLongPress, transfer)
-        }
-        return
-    }
-    val shared = media.kind == MediaKind.Location || media.kind == MediaKind.Contact
-    val openViewer = onOpen?.takeIf { shared || media.kind in listOf(MediaKind.Photo, MediaKind.Document, MediaKind.Video, MediaKind.Voice, MediaKind.Audio) }
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
-        modifier = Modifier.fillMaxWidth().then(
-            if (shared && openViewer != null) Modifier.clip(RoundedCornerShape(16.dp)).combinedClickable(onLongClick = onLongPress, onClick = openViewer)
-            else Modifier
-        )
-    ) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val icon = when (media.kind) {
-                    MediaKind.Photo -> ExpressiveIcons.Image
-                    MediaKind.Video -> ExpressiveIcons.Video
-                    MediaKind.Location -> ExpressiveIcons.Place
-                    MediaKind.Contact -> ExpressiveIcons.Contacts
-                    else -> ExpressiveIcons.File
-                }
-                val cover = if ((media.kind == MediaKind.Document || media.kind == MediaKind.Audio) && !media.isPicture && media.secretTtlSeconds == 0 && !media.spoiler) {
-                    rememberPicture(media.image, media.imageStamp, 256).bitmap ?: rememberInlinePreview(media.preview)
-                } else null
-                Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                    if (cover != null) Image(cover, contentDescription = null, modifier = Modifier.size(48.dp), contentScale = ContentScale.Crop)
-                    else Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
-                        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(16.dp))
-                    }
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(media.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (media.detail.isNotBlank()) {
-                        Text(media.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
-            if (media.poll != null) {
-                val poll = media.poll
-                val interaction = pollInteraction(poll, onVotePoll != null)
-                var pendingChoices by remember(poll) { mutableStateOf<Set<Int>>(emptySet()) }
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    poll.options.forEachIndexed { index, opt ->
-                        val pct = if (poll.totalVoters > 0) ((opt.voters * 100f) / poll.totalVoters).toInt() else 0
-                        val pending = index in pendingChoices
-                        val quizWrong = poll.isQuiz && interaction.showResults && opt.chosen && !opt.correct
-                        val quizRight = poll.isQuiz && interaction.showResults && opt.correct
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = when {
-                                quizWrong -> MaterialTheme.colorScheme.errorContainer
-                                quizRight -> MaterialTheme.colorScheme.tertiaryContainer
-                                opt.chosen || pending -> MaterialTheme.colorScheme.primaryContainer
-                                else -> MaterialTheme.colorScheme.surfaceContainerLowest
-                            },
-                            modifier = Modifier.fillMaxWidth().then(
-                                if (interaction.canSelect && opt.optionBytes.isNotEmpty()) {
-                                    Modifier.clickable {
-                                        if (interaction.needsSubmit) {
-                                            pendingChoices = if (pending) pendingChoices - index else pendingChoices + index
-                                        } else {
-                                            onVotePoll?.invoke(listOf(opt.optionBytes))
-                                        }
-                                    }
-                                } else Modifier
-                            )
-                        ) {
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                val prefix = when {
-                                    quizRight -> "✔ "
-                                    quizWrong -> "✗ "
-                                    opt.chosen -> "✓ "
-                                    interaction.needsSubmit -> if (pending) "☑ " else "☐ "
-                                    else -> ""
-                                }
-                                Text(
-                                    prefix + opt.text,
-                                    Modifier.weight(1f),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = if (opt.chosen) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-                                )
-                                if (interaction.showResults && poll.totalVoters > 0) {
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        "$pct% (${opt.voters})",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (interaction.needsSubmit || interaction.canRetract) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (interaction.needsSubmit) {
-                                FilledTonalButton(
-                                    enabled = pendingChoices.isNotEmpty(),
-                                    onClick = {
-                                        val chosen = pendingChoices.sorted().mapNotNull { poll.options.getOrNull(it)?.optionBytes }
-                                        pendingChoices = emptySet()
-                                        onVotePoll?.invoke(chosen)
-                                    }
-                                ) { Text(if (pendingChoices.isEmpty()) "选择选项" else "提交投票（${pendingChoices.size}）") }
-                            }
-                            if (interaction.canRetract) {
-                                TextButton(onClick = { onVotePoll?.invoke(emptyList()) }) { Text("撤回投票") }
-                            }
-                        }
-                    }
-                    if (poll.isQuiz && poll.hasVoted && !poll.closed) {
-                        Text("测验已作答，答案已锁定。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (interaction.showResults && poll.solution.isNotBlank()) {
-                        Text("解析：${poll.solution}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                    }
-                }
-            }
-            if (media.extraLines.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    media.extraLines.forEach { line ->
-                        Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
-            if (media.secretTtlSeconds > 0 && media.kind != MediaKind.Expired) {
-                val ttlText = if (media.secretTtlSeconds == Int.MAX_VALUE) "阅后即焚媒体 · 点击进入查看器" else "限时 ${formatTtlDuration(media.secretTtlSeconds)} 媒体 · 点击进入查看器"
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
-                    modifier = Modifier.fillMaxWidth().then(if (onOpen != null && media.file != null) Modifier.clickable { onOpen() } else Modifier)
-                ) {
-                    Text(
-                        if (media.file == null) "$ttlText（请先下载）" else ttlText,
-                        Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                    )
-                }
-            } else if (media.isPicture) {
-                var spoilerRevealed by remember { mutableStateOf(false) }
-                if (media.spoiler && !spoilerRevealed) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        modifier = Modifier.fillMaxWidth().clickable { spoilerRevealed = true }
-                    ) {
-                        Box(Modifier.fillMaxWidth().padding(vertical = 26.dp), contentAlignment = Alignment.Center) {
-                            Text("剧透媒体 · 点击揭开预览", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                        }
-                    }
-                } else MessagePicture(media, openViewer, onLongPress, transfer = transfer)
-            }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                if (media.kind in listOf(MediaKind.Photo, MediaKind.Document, MediaKind.Voice, MediaKind.Audio, MediaKind.Video)) {
-                    Text(
-                        if (media.file == null) "未下载到本机" else "本机文件",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (openViewer != null) {
-                    TextButton(onClick = openViewer, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                        Text(
-                            when {
-                                media.kind == MediaKind.Location -> "打开地图"
-                                media.kind == MediaKind.Contact -> "查看联系人"
-                                media.secretTtlSeconds > 0 -> "查看限时媒体"
-                                else -> "打开本机媒体"
-                            }
-                        )
-                    }
-                }
-            }
-            if (audioEnabled && media.secretTtlSeconds == 0 && (media.kind == MediaKind.Voice || media.kind == MediaKind.Audio)) {
-                val src = sourceForPlayback
-                val accountActivated = runCatching {
-                    org.telegram.messenger.UserConfig.getInstance(accountSlot).isClientActivated
-                }.getOrDefault(false)
-                if (shouldUseNativeAudioPlayer(src, media.file != null, accountActivated)) {
-                    // P2-B2: real messages play through MediaController so playback survives navigation.
-                    NativeMessageAudioPlayer(accountSlot, src!!, isVoice = media.kind == MediaKind.Voice)
-                } else {
-                    media.file?.let { LocalPlayback(it, waveform = media.waveform, isVoice = media.kind == MediaKind.Voice) }
-                }
-            }
-        }
+    // Last, so that they are on top of the links that they cover.
+    if (onReveal != null) entities.filter { it is TLRPC.TL_messageEntitySpoiler && isValidEntityRange(text, it.offset, it.length) }.forEach {
+        addLink(LinkAnnotation.Clickable("spoiler:${it.offset}") { onReveal() }, it.offset, it.offset + it.length)
     }
 }

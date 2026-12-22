@@ -160,7 +160,7 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
         }
         fetch(message(5, "原来的话"))
         check(elsewhere().let { it.replyPreview == "原来的话" && !it.replyMissing }) { "The copy from the server: ${elsewhere().replyPreview}" }
-        check(enrichCachedMessage(elsewhere(), key.account.slot).replyPreview == "其他会话：原来的话") { "It does not say that this is from elsewhere" }
+        check(enrichCachedMessage(elsewhere(), key.account.slot).let { it.replySender == "其他会话" && it.replyPreview == "原来的话" }) { "It does not say that this is from elsewhere" }
         fetch(message(6, "别的话"))
         check(elsewhere().replyMissing) { "The copy is of another message" }
         fetch(TLRPC.TL_messageEmpty().apply { id = 5 })
@@ -251,14 +251,14 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
         picture.writeBytes(byteArrayOf(1, 2, 3))
         picture.setLastModified(System.currentTimeMillis() + 2000)
         runBlocking { withContext(Dispatchers.Main) { history.refresh() } }
-        await("corrupt image visible retry") { has("图片缓存不可用，点击重试") }
+        await("corrupt image visible retry") { has("图片无法显示，点按重试") }
         picture.writeBytes(validImage)
-        tap("图片缓存不可用，点击重试")
-        await("image retry decodes replaced file") { !has("图片缓存不可用，点击重试") && nodes().any { it.contentDescription?.toString() == "图片" } }
+        tap("图片无法显示，点按重试")
+        await("image retry decodes replaced file") { !has("图片无法显示，点按重试") && nodes().any { it.contentDescription?.toString() == "图片" } }
         runBlocking { withContext(Dispatchers.Main) { position.scrollToItem(history.messages.indexOfFirst { it.id == 233 }) } }
-        await("local voice action") { has("播放本机音频") }
-        tap("播放本机音频"); await("local audio starts") { has("暂停播放") }
-        tap("暂停播放"); await("local audio pauses") { has("继续播放") }
+        await("local voice action") { hasDescription("播放") }
+        tapDescription("播放"); await("local audio starts") { hasDescription("暂停播放") }
+        tapDescription("暂停播放"); await("local audio pauses") { hasDescription("继续播放") }
         capture("audio")
         runBlocking { withContext(Dispatchers.Main) { position.scrollToItem(history.messages.lastIndex, 12) } }
         await("automatic older page") { history.messages.size >= 199 && !history.loading }
@@ -330,8 +330,8 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
                 }
             }
         }
-        await("explicit target wins over the saved position") { store.read(key).anchor == 190 && has("最新消息") }
-        tap("最新消息")
+        await("explicit target wins over the saved position") { store.read(key).anchor == 190 && hasDescription("滚动到底部") }
+        tapDescription("滚动到底部")
         await("latest does not restore the notification target again") {
             !jump.hasNewer && jumpPosition.firstVisibleItemIndex == 0 && store.read(key).anchor == 237
         }

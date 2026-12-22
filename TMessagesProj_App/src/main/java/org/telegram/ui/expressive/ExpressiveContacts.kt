@@ -267,10 +267,19 @@ internal fun ExpressiveContactsBody(
             )
         )
         Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp),
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            @Composable
+            fun action(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onClick: () -> Unit) = AssistChip(
+                onClick, label = { Text(label) }, leadingIcon = { Icon(icon, null, Modifier.size(16.dp)) }, shape = RoundedCornerShape(16.dp)
+            )
+            action("新建群组", ExpressiveIcons.Add, quickActions.onNewGroup)
+            action("新建频道", ExpressiveIcons.Channel, quickActions.onNewChannel)
+            action("添加联系人", ExpressiveIcons.Contacts, quickActions.onAddContact)
+            quickActions.onSyncContacts?.let { action("同步通讯录", ExpressiveIcons.Refresh, it) }
+            Spacer(Modifier.width(8.dp))
             ContactSort.entries.forEach { mode ->
                 FilterChip(
                     selected = sort == mode,
@@ -280,38 +289,11 @@ internal fun ExpressiveContactsBody(
                     shape = RoundedCornerShape(16.dp)
                 )
             }
-            Spacer(Modifier.width(8.dp))
-            Text("联系人 · ${filtered.size}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FilledTonalButton(onClick = quickActions.onNewGroup, shape = RoundedCornerShape(16.dp), modifier = Modifier.heightIn(min = 42.dp)) {
-                Icon(ExpressiveIcons.Add, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("新建群组")
-            }
-            FilledTonalButton(onClick = quickActions.onNewChannel, shape = RoundedCornerShape(16.dp), modifier = Modifier.heightIn(min = 42.dp)) {
-                Icon(ExpressiveIcons.Channel, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("新建频道")
-            }
-            FilledTonalButton(onClick = quickActions.onAddContact, shape = RoundedCornerShape(16.dp), modifier = Modifier.heightIn(min = 42.dp)) {
-                Icon(ExpressiveIcons.Contacts, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("添加联系人")
-            }
-            quickActions.onSyncContacts?.let { sync ->
-                FilledTonalButton(onClick = sync, shape = RoundedCornerShape(16.dp), modifier = Modifier.heightIn(min = 42.dp)) {
-                    Text("同步通讯录")
-                }
-            }
         }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             if (filtered.isEmpty()) {
                 item("contacts-empty") {
@@ -346,7 +328,7 @@ internal fun ExpressiveContactsBody(
                     )
                 ) {
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {

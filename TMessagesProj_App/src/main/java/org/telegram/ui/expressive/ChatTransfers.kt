@@ -6,7 +6,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -133,7 +132,7 @@ internal suspend fun cancelActiveUpload(
 }
 
 @Composable internal fun NativeUploadActions(
-    key: ChatKey, message: CachedMessage, sender: SendMessagesHelper, onRefresh: () -> Unit, badge: TransferBadge? = null
+    key: ChatKey, message: CachedMessage, sender: SendMessagesHelper, badge: TransferBadge, onRefresh: () -> Unit, onFailure: (String) -> Unit = {}
 ) {
     val source = message.source ?: return
     val attempt = sender.getUploadAttempt(message.id, key.dialogId, source.random_id)
@@ -160,7 +159,7 @@ internal suspend fun cancelActiveUpload(
                 loadCachedMessage(key, message.id).also { checkIdentity() }
             }
         })
-        MediaTransferActions(transfer, true, onRefresh, badge)
+        MediaTransferActions(transfer, true, badge, onRefresh, onFailure)
     }
 }
 
@@ -171,74 +170,46 @@ internal fun formattedFileSize(source: TLRPC.Message?): String {
     return if (bytes > 0L) AndroidUtilities.formatFileSize(bytes) else ""
 }
 
-/** Shows a transfer on top of the picture that it belongs to: with the [size] of the file, or without any text where there is no room for it. */
-internal data class TransferBadge(val size: String)
+/**
+ * Shows a transfer on top of the picture or the icon that it belongs to: with the [size] of the file, or without any text where that stands
+ * beside it or there is no room.
+ */
+internal data class TransferBadge(val size: String, val onPicture: Boolean = true)
 
-@Composable internal fun MediaTransferActions(transfer: MediaTransfer, upload: Boolean, onRefresh: () -> Unit, badge: TransferBadge? = null) {
+/** Lets a tap anywhere on a file start its download, and not only one on the small button. */
+internal class TransferTap { var start by mutableStateOf<(() -> Unit)?>(null) }
+internal val LocalTransferTap = compositionLocalOf<TransferTap?> { null }
+
+/** A tap starts a download or stops what is under way. [onFailure] is told why if that does not work. */
+@Composable internal fun MediaTransferActions(
+    transfer: MediaTransfer, upload: Boolean, badge: TransferBadge, onRefresh: () -> Unit, onFailure: (String) -> Unit = {}
+) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var failed by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
     val state = transfer.state()
+    val latest by rememberUpdatedState(transfer)
     val active = LocalChatMediaActive.current
     LaunchedEffect(active) { if (!active) confirm = false }
     fun action(cancel: Boolean) {
         if (busy) return
-        busy = true; error = null
+        busy = true; failed = false
         scope.launch {
-            try { if (cancel) transfer.cancel() else transfer.start() }
+            try { if (cancel) latest.cancel() else latest.start() }
             catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-            catch (failure: Exception) { error = failure.message }
+            catch (failure: Exception) { failed = true; onFailure(failure.message ?: "操作失败，请重试。") }
             finally { busy = false; confirm = false; onRefresh() }
         }
     }
-    if (upload && state.uploaded) {
-        // Upload completion has no message receipt yet. This file is no longer cancellable here.
-        Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-            Text(if (badge == null) "上传完成，等待确认" else "等待确认", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                style = MaterialTheme.typography.labelMedium)
-        }
-        return
+    val tap = LocalTransferTap.current
+    if (tap != null) DisposableEffect(tap, upload, state.running) {
+        tap.start = if (upload || state.running) null else ({ action(cancel = false) })
+        onDispose { tap.start = null }
     }
-    if (badge != null) {
-        TransferOnPicture(state, badge, upload, failed = (error ?: state.error) != null, enabled = !busy) {
-            if (upload) confirm = true else action(cancel = state.running)
-        }
-    } else if (state.running) {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (state.fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)))
-                else LinearProgressIndicator(progress = { state.fraction.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)))
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(
-                        transferLabel(upload, state.fraction),
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                    TextButton(
-                        enabled = !busy,
-                        onClick = { if (upload) confirm = true else action(true) },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) { Text(if (upload) "取消本次发送" else "取消下载") }
-                }
-            }
-        }
-    } else if (!upload) {
-        FilledTonalButton(
-            enabled = !busy,
-            onClick = { action(false) },
-            shape = RoundedCornerShape(14.dp),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-        ) {
-            Icon(ExpressiveIcons.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("下载 / 重试下载")
-        }
+    TransferOnPicture(state, badge, upload, failed = failed || state.error != null, enabled = !busy) {
+        if (upload) confirm = true else action(cancel = state.running)
     }
-    if (badge == null) (error ?: state.error)?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     if (confirm && state.running) AlertDialog(onDismissRequest = { if (!busy) confirm = false }, title = { Text("取消本次发送？") }, text = {
         Text("停止上传并移除待发消息。已交付服务器的消息可能无法取消，请刷新核对。")
     }, confirmButton = { TextButton(enabled = !busy, onClick = { action(true) }) { Text("确认取消发送") } },
@@ -250,7 +221,8 @@ private fun TransferOnPicture(state: TransferState, badge: TransferBadge, upload
     var shown by remember { mutableStateOf(false) }
     // A picture that loads by itself is usually here before anyone could read this.
     LaunchedEffect(Unit) { delay(300); shown = true }
-    if (!shown || (upload && !state.running)) return
+    // Once a file is up, nothing can stop it here, and there is no receipt of the message yet.
+    if (!shown || upload && !state.running && !state.uploaded) return
     val percent = state.fraction?.takeUnless { upload && it <= 0f }?.let { "${(it * 100).toInt()}%" }.orEmpty()
     val label = when {
         state.running -> percent
@@ -258,19 +230,22 @@ private fun TransferOnPicture(state: TransferState, badge: TransferBadge, upload
         else -> badge.size
     }
     val description = when {
+        state.uploaded -> "等待确认"
         state.running -> transferLabel(upload, state.fraction) + " · 点按取消"
         failed -> "下载失败，点按重试"
         else -> "下载 ${badge.size}"
     }.trim()
+    val ink = if (badge.onPicture) Color.White else MaterialTheme.colorScheme.onPrimary
     Surface(
-        onClick = onClick, enabled = enabled, shape = RoundedCornerShape(18.dp), color = Color.Black.copy(alpha = 0.6f), contentColor = Color.White,
+        onClick = onClick, enabled = enabled && !state.uploaded, shape = RoundedCornerShape(21.dp), contentColor = ink,
+        color = if (badge.onPicture) Color.Black.copy(alpha = 0.6f) else MaterialTheme.colorScheme.primary,
         modifier = Modifier.semantics { contentDescription = description }
     ) {
-        Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.padding(if (badge.onPicture) 8.dp else 11.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             when {
-                !state.running -> Icon(if (failed) ExpressiveIcons.Refresh else ExpressiveIcons.Download, contentDescription = null, modifier = Modifier.size(20.dp))
-                state.fraction == null -> CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
-                else -> CircularProgressIndicator({ state.fraction.coerceIn(0f, 1f) }, Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp, trackColor = Color.White.copy(alpha = 0.3f))
+                !state.running && !state.uploaded -> Icon(if (failed) ExpressiveIcons.Refresh else ExpressiveIcons.Download, contentDescription = null, modifier = Modifier.size(20.dp))
+                state.fraction == null -> CircularProgressIndicator(Modifier.size(20.dp), color = ink, strokeWidth = 2.dp)
+                else -> CircularProgressIndicator({ state.fraction.coerceIn(0f, 1f) }, Modifier.size(20.dp), color = ink, strokeWidth = 2.dp, trackColor = ink.copy(alpha = 0.3f))
             }
             if (label.isNotEmpty() && badge.size.isNotEmpty()) Text(label, Modifier.padding(end = 4.dp), style = MaterialTheme.typography.labelMedium)
         }
@@ -313,10 +288,12 @@ internal fun transferLabel(upload: Boolean, fraction: Float?): String = when {
     else -> (if (upload) "上传中" else "下载中") + " ${(fraction * 100).toInt()}%"
 }
 
-@Composable internal fun NativeMessageTransfer(key: ChatKey, message: CachedMessage, onRefresh: () -> Unit, badge: TransferBadge? = null) {
+@Composable internal fun NativeMessageTransfer(
+    key: ChatKey, message: CachedMessage, badge: TransferBadge, onRefresh: () -> Unit, onFailure: (String) -> Unit = {}
+) {
     val source = message.source ?: return
     if (message.media != null && hasUpload(source) && message.isOutgoingSubmission(MessageObject.MESSAGE_SEND_STATE_SENDING)) {
-        NativeUploadActions(key, message, SendMessagesHelper.getInstance(key.account.slot), onRefresh, badge)
+        NativeUploadActions(key, message, SendMessagesHelper.getInstance(key.account.slot), badge, onRefresh, onFailure)
         return
     }
     if (!hasRemoteMedia(source)) return
@@ -345,5 +322,7 @@ internal fun transferLabel(upload: Boolean, fraction: Float?): String = when {
     if (target.alreadyLocal) return
     val native = target.native ?: return
     var state by rememberTransferState(key.account.slot, target.filename) { native.state() }
-    MediaTransferActions(MediaTransfer({ state }, { native.start(); state = TransferState(true) }, { native.cancel(); state = TransferState() }), false, onRefresh, badge)
+    MediaTransferActions(
+        MediaTransfer({ state }, { native.start(); state = TransferState(true) }, { native.cancel(); state = TransferState() }), false, badge, onRefresh, onFailure
+    )
 }

@@ -118,14 +118,11 @@ internal fun TwoStepPasswordCard(accountSlot: Int) {
         reloadInfo()
     }
 
-    SettingsCard("云端两步验证密码（2FA）") {
+    SettingsCard("两步验证密码") {
         val info = pwdInfo
         when {
             loading -> {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Text("正在查询云端两步验证状态…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
             }
             info == null -> {
                 error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
@@ -135,14 +132,14 @@ internal fun TwoStepPasswordCard(accountSlot: Int) {
                 Text(
                     if (info.has_password) {
                         buildString {
-                            append("已开启两步验证密码")
+                            append("已开启")
                             if (!info.hint.isNullOrBlank()) append("（提示：${info.hint}）")
                             if (!info.email_unconfirmed_pattern.isNullOrBlank()) {
                                 append("\n待确认恢复邮箱：${info.email_unconfirmed_pattern}")
                             }
                         }
                     } else {
-                        "未开启云端两步验证密码。开启后，在新设备登录需额外验证此密码。"
+                        "开启后，在新设备登录要多输一次这个密码。"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

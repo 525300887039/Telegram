@@ -1501,10 +1501,7 @@ internal fun SendOptionsDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("静音发送", style = MaterialTheme.typography.titleSmall)
-                        Text("接收方收到消息时不响铃或震动提醒", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                    Text("静音发送", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
                     Switch(checked = silent, onCheckedChange = { silent = it })
                 }
                 Row(
@@ -1512,10 +1509,7 @@ internal fun SendOptionsDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("链接预览", style = MaterialTheme.typography.titleSmall)
-                        Text("为本次消息中的链接生成网页预览卡片", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                    Text("链接预览", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
                     Switch(checked = linkPreview, onCheckedChange = { linkPreview = it })
                 }
                 if (allowSchedule) {

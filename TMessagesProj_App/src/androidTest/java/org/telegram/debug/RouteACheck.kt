@@ -139,6 +139,7 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
     ))
     var unread by mutableIntStateOf(3)
     var failCloud by mutableStateOf(false)
+    var goesOn by mutableStateOf(false)
     val cloudOffsets = mutableListOf<Int>()
     var editedTo: Pair<Int, String>? = null
     var deletedSpec: Pair<Int, Boolean>? = null
@@ -211,6 +212,8 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
                                 cloudHistory = cloudLoader,
                                 onLoadCloudLatest = { scope.launch { cloudLoader.load(0, 30) } },
                                 onLoadCloudOlder = { offset -> scope.launch { cloudLoader.load(offset, 30) } },
+                                hasOlder = goesOn && !cloudLoader.exhausted,
+                                onOlder = { scope.launch { cloudLoader.load(messages.last().id, 30) } },
                                 unreadCount = unread,
                                 onMarkRead = { unread = 0 },
                                 messageActions = actions,
@@ -221,26 +224,28 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
                 }
             }
         }
-        await("cloud chat mounted") { hasDescription("更多会话操作") && has("标为已读 (3)") && has("部分消息未缓存 · 拉取缺失历史") && has("加载更早云端消息") }
+        await("cloud chat mounted") { hasDescription("更多会话操作") && has("部分消息未加载 · 点按加载") }
         capture("cloud-chat")
 
         // Explicit mark as read
+        tapDescription("更多会话操作")
+        await("chat menu") { has("标为已读 (3)") && has("重新加载") }
         tap("标为已读 (3)")
-        await("marked as read") { unread == 0 && !has("标为已读 (3)") && has("已标记为已读") }
+        await("marked as read") { unread == 0 && has("已标记为已读") }
         tap("知道了")
 
         // Cloud error + retry
         failCloud = true
         tapDescription("更多会话操作")
-        await("history menu") { has("拉取云端") && has("刷新缓存") }
-        tap("拉取云端")
-        await("cloud error shown") { has("模拟云端网络异常") && has("重试云端拉取") }
-        tap("重试云端拉取")
+        await("nothing is unread any more") { has("重新加载") && !has("标为已读 (3)") }
+        tap("重新加载")
+        await("cloud error shown") { has("模拟云端网络异常") && has("重试") }
+        tap("重试")
         await("cloud latest fetched") { has("云端拉取的最新消息") && !has("模拟云端网络异常") }
 
         // Gap fill
-        tap("部分消息未缓存 · 拉取缺失历史")
-        await("gap filled") { has("补齐的缺失历史消息") && !has("部分消息未缓存 · 拉取缺失历史") }
+        tap("部分消息未加载 · 点按加载")
+        await("gap filled") { has("补齐的缺失历史消息") && !has("部分消息未加载 · 点按加载") }
 
         // Older cloud fetch -> exhausted
         // Drag the reversed list toward older messages (needed on short / landscape screens such as MuMu).
@@ -256,11 +261,10 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
             val up = android.view.MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(), android.view.MotionEvent.ACTION_UP, listBounds.exactCenterX(), listBounds.bottom - 80f, 0)
             sendPointerSync(up); up.recycle(); settle()
         }
-        repeat(4) { if (!has("加载更早云端消息")) swipeTowardOlder() }
-        tap("加载更早云端消息")
-        await("older cloud loader exhausted") { cloudLoader.exhausted }
-        repeat(3) { if (!has("已加载全部云端历史")) swipeTowardOlder() }
-        await("older cloud exhausted") { has("已加载全部云端历史") && cloudLoader.exhausted }
+        runOnMainSync { goesOn = true }
+        await("what is older comes without a tap") { cloudLoader.exhausted && !has("加载更早消息") }
+        repeat(3) { if (!has("最早的一条云端消息")) swipeTowardOlder() }
+        await("the first message of all") { has("最早的一条云端消息") }
         check(cloudOffsets.containsAll(listOf(0, 20, 10)))
 
         // Drag the reversed list back toward newer messages (undoes swipeTowardOlder).
@@ -278,16 +282,10 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         }
 
         fun menuButtonFor(messageText: String): android.view.accessibility.AccessibilityNodeInfo? =
-            nodes().filter { it.text?.toString() == "操作" }.firstOrNull { btn ->
-                val parentText = generateSequence(btn.parent) { it.parent }.take(3).flatMap { p ->
-                    (0 until p.childCount).mapNotNull { i -> p.getChild(i)?.text?.toString() }
-                }.toList()
-                parentText.any { it.contains(messageText) }
-            }
+            nodes().firstOrNull { it.text?.toString() == messageText }
 
-        // Helper to locate and open the "操作" menu on the bubble containing [messageText]. The steps above
-        // scroll toward older history; on short or landscape screens (e.g. a 1600px-tall tablet) the target
-        // bubble then sits under the composer, so scroll it back instead of tapping another bubble's menu.
+        // A tap on the message opens its menu. The steps above scroll toward older history; on short or landscape
+        // screens (e.g. a 1600px-tall tablet) the bubble then sits under the composer, so scroll it back.
         fun openMenuFor(messageText: String) {
             var targetOp = menuButtonFor(messageText)
             repeat(6) {
@@ -296,7 +294,7 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
                     targetOp = menuButtonFor(messageText)
                 }
             }
-            var node = checkNotNull(targetOp) { "No 操作 button found for \"$messageText\"" }
+            var node = checkNotNull(targetOp) { "No message \"$messageText\"" }
             while (!node.isClickable) node = checkNotNull(node.parent)
             check(node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
             settle()
@@ -309,7 +307,7 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
 
         // Copy text
         tap("复制文字")
-        await("copied feedback") { has("已复制到剪贴板") }
+        await("copied feedback") { has("已复制") }
         runOnMainSync {
             val clip = (targetContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).primaryClip
             check(clip?.getItemAt(0)?.text?.toString() == "路线 A 待编辑消息") { "Clipboard mismatch: ${clip?.getItemAt(0)?.text}" }
@@ -363,8 +361,8 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         await("reaction chip toggled off") { reactedOps.size == 2 && reactedOps.last().second.isEmpty() && !has("🔥 1") }
 
         // In-chat search: open search bar, match multiple messages, navigate older match, then close
-        tap("搜索")
-        await("in-chat search open") { has("收起搜索") }
+        tapDescription("搜索")
+        await("in-chat search open") { hasDescription("收起搜索") }
         val searchBox = nodes().first { it.className == "android.widget.EditText" }
         check(searchBox.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "消息")
@@ -383,8 +381,8 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         tap("更早一条")
         await("in-chat search navigated") { has("命中 2 / 4") }
         capture("search")
-        tap("收起搜索")
-        await("in-chat search closed") { has("搜索") && !has("更早一条") }
+        tapDescription("收起搜索")
+        await("in-chat search closed") { hasDescription("搜索") && !has("更早一条") }
 
         // Re-open menu on #20 -> Delete
         openMenuFor("路线 A 已编辑内容")

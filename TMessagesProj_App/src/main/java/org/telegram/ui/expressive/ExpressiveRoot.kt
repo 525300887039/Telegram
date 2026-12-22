@@ -501,9 +501,14 @@ internal fun ExpressiveRootScreen(
             val windowClass = expressiveWindowClass(maxWidth)
             val isExpanded = windowClass == ExpressiveWindowClass.Expanded
             val isCompact = windowClass == ExpressiveWindowClass.Compact
+            val chatBar = remember { ChatBarSlot() }
+            val chatTools: @Composable () -> Unit = {
+                if (destination is ExpressiveDestination.Chat || destination is ExpressiveDestination.ChannelComments) chatBar.tools?.invoke()
+            }
             CompositionLocalProvider(
                 LocalExpressiveWindowClass provides windowClass,
-                LocalReducedMotion provides reducedMotion
+                LocalReducedMotion provides reducedMotion,
+                LocalChatBar provides chatBar
             ) {
                 val detailTitleContent: @Composable () -> Unit = {
                     when (destination) {
@@ -523,7 +528,7 @@ internal fun ExpressiveRootScreen(
                                     // P1-1: typing state of the forum topic currently opened inside this chat.
                                     val headerTopicId = nav.topicFor(sel)
                                     val liveHeader = rememberChatHeaderSubtitle(sel, headerTopicId)
-                                    Text(
+                                    if (liveHeader.text.isNotEmpty()) Text(
                                         liveHeader.text,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (liveHeader.highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -534,20 +539,17 @@ internal fun ExpressiveRootScreen(
                             }
                         }
                         is ExpressiveDestination.Profile -> {
-                            Column {
-                                Text("资料", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
+                            Text("资料", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         is ExpressiveDestination.GroupManagement -> {
                             Column {
-                                Text("群组与话题管理", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("群管理", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                         is ExpressiveDestination.ChannelComments -> {
                             Column {
-                                Text("频道评论", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("评论", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
@@ -561,22 +563,16 @@ internal fun ExpressiveRootScreen(
                             Text("添加联系人", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         is ExpressiveDestination.SettingsSub -> {
-                            Column {
-                                Text(destination.section.title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("Expressive 设置", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
+                            Text(destination.section.title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         is ExpressiveDestination.ReactionRank -> {
                             Column {
-                                Text("Reaction 排行", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("回应排行", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                         is ExpressiveDestination.ShareSheet -> {
-                            Column {
-                                Text("分享到 Expressive", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("选择目标聊天", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
+                            Text("分享给…", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         ExpressiveDestination.Home -> {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -643,6 +639,7 @@ internal fun ExpressiveRootScreen(
                                 }
                             },
                             actions = {
+                                chatTools()
                                 if (isCompact && !inSubScreen && nav.homeTab == HomeTab.Chats && openSavedMessages != null) {
                                     IconButton(onClick = openSavedMessages) {
                                         Icon(ExpressiveIcons.Bookmark, contentDescription = "收藏消息", modifier = Modifier.size(22.dp))
@@ -971,6 +968,7 @@ internal fun ExpressiveRootScreen(
                                         Box(Modifier.weight(1f)) {
                                             detailTitleContent()
                                         }
+                                        chatTools()
                                     }
                                 }
                                 HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -1263,14 +1261,6 @@ internal fun ExpressiveRootScreen(
                             },
                             tabsEnabled = launcherHome || realDialogs,
                             hasDetail = inSubScreen,
-                            onNewChat = if (launcherHome) ({
-                                if (windowClass != ExpressiveWindowClass.Expanded) {
-                                    nav.resetToHome(HomeTab.Contacts)
-                                    onInChatChanged(false)
-                                } else {
-                                    nav.homeTab = HomeTab.Contacts
-                                }
-                            }) else null,
                             onOpenSavedMessages = openSavedMessages,
                             savedMessagesSelected = savedMessagesSelected,
                             railHeader = if (isExpanded && !launcherHome) ({

@@ -328,18 +328,6 @@ internal fun SyncHistoryEffect(
 
 @Composable
 internal fun CloudHistoryStatus(loader: CloudHistoryLoader, onRetry: () -> Unit) {
-    if (loader.loading) {
-        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
-            Row(
-                Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-                Text("正在从云端拉取历史消息…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-    }
     loader.error?.let { message ->
         Surface(
             color = MaterialTheme.colorScheme.errorContainer,
@@ -353,7 +341,7 @@ internal fun CloudHistoryStatus(loader: CloudHistoryLoader, onRetry: () -> Unit)
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(message, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = onRetry) { Text("重试云端拉取") }
+                TextButton(onClick = onRetry) { Text(Ex.retry) }
             }
         }
     }

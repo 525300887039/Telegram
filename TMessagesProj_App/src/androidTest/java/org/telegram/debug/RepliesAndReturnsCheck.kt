@@ -109,7 +109,8 @@ internal fun ReadOnlyDialogsCheck.checkReplyBar(activity: Activity, store: ChatD
     val asked = Collections.synchronizedList(ArrayList<List<Int>>())
     val opened = Collections.synchronizedList(ArrayList<Pair<Long, Int>>())
     fun reply(id: Int, missing: Boolean) = channelPost(9247, id).shown().copy(
-        replyToMsgId = 5, replyToDialogId = -8, replyMissing = missing, replyPreview = if (missing) "原消息未加载" else "示例频道：很久以前的话"
+        replyToMsgId = 5, replyToDialogId = -8, replyMissing = missing,
+        replySender = if (missing) "" else "示例频道", replyPreview = if (missing) "原消息未加载" else "很久以前的话"
     )
     var rows by mutableStateOf((60 downTo 1).map { if (it == 60 || it == 10) reply(it, missing = true) else channelPost(9247, it).shown() })
     var underCall by mutableStateOf(true)
@@ -119,7 +120,7 @@ internal fun ReadOnlyDialogsCheck.checkReplyBar(activity: Activity, store: ChatD
             CachedChatBody(ChatKey(DialogAccount(0, 101, 89), -9247), Result.success(rows), store, messageActions = actions, onOpenPeer = { dialog, message -> opened += dialog to message }, onRefresh = {})
         }
     }
-    await("the chat") { has("消息 60") && has("回复：原消息未加载") }
+    await("the chat") { has("消息 60") && has("原消息未加载") }
     SystemClock.sleep(500)
     check(asked.isEmpty()) { "Asked under a full-screen call: $asked" }
     runOnMainSync { underCall = false }
@@ -129,14 +130,14 @@ internal fun ReadOnlyDialogsCheck.checkReplyBar(activity: Activity, store: ChatD
     SystemClock.sleep(500)
     check(asked.size == 1) { "Asked once more: $asked" }
     runOnMainSync { rows = rows.map { if (it.id == 60) reply(60, missing = false) else it } }
-    await("the answer") { has("回复：示例频道：很久以前的话") }
-    tap("回复：示例频道：很久以前的话")
+    await("the answer") { has("示例频道") && has("很久以前的话") }
+    tap("很久以前的话")
     await("it leads to the chat that it is from") { opened.toList() == listOf(-8L to 5) }
-    val bar = generateSequence(nodes().first { it.text?.toString() == "回复：示例频道：很久以前的话" }) { it.parent }.first { it.isLongClickable }
+    val bar = generateSequence(nodes().first { it.text?.toString() == "很久以前的话" }) { it.parent }.first { it.isLongClickable }
     check(bar.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) { "It swallows a long press" }
     await("held down, it selects the message") { has("已选 1 条消息") }
-    tap("退出多选")
-    await("selection closed") { !has("退出多选") }
+    tapDescription("退出多选")
+    await("selection closed") { !hasDescription("退出多选") }
     runOnMainSync { rows = rows.map { if (it.id == 60) reply(60, missing = true) else it } }
     await("lost again, it is asked for again") { asked.toList() == listOf(listOf(60, 10), listOf(60)) }
 }
@@ -409,15 +410,13 @@ internal fun ReadOnlyDialogsCheck.checkSharedCards(activity: Activity, store: Ch
         show(activity) {
             CachedChatBody(ChatKey(DialogAccount(0, 101, 91), -9249), Result.success(rows), store, messageActions = ChatMessageActions(), onOpenPeer = { dialog, message -> opened += dialog to message }, onRefresh = {})
         }
-        await("the cards") { has("人民公园") && has("打开地图") && has("李雷") && has("韩梅梅") }
-        for (way in listOf("打开地图", "人民公园")) {
-            val map = leaving(way)
-            check(map.action == Intent.ACTION_VIEW && map.dataString == "geo:31.234500,121.473700?q=31.234500,121.473700(${Uri.encode("人民公园")})") { "$way: $map" }
-        }
+        await("the cards") { has("人民公园") && has("李雷") && has("韩梅梅") }
+        val map = leaving("人民公园")
+        check(map.action == Intent.ACTION_VIEW && map.dataString == "geo:31.234500,121.473700?q=31.234500,121.473700(${Uri.encode("人民公园")})") { "$map" }
         without = setOf("geo")
-        check(leaving("打开地图").dataString.orEmpty().startsWith("https://www.openstreetmap.org/?mlat=31.234500&mlon=121.473700")) { "Without a map: ${left.single()}" }
+        check(leaving("人民公园").dataString.orEmpty().startsWith("https://www.openstreetmap.org/?mlat=31.234500&mlon=121.473700")) { "Without a map: ${left.single()}" }
         without = setOf("geo", "https")
-        tap("打开地图")
+        tap("人民公园")
         await("nothing can show it") { has("没有可以显示地图的应用") && has("知道了") }
         tap("知道了")
         await("venue visible after dismissing the error") { !has("没有可以显示地图的应用") && has("人民公园") }
@@ -427,8 +426,8 @@ internal fun ReadOnlyDialogsCheck.checkSharedCards(activity: Activity, store: Ch
         await("held down, it selects the message") { has("已选 1 条消息") }
         tap("李雷")
         await("while selecting, a tap selects") { has("已选 2 条消息") }
-        tap("退出多选")
-        await("selection closed") { !has("退出多选") }
+        tapDescription("退出多选")
+        await("selection closed") { !hasDescription("退出多选") }
 
         card("李雷", "查看资料")
         check(has("+12025550123")) { "The number cannot be called like this" }

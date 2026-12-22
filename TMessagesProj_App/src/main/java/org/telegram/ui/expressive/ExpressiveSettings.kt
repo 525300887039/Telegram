@@ -11,6 +11,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -132,20 +133,20 @@ internal fun ExpressiveSettingsScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         state = listState,
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         // 1. Current account & multi-account card
         item("settings-account") {
-            SettingsCard(Ex.settingsAccount) {
+            SettingsCard(null) {
                 if (activeAccount != null) {
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        ExpressiveAvatar(activeAccount.name, activeAccount.userId, PeerKind.User, activeAccount.avatarFile, size = 54.dp)
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        ExpressiveAvatar(activeAccount.name, activeAccount.userId, PeerKind.User, activeAccount.avatarFile, size = 52.dp)
+                        Column(Modifier.weight(1f)) {
                             Text(activeAccount.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                             val sub = listOf(activeAccount.phone, activeAccount.username).filter { it.isNotBlank() }.joinToString(" · ")
                             if (sub.isNotBlank()) {
@@ -155,63 +156,37 @@ internal fun ExpressiveSettingsScreen(
                                 Text(activeAccount.about, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
+                        TextButton(onClick = callbacks.onEditProfile) { Text("编辑资料") }
                     }
-                    if (state.accounts.size > 1) {
-                        HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                        Text("切换账号", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        state.accounts.forEach { acc ->
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (acc.active) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f) else MaterialTheme.colorScheme.surface,
-                                modifier = Modifier.fillMaxWidth().clickable(enabled = !acc.active) { callbacks.onSwitchAccount(acc.slot) }
-                            ) {
-                                Row(
-                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    ExpressiveAvatar(acc.name, acc.userId, PeerKind.User, acc.avatarFile, size = 34.dp, account = acc.slot)
-                                    Column(Modifier.weight(1f)) {
-                                        Text(acc.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                        Text("账号 ${acc.slot + 1}" + if (acc.active) " · 当前" else "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                    if (acc.active) Icon(ExpressiveIcons.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                }
-                            }
+                    state.accounts.filterNot { it.active }.forEach { acc ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable(onClickLabel = "切换到此账号") { callbacks.onSwitchAccount(acc.slot) }.heightIn(min = 48.dp).padding(start = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(21.dp)
+                        ) {
+                            ExpressiveAvatar(acc.name, acc.userId, PeerKind.User, acc.avatarFile, size = 34.dp, account = acc.slot)
+                            Text(acc.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(acc.phone, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 } else {
                     Text("尚未登录 Telegram 账号", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 val canAddAccount = remember(state) { findAvailableAuthSlot() != null }
-                if (!canAddAccount) {
-                    Text(
-                        "已达客户端最大账号数上限（${UserConfig.MAX_ACCOUNT_COUNT}）",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton(
                         onClick = callbacks.onAddAccount,
                         enabled = canAddAccount,
-                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                        modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(16.dp)
-                    ) { Text("添加账号") }
+                    ) { Text(if (canAddAccount) "添加账号" else "账号已满（${UserConfig.MAX_ACCOUNT_COUNT}）") }
                     if (activeAccount != null) {
-                        FilledTonalButton(
-                            onClick = callbacks.onEditProfile,
-                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                        OutlinedButton(
+                            onClick = { logoutConfirmSlot = activeAccount.slot },
+                            modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(16.dp)
-                        ) { Text("编辑资料") }
+                        ) { Text("退出当前账号", color = MaterialTheme.colorScheme.error) }
                     }
-                }
-                if (activeAccount != null) {
-                    OutlinedButton(
-                        onClick = { logoutConfirmSlot = activeAccount.slot },
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
-                        shape = RoundedCornerShape(16.dp)
-                    ) { Text("退出当前账号", color = MaterialTheme.colorScheme.error) }
                 }
             }
         }
@@ -219,8 +194,7 @@ internal fun ExpressiveSettingsScreen(
         // 2. Expressive UI preferences card
         item("settings-expressive") {
             SettingsCard(Ex.settingsAppearance) {
-                Text("主题外观", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                SettingsChoices("主题") {
                     ExpressiveThemeMode.entries.forEach { mode ->
                         FilterChip(
                             selected = state.themeMode == mode,
@@ -233,8 +207,7 @@ internal fun ExpressiveSettingsScreen(
                 }
                 if (state.showDynamicColorOption) {
                     SettingsSwitchRow(
-                        title = "动态取色（Material You）",
-                        subtitle = "Android 12+ 随系统壁纸自动配色",
+                        title = "跟随系统壁纸配色",
                         checked = state.dynamicColor,
                         onCheckedChange = callbacks.onSetDynamicColor
                     )
@@ -248,21 +221,17 @@ internal fun ExpressiveSettingsScreen(
             SettingsCard(Ex.settingsChatMedia) {
                 SettingsSwitchRow(
                     title = "发送前二次确认",
-                    subtitle = "关闭时点击发送立即发出，开启时弹出确认核对框",
                     checked = state.confirmBeforeSend,
                     onCheckedChange = callbacks.onSetConfirmBeforeSend
                 )
-                HorizontalDivider()
                 SettingsSwitchRow(
-                    title = "自动下载可见媒体与头像",
-                    subtitle = "按需缓存当前可见的图片、头像、贴纸与 GIF",
+                    title = "自动下载看到的图片、头像、贴纸和 GIF",
                     checked = state.autoDownloadMedia,
                     onCheckedChange = callbacks.onSetAutoDownloadMedia
                 )
-                HorizontalDivider()
                 SettingsSwitchRow(
                     title = "自动标为已读",
-                    subtitle = "在屏幕上看过的消息会同步为已读；看过的 @ 和回应也会清掉角标",
+                    subtitle = "包括看过的 @ 和回应",
                     checked = state.autoMarkRead,
                     onCheckedChange = callbacks.onSetAutoMarkRead
                 )
@@ -271,16 +240,14 @@ internal fun ExpressiveSettingsScreen(
 
         // 3. Fork Enhancements Card (SharedConfig)
         item("settings-enhancements") {
-            SettingsCard("本分支增强功能") {
+            SettingsCard("增强功能") {
                 SettingsSwitchRow(
                     title = "去广告模式",
-                    subtitle = "屏蔽频道推广消息与视频广告",
+                    subtitle = "不显示频道推广和视频广告",
                     checked = state.adFreeEnabled,
                     onCheckedChange = callbacks.onSetAdFree
                 )
-                HorizontalDivider()
-                Text("下载速度提升", style = MaterialTheme.typography.titleSmall)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                SettingsChoices("下载加速") {
                     listOf(
                         SharedConfig.DOWNLOAD_SPEED_BOOST_NONE to "关闭",
                         SharedConfig.DOWNLOAD_SPEED_BOOST_AVERAGE to "均衡",
@@ -295,30 +262,25 @@ internal fun ExpressiveSettingsScreen(
                         )
                     }
                 }
-                HorizontalDivider()
                 Row(
-                    Modifier.fillMaxWidth().clickable { privacyExpanded = !privacyExpanded }.padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    Modifier.fillMaxWidth().clickable(onClickLabel = if (privacyExpanded) "收起" else "展开") { privacyExpanded = !privacyExpanded }.heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("隐私控制面板", style = MaterialTheme.typography.titleSmall)
-                        Text("防撤回、阅后即焚重复查看、受保护内容策略", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("隐私控制面板", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text("防撤回、阅后即焚、受保护内容", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    TextButton(onClick = { privacyExpanded = !privacyExpanded }) {
-                        Text(if (privacyExpanded) "收起" else "展开")
-                    }
+                    Icon(ExpressiveIcons.ArrowDown, null, Modifier.size(20.dp).rotate(if (privacyExpanded) 180f else 0f), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (privacyExpanded) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SettingsSwitchRow("防撤回（保留已删消息）", "仅本地归档，不改变服务端状态", state.antiDeleteEnabled, callbacks.onSetAntiDelete)
-                        SettingsSwitchRow("保留被删媒体文件", "配合防撤回保存本地媒体副本", state.keepDeletedMediaEnabled, callbacks.onSetKeepDeletedMedia)
-                        SettingsSwitchRow("阅后即焚重复查看", "允许在本机重复打开限时媒体", state.repeatViewOnceEnabled, callbacks.onSetRepeatViewOnce)
-                        SettingsSwitchRow("受保护内容允许复制保存", "绕过 noforwards 的本机复制/保存限制", state.protectedContentCopySaveEnabled, callbacks.onSetProtectedCopySave)
-                        SettingsSwitchRow("受保护内容允许转发副本", "以新副本方式转发受保护消息", state.protectedContentSendCopyEnabled, callbacks.onSetProtectedSendCopy)
-                        SettingsSwitchRow("禁用截屏保护（FLAG_SECURE）", "允许在受限页面截屏与录屏", state.disableFlagSecureEnabled, callbacks.onSetDisableFlagSecure)
-                        Text("本地归档保留天数", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        SettingsSwitchRow("防撤回（保留已删消息）", "只在本机保留", state.antiDeleteEnabled, callbacks.onSetAntiDelete)
+                        SettingsSwitchRow("保留被删媒体文件", "需要先开启防撤回", state.keepDeletedMediaEnabled, callbacks.onSetKeepDeletedMedia)
+                        SettingsSwitchRow("阅后即焚重复查看", "", state.repeatViewOnceEnabled, callbacks.onSetRepeatViewOnce)
+                        SettingsSwitchRow("受保护内容允许复制保存", "", state.protectedContentCopySaveEnabled, callbacks.onSetProtectedCopySave)
+                        SettingsSwitchRow("受保护内容允许转发副本", "作为新消息发出", state.protectedContentSendCopyEnabled, callbacks.onSetProtectedSendCopy)
+                        SettingsSwitchRow("允许在受保护页面截屏", "", state.disableFlagSecureEnabled, callbacks.onSetDisableFlagSecure)
+                        SettingsChoices("本机保留多久") {
                             listOf(7 to "7 天", 30 to "30 天", 90 to "90 天", 0 to "永久").forEach { (days, label) ->
                                 FilterChip(
                                     selected = state.localArchiveRetentionDays == days,
@@ -335,7 +297,7 @@ internal fun ExpressiveSettingsScreen(
 
         // 4. Native Telegram System Settings Bridge Card
         item("settings-native-bridge") {
-            SettingsCard("Telegram 系统设置") {
+            SettingsCard(null) {
                 listOf(
                     "notifications" to "通知与声音",
                     "privacy" to "隐私与安全",
@@ -344,19 +306,9 @@ internal fun ExpressiveSettingsScreen(
                     "folders" to "对话文件夹",
                     "proxy" to "代理设置",
                     "language" to "语言"
-                ).forEachIndexed { idx, (key, title) ->
-                    if (idx > 0) HorizontalDivider()
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clickable { callbacks.onOpenNativeSetting(key) }
-                            .padding(vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                ).forEach { (key, title) ->
+                    Box(Modifier.fillMaxWidth().clickable { callbacks.onOpenNativeSetting(key) }.heightIn(min = 44.dp), contentAlignment = Alignment.CenterStart) {
                         Text(title, style = MaterialTheme.typography.bodyLarge)
-                        Text("打开", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                     }
                 }
             }
@@ -382,24 +334,34 @@ internal fun ExpressiveSettingsScreen(
     }
 }
 
+/** A card of settings. It needs no title where what is in it says enough. */
 @Composable
-internal fun SettingsCard(title: String, content: @Composable ColumnScope.() -> Unit) {
+internal fun SettingsCard(title: String?, content: @Composable ColumnScope.() -> Unit) {
     Surface(
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (title != null) Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
             content()
         }
+    }
+}
+
+/** A choice between a few things: what it is about, and beside it the things. */
+@Composable
+internal fun SettingsChoices(label: String, choices: @Composable FlowRowScope.() -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.widthIn(min = 60.dp, max = 96.dp), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp), content = choices)
     }
 }
 
 @Composable
 internal fun SettingsSwitchRow(
     title: String,
-    subtitle: String,
+    subtitle: String = "",
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {

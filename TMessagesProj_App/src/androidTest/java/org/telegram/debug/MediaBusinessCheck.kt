@@ -363,7 +363,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         }
         tap("提交副本"); await("archived copy visible") { has("原生草稿 👋") }
         tap("关闭"); await("archive dialog closed") { !has("关闭") }
-        tap("重试原消息"); await("same original retry callback") { retries == 1 }
+        tap("重试"); await("same original retry callback") { retries == 1 }
         check(sends == 1)
         progress("viewer: image zoom, album navigation, video prepare/seek/pause, lifecycle, missing/corrupt file retry")
         val source = TLRPC.TL_message().apply { grouped_id = 7; message = "相册说明" }
@@ -414,7 +414,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         settle()
         check(hasDescription("继续播放") && !videoPlays())
         video.delete()
-        tapDescription("继续播放"); await("missing video retry") { hasDescription("重试播放") && has("本机文件已移除，恢复后重试") }
+        tapDescription("继续播放"); await("missing video retry") { hasDescription("重试播放") && has("文件已移除，恢复后重试") }
         context.assets.open("expressive-local-video.mp4").use { input -> video.outputStream().use { input.copyTo(it) } }
         pressDescription("重试播放"); await("restored video plays") { videoPlays() }
         } else {

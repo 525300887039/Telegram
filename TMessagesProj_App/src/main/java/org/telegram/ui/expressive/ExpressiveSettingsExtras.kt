@@ -4,7 +4,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -53,11 +52,10 @@ internal fun KeepMediaSettingsCard(accountSlot: Int) {
     )
     var limit by remember { mutableIntStateOf(SharedConfig.getPreferences().getInt("cache_limit", Int.MAX_VALUE)) }
     SettingsCard(Ex.keepMedia) {
-        Text("超过保留期且未打开的媒体会在后台自动从本机删除，可随时从云端重新下载。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("到期没打开过的媒体会从本机删除，需要时可以重新下载。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         types.forEach { (type, label) ->
             val current = remember(revision) { cache.getKeepMedia(type) }
-            Text("$label 媒体保留", style = MaterialTheme.typography.labelMedium)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            SettingsChoices(label) {
                 KEEP_MEDIA_CHOICES.forEach { choice ->
                     FilterChip(
                         selected = current == choice.value,
@@ -67,9 +65,7 @@ internal fun KeepMediaSettingsCard(accountSlot: Int) {
                 }
             }
         }
-        HorizontalDivider()
-        Text("缓存最大占用", style = MaterialTheme.typography.labelMedium)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        SettingsChoices("最多占用") {
             CACHE_LIMIT_CHOICES_GB.forEach { gb ->
                 FilterChip(
                     selected = limit == gb,
@@ -104,8 +100,7 @@ internal fun PrivacyExtrasCard(accountSlot: Int) {
             .onSuccess { global = it }.onFailure { error = formatExpressiveRpcError(it, "读取隐私设置失败") }
     }
     SettingsCard(Ex.privacyExtras) {
-        Text("新聊天的默认消息自动删除", style = MaterialTheme.typography.labelMedium)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        SettingsChoices("新聊天自动删除消息") {
             HISTORY_TTL_CHOICES.forEach { period ->
                 FilterChip(
                     selected = ttl == period,
@@ -129,7 +124,6 @@ internal fun PrivacyExtrasCard(accountSlot: Int) {
         val settings = global
         SettingsSwitchRow(
             title = "自动归档并静音陌生人",
-            subtitle = "非联系人发来的新会话自动移入归档并静音",
             checked = settings?.archive_and_mute_new_noncontact_peers == true,
             onCheckedChange = { enabled ->
                 val current = settings ?: return@SettingsSwitchRow
@@ -248,9 +242,7 @@ internal fun Modifier.expressiveChatBackground(base: Color): Modifier {
 @Composable
 internal fun AppearanceExtrasSection() {
     ExpressiveAppearanceStore.ensureLoaded()
-    HorizontalDivider()
-    Text(Ex.fontSize, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    SettingsChoices(Ex.fontSize) {
         FONT_SCALE_CHOICES.forEach { s ->
             FilterChip(
                 selected = ExpressiveAppearanceStore.fontScale == s,
@@ -259,8 +251,7 @@ internal fun AppearanceExtrasSection() {
             )
         }
     }
-    Text(Ex.bubbleColor, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    SettingsChoices(Ex.bubbleColor) {
         BubbleColorChoice.entries.forEach { c ->
             FilterChip(
                 selected = ExpressiveAppearanceStore.bubbleColor == c,
@@ -272,8 +263,7 @@ internal fun AppearanceExtrasSection() {
             )
         }
     }
-    Text(Ex.chatBackground, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+    SettingsChoices(Ex.chatBackground) {
         ChatBackgroundChoice.entries.forEach { b ->
             FilterChip(
                 selected = ExpressiveAppearanceStore.chatBackground == b,

@@ -31,6 +31,7 @@ import org.telegram.messenger.MessagesStorage
 import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.SendMessagesHelper
 import org.telegram.messenger.UserConfig
+import org.telegram.messenger.Utilities
 import org.telegram.tgnet.TLRPC
 import java.io.File
 import java.util.Collections
@@ -62,6 +63,38 @@ private fun ReadOnlyDialogsCheck.sendingWith(sender: KeptSender, work: () -> Uni
         runOnMainSync { stopListening(sender, 0) }
         sender.sent.forEach { message -> message.photo?.sizes?.forEach { FileLoader.getInstance(0).getPathToAttach(it, true).delete() } }
     }
+}
+
+/**
+ * What the composer hands over for a topic, up to where the message would be stored and sent. Of the topics of a group, the server finds the
+ * right one by the message that is answered. Those of a bot have to be named, or the message ends up outside of them.
+ */
+internal fun ReadOnlyDialogsCheck.checkBotTopics() {
+    val controller = MessagesController.getInstance(0)
+    val account = DialogAccount(0, 0, UserConfig.getInstance(0).loginTime)
+    val bot = TLRPC.TL_user().apply { id = 9_400_011; access_hash = 1; first_name = "示例机器人"; this.bot = true; bot_forum_view = true }
+    val group = TLRPC.TL_channel().apply {
+        id = 9_400_012; access_hash = 1; title = "示例话题群"; megagroup = true; forum = true; photo = TLRPC.TL_chatPhotoEmpty()
+        default_banned_rights = TLRPC.TL_chatBannedRights()
+    }
+    runOnMainSync { controller.putUser(bot, false); controller.putChat(group, false) }
+    /** The message that is answered, and the topic, in what would be asked of the server. */
+    fun asked(dialogId: Long, topic: Int, answered: Int = 0): Pair<Int, Int> {
+        fun message(number: Int) = TLRPC.TL_message().apply { id = number; dialog_id = dialogId; peer_id = controller.getPeer(dialogId); message = "消息 $number" }
+        val params = textSendParams(ChatKey(account, dialogId, topic.toLong()), LocalChatDraft("你好", answered), message(answered).takeIf { answered != 0 }, message(topic), "token")
+        var built: TLRPC.Message? = null
+        params.beforeEnqueue = Utilities.CallbackReturn { rows -> built = rows.single(); false } // As far as it goes: nothing is kept or sent.
+        val sender = SendMessagesHelper.getInstance(0)
+        var sent = true
+        runOnMainSync { sent = sender.sendPreparedMessages(listOf(params)) }
+        check(!sent)
+        val reply = sender.createReplyInput(checkNotNull(built).reply_to as TLRPC.TL_messageReplyHeader) as TLRPC.TL_inputReplyToMessage
+        check((reply.flags and 1 != 0) == (reply.top_msg_id != 0)) { "The topic would not be written" }
+        return reply.reply_to_msg_id to reply.top_msg_id
+    }
+    check(asked(bot.id, 70) == 70 to 70) { "In a topic of a bot: ${asked(bot.id, 70)}" }
+    check(asked(bot.id, 70, answered = 71) == 71 to 70) { "An answer there: ${asked(bot.id, 70, answered = 71)}" }
+    check(asked(-group.id, 70) == 70 to 0 && asked(-group.id, 70, answered = 71) == 71 to 70) { "In a group: ${asked(-group.id, 70)}" }
 }
 
 /** Goes through all that the composer and the share sheet do, up to the door. */

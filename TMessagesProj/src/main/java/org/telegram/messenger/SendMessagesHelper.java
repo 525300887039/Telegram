@@ -5179,7 +5179,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 }
                 newMsg.reply_to.flags |= 16;
                 newMsg.reply_to.reply_to_msg_id = replyToMsg.getId();
-                if (replyToTopMsg != null && (replyToTopMsg != replyToMsg || ephemeralReceiverBotId != 0) && replyToTopMsg.getId() != 1) {
+                // A bot's topics need top_msg_id even for a message sent straight into one, or the server drops it into "All".
+                final boolean botForumTopic = replyToTopMsg != null && replyToTopMsg == replyToMsg && replyToTopMsg.isTopicMainMessage && UserObject.isBotForum(currentAccount, peer);
+                if (replyToTopMsg != null && (replyToTopMsg != replyToMsg || ephemeralReceiverBotId != 0 || botForumTopic) && replyToTopMsg.getId() != 1) {
                     newMsg.reply_to.reply_to_top_id = replyToTopMsg.getId();
                     newMsg.reply_to.flags |= 2;
                     if (replyToTopMsg.isTopicMainMessage) {

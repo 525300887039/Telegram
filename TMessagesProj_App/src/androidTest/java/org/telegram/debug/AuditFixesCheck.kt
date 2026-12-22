@@ -109,6 +109,7 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("a sticker that could not be sent: again or away") { checkFailedSticker(activity, ChatDraftStore(prefs)) }
         part("reply to a notification of a locked app: kept as a draft") { checkReplyKept { label, condition -> await(label, condition) } }
         part("sending: an album, a GIF and long screenshots, each the way it is meant") { checkPicturesGoOut() }
+        part("sending: a message for a topic of a bot says which one") { checkBotTopics() }
         part("forwarding: the list goes on, and a search has every chat") { checkForwardList(activity); checkStoredChatNames(folder) }
         part("pinned message: what it says, also when it was never loaded") { checkStoredPins(folder); checkNamedPin(activity); checkPinNews(activity); checkPinnedBar(activity, ChatDraftStore(prefs)) }
         part("names over a message: lead to whoever it is") { checkNamesLead(activity, ChatDraftStore(prefs)) }

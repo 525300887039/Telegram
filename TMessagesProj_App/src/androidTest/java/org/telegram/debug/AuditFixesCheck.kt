@@ -52,6 +52,7 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
     val failures = ArrayList<Throwable>()
     /** The repairs have nothing to do with each other, so one failure does not hide the next. */
     fun part(name: String, run: () -> Unit) {
+        if (onlyParts?.let { it !in name } == true) return
         progress(name)
         try { run() } catch (failure: Throwable) {
             progress("FAILED: ${failure.message}")
@@ -65,6 +66,9 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
             settle()
         }
     }
+    // The first app that hides the bars of the system has this explained by a page over everything else.
+    val explained = shell("settings get secure immersive_mode_confirmations").trim()
+    shell("settings put secure immersive_mode_confirmations confirmed")
     try {
         part("links: pages that no screen here shows go to the browser") { checkLinksLeaveTheApp(activity) }
         part("bot keyboard: a button sends its own text, and the draft in the composer stays") { checkBotKeyboard(activity, ChatDraftStore(prefs)) }
@@ -81,6 +85,9 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("pictures: a tap opens them, a long press selects the message") { checkPicturesOpen(activity, folder, ChatDraftStore(prefs)) }
         part("pictures: in their place before they are here, and then sharp") { checkPicturePlaces(activity, folder, ChatDraftStore(prefs)) }
         part("links: the preview shows the picture of the page") { checkLinkPreview(activity, folder, ChatDraftStore(prefs)) }
+        part("viewer: a video plays when it is opened, with little else to see") { checkVideoOpens(activity, folder, clip(folder, "opened.mp4"), ChatDraftStore(prefs)) }
+        part("viewer: a file says what it is, and a GIF goes round") { checkOtherPages(activity, folder, clip(folder, "sound.m4a")) }
+        part("viewer: what is on top of a white page can be read") { checkWhitePage(activity, folder) }
         part("viewer: a picture has the whole page") { checkPicturePage(activity, folder, clip(folder, "viewer.mp4")); checkOriginalPicture(activity, folder) }
         part("reactions: a pick shows at once, goes to the right message and goes back if it is refused") { checkReactions(activity, folder, ChatDraftStore(prefs)) }
         part("search in a chat: ready to type, and the list stays at the result that was chosen") { checkSearchStaysPut(activity, ChatDraftStore(prefs)) }
@@ -122,6 +129,7 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("joined by a link: the group is in the list at once") { checkJoinedChat() }
         part("cleared cache: files are looked for again without a restart") { checkClearedCache() }
     } finally {
+        shell(if (explained == "null") "settings delete secure immersive_mode_confirmations" else "settings put secure immersive_mode_confirmations $explained")
         prefs.edit().clear().commit()
         folder.deleteRecursively()
     }
@@ -271,27 +279,22 @@ private val videoSource = TLRPC.TL_message().apply { id = 21 }
 private fun video(file: File) =
     CachedMessage(21, "video", 1, false, true, source = videoSource, media = CachedMedia(MediaKind.Video, "video", file = file))
 
-private fun ReadOnlyDialogsCheck.playbackPosition() =
-    nodes().firstOrNull { it.contentDescription?.toString() == "播放进度" }?.rangeInfo?.current ?: -1f
-
 private fun ReadOnlyDialogsCheck.checkPlayback(activity: Activity, folder: File) {
     val first = clip(folder, "first.mp4")
     var row by mutableStateOf(video(first))
     show(activity) { ExpressiveExoVideo(0, row, active = true, modifier = Modifier.width(380.dp)) }
-    await("player") { has("播放视频") }
-    press("播放视频")
-    await("playing") { playbackPosition() > 0.1f && has("暂停播放") }
+    await("it plays as soon as it is opened") { videoPlays() && playbackPosition() > 0.1f }
     val before = playbackPosition()
     runOnMainSync { row = video(clip(folder, "second.mp4")) }
     repeat(6) {
         SystemClock.sleep(150)
         val now = playbackPosition()
-        check(now >= before && !has("播放视频")) { "Playback started again: $before -> $now" }
+        check(now >= before && videoPlays()) { "Playback started again: $before -> $now" }
     }
     // With the file it opened gone, the player moves to the one that can still be read.
     check(first.delete())
     runOnMainSync { row = video(clip(folder, "third.mp4")) }
-    await("player for the remaining file") { has("播放视频") }
+    await("player for the remaining file") { hasDescription("播放视频") && !videoPlays() }
 }
 
 private fun ReadOnlyDialogsCheck.checkScreenLock(activity: Activity, folder: File) {
@@ -301,21 +304,15 @@ private fun ReadOnlyDialogsCheck.checkScreenLock(activity: Activity, folder: Fil
         "WAKE_LOCK" in it && ("'WindowManager'" in it || "'WindowManager/displayId:0'" in it)
     }
     val row = video(clip(folder, "screen.mp4"))
-    show(activity) { ExpressiveExoVideo(0, row, active = true, modifier = Modifier.width(380.dp)) }
-    await("player") { has("播放视频") }
     check(!screenHeld()) { "The screen is held before anything plays" }
-    press("播放视频")
-    await("screen held while playing") { screenHeld() }
-    press("暂停播放")
-    await("screen released after a pause") { has("继续播放") && !screenHeld() }
-    press("全屏")
-    await("full screen") { has("退出全屏") }
-    press("继续播放")
-    await("screen held in full screen") { screenHeld() }
-    await("clip runs out") { has("继续播放") }
+    show(activity) { ExpressiveExoVideo(0, row, active = true, modifier = Modifier.width(380.dp)) }
+    await("screen held while playing") { videoPlays() && screenHeld() }
+    pressControl("暂停播放")
+    await("screen released after a pause") { hasDescription("继续播放") && !screenHeld() }
+    pressControl("继续播放")
+    await("screen held again") { videoPlays() && screenHeld() }
+    await("clip runs out, and says how to see it again") { hasDescription("继续播放") && !videoPlays() }
     await("screen released at the end") { !screenHeld() }
-    press("退出全屏")
-    await("back from full screen") { has("全屏") }
 }
 
 private fun ReadOnlyDialogsCheck.checkAnimationSpeed(activity: Activity, folder: File) {
@@ -436,12 +433,17 @@ private fun ReadOnlyDialogsCheck.checkViewerPages(activity: Activity, folder: Fi
     val image = File(folder, "page.png")
     Bitmap.createBitmap(64, 40, Bitmap.Config.ARGB_8888).let { page -> image.outputStream().use { page.compress(Bitmap.CompressFormat.PNG, 100, it) }; page.recycle() }
     val shown = Collections.synchronizedList(ArrayList<Int>())
-    val pages = (1..2).map { CachedMessage(it, "", it, false, true, media = CachedMedia(MediaKind.Photo, "图 $it", file = image, image = image)) }
+    // Two pictures of an album, and one after it.
+    val pages = (1..3).map {
+        CachedMessage(it, "", it, false, true, source = TLRPC.TL_message().apply { id = it; grouped_id = if (it < 3) 77L else 0L }, media = CachedMedia(MediaKind.Photo, "图 $it", file = image, image = image))
+    }
     show(activity) { LocalMediaViewer(pages, 1, onShown = { shown.add(it.id) }, onClose = {}) }
     // The pager callback precedes the dialog's accessibility window on a busy device.
-    await("first page and visible pager controls") { shown.toList() == listOf(1) && has("1 / 2") && has("下一项") }
-    tap("下一项")
-    await("second page") { shown.toList() == listOf(1, 2) }
+    await("first page, and its place in the album") { shown.toList() == listOf(1) && has("1 / 2") }
+    turnPage()
+    await("second page") { shown.toList() == listOf(1, 2) && has("2 / 2") }
+    turnPage()
+    await("a picture of its own has no place") { shown.toList() == listOf(1, 2, 3) && !has("2 / 2") && hasDescription(CLOSE_VIEWER) }
 }
 
 // ---- What the cache remembers ----

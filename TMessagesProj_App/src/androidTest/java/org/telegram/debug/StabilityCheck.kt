@@ -56,15 +56,7 @@ internal fun ReadOnlyDialogsCheck.checkStability(first: Activity) {
                     }
                 }
             }
-            await("ready $round") { has("播放视频") && players() == 1 }
-            // tap() waits for UI idle, which a running playback timer may not reach until the clip ends.
-            val play = nodes().first { it.text?.toString() == "播放视频" }
-            val button = generateSequence(play) { it.parent }.first { it.isClickable }
-            check(button.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            await("playing $round") {
-                val slider = nodes().firstOrNull { it.contentDescription?.toString() == "播放进度" }
-                (slider?.rangeInfo?.current ?: 0f) > 0.1f && has("暂停播放")
-            }
+            await("playing $round") { players() == 1 && videoPlays() && playbackPosition() > 0.1f }
             if (round % 5 == 0) {
                 runBlocking(Dispatchers.Main) { host.recreate() }
                 await("new host $round") { runBlocking(Dispatchers.Main) {

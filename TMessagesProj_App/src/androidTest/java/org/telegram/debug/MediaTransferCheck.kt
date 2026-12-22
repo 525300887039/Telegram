@@ -439,8 +439,8 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         }
         prefs.edit().clear().commit(); sends = 0
         progress("same UI: choose image, preview, remove, picker cancellation, explicit confirmation, no duplicate handoff")
-        fun viewerOpen() = has("关闭查看器") || hasDescription("关闭查看器")
-        fun closeViewer() = if (has("关闭查看器")) tap("关闭查看器") else tapDescription("关闭查看器")
+        fun viewerOpen() = hasDescription(CLOSE_VIEWER)
+        fun closeViewer() = tapDescription(CLOSE_VIEWER)
         var cancelPick = false
         runOnMainSync {
             checkNotNull(composeView(activity.window.decorView)).setContent {

@@ -381,9 +381,9 @@ internal fun ReadOnlyDialogsCheck.checkStreamEndsWithPlayer(activity: Activity) 
         runOnMainSync { loader.loadFile(document, source, FileLoader.PRIORITY_NORMAL, 0) }
         await("a download") { loader.isLoadingFile(name) }
         runOnMainSync { open = true }
-        await("the player") { has("播放视频") }
+        await("the player") { hasDescription("视频画面") }
         runOnMainSync { open = false }
-        await("the player is gone") { !has("播放视频") }
+        await("the player is gone") { !hasDescription("视频画面") }
         settle()
         check(loader.isLoadingFile(name)) { "Closing the video stopped a download that was asked for" }
     } finally {

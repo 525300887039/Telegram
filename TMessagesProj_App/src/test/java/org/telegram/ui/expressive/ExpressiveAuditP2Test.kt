@@ -120,6 +120,16 @@ class ExpressiveAuditP2Test {
         assertTrue(viewerItems(list, 99).isEmpty())
     }
 
+    @Test
+    fun albumPlace_countsOnlyTheAlbum() {
+        fun msg(id: Int, album: Long) = CachedMessage(
+            id, "", id, false, true, source = TLRPC.TL_message().apply { this.id = id; grouped_id = album }, media = CachedMedia(MediaKind.Photo, "图")
+        )
+        val items = listOf(msg(1, 0), msg(2, 7), msg(3, 7), msg(4, 7), msg(5, 8), msg(6, 0))
+        assertEquals(listOf(null, "1 / 3", "2 / 3", "3 / 3", null, null), items.map { albumPlace(items, it) })
+        assertNull(albumPlace(items, null))
+    }
+
     // ---- P1-10 / QR polling ----
     @Test
     fun qrPollDelay_backsOffOnErrors() {

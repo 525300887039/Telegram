@@ -43,12 +43,15 @@ class ReadOnlyDialogsCheck : Instrumentation() {
     private var fixtureMounted = false
     private var layoutCheck: String? = null
     private var chatCheck: String? = null
+    /** While working on something: only the parts of a suite that have this in their name. */
+    internal var onlyParts: String? = null
     internal var skipVideoForEmulator = false
     /** MuMu's bundled IME never creates a TYPE_INPUT_METHOD window; opt-in skip of keyboard-geometry checks only. */
     internal var skipImeForEmulator = false
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         layoutCheck = arguments?.getString("layout"); chatCheck = arguments?.getString("chat")
+        onlyParts = arguments?.getString("part")
         skipVideoForEmulator = arguments?.getString("video") == "known-api21-gldma-blocker"
         skipImeForEmulator = arguments?.getString("ime") == "known-mumu-no-keyboard-window"
         check(!skipVideoForEmulator || android.os.Build.VERSION.SDK_INT == 21)

@@ -585,20 +585,20 @@ private class HeadphoneContext(base: Context) : ContextWrapper(base) {
 
 internal fun ReadOnlyDialogsCheck.checkHeadphonesOff(activity: Activity, clip: File) {
     val film = CachedMessage(31, "", 1, false, true, source = TLRPC.TL_message().apply { id = 31 }, media = CachedMedia(MediaKind.Video, "视频", file = clip))
-    for ((label, player) in listOf<Pair<String, @Composable () -> Unit>>(
-        "播放视频" to { ExpressiveExoVideo(0, film, active = true, modifier = Modifier.width(380.dp)) },
+    fun plays() = videoPlays() || has("暂停播放")
+    for ((start, player) in listOf<Pair<String?, @Composable () -> Unit>>(
+        null to { ExpressiveExoVideo(0, film, active = true, modifier = Modifier.width(380.dp)) }, // It starts by itself.
         "播放本机音频" to { LocalPlayback(clip) }
     )) {
         val context = HeadphoneContext(activity)
         show(activity) { CompositionLocalProvider(LocalContext provides context) { player() } }
-        await("a player") { has(label) }
-        press(label)
-        await("it plays") { has("暂停播放") && context.listeners.isNotEmpty() }
+        if (start != null) { await("a player") { has(start) }; press(start) }
+        await("it plays") { plays() && context.listeners.isNotEmpty() }
         SystemClock.sleep(500)
         runOnMainSync { context.listeners.toList().forEach { it.onReceive(context, Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY)) } }
-        await("without the headphones it stops") { has("继续播放") && !has("暂停播放") }
-        press("继续播放")
-        await("and goes on when asked to") { has("暂停播放") && context.listeners.isNotEmpty() }
+        await("without the headphones it stops") { (has("继续播放") || hasDescription("继续播放")) && !plays() }
+        if (has("继续播放")) press("继续播放") else pressDescription("继续播放")
+        await("and goes on when asked to") { plays() && context.listeners.isNotEmpty() }
         show(activity) { Text("会话") }
         await("nobody listens once it is closed") { context.listeners.isEmpty() }
     }

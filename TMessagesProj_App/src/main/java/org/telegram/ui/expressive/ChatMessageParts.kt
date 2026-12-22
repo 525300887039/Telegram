@@ -24,16 +24,22 @@ import org.telegram.messenger.MessageObject
 
 // Parts of CachedChatBody, which has to stay well below the 255 registers that D8 can handle (see ChatComposerParts.kt).
 
-/** What came of an action, above the messages, for as long as it takes to read. */
+/** Calls [onRead] when there was enough time to read [text]. */
 @Composable
-internal fun ChatNote(text: String, failed: Boolean, onClose: () -> Unit) {
+internal fun ReadingTime(text: String, onRead: () -> Unit) {
     val accessibility = LocalAccessibilityManager.current
-    val latestOnClose by rememberUpdatedState(onClose)
+    val latestOnRead by rememberUpdatedState(onRead)
     LaunchedEffect(text) {
         val time = 4_000L + 80L * text.length
         delay(accessibility?.calculateRecommendedTimeoutMillis(time, containsText = true, containsControls = true) ?: time)
-        latestOnClose()
+        latestOnRead()
     }
+}
+
+/** What came of an action, above the messages, for as long as it takes to read. */
+@Composable
+internal fun ChatNote(text: String, failed: Boolean, onClose: () -> Unit) {
+    ReadingTime(text, onClose)
     Surface(
         color = if (failed) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
         contentColor = if (failed) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,

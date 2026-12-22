@@ -2,36 +2,17 @@ package org.telegram.ui.expressive
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateCentroid
-import androidx.compose.foundation.gestures.calculatePan
-import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.center
-import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.onClick
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.toSize
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.AndroidUtilities
@@ -39,7 +20,6 @@ import org.telegram.messenger.FileLoader
 import org.telegram.messenger.NotificationCenter
 import org.telegram.tgnet.TLRPC
 import java.io.File
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** How sharp a picture is read for a whole page: more than that is not sent as a photo. */
@@ -106,24 +86,12 @@ internal class PictureZoom {
 private data class Original(val size: TLRPC.PhotoSize? = null, val file: File? = null)
 
 /**
- * A page that is a picture: it has the whole page, and everything else is on top of it and goes away with a tap. A photo that is not
- * here yet is loaded, with what came inside the message in its place until then. A timed one waits to be asked for.
+ * A page that is a picture. A photo that is not here yet is loaded, with what came inside the message in its place until then. A timed one
+ * waits to be asked for.
  */
 @Composable
-internal fun PicturePage(
-    row: CachedMessage,
-    accountSlot: Int,
-    /** It is the page in view. */
-    current: Boolean,
-    /** Whether the controls show. */
-    controls: Boolean,
-    onToggleControls: () -> Unit,
-    onDismiss: () -> Unit,
-    onDismissFractionChange: (Float) -> Unit,
-    pages: @Composable () -> Unit
-) {
+internal fun PicturePage(row: CachedMessage, accountSlot: Int, viewer: ViewerState, inView: Boolean) {
     val media = checkNotNull(row.media)
-    val zoom = remember { PictureZoom() }
     val photo = if (media.kind == MediaKind.Photo) (row.source?.media as? TLRPC.TL_messageMediaPhoto)?.photo else null
     val timed = media.secretTtlSeconds > 0
     val originalSize = remember(photo, timed) { largestOriginalPhotoSize(photo.takeIf { !timed }) }
@@ -136,108 +104,32 @@ internal fun PicturePage(
         }
     }
     Box(Modifier.fillMaxSize()) {
-        ZoomablePicture(
-            file = original.file ?: media.file ?: media.image,
-            media = media,
-            zoom = zoom,
-            tapLabel = if (controls) "隐藏工具栏" else "显示工具栏",
-            onTap = onToggleControls,
-            onDismiss = onDismiss,
-            onDismissFractionChange = onDismissFractionChange
-        )
-        if (media.file == null && photo != null) PhotoDownload(row, accountSlot, start = current && !timed, Modifier.align(Alignment.Center))
-        if (controls) Column(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (!row.source?.message.isNullOrBlank()) OnPicture {
-                Text(row.text, Modifier.heightIn(max = 140.dp).verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 8.dp), style = MaterialTheme.typography.bodyMedium)
-            }
-            PictureControls(zoom, pages) {
-                val size = original.size
-                if (size != null && original.file == null && media.file != null) OriginalDownload(row, accountSlot, size)
-            }
-        }
+        PictureStage(original.file ?: media.file ?: media.image, media, viewer)
+        if (media.file == null && photo != null) PageDownload(row, accountSlot, "图片未在本机缓存", start = inView && !timed, Modifier.align(Alignment.Center))
+        val size = original.size
+        val progress = if (size != null && original.file == null && media.file != null) offerOriginal(row, accountSlot, size, viewer, inView) else null
+        ViewerFooter(viewer, row.caption, progress?.let { { Text(it, style = MaterialTheme.typography.labelMedium) } })
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+/** Offers the original of a photo in the menu. Returns how loading it is going. */
 @Composable
-private fun PictureControls(zoom: PictureZoom, pages: @Composable () -> Unit, original: @Composable () -> Unit) {
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        pages()
-        OnPicture {
-            Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { zoom.zoomTo(zoom.scale + 1f) }) { Text("放大") }
-                TextButton(onClick = zoom::reset) { Text("适合屏幕") }
-                Text("${zoom.scale.roundToInt()}×", Modifier.padding(horizontal = 10.dp), style = MaterialTheme.typography.labelLarge)
-            }
-        }
-        original()
-    }
-}
-
-/** A panel that lets the picture below it show through a little. */
-@Composable
-internal fun OnPicture(content: @Composable () -> Unit) {
-    Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.9f), content = content)
-}
-
-@Composable
-private fun OriginalDownload(row: CachedMessage, accountSlot: Int, size: TLRPC.PhotoSize) {
+private fun offerOriginal(row: CachedMessage, accountSlot: Int, size: TLRPC.PhotoSize, viewer: ViewerState, inView: Boolean): String? {
     val name = remember(size) { FileLoader.getAttachFileName(size) }
     var state by rememberTransferState(accountSlot, name) { TransferState(FileLoader.getInstance(accountSlot).isLoadingFile(name)) }
-    OnPicture {
-        TextButton(enabled = !state.running, onClick = {
-            startOriginalPhotoDownload(accountSlot, row)
-            state = TransferState(true)
-        }) {
-            Text(
-                when {
-                    state.running -> "正在加载原图" + (state.fraction?.let { " ${(it * 100).toInt()}%" } ?: "…")
-                    state.error != null -> "原图加载失败，点按重试"
-                    else -> "加载原图" + if (size.size > 0) " · ${AndroidUtilities.formatFileSize(size.size.toLong())}" else ""
-                }
-            )
-        }
-    }
-}
-
-/** Loads a photo, on its own as soon as [start] is true, and says how that is going. */
-@Composable
-private fun PhotoDownload(row: CachedMessage, accountSlot: Int, start: Boolean, modifier: Modifier) {
-    val name = remember(row.id) { (downloadAttachment(row, accountSlot) as? TLRPC.PhotoSize)?.let { FileLoader.getAttachFileName(it) } } ?: return
-    var state by rememberTransferState(accountSlot, name) { TransferState(FileLoader.getInstance(accountSlot).isLoadingFile(name)) }
-    fun load() {
-        startViewerDownload(accountSlot, row)
+    if (inView && !state.running) OfferInMenu(viewer, "加载原图" + if (size.size > 0) " · ${AndroidUtilities.formatFileSize(size.size.toLong())}" else "") {
+        startOriginalPhotoDownload(accountSlot, row)
         state = TransferState(true)
     }
-    LaunchedEffect(start, name) { if (start) load() }
-    Box(modifier) {
-        OnPicture {
-            Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (state.running) {
-                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                    Text("下载中" + state.fraction?.let { " ${(it * 100).toInt()}%" }.orEmpty())
-                } else {
-                    Text(if (state.error == null) "图片未在本机缓存" else "下载失败")
-                    TextButton(onClick = ::load) { Text("在此下载") }
-                }
-            }
-        }
+    return when {
+        state.running -> "正在加载原图" + (state.fraction?.let { " ${(it * 100).toInt()}%" } ?: "…")
+        state.error != null -> "原图加载失败，可在菜单里重试"
+        else -> null
     }
 }
 
 @Composable
-private fun ZoomablePicture(
-    file: File?,
-    media: CachedMedia,
-    zoom: PictureZoom,
-    tapLabel: String,
-    onTap: () -> Unit,
-    onDismiss: () -> Unit,
-    onDismissFractionChange: (Float) -> Unit
-) {
+private fun PictureStage(file: File?, media: CachedMedia, viewer: ViewerState) {
     var attempt by remember { mutableIntStateOf(0) }
     // Stays until a sharper one is read.
     var picture by remember { mutableStateOf<Bitmap?>(null) }
@@ -252,73 +144,31 @@ private fun ZoomablePicture(
     val preview = rememberInlinePreview(media.preview)
     val inChat = remember(file) { ExpressiveBitmapCache.getCached(file?.absolutePath, 1024) }
     val bitmap = remember(picture) { picture?.asImageBitmap() } ?: if (failed) null else inChat ?: preview
-    var page by remember { mutableStateOf(IntSize.Zero) }
-    LaunchedEffect(page, bitmap?.width, bitmap?.height) { if (bitmap != null && page != IntSize.Zero) zoom.fit(page.toSize(), bitmap.width, bitmap.height) }
-
-    var dragged by remember { mutableFloatStateOf(0f) }
-    val threshold = with(LocalDensity.current) { 140.dp.toPx() }
-    val tap by rememberUpdatedState(onTap)
-    val dismiss by rememberUpdatedState(onDismiss)
-    DisposableEffect(Unit) { onDispose { onDismissFractionChange(0f) } }
-    Box(
-        Modifier
-            .fillMaxSize()
-            .onSizeChanged { page = it }
-            .clipToBounds()
-            .pointerInput(zoom) { detectTapGestures(onDoubleTap = zoom::toggle, onTap = { tap() }) }
-            .pointerInput(zoom, threshold) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    var dismissing = false
-                    fun drag(to: Float) {
-                        dragged = to
-                        onDismissFractionChange((to / (threshold * 1.6f)).coerceIn(0f, 1f))
-                    }
-                    do {
-                        val event = awaitPointerEvent()
-                        val fingers = event.changes.count { it.pressed }
-                        if (fingers == 0) break
-                        val pan = event.calculatePan()
-                        if (fingers > 1 || zoom.scale > 1.02f) {
-                            if (dismissing) { dismissing = false; drag(0f) }
-                            val focus = event.calculateCentroid()
-                            if (focus.isSpecified) zoom.zoomTo(zoom.scale * event.calculateZoom(), focus)
-                            zoom.move(pan)
-                            event.changes.forEach { if (it.pressed) it.consume() }
-                        } else {
-                            if (pan.y > 4f && pan.y > abs(pan.x) * 1.2f) dismissing = true
-                            if (dismissing) {
-                                drag((dragged + pan.y).coerceAtLeast(0f))
-                                event.changes.forEach { if (it.pressed) it.consume() }
-                            }
-                        }
-                    } while (event.changes.any { it.pressed })
-                    if (dismissing) {
-                        val far = dragged >= threshold
-                        drag(0f)
-                        if (far) dismiss()
-                    }
-                }
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        if (bitmap != null) Image(
-            bitmap,
-            contentDescription = "全屏本机图片",
-            modifier = Modifier
-                .fillMaxSize()
-                .semantics { onClick(tapLabel) { tap(); true } }
-                .graphicsLayer {
-                    val shrink = 1f - (dragged / (threshold * 4f)).coerceIn(0f, 0.18f)
-                    scaleX = zoom.scale * shrink
-                    scaleY = zoom.scale * shrink
-                    translationX = zoom.offset.x
-                    translationY = zoom.offset.y + dragged
-                },
-            contentScale = ContentScale.Fit
-        ) else if (failed) Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    ViewerStage(viewer, label = if (bitmap != null) "全屏本机图片" else null, width = bitmap?.width ?: 0, height = bitmap?.height ?: 0) {
+        if (bitmap != null) Image(bitmap, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+        else if (failed) Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text("图片文件已移除或损坏。恢复本机文件后可重试。")
             TextButton(onClick = { attempt++ }) { Text("重新读取图片") }
         } else if (file != null) CircularProgressIndicator()
+    }
+}
+
+/** A GIF goes round for as long as its page is in view. */
+@Composable
+internal fun GifPage(row: CachedMessage, accountSlot: Int, active: Boolean, viewer: ViewerState, inView: Boolean) {
+    val media = checkNotNull(row.media)
+    val file = media.file
+    val ratio = (if (media.width > 0 && media.height > 0) media.width.toFloat() / media.height else 1.4f).coerceIn(0.3f, 4f)
+    var stopped by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxSize()) {
+        ViewerStage(viewer, label = media.title, width = (ratio * 1000).roundToInt(), height = 1000) {
+            if (file == null) MediaPoster(media, Modifier.fillMaxSize()) else AnimatedVideoFrameView(
+                file, accountSlot, active && inView && !stopped, preserveNativeSize = false, maxSidePx = 1280, fallbackImage = media.image,
+                modifier = Modifier.aspectRatio(ratio).clearAndSetSemantics {}
+            )
+        }
+        if (file == null) PageDownload(row, accountSlot, "动图未在本机缓存", start = false, Modifier.align(Alignment.Center))
+        else if (inView) OfferInMenu(viewer, if (stopped) "继续播放动图" else "暂停动图") { stopped = !stopped }
+        ViewerFooter(viewer, row.caption)
     }
 }

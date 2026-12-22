@@ -1,56 +1,59 @@
 package org.telegram.ui.expressive
 
 import android.content.Context
-import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.view.TextureView
+import android.view.accessibility.AccessibilityManager
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
-import androidx.media3.common.AudioAttributes
+import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.common.VideoSize
 import kotlinx.coroutines.delay
-import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.FileLoader
 import org.telegram.messenger.FileStreamLoadOperation
 import org.telegram.messenger.ImageLocation
 import org.telegram.messenger.MediaController
 import org.telegram.messenger.MessageObject
 import org.telegram.messenger.SharedConfig
-import androidx.compose.ui.window.SecureFlagPolicy
 import org.telegram.messenger.secretmedia.ExtendedDefaultDataSourceFactory
 import org.telegram.tgnet.TLRPC
+import java.io.File
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /** P2-B3: local file first; otherwise a tg:// stream URI when "stream media" is on. */
 internal fun resolveVideoPlaybackUri(slot: Int, row: CachedMessage, streamEnabled: Boolean): Uri? {
     row.media?.file?.takeIf { it.isFile && it.length() > 0 }?.let { return Uri.fromFile(it) }
-    if (!streamEnabled) return null
+    if (!streamEnabled || (row.media?.secretTtlSeconds ?: 0) > 0) return null // A timed one is loaded first, and gone once it was seen.
     val source = row.source ?: return null
     val doc = (source.media as? TLRPC.TL_messageMediaDocument)?.document ?: return null
     if (source.id <= 0) return null // What comes from a secret chat can only be read as a whole.
@@ -107,118 +110,133 @@ private class StreamEnd(private val slot: Int, private val document: TLRPC.Docum
     override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) = Unit
 }
 
+/** How long the controls stay on top of a video that plays. */
+private const val CONTROLS_TIME_MS = 3_000L
+
+private const val VIDEO_LABEL = "视频画面"
+
+/**
+ * A video on a page of its own. It plays as soon as the page is in view, which is what it was opened for. It stops when the app is left, and
+ * then waits to be asked. The controls are on top of it and go away while it plays.
+ */
 @Composable
 internal fun ExpressiveExoVideo(
     slot: Int,
     row: CachedMessage,
+    /** The app is in front, and nothing covers the page. */
     active: Boolean,
     modifier: Modifier = Modifier,
-    forceSecure: Boolean = false
+    viewer: ViewerState = remember { ViewerState() },
+    /** It is the page in view. */
+    inView: Boolean = true,
+    /** The page has stopped moving. */
+    settled: Boolean = true
 ) {
-    val context = LocalContext.current
     val dialog = row.source?.dialog_id
     val document = row.source?.media?.document?.id
     val opened = remember(slot, dialog, row.id, document) { arrayOfNulls<Uri>(1) }
     val uri = remember(slot, dialog, row.id, document, row.media?.file, SharedConfig.streamMedia) {
-        keepPlaybackSource(opened[0], { it.scheme != "file" || java.io.File(it.path.orEmpty()).isFile }) {
+        keepPlaybackSource(opened[0], { it.scheme != "file" || File(it.path.orEmpty()).isFile }) {
             resolveVideoPlaybackUri(slot, row, SharedConfig.streamMedia)
         }.also { opened[0] = it }
     }
-    if (uri == null) {
-        Box(modifier, contentAlignment = Alignment.Center) {
-            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(if (SharedConfig.streamMedia) "视频尚未下载。" else "视频尚未下载（边下边播已关闭）。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    ViewerFileDownload(row, slot)
-                }
-            }
+    /** It has started by itself. That happens once until the page is left, and not again when the app is restored. */
+    val begun = rememberSaveable(slot, dialog, row.id) { mutableStateOf(false) }
+    // A page that only passes by needs no player.
+    val seen = remember(slot, dialog, row.id, document) { booleanArrayOf(false) }
+    if (inView) seen[0] = true
+    Box(modifier.fillMaxSize()) {
+        if (uri != null && seen[0]) key(slot, dialog, row.id, document, uri) { VideoPlayer(slot, row, uri, active, viewer, inView, settled, begun) }
+        else {
+            ViewerStage(viewer, VIDEO_LABEL, width = row.media?.width ?: 0, height = row.media?.height ?: 0) { row.media?.let { MediaPoster(it, Modifier.fillMaxSize()) } }
+            if (uri == null) PageDownload(
+                row, slot, if (SharedConfig.streamMedia) "视频尚未下载" else "视频尚未下载（边下边播已关闭）", start = false, Modifier.align(Alignment.Center)
+            )
+            ViewerFooter(viewer, row.caption)
         }
-        return
     }
+}
+
+private fun pauseOtherAudio() {
+    val audio = MediaController.getInstance()
+    val message = audio.playingMessageObject
+    if (message != null && !audio.isMessagePaused) audio.pauseMessage(message)
+}
+
+@Composable
+private fun VideoPlayer(
+    slot: Int, row: CachedMessage, uri: Uri, active: Boolean, viewer: ViewerState, inView: Boolean, settled: Boolean, begun: MutableState<Boolean>
+) {
+    val context = LocalContext.current
+    val media = row.media
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val playable = active && inView
+    val latestPlayable by rememberUpdatedState(playable)
+    val file = remember { uri.takeIf { it.scheme == "file" }?.path?.let(::File) }
     // Null for a download that was asked for before: it goes on without the player.
-    val stream = remember(slot, dialog, row.id, document, uri) {
+    val stream = remember {
         row.source?.media?.document?.takeIf { uri.scheme == "tg" && !FileLoader.getInstance(slot).isLoadingFile(FileLoader.getAttachFileName(it)) }
             ?.let { StreamEnd(slot, it) }
     }
-    val player = remember(slot, dialog, row.id, document, uri) {
-        val audioAttributes = AudioAttributes.Builder()
-            .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-            .build()
-        ExoPlayer.Builder(context)
-            .setAudioAttributes(audioAttributes, true)
-            .setHandleAudioBecomingNoisy(true)
-            .build()
-            .apply {
-                val factory = ExtendedDefaultDataSourceFactory(context, "Mozilla/5.0", stream)
-                setMediaSource(ProgressiveMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri(uri)))
-                prepare()
-            }
-    }
-    var isPlaying by remember(player) { mutableStateOf(false) }
-    var canPause by remember(player) { mutableStateOf(false) }
-    var ratio by remember(player) { mutableFloatStateOf(if (row.media?.width ?: 0 > 0 && row.media?.height ?: 0 > 0) row.media!!.width.toFloat() / row.media.height else 16f / 9f) }
-    var positionMs by remember(player) { mutableLongStateOf(0L) }
-    var durationMs by remember(player) { mutableLongStateOf(0L) }
-    var buffering by remember(player) { mutableStateOf(false) }
-    var dragging by remember(player) { mutableStateOf<Float?>(null) }
-    var muted by remember(player) { mutableStateOf(false) }
-    var speed by remember(player) { mutableFloatStateOf(1f) }
-    var fullscreen by remember(player) { mutableStateOf(false) }
-    var landscape by remember(player) { mutableStateOf(false) }
-    var started by remember(player) { mutableStateOf(false) }
-    var error by remember(player) { mutableStateOf<String?>(null) }
-    val localFile: java.io.File? = remember(uri) { uri.takeIf { it.scheme == "file" }?.path?.let { java.io.File(it) } }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, player) {
-        // Never keep playing (audibly) once the screen is no longer in the foreground.
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) player.pause() }
-        lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
-    }
-    fun pauseGlobalAudioIfPlaying() {
-        val mc = MediaController.getInstance()
-        val playingObj = mc.playingMessageObject
-        if (playingObj != null && !mc.isMessagePaused) {
-            mc.pauseMessage(playingObj)
+    val player = remember {
+        val sound = AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build()
+        ExoPlayer.Builder(context).setAudioAttributes(sound, true).setHandleAudioBecomingNoisy(true).build().apply {
+            val factory = ExtendedDefaultDataSourceFactory(context, "Mozilla/5.0", stream)
+            setMediaSource(ProgressiveMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri(uri)))
+            prepare()
         }
     }
+    var playing by remember { mutableStateOf(false) }
+    var canPause by remember { mutableStateOf(false) }
+    var started by remember { mutableStateOf(false) }
+    var buffering by remember { mutableStateOf(false) }
+    var rendered by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var ratio by remember { mutableFloatStateOf(if (media != null && media.width > 0 && media.height > 0) (media.width.toFloat() / media.height).coerceIn(0.3f, 3f) else 16f / 9f) }
+    var positionMs by remember { mutableLongStateOf(0L) }
+    var durationMs by remember { mutableLongStateOf((media?.durationSeconds ?: 0) * 1000L) }
+    var dragging by remember { mutableStateOf<Float?>(null) }
+
     fun togglePlay() {
-        if (!active || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
-            SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) {
-            player.pause()
-            return
-        }
         when {
-            error != null || (localFile != null && !localFile.isFile) -> {
-                if (localFile != null && !localFile.isFile) { player.pause(); error = "本机文件已移除，恢复后重试"; return }
-                // Retry: re-read the source from scratch.
+            !latestPlayable || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter -> player.pause()
+            file != null && !file.isFile -> { player.pause(); error = "本机文件已移除，恢复后重试" }
+            error != null -> {
+                // Read it again from scratch, and go on where it broke off, unless that is (nearly) the end: then start over.
                 error = null
-                pauseGlobalAudioIfPlaying()
-                // Resume where it broke off, unless that is (nearly) the end: then start over.
+                pauseOtherAudio()
                 val resume = player.currentPosition.takeIf { durationMs <= 0 || it < durationMs - 1000 } ?: 0L
                 player.stop(); player.prepare(); player.seekTo(resume); player.play(); started = true
             }
             canPauseVideo(player.playWhenReady, player.playbackState) -> player.pause()
             else -> {
-                pauseGlobalAudioIfPlaying()
+                pauseOtherAudio()
                 if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
                 if (player.playbackState == Player.STATE_IDLE) player.prepare()
                 player.play(); started = true
             }
         }
     }
+    DisposableEffect(lifecycle) {
+        // Never keep playing (audibly) once the screen is no longer in the foreground.
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) player.pause() }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 canPause = canPauseVideo(playWhenReady, player.playbackState)
+                // Whatever stopped it, going on is one tap away.
+                if (!playWhenReady && latestPlayable) viewer.controls = true
             }
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
-                if (playing) pauseGlobalAudioIfPlaying()
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                playing = isPlaying
+                if (isPlaying) pauseOtherAudio()
             }
-            override fun onPlayerError(e: androidx.media3.common.PlaybackException) {
-                error = if (localFile != null && !localFile.isFile) "本机文件已移除，恢复后重试" else "播放失败，可重试"
+            override fun onPlayerError(failure: PlaybackException) {
+                error = if (file != null && !file.isFile) "本机文件已移除，恢复后重试" else "播放失败，可重试"
+                if (latestPlayable) viewer.controls = true
             }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
                 positionMs = player.currentPosition
@@ -229,6 +247,7 @@ internal fun ExpressiveExoVideo(
                 canPause = canPauseVideo(player.playWhenReady, state)
                 if (player.duration > 0) durationMs = player.duration
             }
+            override fun onRenderedFirstFrame() { rendered = true }
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     val rotated = videoSize.unappliedRotationDegrees % 180 != 0
@@ -242,113 +261,101 @@ internal fun ExpressiveExoVideo(
             player.removeListener(listener)
             player.release()
             stream?.release()
-            if (landscape) AndroidUtilities.findActivity(context)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
-    LaunchedEffect(player, active) { if (!active) player.pause() }
-    LaunchedEffect(player, isPlaying) {
+    LaunchedEffect(playable) { if (!playable) player.pause() }
+    LaunchedEffect(viewer.muted) { player.volume = if (viewer.muted) 0f else 1f }
+    LaunchedEffect(viewer.speed) { player.playbackParameters = PlaybackParameters(viewer.speed) }
+    LaunchedEffect(inView, settled) {
+        if (!inView) begun.value = false
+        else if (settled && !player.playWhenReady) {
+            if (!begun.value) { begun.value = true; togglePlay() }
+            // It has to be asked: the app is not in front, or was restored, or the file is another one.
+            if (!player.playWhenReady) viewer.controls = true
+        }
+    }
+    LaunchedEffect(playing) {
         while (true) {
             positionMs = player.currentPosition
             if (player.duration > 0) durationMs = player.duration
-            if (!isPlaying) break
+            if (!playing) break
             delay(300)
         }
     }
-
-    @Composable
-    fun VideoSurface(m: Modifier) {
-        key(player) {
-            AndroidView(
-                factory = { ctx -> TextureView(ctx).also { player.setVideoTextureView(it) } },
-                // The screen stays on while the video plays or buffers, and may time out again once it stops.
-                update = { it.keepScreenOn = canPause },
-                onRelease = { player.clearVideoTextureView(it) },
-                modifier = m
-            )
-        }
+    val accessibility = LocalAccessibilityManager.current
+    LaunchedEffect(playing, playable, viewer.controls, viewer.menuOpen, dragging != null) {
+        if (!playing || !playable || !viewer.controls || viewer.menuOpen || dragging != null) return@LaunchedEffect
+        delay(accessibility?.calculateRecommendedTimeoutMillis(CONTROLS_TIME_MS, containsIcons = true, containsText = true, containsControls = true) ?: CONTROLS_TIME_MS)
+        // Who has the screen read out goes through the controls one by one.
+        if ((context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager)?.isTouchExplorationEnabled != true) viewer.controls = false
     }
 
-    fun exitFullscreen() {
-        fullscreen = false
-        if (landscape) {
-            landscape = false
-            AndroidUtilities.findActivity(context)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    Box(Modifier.fillMaxSize()) {
+        ViewerStage(viewer, VIDEO_LABEL, width = (ratio * 1000).roundToInt(), height = 1000, state = if (canPause) "正在播放" else "已停止") {
+            Box(Modifier.aspectRatio(ratio)) {
+                AndroidView(
+                    // A frame that is not there in time leaves the page black. An opaque view would cut a hole through it, down to the chat.
+                    factory = { TextureView(it).apply { isOpaque = false }.also(player::setVideoTextureView) },
+                    // The screen stays on while the video plays or buffers, and may time out again once it stops.
+                    update = { it.keepScreenOn = canPause },
+                    onRelease = { player.clearVideoTextureView(it) },
+                    modifier = Modifier.matchParentSize()
+                )
+                if (!rendered && media != null) MediaPoster(media, Modifier.matchParentSize())
+            }
         }
-    }
-
-    @Composable
-    fun Controls(contentColor: Color) {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Slider(
-                value = dragging ?: if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f,
-                onValueChange = { dragging = it },
+        VideoButton(
+            viewer, waiting = canPause && buffering, playing = canPause, enabled = playable, error = error,
+            label = if (error != null) "重试播放" else if (canPause) "暂停播放" else if (started) "继续播放" else "播放视频", onClick = ::togglePlay
+        )
+        ViewerFooter(viewer, row.caption) {
+            VideoProgress(
+                positionMs, durationMs, dragging, onDrag = { dragging = it },
                 // Seek once when the drag ends instead of on every frame.
-                onValueChangeFinished = {
+                onRelease = {
                     dragging?.let { if (durationMs > 0) { player.seekTo((it * durationMs).toLong()); positionMs = player.currentPosition } }
                     dragging = null
-                },
-                modifier = Modifier.semantics { contentDescription = "播放进度" }
+                }
             )
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium) }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(enabled = active, onClick = { togglePlay() }) {
-                    Text(
-                        when {
-                            error != null -> "重试播放"
-                            canPause -> "暂停播放"
-                            started -> "继续播放"
-                            else -> "播放视频"
-                        },
-                        color = contentColor
-                    )
-                }
-                Text("${formatVideoTime(positionMs)} / ${formatVideoTime(durationMs)}", color = contentColor, style = MaterialTheme.typography.labelMedium)
-                if (buffering) Text("缓冲中…", color = contentColor, style = MaterialTheme.typography.labelSmall)
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = {
-                    speed = nextPlaybackSpeed(speed)
-                    player.playbackParameters = PlaybackParameters(speed)
-                }) { Text(formatPlaybackSpeed(speed), color = contentColor) }
-                TextButton(onClick = { muted = !muted; player.volume = if (muted) 0f else 1f }) {
-                    Text(if (muted) "取消静音" else "静音", color = contentColor)
-                }
-                TextButton(onClick = { if (fullscreen) exitFullscreen() else fullscreen = true }) { Text(if (fullscreen) "退出全屏" else "全屏", color = contentColor) }
-            }
         }
     }
+}
 
-    if (fullscreen) {
-        Dialog(
-            onDismissRequest = ::exitFullscreen,
-            properties = DialogProperties(
-                usePlatformDefaultWidth = false,
-                securePolicy = if (forceSecure) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
-            )
-        ) {
-            BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
-                val boxRatio = if (maxHeight > 0.dp) maxWidth / maxHeight else 16f / 9f
-                val videoModifier = if (ratio > boxRatio) {
-                    Modifier.align(Alignment.Center).fillMaxWidth().aspectRatio(ratio)
-                } else {
-                    Modifier.align(Alignment.Center).fillMaxHeight().aspectRatio(ratio)
-                }
-                VideoSurface(videoModifier)
-                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color.Black.copy(alpha = 0.55f)).padding(8.dp)) {
-                    Controls(Color.White)
-                    TextButton(onClick = {
-                        landscape = !landscape
-                        AndroidUtilities.findActivity(context)?.requestedOrientation =
-                            if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                    }) { Text(if (landscape) "竖屏" else "横屏", color = Color.White) }
-                }
-            }
+/** In the middle of a video: what it is waiting for, or what is wrong, and the button that starts and stops it. */
+@Composable
+private fun BoxScope.VideoButton(viewer: ViewerState, waiting: Boolean, playing: Boolean, enabled: Boolean, error: String?, label: String, onClick: () -> Unit) {
+    Box(Modifier.align(Alignment.Center), contentAlignment = Alignment.Center) {
+        if (waiting) CircularProgressIndicator(Modifier.size(76.dp), color = Color.White, strokeWidth = 3.dp)
+        AnimatedVisibility(viewer.controls, enter = fadeIn(), exit = fadeOut()) {
+            FilledIconButton(
+                onClick, Modifier.size(64.dp), enabled = enabled, shape = CircleShape,
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = Color.Black.copy(alpha = 0.55f), contentColor = Color.White,
+                    disabledContainerColor = Color.Black.copy(alpha = 0.55f), disabledContentColor = Color.White.copy(alpha = 0.5f)
+                )
+            ) { Icon(if (playing) ExpressiveIcons.Pause else ExpressiveIcons.Play, contentDescription = label, modifier = Modifier.size(32.dp)) }
         }
-    } else {
-        Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Box(Modifier.aspectRatio(ratio).clip(RoundedCornerShape(16.dp)).background(Color.Black)) { VideoSurface(Modifier.fillMaxSize()) }
-            }
-            Controls(MaterialTheme.colorScheme.onSurface)
-        }
+    }
+    if (error != null) OnPicture(Modifier.align(Alignment.Center).padding(top = 140.dp)) { Text(error, Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) }
+}
+
+/** Where the video is, or would be if the finger let go now. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun VideoProgress(positionMs: Long, durationMs: Long, dragging: Float?, onDrag: (Float) -> Unit, onRelease: () -> Unit) {
+    val time = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
+    val colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.White, inactiveTrackColor = Color.White.copy(alpha = 0.35f))
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(formatVideoTime(dragging?.let { (it * durationMs).toLong() } ?: positionMs), style = time)
+        Slider(
+            value = dragging ?: if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f,
+            onValueChange = onDrag,
+            onValueChangeFinished = onRelease,
+            modifier = Modifier.weight(1f).semantics { contentDescription = "播放进度" },
+            colors = colors,
+            thumb = { Box(Modifier.size(16.dp).background(Color.White, CircleShape)) },
+            track = { SliderDefaults.Track(it, Modifier.height(4.dp), colors = colors, drawStopIndicator = null, thumbTrackGapSize = 0.dp) }
+        )
+        Text(formatVideoTime(durationMs), style = time)
     }
 }

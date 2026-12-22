@@ -109,20 +109,20 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
             val row = CachedMessage(22, "video", 1, false, true, source = TLRPC.TL_message(),
                 media = CachedMedia(MediaKind.Video, "local", file = video))
             var slot by mutableIntStateOf(0)
+            var active by mutableStateOf(true)
             runOnMainSync {
                 checkNotNull(composeView(activity.window.decorView)).setContent {
                     MaterialExpressiveTheme { Column(Modifier.fillMaxSize().systemBarsPadding()) {
                         Text("slot $slot")
-                        ExpressiveExoVideo(slot, row, active = true, modifier = Modifier.width(380.dp))
+                        ExpressiveExoVideo(slot, row, active, Modifier.width(380.dp))
                     } }
                 }
             }
-            await("first player") { has("播放视频") }
-            tap("播放视频"); await("active player") { has("暂停播放") }
-            runOnMainSync { slot = 1 }
+            await("active player") { videoPlays() }
+            runOnMainSync { slot = 1; active = false } // Out of sight, the next one does not start by itself.
             await("second account") { has("slot 1") }
             settle()
-            check(has("播放视频") && !has("暂停播放") && !has("继续播放")) { "Same-file player survived the account change" }
+            check(hasDescription("播放视频") && !videoPlays() && !hasDescription("继续播放")) { "Same-file player survived the account change" }
             closeComposer(); settle()
         }
         store.write(key, LocalChatDraft("本机未发送"))
@@ -393,49 +393,37 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
             }
         }
         await("full image") { nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
-        tap("放大"); await("zoom button") { has("2×") }
-        tap("适合屏幕"); await("zoom reset") { has("1×") }
+        check(has("1 / 2")) { "Its place in the album does not show" }
         capture("image")
-        // Real (server-backed) video rows play through ExpressiveExoVideo since P2-B3.
-        // On short landscape screens (e.g. a 1600px-tall tablet) its controls sit below the fold of the viewer's
-        // scrollable column, outside the accessibility tree; scroll down while waiting, as a user would. Only the
-        // vertical column offers ACTION_SCROLL_DOWN, so the horizontal media pager is not paged by mistake.
-        fun scrollViewerDown() {
-            val scrollDown = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
-            nodes().firstOrNull { n -> n.actionList.any { it.id == scrollDown } }?.performAction(scrollDown)
-        }
-        fun awaitControl(label: String, text: String) = await(label) { has(text) || run { scrollViewerDown(); false } }
-        tap("下一项"); awaitControl("local video", "播放视频")
+        turnPage()
         if (!skipVideoForEmulator) {
-        tap("播放视频"); awaitControl("video starts", "暂停播放")
-        tap("暂停播放"); awaitControl("video pauses", "继续播放")
+        await("the video plays at once") { videoPlays() }
+        pressControl("暂停播放"); await("video pauses") { hasDescription("继续播放") }
         val slider = nodes().first { it.contentDescription?.toString() == "播放进度" }
         val beforeSeek = slider.rangeInfo.current
         check(slider.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) { "Cannot seek with accessible slider" }
         await("seek changed playback position") { nodes().firstOrNull { it.contentDescription?.toString() == "播放进度" }?.rangeInfo?.current?.let { it > beforeSeek } == true }
         settle(); capture("video")
-        val resume = nodes().first { it.text?.toString() == "继续播放" }
-        val button = generateSequence(resume) { it.parent }.first { it.isClickable }
-        check(button.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-        awaitControl("video resumes", "暂停播放")
+        pressDescription("继续播放")
+        await("video resumes") { videoPlays() }
         runOnMainSync { owner.registry.currentState = Lifecycle.State.STARTED }
-        awaitControl("lifecycle pause", "继续播放")
-        tap("继续播放")
-        check(has("继续播放") && !has("暂停播放")) { "Video restarted while the host was paused" }
+        await("lifecycle pause") { hasDescription("继续播放") }
+        tapDescription("继续播放")
+        check(hasDescription("继续播放") && !videoPlays()) { "Video restarted while the host was paused" }
         runOnMainSync { owner.registry.currentState = Lifecycle.State.RESUMED }
         settle()
-        check(has("继续播放") && !has("暂停播放"))
+        check(hasDescription("继续播放") && !videoPlays())
         video.delete()
-        tap("继续播放"); awaitControl("missing video retry", "重试播放")
+        tapDescription("继续播放"); await("missing video retry") { hasDescription("重试播放") && has("本机文件已移除，恢复后重试") }
         context.assets.open("expressive-local-video.mp4").use { input -> video.outputStream().use { input.copyTo(it) } }
-        tap("重试播放"); awaitControl("restored video plays", "暂停播放")
+        pressDescription("重试播放"); await("restored video plays") { videoPlays() }
         } else {
             progress("BLOCKED API21 video playback: mediaserver goldfish_dma_write SIGSEGV; explicit test-only skip, see saved native crash evidence")
             capture("video")
         }
-        tap("上一项"); await("return to image") { has("相册图片 1") }
+        turnPage(forward = false); await("return to image") { hasDescription("全屏本机图片") && hasDescription(CLOSE_VIEWER) && has("1 / 2") }
         sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
-        await("back closes viewer only") { !has("关闭查看器") && has("查看器已返回，草稿仍在") }
+        await("back closes viewer only") { !hasDescription(CLOSE_VIEWER) && has("查看器已返回，草稿仍在") }
         image.writeBytes(byteArrayOf(1, 2, 3))
         tap("重开查看器"); await("corrupt image retry") { has("重新读取图片") }
         capture("missing")
@@ -443,12 +431,12 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         tap("重新读取图片"); await("restored image") { nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
         runOnMainSync { hostActive = false }
         settle()
-        check(has("关闭查看器")) { "The picture is gone after a look at another app" }
+        check(hasDescription(CLOSE_VIEWER)) { "The picture is gone after a look at another app" }
         runOnMainSync { hostActive = true; viewed = listOf(rows[0].copy(secretMediaTtlSeconds = 60)) }
         settle()
-        check(has("关闭查看器"))
+        check(hasDescription(CLOSE_VIEWER))
         runOnMainSync { hostActive = false }
-        await("timed media does not stay open") { !has("关闭查看器") && has("查看器已返回，草稿仍在") }
+        await("timed media does not stay open") { !hasDescription(CLOSE_VIEWER) && has("查看器已返回，草稿仍在") }
         check(UserConfig.selectedAccount == originalAccount)
         store.retainAccounts(emptyList()); check(prefs.all.isEmpty())
         progress("PASS: ${if (skipVideoForEmulator) "image viewer (video BLOCKED)" else "file-only viewer"}${if (skipImeForEmulator) ", keyboard geometry SKIPPED" else ""} and isolated business callbacks; real server sending NOT executed")

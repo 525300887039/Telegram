@@ -4,14 +4,17 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.WindowManager
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
@@ -25,9 +28,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
@@ -35,22 +44,28 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.FileLoader
 import org.telegram.messenger.SharedConfig
 import java.io.File
@@ -81,6 +96,14 @@ internal fun viewerItems(messages: List<CachedMessage>, selected: Int): List<Cac
     return pool.filter { it.media?.kind in VIEWER_KINDS }
         .distinctBy { it.id }
         .sortedWith(compareBy<CachedMessage> { it.date }.thenBy { it.id })
+}
+
+/** Where in its album a message is. Of all the others only those are known that the chat has loaded, so there is no number for them. */
+internal fun albumPlace(items: List<CachedMessage>, row: CachedMessage?): String? {
+    val group = row?.source?.grouped_id ?: 0L
+    if (row == null || group == 0L) return null
+    val album = items.filter { it.source?.grouped_id == group }
+    return if (album.size < 2) null else "${album.indexOfFirst { it.id == row.id } + 1} / ${album.size}"
 }
 
 /** Hands the file of a page to another app, or saves a copy of it where other apps find it. */
@@ -149,126 +172,215 @@ private class ViewerExport(private val scope: CoroutineScope) {
     LaunchedEffect(current) { export.outcome = null }
     val forceSecure = !SharedConfig.disableFlagSecureEnabled &&
         (protectedChat || items.any { it.source?.noforwards == true || it.secretMediaTtlSeconds > 0 })
-    var dismissFraction by remember { mutableFloatStateOf(0f) }
-    var controls by rememberSaveable { mutableStateOf(true) }
+    val latestOnClose by rememberUpdatedState(onClose)
+    val viewer = remember { ViewerState { latestOnClose() } }
     var barHeight by remember { mutableStateOf(72.dp) }
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false,
+    val onPicture = row?.media?.fillsPage == true
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
         securePolicy = if (forceSecure) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit)) {
         val density = LocalDensity.current
-        Surface(
-            Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.surface.copy(alpha = (1f - dismissFraction * 0.55f).coerceIn(0.45f, 1f))
-        ) {
-            Box(Modifier.fillMaxSize().systemBarsPadding()) {
-                if (items.isEmpty()) Text("消息已移除，请返回聊天。", Modifier.padding(top = barHeight).padding(14.dp)) else HorizontalPager(
-                    state = pagerState,
-                    modifier = Modifier.fillMaxSize(),
-                    key = { items[it].id },
-                    pageSpacing = 12.dp
-                ) { page ->
-                    val item = items[page]
-                    val inView = page == pagerState.currentPage
-                    val pages: @Composable () -> Unit = {
-                        if (items.size > 1) ViewerPages(page, items.size) { scope.launch { pagerState.animateScrollToPage(it) } }
-                    }
-                    // The dialog has its own view tree; playback must observe the original host's pause.
-                    CompositionLocalProvider(LocalLifecycleOwner provides hostOwner, LocalChatMediaActive provides (active && inView)) {
-                        key(accountSlot, item.source?.dialog_id, item.id) {
-                            if (item.media?.fillsPage == true) Box(Modifier.fillMaxSize()) {
-                                PicturePage(
-                                    row = item, accountSlot = accountSlot, current = inView, controls = controls,
-                                    onToggleControls = { controls = !controls }, onDismiss = onClose, onDismissFractionChange = { dismissFraction = it }, pages = pages
-                                )
-                                // What is timed keeps counting also while the controls are hidden.
-                                if (item.secretMediaTtlSeconds > 0) Column(Modifier.padding(top = barHeight).padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    SecretMediaNotice(item, accountSlot, inView, onClose)
-                                }
-                            } else Column(Modifier.fillMaxSize().padding(start = 14.dp, top = barHeight, end = 14.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                MediaPage(item, accountSlot, active && inView, inView, forceSecure, export, onClose, Modifier.weight(1f))
-                                pages()
+        // On top of a picture everything is light on dark, whatever the app looks like.
+        MaterialTheme(colorScheme = if (onPicture) ExpressiveDarkColors else MaterialTheme.colorScheme) {
+            ViewerWindow(viewer, onPicture)
+            val background = if (onPicture) Color.Black else MaterialTheme.colorScheme.surface
+            CompositionLocalProvider(LocalContentColor provides if (onPicture) Color.White else MaterialTheme.colorScheme.onSurface) {
+                Box(Modifier.fillMaxSize().drawBehind { drawRect(background, alpha = 1f - viewer.dismissal * 0.55f) }) {
+                    if (items.isEmpty()) Text("消息已移除，请返回聊天。", Modifier.padding(top = barHeight).padding(14.dp)) else HorizontalPager(
+                        state = pagerState,
+                        modifier = Modifier.fillMaxSize(),
+                        key = { items[it].id },
+                        pageSpacing = 12.dp
+                    ) { page ->
+                        val item = items[page]
+                        val inView = item.id == current
+                        // The dialog has its own view tree; playback must observe the original host's pause.
+                        CompositionLocalProvider(LocalLifecycleOwner provides hostOwner, LocalChatMediaActive provides (active && inView)) {
+                            key(accountSlot, item.source?.dialog_id, item.id) {
+                                ViewerPage(item, accountSlot, active, inView, page == pagerState.settledPage, viewer, export, barHeight)
                             }
                         }
                     }
-                }
-                if (controls || row?.media?.fillsPage != true) Column(
-                    Modifier.align(Alignment.TopCenter).onSizeChanged { barHeight = with(density) { it.height.toDp() } }.padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    ViewerBar(row, export, onClose)
-                    export.outcome?.let { text ->
-                        Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                            Text(text, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                        }
+                    AnimatedVisibility(viewer.controls || !onPicture, enter = fadeIn(), exit = fadeOut()) {
+                        ViewerBar(row, albumPlace(items, row), viewer, export, Modifier.onSizeChanged { barHeight = with(density) { it.height.toDp() } })
                     }
+                    export.outcome?.let { ViewerNote(it, Modifier.align(Alignment.TopCenter).padding(top = barHeight)) { export.outcome = null } }
                 }
             }
         }
     }
 }
 
-/** The page is the picture, with everything else on top of it. Pictures sent as files have to be here for that. */
+/** The page is the picture or the video, with everything else on top of it. Pictures sent as files have to be here for that. */
 private val CachedMedia.fillsPage: Boolean
-    get() = kind == MediaKind.Photo || (kind == MediaKind.Document && file != null && image == file) ||
+    get() = kind == MediaKind.Photo || kind == MediaKind.Video || isGif || (kind == MediaKind.Document && file != null && image == file) ||
         (isSticker && !isAnimatedSticker && !isVideoSticker && (file ?: image) != null)
 
+/** A picture has the whole screen. The bars of the system are on top of it, and go away together with the controls. */
 @Composable
-private fun ViewerBar(row: CachedMessage?, export: ViewerExport, onClose: () -> Unit) {
-    val narrow = LocalConfiguration.current.screenWidthDp < 480
-    OnPicture {
-        Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text(row?.media?.title.orEmpty(), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val detail = row?.media?.detail.orEmpty()
+private fun ViewerWindow(viewer: ViewerState, onPicture: Boolean) {
+    val view = LocalView.current
+    val window = (view.parent as? DialogWindowProvider)?.window ?: return
+    LaunchedEffect(window) {
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.Transparent.toArgb()
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = (if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) Color.Black else Color.Transparent).toArgb()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+    val darkIcons = !onPicture && MaterialTheme.colorScheme.surface.luminance() > 0.5f
+    val bars = viewer.controls || !onPicture
+    // Where a swipe from the edge means "back", the thin bar at the bottom stays: without it the first swipe would only fetch the bars.
+    // Buttons of the system or a cutout can be at a side as well, and nobody swipes there.
+    val edges = WindowInsets.systemGestures.exclude(viewerInsets)
+    val swipes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && LocalDensity.current.let { density ->
+        val direction = LocalLayoutDirection.current
+        edges.getLeft(density, direction) > 0 || edges.getRight(density, direction) > 0
+    }
+    LaunchedEffect(window, darkIcons, bars, swipes) {
+        val system = WindowCompat.getInsetsController(window, view)
+        system.isAppearanceLightStatusBars = darkIcons
+        system.isAppearanceLightNavigationBars = darkIcons
+        system.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (bars || swipes) system.show(WindowInsetsCompat.Type.systemBars())
+        if (!bars) system.hide(if (swipes) WindowInsetsCompat.Type.statusBars() else WindowInsetsCompat.Type.systemBars())
+    }
+    // The buttons of the system are white on a picture, and have to be seen on a white one too. Behind the thin bar the system puts nothing.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) LaunchedEffect(window, onPicture) { window.isNavigationBarContrastEnforced = onPicture }
+    if (viewer.landscape) {
+        val activity = AndroidUtilities.findActivity(LocalContext.current)
+        DisposableEffect(activity) {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            onDispose { activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
+        }
+    }
+}
+
+private val BAR_SHADE = Brush.verticalGradient(0f to Color.Black.copy(alpha = 0.7f), 0.75f to Color.Black.copy(alpha = 0.55f), 1f to Color.Transparent)
+
+/** A way out, and what can be done with the page. A file says what it is; a picture shows that itself. */
+@Composable
+private fun ViewerBar(row: CachedMessage?, place: String?, viewer: ViewerState, export: ViewerExport, modifier: Modifier) {
+    val media = row?.media
+    val onPicture = media?.fillsPage == true
+    @Composable fun number() { if (place != null) Text(place, Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.labelLarge) }
+    Row(
+        modifier
+            .fillMaxWidth()
+            .graphicsLayer { alpha = 1f - viewer.dismissal }
+            .then(if (onPicture) Modifier.background(BAR_SHADE) else Modifier)
+            .windowInsetsPadding(viewerInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
+            .padding(start = 4.dp, top = 4.dp, end = 4.dp, bottom = if (onPicture) 20.dp else 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = viewer.close) { Icon(ExpressiveIcons.Close, contentDescription = "关闭查看器") }
+        if (onPicture) {
+            number()
+            Spacer(Modifier.weight(1f))
+        } else {
+            Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
+                Text(media?.title.orEmpty(), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val detail = media?.detail.orEmpty()
                 if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (row != null && export.offers(row)) {
-                if (export.open != null) TextButton(onClick = { export.open(row) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text("外部打开") }
-                if (export.save != null) TextButton(enabled = export.saving == null, onClick = { export.save(row) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
-                    Text(if (export.saving != null) "保存中…" else "保存")
-                }
+            number()
+        }
+        // The page of a file that nothing here can show has buttons of its own.
+        if (row != null && (onPicture || media?.kind != MediaKind.Document)) {
+            if (export.save != null && export.offers(row)) IconButton(enabled = export.saving == null, onClick = { export.save(row) }) {
+                if (export.saving == null) Icon(ExpressiveIcons.Download, contentDescription = "保存到本地")
+                else CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = "保存中…" }, color = LocalContentColor.current, strokeWidth = 2.dp)
             }
-            if (narrow) IconButton(onClick = onClose) { Icon(ExpressiveIcons.Close, contentDescription = "关闭查看器", modifier = Modifier.size(20.dp)) }
-            else FilledTonalButton(onClick = onClose, shape = RoundedCornerShape(16.dp), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
-                Icon(ExpressiveIcons.Close, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("关闭查看器")
+            ViewerMenu(row, viewer, export)
+        }
+    }
+}
+
+/** What is needed less often. Without anything to offer there is no menu. */
+@Composable
+private fun ViewerMenu(row: CachedMessage, viewer: ViewerState, export: ViewerExport) {
+    val media = row.media ?: return
+    val video = media.kind == MediaKind.Video
+    val offer = viewer.offer
+    val external = export.open != null && export.offers(row)
+    if (!video && offer == null && !external) return
+    val screen = LocalConfiguration.current
+    // A tablet is large enough either way, and its system does not let an app turn it.
+    val turns = video && screen.smallestScreenWidthDp < 600 && (viewer.landscape || (media.width > media.height && screen.screenHeightDp > screen.screenWidthDp))
+    DisposableEffect(row.id) { onDispose { viewer.menuOpen = false } }
+    Box {
+        IconButton(onClick = { viewer.menuOpen = true }) { Icon(ExpressiveIcons.MoreVert, contentDescription = "更多") }
+        DropdownMenu(expanded = viewer.menuOpen, onDismissRequest = { viewer.menuOpen = false }) {
+            @Composable fun choice(label: String, run: () -> Unit) = DropdownMenuItem(text = { Text(label) }, onClick = { viewer.menuOpen = false; run() })
+            if (video) {
+                // Stays open: the speed wanted can be a few taps away.
+                DropdownMenuItem(text = { Text("播放速度 ${formatPlaybackSpeed(viewer.speed)}") }, onClick = { viewer.speed = nextPlaybackSpeed(viewer.speed) })
+                choice(if (viewer.muted) "取消静音" else "静音") { viewer.muted = !viewer.muted }
+                if (turns) choice(if (viewer.landscape) "恢复竖屏" else "横屏观看") { viewer.landscape = !viewer.landscape }
+            }
+            if (offer != null) choice(offer.label, offer.run)
+            if (external) choice("用其他应用打开") { export.open(row) }
+            if (media.fillsPage && media.detail.isNotBlank()) {
+                HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                Column(Modifier.widthIn(max = 280.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
+                    Text(media.title, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(media.detail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
     }
 }
 
+/** How saving or opening a file went, for as long as it takes to read. */
 @Composable
-private fun ViewerPages(page: Int, count: Int, onGo: (Int) -> Unit) = OnPicture {
-    Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { onGo(page - 1) }, enabled = page > 0) { Text("上一项") }
-        Text("${page + 1} / $count", style = MaterialTheme.typography.labelLarge)
-        TextButton(onClick = { onGo(page + 1) }, enabled = page < count - 1) { Text("下一项") }
+private fun ViewerNote(text: String, modifier: Modifier, onRead: () -> Unit) {
+    ReadingTime(text, onRead)
+    Surface(modifier.padding(horizontal = 16.dp), shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+        Text(text, Modifier.padding(horizontal = 14.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
     }
 }
 
-/** A page with a video, a sticker, something to listen to, or a file. */
+@Composable
+private fun ViewerPage(
+    row: CachedMessage, accountSlot: Int, active: Boolean, inView: Boolean, settled: Boolean, viewer: ViewerState, export: ViewerExport, barHeight: Dp
+) {
+    val media = row.media ?: return
+    if (!media.fillsPage) {
+        val sides = viewerInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+        MediaPage(row, accountSlot, active && inView, inView, export, viewer.close, Modifier.fillMaxSize().padding(top = barHeight).windowInsetsPadding(sides).padding(horizontal = 14.dp, vertical = 10.dp))
+        return
+    }
+    Box(Modifier.fillMaxSize()) {
+        when {
+            media.kind == MediaKind.Video -> ExpressiveExoVideo(accountSlot, row, active, viewer = viewer, inView = inView, settled = settled)
+            media.isGif -> GifPage(row, accountSlot, active, viewer, inView)
+            else -> PicturePage(row, accountSlot, viewer, inView)
+        }
+        // What is timed keeps counting also while the controls are hidden.
+        if (row.secretMediaTtlSeconds > 0) Column(
+            Modifier.fillMaxWidth().padding(top = barHeight).padding(horizontal = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally
+        ) { SecretMediaNotice(row, accountSlot, inView, viewer.close) }
+    }
+}
+
+/** A page with a sticker, something to listen to, or a file. */
 @Composable
 private fun MediaPage(
     row: CachedMessage,
     accountSlot: Int,
     active: Boolean,
     inView: Boolean,
-    forceSecure: Boolean,
     export: ViewerExport,
     onClose: () -> Unit,
     modifier: Modifier
 ) {
     val media = checkNotNull(row.media)
     val file = media.file
-    val messageVideo = media.kind == MediaKind.Video && row.source != null && media.secretTtlSeconds == 0
-    var paused by remember { mutableStateOf(false) }
     RoomyPage(
-        // A video has its controls below it.
-        least = when {
-            messageVideo || (media.kind == MediaKind.Video && file != null) -> 300.dp
-            file != null && (media.isGif || media.isSticker) -> 200.dp
-            else -> null
-        },
+        least = if (file != null && media.isSticker) 200.dp else null,
         modifier = modifier,
         head = { if (row.secretMediaTtlSeconds > 0) SecretMediaNotice(row, accountSlot, inView, onClose) },
         media = {
@@ -279,28 +391,13 @@ private fun MediaPage(
                 file != null && media.isVideoSticker -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     AnimatedVideoFrameView(file, accountSlot, active, preserveNativeSize = true, fallbackImage = media.image, contentDescription = media.title, modifier = Modifier.sizeIn(maxWidth = 280.dp, maxHeight = 280.dp).aspectRatio(1f))
                 }
-                file != null && media.isGif -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    val ratio = if (media.width > 0 && media.height > 0) media.width.toFloat() / media.height else 1.4f
-                    AnimatedVideoFrameView(
-                        file, accountSlot, active && !paused, preserveNativeSize = false, maxSidePx = 1280, fallbackImage = media.image, contentDescription = media.title,
-                        modifier = Modifier.aspectRatio(ratio.coerceIn(0.3f, 4f)).clip(RoundedCornerShape(18.dp)).clickable { paused = !paused }
-                    )
-                }
-                messageVideo -> ExpressiveExoVideo(accountSlot, row, active, Modifier.fillMaxSize(), forceSecure)
-                file != null && media.kind == MediaKind.Video -> LocalPlayback(file, video = true, modifier = Modifier.fillMaxSize())
                 file != null && (media.kind == MediaKind.Voice || media.kind == MediaKind.Audio) -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     LocalPlayback(file, waveform = media.waveform, isVoice = media.kind == MediaKind.Voice)
                 }
                 else -> ViewerFile(row, accountSlot, media, export)
             }
         },
-        caption = {
-            if (file != null && media.isGif) Text(
-                if (paused) "GIF 已暂停 · 点击画面恢复循环" else "GIF 循环播放中 · 点击画面暂停",
-                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            if (!row.source?.message.isNullOrBlank()) Text(row.text, style = MaterialTheme.typography.bodyLarge)
-        }
+        caption = { row.caption?.let { Text(it, style = MaterialTheme.typography.bodyLarge) } }
     )
 }
 
@@ -417,16 +514,9 @@ internal fun HeadphonesOffEffect(playing: Boolean, pause: () -> Unit) {
     }
 }
 
-/** A file-only player shared by audio cards and the viewer. It never marks media as listened. */
+/** A player for sound from a file, shared by audio cards and the viewer. It never marks media as listened. */
 @Composable
-internal fun LocalPlayback(
-    file: File,
-    video: Boolean = false,
-    waveform: ByteArray? = null,
-    isVoice: Boolean = false,
-    /** Of a video: it takes the height that its controls leave free. */
-    modifier: Modifier = Modifier
-) {
+internal fun LocalPlayback(file: File, waveform: ByteArray? = null, isVoice: Boolean = false) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val audio = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
@@ -439,8 +529,6 @@ internal fun LocalPlayback(
     var progress by remember(file) { mutableIntStateOf(0) }
     var duration by remember(file) { mutableIntStateOf(0) }
     var speed by remember(file) { mutableFloatStateOf(1f) }
-    var holder by remember(file) { mutableStateOf<SurfaceHolder?>(null) }
-    var ratio by remember(file) { mutableFloatStateOf(16f / 9f) }
     val bars = remember(file, waveform) { decodeTelegramWaveform(waveform, file.name.hashCode()) }
 
     fun applySpeed(mp: MediaPlayer?, targetSpeed: Float) {
@@ -488,59 +576,52 @@ internal fun LocalPlayback(
             else progress = runCatching { player?.currentPosition ?: progress }.getOrDefault(progress)
         }
     }
-    @Composable fun Controls() {
     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-    if (!video) {
-        val fraction = if (duration > 0) (progress.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
-        val activeColor = MaterialTheme.colorScheme.primary
-        val inactiveColor = MaterialTheme.colorScheme.outlineVariant
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(34.dp)
-                    .semantics { contentDescription = if (isVoice) "语音波形进度" else "音频波形进度" }
-                    .pointerInput(prepared, duration) {
-                        detectTapGestures { tap ->
-                            if (prepared && duration > 0 && size.width > 0) {
-                                val nextMs = ((tap.x / size.width).coerceIn(0f, 1f) * duration).toInt()
-                                progress = nextMs
-                                runCatching { player?.seekTo(nextMs) }
-                            }
+    val fraction = if (duration > 0) (progress.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
+    val activeColor = MaterialTheme.colorScheme.primary
+    val inactiveColor = MaterialTheme.colorScheme.outlineVariant
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp)
+                .semantics { contentDescription = if (isVoice) "语音波形进度" else "音频波形进度" }
+                .pointerInput(prepared, duration) {
+                    detectTapGestures { tap ->
+                        if (prepared && duration > 0 && size.width > 0) {
+                            val nextMs = ((tap.x / size.width).coerceIn(0f, 1f) * duration).toInt()
+                            progress = nextMs
+                            runCatching { player?.seekTo(nextMs) }
                         }
                     }
-            ) {
-                Canvas(Modifier.fillMaxSize()) {
-                    val count = bars.size
-                    if (count == 0) return@Canvas
-                    val step = size.width / count
-                    val barW = (step * 0.58f).coerceAtLeast(2.dp.toPx())
-                    val radius = CornerRadius(barW / 2f, barW / 2f)
-                    bars.forEachIndexed { idx, amp ->
-                        val h = (size.height * amp).coerceAtLeast(4.dp.toPx())
-                        val x = idx * step + (step - barW) / 2f
-                        val y = (size.height - h) / 2f
-                        val played = (idx.toFloat() / count.toFloat()) <= fraction && progress > 0
-                        drawRoundRect(
-                            color = if (played) activeColor else inactiveColor,
-                            topLeft = Offset(x, y),
-                            size = Size(barW, h),
-                            cornerRadius = radius
-                        )
-                    }
+                }
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val count = bars.size
+                if (count == 0) return@Canvas
+                val step = size.width / count
+                val barW = (step * 0.58f).coerceAtLeast(2.dp.toPx())
+                val radius = CornerRadius(barW / 2f, barW / 2f)
+                bars.forEachIndexed { idx, amp ->
+                    val h = (size.height * amp).coerceAtLeast(4.dp.toPx())
+                    val x = idx * step + (step - barW) / 2f
+                    val y = (size.height - h) / 2f
+                    val played = (idx.toFloat() / count.toFloat()) <= fraction && progress > 0
+                    drawRoundRect(
+                        color = if (played) activeColor else inactiveColor,
+                        topLeft = Offset(x, y),
+                        size = Size(barW, h),
+                        cornerRadius = radius
+                    )
                 }
             }
-            if (prepared) {
-                Text("${playbackTime(progress)} / ${playbackTime(duration)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
         }
-    } else if (prepared) {
-        Slider(progress.toFloat().coerceIn(0f, duration.coerceAtLeast(1).toFloat()), { progress = it.toInt(); player?.seekTo(progress) },
-            valueRange = 0f..duration.coerceAtLeast(1).toFloat(), modifier = Modifier.semantics { contentDescription = "播放进度" })
-        Text("${playbackTime(progress)} / ${playbackTime(duration)}", style = MaterialTheme.typography.labelSmall)
+        if (prepared) {
+            Text("${playbackTime(progress)} / ${playbackTime(duration)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilledTonalButton(enabled = active && !preparing && (!video || holder != null), shape = RoundedCornerShape(16.dp), onClick = {
+        FilledTonalButton(enabled = active && !preparing, shape = RoundedCornerShape(16.dp), onClick = {
             if (playing) { pause(); audio.abandonAudioFocus(focus) }
             else if (prepared) play()
             else {
@@ -549,8 +630,6 @@ internal fun LocalPlayback(
                     check(file.isFile && file.length() > 0)
                     val created = MediaPlayer(); player = created; preparing = true
                     created.setAudioStreamType(AudioManager.STREAM_MUSIC)
-                    if (video) created.setDisplay(holder)
-                    created.setOnVideoSizeChangedListener { _, w, h -> if (w > 0 && h > 0) ratio = (w.toFloat() / h).coerceIn(.3f, 4f) }
                     created.setOnPreparedListener {
                         if (player === it) {
                             preparing = false; prepared = true; duration = it.duration.coerceAtLeast(1)
@@ -566,9 +645,9 @@ internal fun LocalPlayback(
         }) {
             Icon(if (playing) ExpressiveIcons.Pause else ExpressiveIcons.Play, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
-            Text(if (preparing) "准备播放…" else if (error != null) "重试播放" else if (playing) "暂停播放" else if (prepared) "继续播放" else if (video) "播放本机视频" else "播放本机音频")
+            Text(if (preparing) "准备播放…" else if (error != null) "重试播放" else if (playing) "暂停播放" else if (prepared) "继续播放" else "播放本机音频")
         }
-        if (!video && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val speedLabel = when {
                 speed >= 1.9f -> "2×"
                 speed >= 1.4f -> "1.5×"
@@ -591,19 +670,6 @@ internal fun LocalPlayback(
             }
         }
     }
-    }
-    if (!video) Controls() else Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            AndroidView(factory = { SurfaceView(it).apply {
-                this.holder.addCallback(object : SurfaceHolder.Callback {
-                    override fun surfaceCreated(surface: SurfaceHolder) { holder = surface; player?.setDisplay(surface) }
-                    override fun surfaceChanged(surface: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
-                    override fun surfaceDestroyed(surface: SurfaceHolder) { pause(); player?.setDisplay(null); holder = null; audio.abandonAudioFocus(focus) }
-                })
-            } }, update = { it.keepScreenOn = playing }, modifier = Modifier.aspectRatio(ratio).semantics { contentDescription = "本机视频画面" })
-        }
-        Controls()
-    }
 }
 
 private fun playbackTime(ms: Int): String = String.format(Locale.ROOT, "%d:%02d", ms / 60000, ms / 1000 % 60)
@@ -615,7 +681,7 @@ internal fun shouldConsumeSecretMedia(ttlSeconds: Int, outgoing: Boolean, repeat
 /** Says that a file is timed or can be seen only once, and counts down while it is in view. */
 @Composable
 private fun SecretMediaNotice(row: CachedMessage, accountSlot: Int, inView: Boolean, onExpired: () -> Unit) {
-    Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
+    Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
         Text(
             when {
                 row.secretMediaTtlSeconds == Int.MAX_VALUE && SharedConfig.repeatViewOnceEnabled -> "阅后即焚媒体 · 已开启本地重复查看"

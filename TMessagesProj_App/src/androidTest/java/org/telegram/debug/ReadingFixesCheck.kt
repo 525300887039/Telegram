@@ -40,15 +40,15 @@ internal fun ReadOnlyDialogsCheck.checkPicturesOpen(activity: Activity, folder: 
     }
     await("pictures") { hasDescription("图 1") && hasDescription("图 2") }
     tapDescription("图 1")
-    await("a tap opens the picture") { has("关闭查看器") && has("图 1") }
-    tap("关闭查看器")
-    await("viewer closed") { !has("关闭查看器") }
+    await("a tap opens the picture") { hasDescription(CLOSE_VIEWER) && hasDescription("全屏本机图片") }
+    tapDescription(CLOSE_VIEWER)
+    await("viewer closed") { !hasDescription(CLOSE_VIEWER) }
     check(nodes().first { it.contentDescription?.toString() == "图 2" }.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) { "The picture swallows a long press" }
     await("a long press selects the message") { has("已选 1 条消息") }
     tapDescription("图 1")
     await("while selecting, a tap selects") { has("已选 2 条消息") }
     tapDescription("图 1")
-    await("and deselects") { has("已选 1 条消息") && !has("关闭查看器") }
+    await("and deselects") { has("已选 1 条消息") && !hasDescription(CLOSE_VIEWER) }
     tap("退出多选")
     await("selection closed") { !has("退出多选") }
 }

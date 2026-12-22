@@ -145,9 +145,11 @@ internal fun ReadOnlyDialogsCheck.checkPicturePage(activity: Activity, folder: F
         media = CachedMedia(MediaKind.Photo, "图 $id", file = image, image = image, secretTtlSeconds = timer))
     show(activity) { LocalMediaViewer(listOf(photo(1), photo(2)), 1, onClose = {}) }
     val label = "全屏本机图片"
-    await("the page") { hasDescription(label) && has("关闭查看器") && has("放大") && has("1 / 2") }
+    await("the page, and nothing to read on it") { hasDescription(label) && hasDescription(CLOSE_VIEWER) && nodes().all { it.text.isNullOrBlank() } }
+    check(!hasDescription("更多")) { "There is a menu with nothing in it" }
+    keepShot("picture")
     tapDescription(label)
-    await("a tap leaves nothing but the picture") { hasDescription(label) && !has("关闭查看器") && !has("放大") }
+    await("a tap leaves nothing but the picture") { hasDescription(label) && !hasDescription(CLOSE_VIEWER) }
     // Wait for the dialog's insets before fixing the measurement area. Zooming changes
     // the rendered image, not the viewport used to measure it.
     settle()
@@ -164,7 +166,7 @@ internal fun ReadOnlyDialogsCheck.checkPicturePage(activity: Activity, folder: F
         var measured = "no frame"
         try {
             await("picture and centre marker at $scale×") {
-                if (!hasDescription(label) || has("关闭查看器") || has("放大")) return@await false
+                if (!hasDescription(label) || hasDescription(CLOSE_VIEWER)) return@await false
                 val shot = screen()
                 try {
                     fun scan(range: IntRange, pixel: (Int) -> Int): Axis {
@@ -187,36 +189,29 @@ internal fun ReadOnlyDialogsCheck.checkPicturePage(activity: Activity, folder: F
         }
     }
     checkPhoto(1)
-    tapDescription(label)
-    await("a tap brings the controls back") { has("关闭查看器") && has("放大") }
-    tap("放大")
-    await("twice as large") { has("2×") }
-    tapDescription(label)
+    gesture(label, "放大")
     checkPhoto(2)
-    tapDescription(label)
-    await("fit control") { has("适合屏幕") }
-    tap("适合屏幕")
-    await("all of it again") { has("1×") }
-    tapDescription(label)
+    gesture(label, "适合屏幕")
     checkPhoto(1)
     tapDescription(label)
-    await("controls restored") { has("关闭查看器") && has("放大") }
+    await("a tap brings the controls back") { hasDescription(CLOSE_VIEWER) }
 
     // What says that a picture is timed is on the same page, above the picture.
     show(activity) { LocalMediaViewer(listOf(photo(3, timer = 30)), 3, onClose = {}) }
     await("the timed picture") { hasDescription(label) && has("限时媒体 · 30秒") }
     check(frame(label).let { it.width() >= availableWidth * 0.95f && it.contains(bounds("限时媒体 · 30秒")) }) { "The notice is beside the page: ${bounds("限时媒体 · 30秒")}" }
 
+    // Without a message: a video that was picked and not sent yet.
     val film = CachedMessage(4, "", 4, false, true, media = CachedMedia(MediaKind.Video, "视频 4", file = clip))
     show(activity) { LocalMediaViewer(listOf(film), 4, onClose = {}) }
-    await("the video") { has("播放本机视频") && has("视频 4") }
-    // Black until it plays.
-    await("the video uses the height beside its controls") {
+    await("the video plays") { videoPlays() }
+    await("the video is as wide or as tall as the page") {
+        if (hasDescription(CLOSE_VIEWER)) return@await false // Its button is in the middle, over the picture.
         val shot = screen()
         try {
-            val across = (page.left until page.right).count { near(shot.getPixel(it, page.centerY()), Color.BLACK) }
-            val down = (page.top until page.bottom).count { near(shot.getPixel(page.centerX(), it), Color.BLACK) }
-            down > page.height() * 0.65f || across > page.width() * 0.9f
+            val across = (page.left until page.right).count { !near(shot.getPixel(it, page.centerY()), Color.BLACK) }
+            val down = (page.top until page.bottom).count { !near(shot.getPixel(page.centerX(), it), Color.BLACK) }
+            across > page.width() * 0.95f || down > page.height() * 0.95f
         } finally { shot.recycle() }
     }
 }
@@ -240,7 +235,16 @@ internal fun ReadOnlyDialogsCheck.checkOriginalPicture(activity: Activity, folde
         },
         media = CachedMedia(MediaKind.Photo, "图 $id", file = here, image = here, secretTtlSeconds = timer))
     val label = "全屏本机图片"
-    val offer = "加载原图"
+    /** The menu has nothing else for these pages, so there is only one while there is something to load. */
+    fun offered(): Boolean {
+        if (!hasDescription("更多")) return false
+        // A menu that is just closing can still be the window on top.
+        await("the menu") { has("加载原图") || run { if (hasDescription("更多")) runCatching { pressDescription("更多") }; settle(); has("加载原图") } }
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        await("the menu is closed") { hasDescription(label) && !has("加载原图") }
+        settle()
+        return true
+    }
     fun shows(color: Int): Boolean {
         val page = frame(label)
         val shot = screen()
@@ -251,18 +255,18 @@ internal fun ReadOnlyDialogsCheck.checkOriginalPicture(activity: Activity, folde
         show(activity) { LocalMediaViewer(listOf(photo(5, timer = 30)), 5, onClose = {}) }
         await("the timed picture") { hasDescription(label) && has("限时媒体 · 30秒") }
         settle()
-        check(!has(offer)) { "The original of a timed picture is offered" }
+        check(!offered()) { "The original of a timed picture is offered" }
         show(activity) { LocalMediaViewer(listOf(photo(6)), 6, onClose = {}) }
-        await("the copy that is here, and the offer") { hasDescription(label) && has(offer) && shows(Color.MAGENTA) }
+        await("the copy that is here, and the offer") { hasDescription(label) && offered() && shows(Color.MAGENTA) }
         arrived.parentFile?.mkdirs()
         picture(arrived, 2560, 1440, Color.CYAN)
         // The original is there from now on, but only its own name says so.
         for (name in listOf(FileLoader.getAttachFileName(smaller), "${-number - 1}_${'y'.code}.jpg")) {
             tell(name, here)
             settle()
-            check(has(offer) && shows(Color.MAGENTA)) { "The page looked for its original again because $name came" }
+            check(offered() && shows(Color.MAGENTA)) { "The page looked for its original again because $name came" }
         }
         tell(FileLoader.getAttachFileName(original), arrived)
-        await("the original") { hasDescription(label) && !has(offer) && shows(Color.CYAN) }
+        await("the original, and nothing left to load") { hasDescription(label) && !hasDescription("更多") && shows(Color.CYAN) }
     } finally { arrived.delete() }
 }

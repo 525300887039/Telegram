@@ -47,18 +47,29 @@ internal class OfflineDialogSearch(
     val find: suspend (OfflineDialogQuery, OfflineDialogCursor?) -> OfflineDialogPage
 )
 
-/** Live rows win even when only the stored username matched, or a badge was cleared during the lookup. */
+/**
+ * Live rows win even when only the stored username matched, or a badge was cleared during the lookup.
+ * A chat with exactly this name comes first, then those that are called something with it, and after them those that only
+ * have it in their last message. Each of the three is in the order of the list.
+ */
 internal fun matchingDialogRows(
     rows: List<DialogRow>, stored: List<DialogRow>, query: String, unread: Boolean, selecting: Boolean
 ): List<DialogRow> {
     if (query.isEmpty()) return if (unread) rows.filter { it.hasUnread } else rows
-    val names = stored.mapTo(HashSet()) { it.id }
-    val result = rows.filterTo(ArrayList()) {
-        val named = names.remove(it.id)
-        (!unread || it.hasUnread) && (named || it.name.contains(query, ignoreCase = true) || it.preview.contains(query, ignoreCase = true))
+    val called = stored.mapTo(HashSet()) { it.id }
+    fun named(row: DialogRow) = row.id in called || row.name.contains(query, ignoreCase = true)
+    val result = rows.filterTo(ArrayList()) { named(it) || it.preview.contains(query, ignoreCase = true) }
+    if (!selecting) {
+        val listed = rows.mapTo(HashSet()) { it.id }
+        stored.filterTo(result) { listed.add(it.id) }
     }
-    if (!selecting) stored.filterTo(result) { names.remove(it.id) && (!unread || it.hasUnread) }
-    return result
+    return result.filter { !unread || it.hasUnread }.sortedBy {
+        when {
+            it.name.equals(query, ignoreCase = true) -> 0
+            named(it) -> 1
+            else -> 2
+        }
+    }
 }
 
 internal class OfflineDialogResults(

@@ -208,9 +208,24 @@ class OfflineDialogSearchTest {
         val matches = listOf(live.copy(name = "旧名", count = 1), old, old, secret)
         fun shown(q: String, unread: Boolean = false, selecting: Boolean = false) =
             matchingDialogRows(listOf(preview, live), matches, q, unread, selecting)
-        assertEquals(listOf(preview, live, old, secret), shown("猫"))
-        assertEquals(listOf(preview, old, secret), shown("猫", unread = true))
-        assertEquals(listOf(preview, live), shown("猫", selecting = true))
+        assertEquals(listOf(live, old, secret, preview), shown("猫"))
+        assertEquals(listOf(old, secret, preview), shown("猫", unread = true))
+        assertEquals(listOf(live, preview), shown("猫", selecting = true))
         assertEquals(listOf(preview, live), shown(""))
+    }
+
+    @Test
+    fun whoIsCalledSoComesBeforeWhoOnlySaidSo() {
+        val said = DialogRow(1, "更新通知", 0, false, preview = "Telegram 4.4 已发布")
+        val news = DialogRow(-2, "Telegram News", 3, false, kind = PeerKind.Channel)
+        val alsoSaid = DialogRow(3, "王明", 0, false, preview = "telegram 上说")
+        val exact = DialogRow(777000, "Telegram", 0, false, preview = "New login")
+        val alias = DialogRow(-5, "官方频道", 0, false, preview = "明天见", kind = PeerKind.Channel)
+        val rows = listOf(said, news, alsoSaid, exact, alias, DialogRow(6, "林晓", 0, false, preview = "晚上见"))
+        // What only has another name that matches is known to the storage alone, and it may answer later.
+        assertEquals(listOf(exact, news, said, alsoSaid), matchingDialogRows(rows, emptyList(), "telegram", unread = false, selecting = false))
+        val stored = listOf(alias.copy(preview = "@telegram"), DialogRow(-7, "旧的 Telegram 群", 0, false, kind = PeerKind.Group))
+        assertEquals(listOf(exact, news, alias, stored[1], said, alsoSaid), matchingDialogRows(rows, stored, "telegram", unread = false, selecting = false))
+        assertEquals(rows, matchingDialogRows(rows, stored, "", unread = false, selecting = false))
     }
 }

@@ -402,21 +402,21 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         }
         return false
     }
+    /** This node and what it is a part of. The system hands out parents as it last saw them, which can be the page before. */
+    internal fun AccessibilityNodeInfo.andAround() = generateSequence(this) { node -> node.parent?.also { it.refresh() } }
     internal fun tap(text: String) {
-        var node: AccessibilityNodeInfo? = nodes().first { it.text?.toString() == text }
-        while (node != null && !node.isClickable) node = node.parent
+        val node = nodes().first { it.text?.toString() == text }.andAround().firstOrNull { it.isClickable }
         check(node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) { "Cannot tap $text" }
         settle()
     }
     internal fun tapDescription(text: String) {
-        var node: AccessibilityNodeInfo? = nodes().first { it.contentDescription?.toString() == text }
-        while (node != null && !node.isClickable) node = node.parent
+        val node = nodes().first { it.contentDescription?.toString() == text }.andAround().firstOrNull { it.isClickable }
         check(node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) { "Cannot tap description $text" }
         settle()
     }
     /** Runs what a screen reader offers for the part of the page that says [text], or for what that is a part of. */
     internal fun actOn(text: String, action: String) {
-        val (node, found) = generateSequence(nodes().first { it.text?.toString() == text }) { it.parent }
+        val (node, found) = nodes().first { it.text?.toString() == text }.andAround()
             .firstNotNullOf { node -> node.actionList.firstOrNull { it.label?.toString() == action }?.let { node to it } }
         check(node.performAction(found.id)) { "Cannot run $action on $text" }
         settle()

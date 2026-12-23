@@ -86,10 +86,11 @@ internal class ChatSearchActions(
 
 /** What to look for in the open chat, in the bar that otherwise has its name. */
 @Composable
-internal fun ChatSearchField(key: ChatKey, state: ChatSearchState, query: String, onChange: (String, ChatSearchFilters) -> Unit, onClose: () -> Unit) {
+internal fun ChatSearchField(key: ChatKey, state: ChatSearchState, words: () -> String, onChange: (String, ChatSearchFilters) -> Unit, onClose: () -> Unit) {
     DisposableEffect(key, state) { onDispose { state.reset() } }
     val hide = rememberKeyboardHider()
     TakeBar(onBack = { hide(); onClose() }) {
+        val query = words()
         val focus = remember(key) { FocusRequester() }
         val actions = ChatSearchActions(key, state, query, onChange, hide)
         LaunchedEffect(key) { if (query.isEmpty()) focus.requestFocus() else hide() } // A tapped hashtag is complete.

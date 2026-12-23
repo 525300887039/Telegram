@@ -1369,7 +1369,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             )
         }
     }
-    if (searchOpen) ChatSearchField(target, screen.search, searchQuery, ::changeSearch, ::closeSearch)
+    if (searchOpen) ChatSearchField(target, screen.search, { searchQuery }, ::changeSearch, ::closeSearch)
     else ChatBarTools {
         val searchable = onLoadCloudLatest != null || messageActions != null || onJumpToMessage != null
         ChatTools(

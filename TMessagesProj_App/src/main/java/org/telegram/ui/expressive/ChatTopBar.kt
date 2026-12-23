@@ -47,6 +47,9 @@ internal fun OnBack(enabled: Boolean = true, run: () -> Unit) {
 /**
  * Has the bar for itself for as long as this is called: for a search, or for a page within the page. The arrow and the back key
  * call [onBack]. Where there is no bar, it stands above what follows.
+ *
+ * The bar is composed apart from the page. So what a field in it shows has to be read from its state within [title]: a value that the
+ * page hands in comes too late, and with every letter the caret goes back to the front.
  */
 @Composable
 internal fun TakeBar(onBack: () -> Unit, tools: @Composable () -> Unit = {}, title: @Composable () -> Unit) {

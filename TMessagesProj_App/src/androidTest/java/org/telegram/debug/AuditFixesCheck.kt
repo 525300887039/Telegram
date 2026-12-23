@@ -111,6 +111,7 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("viewer: a picture has the whole page") { checkPicturePage(activity, folder, clip(folder, "viewer.mp4")); checkOriginalPicture(activity, folder) }
         part("reactions: a pick shows at once, goes to the right message and goes back if it is refused") { checkReactions(activity, folder, ChatDraftStore(prefs)) }
         part("search in a chat: ready to type, and the list stays at the result that was chosen") { checkSearchStaysPut(activity, ChatDraftStore(prefs)) }
+        part("typing: letter after letter stays in order, also in the bar and behind words that are there") { checkTypedInOrder(activity, ChatDraftStore(prefs)) }
         part("opening a chat: at the first new message, and only what was in view is read") { checkChatOpening(activity, ChatDraftStore(prefs)) }
         part("new messages: the list follows them as far as they were seen") { checkFollowing(activity, ChatDraftStore(prefs)) }
         part("history: no message is left out on the way to the first or the last one") { checkHistoryPages(activity, ChatDraftStore(prefs)) }

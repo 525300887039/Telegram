@@ -22,7 +22,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -104,14 +106,22 @@ internal fun HideKeyboardWhileMoving(list: LazyListState) {
     LaunchedEffect(list, keyboard) { list.interactionSource.interactions.collect { if (it is DragInteraction.Start) keyboard?.hide() } }
 }
 
-/** What is typed to search with, without anything around it. */
+/** What is typed to search with, without anything around it. Typing goes on behind the words that are there. */
 @Composable
 internal fun BareSearchField(query: String, onChange: (String) -> Unit, modifier: Modifier = Modifier, hint: String = "搜索") {
     val keyboard = LocalSoftwareKeyboardController.current
     val style = MaterialTheme.typography.bodyLarge
+    var typed by remember { mutableStateOf(TextFieldValue(query, TextRange(query.length))) }
+    // Other words can come from elsewhere, or be made of what was typed.
+    val shown = if (typed.text == query) typed else TextFieldValue(query, TextRange(query.length))
+    SideEffect { typed = shown }
     BasicTextField(
-        value = query,
-        onValueChange = onChange,
+        value = shown,
+        onValueChange = { next ->
+            val same = next.text == typed.text
+            typed = next
+            if (!same) onChange(next.text)
+        },
         modifier = modifier,
         textStyle = style.copy(color = MaterialTheme.colorScheme.onSurface),
         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),

@@ -10,8 +10,20 @@ import android.graphics.Rect
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.*
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.InterceptPlatformTextInput
+import androidx.compose.ui.platform.PlatformTextInputInterceptor
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.messenger.FileLoader
@@ -107,6 +119,71 @@ internal fun ReadOnlyDialogsCheck.checkSearchStaysPut(activity: Activity, store:
     await("the composer is back") { hasDescription("搜索") && !hasDescription("更早的结果") }
     checkCommentReturn(activity, store)
     checkOriginCancellationAndEmptyTopic(activity, store)
+}
+
+/** What is typed comes letter by letter. Each one goes behind the last, also where the field stands in the bar and in one that has words already. */
+internal fun ReadOnlyDialogsCheck.checkTypedInOrder(activity: Activity, store: ChatDraftStore) {
+    typeInBar(activity, store)
+    typeBehindWords(activity)
+}
+
+private fun ReadOnlyDialogsCheck.typingField() = nodes().singleOrNull { it.className == "android.widget.EditText" }
+
+/** Every letter is on the screen before the next one comes. */
+private fun ReadOnlyDialogsCheck.typeSlowly(letters: String) = letters.forEach { sendStringSync("$it"); settle() }
+
+@OptIn(ExperimentalComposeUiApi::class)
+private fun ReadOnlyDialogsCheck.typeInBar(activity: Activity, store: ChatDraftStore) {
+    // It stands in for the keyboard of the device, which would take what is spelled here for its own and put an end to it.
+    var keyboard: InputConnection? = null
+    val stand = PlatformTextInputInterceptor { request, _ -> keyboard = request.createInputConnection(EditorInfo()); awaitCancellation() }
+    show(activity) {
+        val bar = remember { ChatBarSlot() }
+        CompositionLocalProvider(LocalChatBar provides bar) {
+            InterceptPlatformTextInput(stand) {
+                Column {
+                    Box(Modifier.fillMaxWidth().height(56.dp)) { bar.title?.invoke() }
+                    CachedChatBody(ChatKey(DialogAccount(0, 101, 81), -9223), Result.success(listOf(message(2, "gifts"), message(1, "gift"))), store, autoOpenSearch = true, onRefresh = {})
+                }
+            }
+        }
+    }
+    await("the search in the bar, ready to type in") { typingField()?.isFocused == true }
+    typeSlowly("gift")
+    check(searchText() == "gift") { "Typed slowly: ${searchText()}" }
+    await("both messages") { has("1 / 2") }
+    sendStringSync("s and more")
+    settle()
+    check(searchText() == "gifts and more") { "Typed fast: ${searchText()}" }
+    tapDescription("清除搜索")
+    await("nothing is searched for") { searchText().isEmpty() }
+    // As a keyboard for Chinese does it: the letters stand in the field until a word is chosen for them.
+    fun type(change: InputConnection.() -> Unit) { runOnMainSync { checkNotNull(keyboard).change() }; settle() }
+    for ((letters, word) in listOf("nihao" to "你好", "shijie" to "世界")) {
+        val before = searchText()
+        for (end in 1..letters.length) {
+            type { setComposingText(letters.take(end), 1) }
+            check(searchText() == before + letters.take(end)) { "Spelled $letters: ${searchText()}" }
+        }
+        type { commitText(word, 1) }
+        check(searchText() == before + word) { "Chose $word: ${searchText()}" }
+    }
+}
+
+/** The search of the chat list can be asked for again while it still has its words. */
+private fun ReadOnlyDialogsCheck.typeBehindWords(activity: Activity) {
+    var query by mutableStateOf("gift")
+    var asked by mutableIntStateOf(0)
+    show(activity) { BarSearchField(query, asked) { query = it } }
+    await("the words of last time, and no keyboard") { typingField()?.isFocused == false && searchText() == "gift" }
+    runOnMainSync { asked++ }
+    await("ready to go on typing") { typingField()?.isFocused == true }
+    typeSlowly("s")
+    check(searchText() == "gifts" && onMain { query } == "gifts") { "Went on typing: ${searchText()}, ${onMain { query }}" }
+    runOnMainSync { query = "tag" }
+    await("other words") { searchText() == "tag" }
+    typeSlowly("s")
+    check(searchText() == "tags" && onMain { query } == "tags") { "Went on typing behind other words: ${searchText()}" }
 }
 
 /** No account or RPC needed. Open a reply outside the loaded window, then return before the draft debounce. */

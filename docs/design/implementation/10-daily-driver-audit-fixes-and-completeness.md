@@ -904,6 +904,8 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 - 换到别处一律经过 `nav.leaving { … }`，否则没保存的内容不会先问。
 - 页面里加载的内容用 `rememberInPage` 保存，只要还能返回这一页就一直在。
 - 标题栏的按钮和搜索由页面用 `ChatBarTools`、`TakeBar` 放进去，返回键用 `OnBack`。每个页面有自己的 `ChatBarSlot`，换页动画期间不会串到新的页面。
+- 用 `TakeBar` 放进标题栏的输入框和页面是分开组合的。它的文字要在 `title` 里从状态读，不能由页面把值传进去：那样会晚一步，每输入一个字光标就回到最前面，打快了还会丢字。聊天内搜索的第一版就有这个问题，2026-12-23 在平板上发现并改正。
+- 搜索框里已有文字时，光标在末尾，再次点「搜索」可以接着输入（`BareSearchField`）。
 - 收起的通话、播放条在页面上方占位置，不要再用浮层。
 - 搜索结果里，会话和其他人的数量由 `firstFound(height)` 决定。横屏时键盘弹出后只剩两行，所以拖动结果会收起键盘。
 - `failureText` 的第二个参数只写没有做成的事，不带「请重试」和句号，它自己会加。自己抛出的原因写成一句中文。
@@ -915,4 +917,5 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 - 模拟器有相机挖孔，顶部 137 px 归状态栏，在那里按下会抛出异常。没有发出「抬起」的触摸会一直留在系统里，之后所有触摸都点不到应用。回归脚本现在每套开始前先取消一次。
 - `callActivityOnSaveInstanceState` 会让 Compose 的动画停下，检查里之后要把生命周期设回 `RESUMED`。
 - 「设置」的检查会临时把测试版的密码锁设成 1234，结束时还原。中途崩溃时测试版会锁住，输入 1234 解开。
+- `ACTION_SET_TEXT` 一次写完全部文字，看不出顺序和光标的问题。新的输入框要像 `checkTypedInOrder` 那样逐个字母输入，再模拟一次拼音选字。模拟拼音时用 `InterceptPlatformTextInput` 代替设备自带的输入法，否则它会提前提交正在拼的字。
 - 回归脚本要知道 `fixes` 有多少项，现在由脚本自己数，不再写死。

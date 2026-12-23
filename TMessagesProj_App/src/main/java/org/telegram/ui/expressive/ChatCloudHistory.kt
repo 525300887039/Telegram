@@ -57,7 +57,7 @@ internal class CloudHistoryLoader(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            if (!closed && current()) error = failure.message?.takeIf { it.isNotBlank() } ?: "云端历史拉取失败，请重试。"
+            if (!closed && current()) error = failureText(failure, "更早的消息没有加载出来")
             false
         } finally {
             loading = false

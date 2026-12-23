@@ -3,10 +3,12 @@ package org.telegram.ui.expressive
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -15,7 +17,11 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
+import org.telegram.tgnet.TLRPC
 import java.io.File
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 internal fun canExportOrSaveMedia(
@@ -124,6 +130,24 @@ private fun stageFileInProviderCache(context: Context, source: File, displayName
     return staged
 }
 
+/** Where another app can read [file]. */
+private suspend fun uriForOthers(context: Context, file: File, displayName: String): Uri {
+    require(withContext(Dispatchers.IO) { file.isFile && file.length() > 0L }) { "本机文件不存在或尚未下载完成。" }
+    val authority = "${context.packageName}.provider"
+    return runCatching { FileProvider.getUriForFile(context, authority, file) }.getOrElse {
+        // P1-8: copying a large file must not block the main thread.
+        val staged = withContext(Dispatchers.IO) { stageFileInProviderCache(context, file, displayName) }
+        FileProvider.getUriForFile(context, authority, staged)
+    }
+}
+
+private fun Context.start(intent: Intent) {
+    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    if (this !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    startActivity(intent)
+}
+
+/** Opens a file with the app that the system has for it, and which the system asks for if there are several. */
 internal suspend fun openFileWithSystemApp(
     context: Context,
     file: File,
@@ -131,28 +155,28 @@ internal suspend fun openFileWithSystemApp(
     mimeHint: String,
     kind: MediaKind
 ): Result<Unit> = runCatching {
-    require(withContext(Dispatchers.IO) { file.isFile && file.length() > 0L }) { "本机文件不存在或尚未下载完成。" }
-    val authority = "${context.packageName}.provider"
-    val uri = runCatching { FileProvider.getUriForFile(context, authority, file) }.getOrElse {
-        // P1-8: copying a large file must not block the main thread.
-        val staged = withContext(Dispatchers.IO) { stageFileInProviderCache(context, file, displayName) }
-        FileProvider.getUriForFile(context, authority, staged)
-    }
-    val mime = resolveExportMime(displayName.ifBlank { file.name }, mimeHint, kind)
-    val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(uri, mime)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    val chooser = Intent.createChooser(intent, "使用其他应用打开").apply {
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
+    val uri = uriForOthers(context, file, displayName)
     try {
-        context.startActivity(chooser)
+        context.start(Intent(Intent.ACTION_VIEW).setDataAndType(uri, resolveExportMime(displayName.ifBlank { file.name }, mimeHint, kind)))
     } catch (_: ActivityNotFoundException) {
-        error("未找到可打开此类文件的系统应用。")
+        error("没有应用能打开这种文件。")
     }
+}
+
+/** Hands a file to an app that is chosen from those that can send it on or keep it. */
+internal suspend fun shareFileWithOtherApps(context: Context, file: File, displayName: String, mimeHint: String, kind: MediaKind) {
+    val uri = uriForOthers(context, file, displayName)
+    val share = Intent(Intent.ACTION_SEND).setType(resolveExportMime(displayName.ifBlank { file.name }, mimeHint, kind)).putExtra(Intent.EXTRA_STREAM, uri)
+    // The chooser shows what it is about, and passes the right to read it on.
+    share.clipData = ClipData.newRawUri(null, uri)
+    context.start(Intent.createChooser(share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), null))
+}
+
+/** The name of a saved file: its own, or else when it was sent. Pictures would all have the same one, and the system takes only 32 of those. */
+internal fun exportName(message: CachedMessage): String {
+    val own = (message.source?.media as? TLRPC.TL_messageMediaDocument)?.document?.let { FileLoader.getDocumentFileName(it) }.orEmpty()
+    if (own.isNotBlank() && message.media?.isSticker != true) return own
+    return "Telegram_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(Date(message.date * 1000L))}_${message.id}"
 }
 
 internal suspend fun saveFileToLocalStorage(
@@ -206,19 +230,23 @@ private suspend fun saveFileToLocalStorageGranted(
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            val inserted = resolver.insert(collection, values) ?: error("系统媒体库拒绝创建目标文件。")
+            val inserted = runCatching { resolver.insert(collection, values) }.getOrElse {
+                // The system numbers files of the same name, but only up to 32.
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, "${finalName.substringBeforeLast('.')}_${System.currentTimeMillis()}.${finalName.substringAfterLast('.')}")
+                resolver.insert(collection, values)
+            } ?: error("系统没有接受这个文件，请重试。")
             try {
                 resolver.openOutputStream(inserted)?.use { out ->
                     file.inputStream().use { input -> input.copyTo(out) }
-                } ?: error("无法写入系统媒体库。")
+                } ?: error("系统没有接受这个文件，请重试。")
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 resolver.update(inserted, values, null, null)
             } catch (err: Throwable) {
                 runCatching { resolver.delete(inserted, null, null) }
-                throw err
+                throw if (err is IOException) IllegalStateException("没有写完，请检查剩余空间后重试。", err) else err
             }
-            "已保存至 $relativeDir/$finalName"
+            savedNote(kind, mime)
         } else {
             val publicType = when {
                 kind == MediaKind.Photo || mime.startsWith("image/") -> Environment.DIRECTORY_PICTURES
@@ -240,13 +268,14 @@ private suspend fun saveFileToLocalStorageGranted(
                 dest.outputStream().use { output -> input.copyTo(output) }
             }
             MediaScannerConnection.scanFile(context.applicationContext, arrayOf(dest.absolutePath), arrayOf(mime), null)
-            "已保存至 ${dest.absolutePath}"
+            savedNote(kind, mime)
         }
     }
 }
 
-/** P0-11: TL_account.updateProfile must carry "about" (flag 4) only when the bio is loaded or edited. */
-internal fun shouldIncludeBioInProfileUpdate(bioLoaded: Boolean, bioModified: Boolean): Boolean = bioLoaded || bioModified
+private fun savedNote(kind: MediaKind, mime: String): String =
+    if (kind == MediaKind.Photo || kind == MediaKind.Video || kind == MediaKind.Gif || mime.startsWith("image/") || mime.startsWith("video/")) "已保存到相册"
+    else "已保存到「下载/Telegram」"
 
 /** Applies EXIF rotation (degrees) and mirroring (1 = horizontal, 2 = vertical) to a decoded bitmap. */
 internal fun applyExifOrientation(bitmap: android.graphics.Bitmap, rotation: Int, invert: Int): android.graphics.Bitmap {

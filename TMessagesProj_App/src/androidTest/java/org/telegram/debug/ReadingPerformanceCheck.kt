@@ -13,10 +13,12 @@ import android.os.SystemClock
 import android.view.Choreographer
 import android.view.FrameMetrics
 import android.view.Window
+import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.Text
@@ -68,11 +70,11 @@ private class ReadingPage(val messages: List<CachedMessage> = emptyList(), media
     var applied = false // UI thread only
     val repository = media?.let { items ->
         SharedMediaRepository(
-            loadCounts = { mapOf(SharedMediaTab.Media to items.size) },
+            loadCounts = { mapOf(SharedMediaTab.Files to items.size) },
             loadPage = { tab, offset, _ ->
-                check(tab == SharedMediaTab.Media && offset == 0)
-                applied = true
-                SharedMediaPage(items)
+                check(offset == 0)
+                // Pictures are asked for as long as the counts are not known.
+                if (tab == SharedMediaTab.Files) { applied = true; SharedMediaPage(items) } else SharedMediaPage()
             }
         )
     }
@@ -94,9 +96,9 @@ private fun mediaPage(size: Int, editedId: Int): ReadingPage {
         val id = size - index
         val text = title(id, id == editedId)
         val photo = CachedMedia(MediaKind.Photo, text, preview = pictures[id % 2].copyOf())
-        // No remote source, file, or download location. SharedItemPicture decodes the inline preview.
+        // No remote source, file, or download location. The row decodes the inline preview.
         val message = CachedMessage(id, text, 1_700_000_000 + id, false, true, media = photo)
-        SharedMediaItem(id, SharedMediaTab.Media, text, "相册 · 48 × 48", message.date, cachedMessage = message)
+        SharedMediaItem(id, SharedMediaTab.Files, text, "相册 · 48 × 48", message.date, cachedMessage = message)
     })
 }
 
@@ -156,11 +158,33 @@ private data class Point(val key: Any, val px: Int, val index: Int) {
     override fun toString() = "$key@${px}px[$index]"
 }
 
-private fun LazyListState.point(): Point {
-    val layout = layoutInfo
-    val item = layout.visibleItemsInfo.first { it.index == firstVisibleItemIndex }
-    check(item.size > 0 && item.offset < layout.viewportEndOffset && item.offset + item.size > layout.viewportStartOffset)
-    return Point(item.key, firstVisibleItemScrollOffset, item.index)
+/** What is read: the column of a chat, or the grid of a profile, where a file has a line for itself. */
+private sealed class ReadRows(state: ScrollableState) : ScrollableState by state {
+    abstract val count: Int
+    abstract fun point(): Point
+    abstract suspend fun scrollToItem(index: Int, offset: Int = 0)
+}
+
+private class ChatRows(val list: LazyListState) : ReadRows(list) {
+    override val count get() = list.layoutInfo.totalItemsCount
+    override fun point(): Point {
+        val layout = list.layoutInfo
+        val item = layout.visibleItemsInfo.first { it.index == list.firstVisibleItemIndex }
+        check(item.size > 0 && item.offset < layout.viewportEndOffset && item.offset + item.size > layout.viewportStartOffset)
+        return Point(item.key, list.firstVisibleItemScrollOffset, item.index)
+    }
+    override suspend fun scrollToItem(index: Int, offset: Int) = list.scrollToItem(index, offset)
+}
+
+private class SharedRows(val grid: LazyGridState) : ReadRows(grid) {
+    override val count get() = grid.layoutInfo.totalItemsCount
+    override fun point(): Point {
+        val layout = grid.layoutInfo
+        val item = layout.visibleItemsInfo.first { it.index == grid.firstVisibleItemIndex }
+        check(item.size.height > 0 && item.offset.y < layout.viewportEndOffset && item.offset.y + item.size.height > layout.viewportStartOffset)
+        return Point(item.key, grid.firstVisibleItemScrollOffset, item.index)
+    }
+    override suspend fun scrollToItem(index: Int, offset: Int) = grid.scrollToItem(index, offset)
 }
 
 // All callers are on Main.immediate so that scrollBy runs inside this Choreographer callback.
@@ -174,7 +198,7 @@ private suspend fun nextTick(): Long = suspendCancellableCoroutine { continuatio
 private data class Motion(val turn: Point, val summary: String, val complete: Boolean)
 
 @TargetApi(24)
-private suspend fun LazyListState.measureMotion(window: Window, stepPx: Int): Motion {
+private suspend fun ReadRows.measureMotion(window: Window, stepPx: Int): Motion {
     val expected = STEPS * 2
     val received = CountDownLatch(expected)
     val frames = ArrayList<Pair<Long, Long>>(expected)
@@ -245,7 +269,7 @@ private suspend fun LazyListState.measureMotion(window: Window, stepPx: Int): Mo
 private suspend fun ReadOnlyDialogsCheck.readWindow(activity: Activity, view: ComposeView, count: Int, media: Boolean): Boolean {
     val label = "page=${if (media) "media" else "chat"} count=$count"
     fun record(line: String) = reportReading("$label $line ${resourcesUsed()}")
-    fun keyOf(id: Int): Any = if (media) "${SharedMediaTab.Media}:$id" else id
+    fun keyOf(id: Int): Any = if (media) "${SharedMediaTab.Files}:$id" else id
     fun verifyVisible(id: Int, edited: Boolean) {
         val expected = title(id, edited)
         await("$label 显示 $expected") {
@@ -257,7 +281,9 @@ private suspend fun ReadOnlyDialogsCheck.readWindow(activity: Activity, view: Co
     val target = ChatKey(DialogAccount(0, 101), -77L)
     val profile = ProfileSnapshot(ChatSelection(target.account, target.dialogId, "阅读样本", PeerKind.Group))
     val actions = ProfileActions()
-    val position = LazyListState()
+    val visit = ProfileVisit()
+    val chat = LazyListState()
+    val position = if (media) SharedRows(visit.position) else ChatRows(chat)
     val stepPx = (STEP_DP * activity.resources.displayMetrics.density).roundToInt()
     var current by mutableStateOf(ReadingPage())
     var complete = false
@@ -287,20 +313,20 @@ private suspend fun ReadOnlyDialogsCheck.readWindow(activity: Activity, view: Co
                         Column(Modifier.fillMaxSize().systemBarsPadding()) {
                             val shown = current
                             if (media) {
-                                ExpressiveProfileScreen(profile, actions, checkNotNull(shown.repository), listState = position)
+                                ExpressiveProfileScreen(profile, actions, checkNotNull(shown.repository), visit = visit)
                             } else {
                                 CachedChatBody(target, Result.success(shown.messages), checkNotNull(store),
-                                    position = position, onRefresh = {})
+                                    position = chat, onRefresh = {})
                                 SideEffect { shown.applied = true }
                             }
                         }
                     }
                 }
                 withTimeout(15_000) {
-                    do { nextTick() } while (!page.applied || position.layoutInfo.totalItemsCount < size + extraItems)
+                    do { nextTick() } while (!page.applied || position.count < size + extraItems)
                     layoutObserved = now()
                     if (mount) {
-                        extraItems = position.layoutInfo.totalItemsCount - size
+                        extraItems = position.count - size
                         // The profile ends with its media rows. Chat's extra rows are after its messages.
                         if (media) {
                             headers = extraItems
@@ -311,7 +337,7 @@ private suspend fun ReadOnlyDialogsCheck.readWindow(activity: Activity, view: Co
                     nextTick()
                     nextTick()
                 }
-                check(position.layoutInfo.totalItemsCount == size + extraItems && !position.isScrollInProgress)
+                check(position.count == size + extraItems && !position.isScrollInProgress)
                 position.point()
             }
             val end = now()

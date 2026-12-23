@@ -11,6 +11,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,6 +21,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import kotlinx.coroutines.CompletableDeferred
 import java.util.Collections
 
 /** The page with the chats: on a phone one bar and under it nothing but chats, beside a rail the chats alone. Fixtures only. */
@@ -163,6 +165,85 @@ internal fun ReadOnlyDialogsCheck.searchList(text: String) {
 private fun ReadOnlyDialogsCheck.hideKeyboard() {
     runOnMainSync { ExpressiveHostBridge.getCurrentActivity()?.let { AndroidUtilities.hideKeyboard(it.window.decorView) } }
     settle()
+}
+
+/** Of what a search finds, the messages are in sight at once, and each of them shows the words. */
+internal fun ReadOnlyDialogsCheck.checkFoundChats(activity: Activity) {
+    val rows = List(12) { DialogRow(100L + it, "项目 ${it + 1}", 0, false, "进度更新", "昨天") } + DialogRow(200, "妈妈", 0, false, "吃饭了", "周日")
+    val media = CompletableDeferred<Unit>()
+    val asked = Collections.synchronizedList(ArrayList<String>())
+    val long = "这一段开头很长，讲的都是别的事情，后面才说到要紧的地方：下周的项目评审改到周三"
+    val server = GlobalSearchProvider(isOnline = { true },
+        searchPeers = { asked += "peers"; List(6) { GlobalSearchPeer(-300L - it, "项目频道 ${it + 1}", "@project_${it + 1}", PeerKind.Channel) } },
+        searchMessages = { _, tab, cursor ->
+            asked += "$tab ${cursor?.offsetId ?: 0}"
+            if (tab == GlobalSearchTab.Media) media.await()
+            val from = cursor?.offsetId ?: 0
+            val hits = List(8) { GlobalSearchMessage(-1, "产品协作群", PeerKind.Group, messageId = 1000 - from - it, snippet = if (it == 0) "${tab.label} $from $long" else "项目 第 ${from + it} 条", time = "昨天") }
+            GlobalMessagesPage(hits, GlobalMessageCursor(offsetId = 8).takeIf { from == 0 }, reachedEnd = from > 0)
+        }
+    )
+    val opened = Collections.synchronizedList(ArrayList<Pair<Long, Int>>())
+    val view = DialogListView()
+    val position = LazyListState()
+    val contacts = listOf(ContactRow(200, "妈妈", phone = "8613900139000", status = "在线"), ContactRow(301, "周师傅", phone = "8613800138000", status = "3 天前在线"))
+    show(activity) {
+        Home(false, view, null) {
+            ReadOnlyDialogRows(
+                rows, position, view, onOpen = { opened += it.id to 0 }, globalSearch = server, onOpenGlobalMessage = { row, id -> opened += row.id to id }, contacts = contacts
+            )
+        }
+    }
+    await("the list") { has("项目 1") }
+    openListSearch()
+    search("项目")
+    await("the chats of that name") { has("项目 1") && !has("妈妈") }
+    // A keyboard leaves two or three rows, and a finger that moves them puts it away.
+    fun keyboard() = uiAutomation.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+    if (keyboard()) {
+        pullList(-60)
+        await("the keyboard made room") { !keyboard() }
+        runOnMainSync { position.requestScrollToItem(0) }
+    }
+    val size = activity.resources.configuration
+    val (chats, others) = firstFound(size.screenHeightDp).run { chats to others }
+    fun snippet(tab: String) = nodes().firstOrNull { it.isVisibleToUser && it.text?.startsWith("…") == true && it.text.contains("项目评审") }.also { if (tab.isEmpty()) check(it == null) }
+    await("the others of that name") { has("项目频道 $others") }
+    check(has("项目 $chats") && !has("项目 ${chats + 1}") && has("全部 12 个") && has("项目频道 $others") && !has("项目频道 ${others + 1}") && has("全部 6 个")) {
+        "Too much or too little stands above the messages"
+    }
+    // Phones are 800 dp high and more. What is lower than that has no room for them.
+    if (size.screenWidthDp < 600 && size.screenHeightDp < 750) runOnMainSync { position.requestScrollToItem(1) }
+    await("the messages are on the screen") { snippet("消息") != null }
+    keepShot("found")
+    tap("媒体")
+    SystemClock.sleep(600) // It is still on its way, and nothing above it went away meanwhile.
+    check(has("项目 $chats") && has("项目频道 $others") && snippet("媒体") == null) { "The page falls apart while another kind is looked for" }
+    runOnMainSync { media.complete(Unit) }
+    await("the other kind") { snippet("媒体") != null }
+    // The rail, or the bar at the bottom, has a line of the same name.
+    fun AccessibilityNodeInfo.box() = Rect().also(::getBoundsInScreen)
+    val beside = nodes().first { it.text?.toString() == "媒体" }.box()
+    val messages = nodes().first { it.text?.toString() == "消息" && it.box().centerY() in beside.top..beside.bottom }
+    check(messages.andAround().first { it.isClickable }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+    await("what was found before") { snippet("消息") != null }
+    check(asked.filter { !it.endsWith(" 8") } == listOf("peers", "Messages 0", "Media 0")) { "Asked again: $asked" }
+    runOnMainSync { position.requestScrollToItem(0) }
+    await("the top again") { has("全部 12 个") }
+    tap("全部 12 个")
+    await("all of the chats") { has("项目 6") && !has("全部 12 个") }
+    tap("项目 6")
+    await("a chat opens") { opened.toList() == listOf(105L to 0) }
+
+    // A contact need not have a chat, and a number can be typed the way it is written down.
+    search("周")
+    await("one letter is enough for them") { has("联系人") && has("周师傅") && has("3 天前在线") }
+    search("139 0013")
+    await("those with a chat as well, by their number") { has("妈妈") && !has("周师傅") }
+    search("138-0013")
+    await("by the number") { has("周师傅") && !has("妈妈") }
+    tap("周师傅")
+    await("the chat with them") { opened.last() == 301L to 0 }
 }
 
 internal fun ReadOnlyDialogsCheck.checkChatListPage(activity: Activity) {

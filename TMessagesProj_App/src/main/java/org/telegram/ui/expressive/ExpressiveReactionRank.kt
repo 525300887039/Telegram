@@ -4,6 +4,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -12,359 +13,266 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.telegram.messenger.*
+import org.telegram.messenger.ChannelReactionRankController.RangeSpec
+import org.telegram.messenger.ChannelReactionRankController.RankedResult
+import org.telegram.messenger.ChannelReactionRankController.ReactionKey
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLRPC
 
-private enum class RankRangeOption(val label: String) {
-    Loaded("已加载"),
+internal enum class RankRange(val label: String) {
     Today("今天"),
     Unread("未读"),
     Days7("近 7 天"),
     Days30("近 30 天"),
     Days60("近 60 天"),
-    Custom("自定义天数…")
+    Custom("自定义…");
+
+    /** [days] is how many they are with [Custom]. */
+    fun spec(days: Int): RangeSpec = when (this) {
+        Today -> RangeSpec.today()
+        Unread -> RangeSpec.unread()
+        Days7 -> RangeSpec.last7Days()
+        Days30 -> RangeSpec.last30Days()
+        Days60 -> RangeSpec.last60Days()
+        Custom -> RangeSpec.customDays(days)
+    }
 }
 
 /** What a counted reaction looks like; a paid one is a star. */
-internal fun rankedReaction(key: ChannelReactionRankController.ReactionKey): ReactionOption = when (key.type) {
-    ChannelReactionRankController.ReactionKey.TYPE_CUSTOM_EMOJI -> ReactionOption(documentId = key.documentId)
-    ChannelReactionRankController.ReactionKey.TYPE_PAID -> ReactionOption("⭐")
+internal fun rankedReaction(key: ReactionKey): ReactionOption = when (key.type) {
+    ReactionKey.TYPE_CUSTOM_EMOJI -> ReactionOption(documentId = key.documentId)
+    ReactionKey.TYPE_PAID -> ReactionOption("⭐")
     else -> ReactionOption(key.emoji.orEmpty().ifBlank { "👍" })
 }
 
-/** P1-12: opened from the profile (no loaded messages) → start with a real 7-day cloud scan. */
-internal fun initialReactionRankUsesCloudScan(seedCount: Int): Boolean = seedCount == 0
+/** Counts the reactions to the posts of a channel. Those of [seeds] are ranked at once, and the others as they come. */
+@Stable
+internal class RankSource(selection: ChatSelection, seeds: List<CachedMessage>) : ChannelReactionRankController.Delegate {
+    private val slot = selection.account.slot
+    private val dialogId = selection.dialogId
+    private var controller = controllerFor(seeds.mapNotNull { it.source }.map { MessageObject(slot, it, false, false) })
+    private val observer = NotificationCenter.NotificationCenterDelegate { id, _, args -> update(id, args) }
+    private var counting: RangeSpec? = null
+    var revision by mutableIntStateOf(0)
+        private set
+    var checked by mutableIntStateOf(0)
+        private set
+    var loading by mutableStateOf(true)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+
+    private fun controllerFor(known: List<MessageObject>) = ChannelReactionRankController(slot, dialogId, ConnectionsManager.generateClassGuid(), known, this)
+
+    override fun onDataChanged(checked: Int, loading: Boolean) {
+        this.checked = checked
+        this.loading = loading
+        if (loading) error = null
+        revision++
+    }
+
+    override fun onLoadError(error: TLRPC.TL_error?) {
+        loading = false
+        this.error = if (error == null) "没有统计完，请重试。" else failureText(ExpressiveRpcException(error.code, error.text.orEmpty()), "没有统计完")
+        revision++
+    }
+
+    fun count(range: RangeSpec, afresh: Boolean = false) {
+        counting = range
+        controller.load(range, afresh)
+    }
+
+    /** Keeps up with the channel while the ranking is on the screen. What is counted already is not counted again. */
+    fun open(range: RangeSpec) {
+        val center = NotificationCenter.getInstance(slot)
+        EVENTS.forEach { center.addObserver(observer, it) }
+        if (counting == null) count(range) else if (loading) {
+            // It was left before it was through.
+            controller = controllerFor(controller.getRankedMessages(null, null, 0).mapNotNull { it.message.messageObject })
+            count(range)
+        }
+    }
+
+    fun leave() {
+        val center = NotificationCenter.getInstance(slot)
+        EVENTS.forEach { center.removeObserver(observer, it) }
+        if (loading) controller.destroy()
+    }
+
+    fun ranked(reactions: Set<ReactionKey>, keyword: String): List<RankedResult> = controller.getRankedMessages(reactions.ifEmpty { null }, keyword, 50)
+
+    /** The reactions that were found, and how many there are of each. */
+    fun reactions(): List<Pair<ReactionKey, Int>> = controller.availableReactions.map { it.key to it.count }
+
+    private fun update(id: Int, args: Array<out Any?>) {
+        if (args.size < 2 || args[0] != dialogId) return
+        @Suppress("UNCHECKED_CAST")
+        when (id) {
+            NotificationCenter.didUpdateReactions -> (args.getOrNull(2) as? TLRPC.TL_messageReactions)?.let { controller.updateReactions(args[1] as Int, it) }
+            NotificationCenter.didReceiveNewMessages -> {
+                val scheduled = args.getOrNull(2) == true || (args.getOrNull(3) as? Int ?: CHAT_MODE_DEFAULT) != CHAT_MODE_DEFAULT
+                if (!scheduled) (args[1] as? ArrayList<MessageObject>)?.let { controller.addNewMessages(it) }
+            }
+            NotificationCenter.replaceMessagesObjects -> (args[1] as? ArrayList<MessageObject>)?.let { controller.replaceMessages(it) }
+        }
+    }
+
+    private companion object {
+        val EVENTS = intArrayOf(NotificationCenter.didUpdateReactions, NotificationCenter.didReceiveNewMessages, NotificationCenter.replaceMessagesObjects)
+    }
+}
+
+/** A ranking: what it was narrowed down to, what was counted and how far down it was read, for whoever comes back to it from a post. */
+@Stable
+internal class RankVisit(val source: RankSource) {
+    var range by mutableStateOf(RankRange.Days7)
+    var days by mutableIntStateOf(14)
+    var searching by mutableStateOf(false)
+    var keyword by mutableStateOf("")
+    val reactions = mutableStateListOf<ReactionKey>()
+    val position = LazyListState()
+    val spec: RangeSpec get() = range.spec(days)
+}
 
 @Composable
 internal fun ExpressiveReactionRankScreen(
     selection: ChatSelection,
     seedMessages: List<CachedMessage>,
-    onJumpToMessage: (Int) -> Unit
+    onJumpToMessage: (Int) -> Unit,
+    visit: RankVisit = rememberInPage("rank") { RankVisit(RankSource(selection, seedMessages)) }
 ) {
-    val slot = selection.account.slot
-    var selectedRange by remember(selection) {
-        mutableStateOf(if (initialReactionRankUsesCloudScan(seedMessages.size)) RankRangeOption.Days7 else RankRangeOption.Loaded)
+    val source = visit.source
+    DisposableEffect(source) {
+        source.open(visit.spec)
+        onDispose { source.leave() }
     }
-    var customDays by remember(selection) { mutableIntStateOf(14) }
-    var customDaysDialogOpen by remember { mutableStateOf(false) }
-    var keyword by remember(selection) { mutableStateOf("") }
-    val selectedReactionKeys = remember(selection) { mutableStateListOf<ChannelReactionRankController.ReactionKey>() }
-    var revision by remember(selection) { mutableIntStateOf(0) }
-    var checkedMessages by remember(selection) { mutableIntStateOf(0) }
-    var isLoading by remember(selection) { mutableStateOf(false) }
-    var loadError by remember(selection) { mutableStateOf<String?>(null) }
-
-    val controllerHolder = remember(selection) { arrayOfNulls<ChannelReactionRankController>(1) }
-
-    DisposableEffect(selection) {
-        val seedObjs = ArrayList<MessageObject>(seedMessages.size)
-        seedMessages.forEach { msg ->
-            msg.source?.let { src ->
-                seedObjs.add(MessageObject(slot, src, false, false))
-            }
-        }
-        val delegate = object : ChannelReactionRankController.Delegate {
-            override fun onDataChanged(checked: Int, loading: Boolean) {
-                checkedMessages = checked
-                isLoading = loading
-                if (loading) loadError = null
-                revision++
-            }
-
-            override fun onLoadError(error: TLRPC.TL_error?) {
-                isLoading = false
-                loadError = error?.text?.takeIf { it.isNotBlank() }?.let { "加载频道历史失败（$it）" } ?: "加载频道历史失败，请重试。"
-                revision++
-            }
-        }
-        val ctrl = ChannelReactionRankController(
-            slot,
-            selection.dialogId,
-            ConnectionsManager.generateClassGuid(),
-            seedObjs,
-            delegate
-        )
-        controllerHolder[0] = ctrl
-        ctrl.load(
-            if (initialReactionRankUsesCloudScan(seedMessages.size)) ChannelReactionRankController.RangeSpec.last7Days()
-            else ChannelReactionRankController.RangeSpec.loaded(),
-            false
-        )
-
-        val center = NotificationCenter.getInstance(slot)
-        val obs = NotificationCenter.NotificationCenterDelegate { id, account, args ->
-            if (account != slot || args.isEmpty()) return@NotificationCenterDelegate
-            when (id) {
-                NotificationCenter.didUpdateReactions -> {
-                    val did = args[0] as? Long ?: return@NotificationCenterDelegate
-                    if (did == selection.dialogId && args.size > 2 && args[2] is TLRPC.TL_messageReactions) {
-                        ctrl.updateReactions(args[1] as Int, args[2] as TLRPC.TL_messageReactions)
-                    }
-                }
-                NotificationCenter.didReceiveNewMessages -> {
-                    val did = args[0] as? Long ?: return@NotificationCenterDelegate
-                    val scheduled = args.size > 2 && (args[2] as? Boolean == true)
-                    val mode = if (args.size > 3) (args[3] as? Int ?: CHAT_MODE_DEFAULT) else CHAT_MODE_DEFAULT
-                    if (did == selection.dialogId && !scheduled && mode == CHAT_MODE_DEFAULT && args.size > 1) {
-                        @Suppress("UNCHECKED_CAST")
-                        (args[1] as? ArrayList<MessageObject>)?.let { ctrl.addNewMessages(it) }
-                    }
-                }
-                NotificationCenter.replaceMessagesObjects -> {
-                    val did = args[0] as? Long ?: return@NotificationCenterDelegate
-                    if (did == selection.dialogId && args.size > 1) {
-                        @Suppress("UNCHECKED_CAST")
-                        (args[1] as? ArrayList<MessageObject>)?.let { ctrl.replaceMessages(it) }
-                    }
-                }
-            }
-        }
-        center.addObserver(obs, NotificationCenter.didUpdateReactions)
-        center.addObserver(obs, NotificationCenter.didReceiveNewMessages)
-        center.addObserver(obs, NotificationCenter.replaceMessagesObjects)
-
-        onDispose {
-            center.removeObserver(obs, NotificationCenter.didUpdateReactions)
-            center.removeObserver(obs, NotificationCenter.didReceiveNewMessages)
-            center.removeObserver(obs, NotificationCenter.replaceMessagesObjects)
-            ctrl.destroy()
-            controllerHolder[0] = null
-        }
+    val position = visit.position
+    var choosingDays by remember { mutableStateOf(false) }
+    val chosen = visit.reactions.toSet()
+    val found = remember(source.revision) { source.reactions() }
+    val results = remember(source.revision, visit.keyword, chosen) { source.ranked(chosen, visit.keyword) }
+    // LazyColumn keeps the first row in place, which would leave a post with more reactions out of view above it.
+    DisposableEffect(results) {
+        if (position.firstVisibleItemIndex == 0 && position.firstVisibleItemScrollOffset == 0 && !position.isScrollInProgress) position.requestScrollToItem(0)
+        onDispose { }
+    }
+    fun count(range: RankRange, days: Int = visit.days) {
+        visit.range = range
+        visit.days = days
+        position.requestScrollToItem(0)
+        source.count(visit.spec)
     }
 
-    fun applyRange(opt: RankRangeOption, days: Int = customDays) {
-        selectedRange = opt
-        val ctrl = controllerHolder[0] ?: return
-        val spec = when (opt) {
-            RankRangeOption.Loaded -> ChannelReactionRankController.RangeSpec.loaded()
-            RankRangeOption.Today -> ChannelReactionRankController.RangeSpec.today()
-            RankRangeOption.Unread -> ChannelReactionRankController.RangeSpec.unread()
-            RankRangeOption.Days7 -> ChannelReactionRankController.RangeSpec.last7Days()
-            RankRangeOption.Days30 -> ChannelReactionRankController.RangeSpec.last30Days()
-            RankRangeOption.Days60 -> ChannelReactionRankController.RangeSpec.last60Days()
-            RankRangeOption.Custom -> ChannelReactionRankController.RangeSpec.customDays(days)
-        }
-        ctrl.load(spec, false)
-    }
-
-    val ctrl = controllerHolder[0]
-    val availableReactions = remember(revision, ctrl) {
-        ctrl?.availableReactions.orEmpty()
-    }
-    val rankedResults = remember(revision, keyword, selectedReactionKeys.toList(), ctrl) {
-        if (ctrl == null) emptyList()
-        else {
-            val selectedSet = if (selectedReactionKeys.isEmpty()) null else HashSet(selectedReactionKeys)
-            ctrl.getRankedMessages(selectedSet, keyword, 50)
-        }
-    }
-
+    if (visit.searching) HideKeyboardWhileMoving(position)
     Column(Modifier.fillMaxSize()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            RankRangeOption.entries.forEach { opt ->
-                val label = if (opt == RankRangeOption.Custom && selectedRange == RankRangeOption.Custom) {
-                    "近 $customDays 天"
-                } else opt.label
-                FilterChip(
-                    selected = selectedRange == opt,
-                    onClick = {
-                        if (opt == RankRangeOption.Custom) customDaysDialogOpen = true
-                        else applyRange(opt)
-                    },
-                    label = { Text(label) },
-                    shape = RoundedCornerShape(16.dp)
-                )
-            }
+        if (visit.searching) TakeBar(onBack = { visit.searching = false; visit.keyword = "" }) {
+            BarSearchField(visit.keyword, 0) { visit.keyword = it; position.requestScrollToItem(0) }
+        } else ChatBarTools {
+            BarButton(ExpressiveIcons.Refresh, "重新统计", enabled = !source.loading) { source.count(visit.spec, afresh = true) }
+            BarButton(ExpressiveIcons.Search, "搜索") { visit.searching = true }
         }
-
-        OutlinedTextField(
-            value = keyword,
-            onValueChange = { keyword = it },
-            placeholder = { Text("按正文关键词筛选消息") },
-            leadingIcon = { Icon(ExpressiveIcons.Search, null, Modifier.size(20.dp)) },
-            trailingIcon = if (keyword.isNotEmpty()) ({
-                IconButton(onClick = { keyword = "" }) {
-                    Icon(ExpressiveIcons.Close, contentDescription = "清除", modifier = Modifier.size(18.dp))
+        RankRanges(visit) { range -> if (range == RankRange.Custom) choosingDays = true else count(range) }
+        val filter = rememberPulledRow(position, held = chosen.isNotEmpty())
+        Box(Modifier.weight(1f)) {
+            PulledRow(filter, row = {
+                if (found.isNotEmpty() || chosen.isNotEmpty()) RankReactions(selection.account, found, chosen) { key ->
+                    if (key == null) visit.reactions.clear() else if (!visit.reactions.remove(key)) visit.reactions.add(key)
+                    position.requestScrollToItem(0)
                 }
-            }) else null,
-            singleLine = true,
-            shape = RoundedCornerShape(24.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp)
-        )
-
-        if (availableReactions.isNotEmpty()) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                FilterChip(
-                    selected = selectedReactionKeys.isEmpty(),
-                    onClick = { selectedReactionKeys.clear() },
-                    label = { Text("全部回应") },
-                    shape = RoundedCornerShape(14.dp)
-                )
-                availableReactions.forEach { opt ->
-                    val active = selectedReactionKeys.contains(opt.key)
-                    FilterChip(
-                        selected = active,
-                        onClick = {
-                            if (active) selectedReactionKeys.remove(opt.key) else selectedReactionKeys.add(opt.key)
-                        },
-                        label = { ReactionText(selection.account, listOf(rankedReaction(opt.key) to opt.count.toString())) },
-                        shape = RoundedCornerShape(14.dp)
-                    )
-                }
-            }
-        }
-
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                "已统计 $checkedMessages 条消息",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            if (ctrl != null && !ctrl.currentRange.isLoadedOnly) {
-                TextButton(
-                    onClick = { loadError = null; ctrl.refresh() },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                ) { Text("刷新") }
-            }
-        }
-
-        if (isLoading) {
-            LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 14.dp))
-        }
-        loadError?.let {
-            Text(
-                it,
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-            )
-        }
-
-        LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            if (rankedResults.isEmpty() && !isLoading) {
-                item("rank-empty") {
-                    Text("这段时间没有带回应的消息", Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            itemsIndexed(rankedResults, key = { _, res -> res.message.messageId }) { index, res ->
-                val msg = res.message
-                val dateText = remember(msg.date) {
-                    runCatching { LocaleController.formatDateTime(msg.date.toLong(), true) }.getOrDefault("")
-                }
-                val topReactions = remember(msg) {
-                    msg.reactionCounts.entries
-                        .sortedByDescending { it.value }
-                        .take(5)
-                        .map { rankedReaction(it.key) to it.value.toString() }
-                }
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth().clickable { onJumpToMessage(msg.messageId) }
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (index < 3) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
-                        ) {
-                            Text(
-                                "#${index + 1}",
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = if (index < 3) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                msg.text.ifBlank { "图片、视频或文件" },
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (topReactions.isNotEmpty()) {
-                                ReactionText(selection.account, topReactions, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                            }
-                            val meta = listOfNotNull(
-                                dateText.takeIf { it.isNotBlank() },
-                                if (msg.views > 0) "${msg.views} 浏览" else null,
-                                if (msg.forwards > 0) "${msg.forwards} 转发" else null
-                            ).joinToString(" · ")
-                            if (meta.isNotBlank()) {
-                                Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text(
-                                "${res.selectedReactionCount}",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text("回应", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+            }) {
+                LazyColumn(Modifier.fillMaxSize().nestedScroll(filter), position, PaddingValues(bottom = 16.dp)) {
+                    itemsIndexed(results, { _, result -> result.message.messageId }) { index, result ->
+                        RankRow(selection.account, index + 1, result) { onJumpToMessage(result.message.messageId) }
                     }
+                    item("end") { RankEnd(source, visit.keyword, results.isEmpty()) { source.count(visit.spec, afresh = true) } }
                 }
             }
+            if (source.loading && results.isNotEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
     }
+    if (choosingDays) RankDaysDialog(visit.days, onChoose = { choosingDays = false; count(RankRange.Custom, it) }) { choosingDays = false }
+}
 
-    if (customDaysDialogOpen) {
-        var daysText by remember { mutableStateOf(customDays.toString()) }
-        AlertDialog(
-            onDismissRequest = { customDaysDialogOpen = false },
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("自定义统计天数") },
-            text = {
-                OutlinedTextField(
-                    value = daysText,
-                    onValueChange = { daysText = it.filter(Char::isDigit).take(4) },
-                    label = { Text("最近天数（1 - 3650）") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    shape = RoundedCornerShape(14.dp)
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val parsed = (daysText.toIntOrNull() ?: 14).coerceIn(1, 3650)
-                    customDays = parsed
-                    customDaysDialogOpen = false
-                    applyRange(RankRangeOption.Custom, parsed)
-                }) { Text(Ex.ok) }
-            },
-            dismissButton = {
-                TextButton(onClick = { customDaysDialogOpen = false }) { Text(Ex.cancel) }
+@Composable
+private fun RankRanges(visit: RankVisit, onChoose: (RankRange) -> Unit) = Row(
+    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = PAGE_EDGE), Arrangement.spacedBy(8.dp)
+) {
+    RankRange.entries.forEach { range ->
+        val label = if (range == RankRange.Custom && visit.range == range) "近 ${visit.days} 天" else range.label
+        FilterChip(visit.range == range, { onChoose(range) }, { Text(label) }, shape = RoundedCornerShape(14.dp))
+    }
+}
+
+/** Which reactions count. Null stands for all of them. */
+@Composable
+private fun RankReactions(account: DialogAccount, found: List<Pair<ReactionKey, Int>>, chosen: Set<ReactionKey>, onToggle: (ReactionKey?) -> Unit) = Row(
+    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = PAGE_EDGE), Arrangement.spacedBy(6.dp)
+) {
+    FilterChip(chosen.isEmpty(), { onToggle(null) }, { Text("全部回应") }, shape = RoundedCornerShape(14.dp))
+    // One that nobody gave in this time can still be taken away again.
+    (found + chosen.filter { key -> found.none { it.first == key } }.map { it to 0 }).forEach { (key, count) ->
+        FilterChip(key in chosen, { onToggle(key) }, { ReactionText(account, listOf(rankedReaction(key) to "$count")) }, shape = RoundedCornerShape(14.dp))
+    }
+}
+
+/** A post, and at the end of its line how many of the reactions that count it has. */
+@Composable
+private fun RankRow(account: DialogAccount, place: Int, result: RankedResult, onClick: () -> Unit) {
+    val message = result.message
+    val reactions = remember(message) {
+        message.reactionCounts.entries.sortedByDescending { it.value }.take(5).map { rankedReaction(it.key) to it.value.toString() }
+    }
+    val facts = listOfNotNull(
+        formatDialogTime(message.date).takeIf { it.isNotEmpty() },
+        if (message.views > 0) "${message.views} 浏览" else null,
+        if (message.forwards > 0) "${message.forwards} 转发" else null
+    ).joinToString(" · ")
+    val best = place <= 3
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = PAGE_EDGE, vertical = 10.dp), Arrangement.spacedBy(12.dp)) {
+        Text(
+            "$place", Modifier.widthIn(min = 24.dp), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
+            fontWeight = if (best) FontWeight.Bold else FontWeight.Normal, color = if (best) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Column(Modifier.weight(1f), Arrangement.spacedBy(4.dp)) {
+            Text(message.text.ifBlank { "图片、视频或文件" }, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                if (reactions.isNotEmpty()) ReactionText(account, reactions, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                if (facts.isNotEmpty()) Text(facts, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+        }
+        Text("${result.selectedReactionCount}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+    }
+}
+
+@Composable
+private fun RankEnd(source: RankSource, keyword: String, empty: Boolean, onRetry: () -> Unit) {
+    val error = source.error
+    when {
+        error != null -> PageNote(error, onRetry = onRetry)
+        empty && source.loading -> PageLoading()
+        empty -> PageNote(if (keyword.isBlank()) "这段时间没有带回应的消息" else "没有找到带回应的消息")
+        else -> Text(
+            "已统计 ${source.checked} 条消息", Modifier.fillMaxWidth().padding(vertical = 12.dp), style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun RankDaysDialog(days: Int, onChoose: (Int) -> Unit, onDismiss: () -> Unit) {
+    var text by remember { mutableStateOf("$days") }
+    val chosen = text.toIntOrNull()?.takeIf { it in 1..3650 }
+    AskDialog("统计最近多少天？", "统计", onAction = { chosen?.let(onChoose) }, onDismiss = askingToLeave(text != "$days", onDismiss), enabled = chosen != null) {
+        OutlinedTextField(
+            text, { text = it.filter(Char::isDigit).take(4) }, Modifier.fillMaxWidth(), label = { Text("天数（1–3650）") }, singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), shape = RoundedCornerShape(16.dp)
         )
     }
 }

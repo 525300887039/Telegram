@@ -19,9 +19,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -117,14 +114,14 @@ internal class OwnReactions(
 /** What to tell the reader when a reaction was not taken. */
 internal fun reactionErrorText(failure: Throwable): String {
     val code = (failure as? ExpressiveRpcException)?.rpcText
-        ?: return failure.message?.takeIf { it.isNotBlank() } ?: "回应没有发出，请重试。"
+        ?: return failureText(failure, "回应没有发出")
     return when (code) {
         "REACTION_INVALID" -> "这个会话不接受这个回应。"
         "REACTIONS_TOO_MANY" -> "这条消息上的回应种类已经到上限，只能选已有的回应。"
         "PREMIUM_ACCOUNT_REQUIRED" -> "这个回应需要 Telegram Premium。"
         "MESSAGE_ID_INVALID", "MSG_ID_INVALID" -> "这条消息已经不在了，请刷新。"
         "CHANNEL_PRIVATE", "CHAT_WRITE_FORBIDDEN", "CHAT_ADMIN_REQUIRED", "CHAT_RESTRICTED", "USER_BANNED_IN_CHANNEL" -> "你在这个会话里不能回应。"
-        else -> formatExpressiveRpcError(failure, "回应没有发出")
+        else -> failureText(failure, "回应没有发出")
     }
 }
 
@@ -260,7 +257,7 @@ internal fun QuickReactionBar(
         if (onMore != null) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier.clickable(onClickLabel = "更多回应", onClick = onMore)
             ) {
                 Text("＋", Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = MaterialTheme.typography.titleMedium)
@@ -281,7 +278,7 @@ internal fun ReactionUsersDialog(account: DialogAccount, load: suspend (offset: 
         error = null
         try { pages = pages + load(pages.lastOrNull()?.next) }
         catch (cancelled: CancellationException) { throw cancelled }
-        catch (failure: Exception) { error = formatExpressiveRpcError(failure, "回应列表没有加载出来") }
+        catch (failure: Exception) { error = failureText(failure, "回应列表没有加载出来") }
         loading = false
     }
     AlertDialog(

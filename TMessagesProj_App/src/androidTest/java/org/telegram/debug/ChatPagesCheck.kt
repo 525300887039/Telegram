@@ -8,6 +8,7 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.foundation.layout.*
@@ -115,7 +116,6 @@ private fun otherRows(folder: File, sound: File): List<CachedMessage> {
 internal fun ReadOnlyDialogsCheck.checkLeanPages(activity: Activity) {
     fun dp(size: Int) = (size * activity.resources.displayMetrics.density).toInt()
     fun box(text: String) = Rect().also { nodes().first { node -> node.text?.toString() == text }.getBoundsInScreen(it) }
-    fun oneLine(first: String, second: String) = kotlin.math.abs(box(first).centerY() - box(second).centerY()) < dp(4)
     fun page(name: String, shows: String, content: @Composable () -> Unit) {
         show(activity) { content() }
         await("the page: $name") { has(shows) }
@@ -133,22 +133,24 @@ internal fun ReadOnlyDialogsCheck.checkLeanPages(activity: Activity) {
     check(box("产品协作群").top - box("林晓").top <= dp(70)) { "Chats are ${box("产品协作群").top - box("林晓").top} px apart" }
     check(!has("点击查看消息") && !has("频道") && nodes().none { it.text?.startsWith("会话 · ") == true }) { "Words without a meaning in the list" }
     page("contacts", "林晓") {
-        ExpressiveContactsBody(listOf(ContactRow(101L, "林晓", "linxiao", "", "在线", lastSeenOrder = 100), ContactRow(102L, "陈越", "chenyue", "", "2 小时前上线", lastSeenOrder = 50)))
+        ExpressiveContactsBody(listOf(ContactRow(101L, "林晓", "linxiao", "", "在线", lastSeen = 100), ContactRow(102L, "陈越", "chenyue", "", "2 小时前上线", lastSeen = 50)))
     }
-    check(oneLine("新建群组", "按最近上线")) { "The order has a line of its own" }
+    check(ContactSort.entries.none { has(it.label) } && nodes().none { it.className == "android.widget.EditText" || it.text?.startsWith("新建") == true }) { "More than the contacts is there without being asked for" }
     check(box("陈越").top - box("林晓").top <= dp(66)) { "Contacts are ${box("陈越").top - box("林晓").top} px apart" }
 
     val account = DialogAccount(0, 101, 85)
     val group = ChatSelection(account, GROUP - 200, "研发协作群", PeerKind.Group)
     val facts = ProfileSnapshot(group, statusText = "128 位成员", about = "设计与工程讨论", inviteLink = "https://t.me/+sample", canManageGroup = true, linkedChatId = CHANNEL, linkedChatTitle = PAPER.name)
     page("profile", "研发协作群") { ExpressiveProfileScreen(facts, ProfileActions(), SharedMediaRepository()) }
-    check(has("退出群组") && has("关联频道") && has(SharedMediaTab.Media.label)) { "The first screen does not reach what was shared" }
+    check(has("群管理") && has("关联频道") && has(SharedMediaTab.Media.label)) { "The first screen does not reach what was shared" }
+    tapDescription("更多操作")
+    await("what is done only once") { has("退出群组") }
     page("bare-profile", "林晓") { ExpressiveProfileScreen(ProfileSnapshot(ChatSelection(account, LIN.id, LIN.name, PeerKind.User)), ProfileActions(), SharedMediaRepository()) }
     check(!has("用户名") && !has("手机号") && nodes().none { it.text?.contains("暂无") == true }) { "It says what it does not know" }
 
     val controller = MessagesController.getInstance(0)
     runOnMainSync { controller.putChat(TLRPC.TL_channel().apply { id = -group.dialogId; title = group.name; megagroup = true; creator = true }, true) }
-    page("group-settings", "慢速模式") { GroupSettingsPanel(group, onDeleted = {}) }
+    page("group-settings", "慢速模式") { GroupSettingsPanel(group, rememberPageTask(), onDeleted = {}) }
     check(!hasDescription("保存名称") && !hasDescription("保存简介")) { "There is a button to save what did not change" }
     search("新名字")
     await("a changed name can be saved") { hasDescription("保存名称") && !hasDescription("保存简介") }
@@ -162,13 +164,13 @@ internal fun ReadOnlyDialogsCheck.checkLeanPages(activity: Activity) {
         check(box("家人").top - box("工作").top <= dp(72) && hasDescription("上移") && hasDescription("下移")) { "A folder takes several lines" }
         page("proxies", "127.0.0.1:9") { ExpressiveProxySettingsScreen(0) }
     } finally { runOnMainSync { controller.dialogFilters.removeAll(folders.toSet()); SharedConfig.proxyList.remove(proxy) } }
-    page("notifications", "推送通道状态") { ExpressiveNotificationsSettingsScreen(0) }
+    page("notifications", "消息通知") { ExpressiveNotificationsSettingsScreen(0) }
     page("privacy", "应用密码锁") { ExpressivePrivacySettingsScreen(0) {} }
-    page("storage", "媒体缓存") { ExpressiveDataStorageScreen(0) }
+    page("storage", "缓存") { ExpressiveDataStorageScreen(0, onOpenProxy = {}) }
     page("sessions", "扫码登录电脑版或网页版") { ExpressiveSessionsSettingsScreen(0) }
     fun liked(id: Int, text: String, by: Int) = posted(id, text).also {
         with(it.source!!) {
-            date = it.date; views = 900 * id; dialog_id = CHANNEL; peer_id = TLRPC.TL_peerChannel().apply { channel_id = -CHANNEL }
+            date = (System.currentTimeMillis() / 1000).toInt() - 3_600 * id; views = 900 * id; dialog_id = CHANNEL; peer_id = TLRPC.TL_peerChannel().apply { channel_id = -CHANNEL }
             reactions = TLRPC.TL_messageReactions().apply {
                 results.add(TLRPC.TL_reactionCount().apply { reaction = TLRPC.TL_reactionEmoji().apply { emoticon = "👍" }; count = by })
             }
@@ -241,9 +243,9 @@ internal fun ReadOnlyDialogsCheck.checkChatPages(activity: Activity, folder: Fil
         tapDescription("取消回复")
         await("no answer") { !hasDescription("取消回复") && store.read(key).replyId == 0 }
         tap("大家好")
-        await("a tap opens the menu") { has("消息操作") && has("回复此消息") }
-        tap("回复此消息")
-        await("the answer") { !has("消息操作") && hasDescription("取消回复") && store.read(key).replyId == 4 }
+        await("a tap opens the menu") { hasPane("消息操作") && has("回复") }
+        tap("回复")
+        await("the answer") { !hasPane("消息操作") && hasDescription("取消回复") && store.read(key).replyId == 4 }
         tapDescription("取消回复")
         tap("王明 加入了群组 · 另有 2 条")
         await("who came, at a tap") { has("林晓 邀请了 陈越\nAlice 加入了群组\n王明 加入了群组") }
@@ -278,7 +280,7 @@ internal fun ReadOnlyDialogsCheck.checkTapsOnWords(activity: Activity, store: Ch
     }
     // Only a finger gets more room than what it is meant for, so it has to say that it is one.
     val finger = arrayOf(MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER })
-    fun outcome() = if (has("消息操作")) "the menu" else if (has("已选 1 条消息")) "the selection" else led.firstOrNull()
+    fun outcome() = if (hasPane("消息操作")) "the menu" else if (has("已选 1 条消息")) "the selection" else led.firstOrNull()
     fun touch(x: Float, y: Float, hold: Boolean = false) {
         val down = SystemClock.uptimeMillis()
         val at = arrayOf(MotionEvent.PointerCoords().apply { this.x = x; this.y = y; pressure = 1f; size = 1f })
@@ -296,8 +298,8 @@ internal fun ReadOnlyDialogsCheck.checkTapsOnWords(activity: Activity, store: Ch
         while (outcome() == null && SystemClock.uptimeMillis() < until) SystemClock.sleep(50)
         val got = outcome()
         if (got != result) wrong += "$place gives $got, not $result"
-        if (got == "the menu") tap("取消") else if (got == "the selection") tapDescription("退出多选")
-        await("the page after $place") { !has("消息操作") && !has("已选 1 条消息") }
+        if (got == "the menu") sendKeyDownUpSync(KeyEvent.KEYCODE_BACK) else if (got == "the selection") tapDescription("退出多选")
+        await("the page after $place") { !hasPane("消息操作") && !has("已选 1 条消息") }
         settle()
     }
 
@@ -356,9 +358,14 @@ internal fun ReadOnlyDialogsCheck.checkTapsOnWords(activity: Activity, store: Ch
     for (mode in listOf(ChatBottomBarMode.Normal, ChatBottomBarMode.JoinChannel)) {
         chat(CHANNEL, listOf(posted(1, "明天停更一天。")), shows = "明天停更一天。", mode)
         tap("明天停更一天。")
-        await("the menu of a post") { has("消息操作") && has("复制文字") }
-        for (word in listOf("回复此消息", "引用部分文字回复")) if (has(word)) wrong += "$mode: the menu has $word"
-        tap("多选消息")
+        await("the menu of a post") { hasPane("消息操作") && has("复制") }
+        if (has("回复")) wrong += "$mode: the menu has an answer"
+        tap("选择文字")
+        await("a part of it can be copied") { has("长按文字开始选择") && has("复制") }
+        if (has("引用")) wrong += "$mode: a part of it can be answered"
+        tap("取消")
+        await("the page again") { !has("长按文字开始选择") }
+        actOn("明天停更一天。", "选中消息")
         await("the selection of a post") { has("已选 1 条消息") }
         if (hasDescription("回复")) wrong += "$mode: the selection can be answered"
         tapDescription("退出多选")

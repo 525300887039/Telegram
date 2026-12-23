@@ -19,9 +19,9 @@ internal fun ReadOnlyDialogsCheck.checkChatPermissions() {
             var current = true
             var calls = 0
             var fail = true
-            val state = ChatPermissions({ current }) { calls++; if (fail) error("isolated failure") }
+            val state = ChatPermissions({ current }) { calls++; if (fail) error("没有取得权限。") }
             state.load()
-            check(!state.ready && !state.loading && state.error == "isolated failure")
+            check(!state.ready && !state.loading && state.error == "没有取得权限。")
             fail = false; state.load()
             check(state.ready && state.error == null && calls == 2)
             val waiting = CompletableDeferred<Unit>()
@@ -125,14 +125,20 @@ private fun ReadOnlyDialogsCheck.checkPermissionComposer() {
             CachedChatBody(key, Result.success(listOf(CachedMessage(42, "评论", 1_700_000_000, false, true))), store,
                 business = business, messageActions = ChatMessageActions(), onRefresh = {})
         }
-        await("offline composer") { has(CHAT_PERMISSION_WAITING) && nodes().any { it.className == "android.widget.EditText" && it.isEnabled } }
+        await("offline composer") { nodes().any { it.className == "android.widget.EditText" && it.isEnabled } }
         search("断网写的评论")
-        check(!enabledSend() && !has("重试加载权限"))
+        // The title already says that there is no network.
+        check(!has(CHAT_PERMISSION_WAITING) && !has("重试加载权限"))
+        tapDescription("发送")
+        await("says that nothing went out") { has(NOT_SENT_OFFLINE) }
+        check(onMain { sends == 0 && store.read(key).let { it.text == "断网写的评论" && it.submission.isEmpty() } } && searchText() == "断网写的评论")
         runOnMainSync {
             connection = ConnectionsManager.ConnectionStateConnected
             repeat(2) { events.postNotificationName(NotificationCenter.didUpdateConnectionState) }
         }
-        await("checking permission") { has(CHAT_PERMISSION_CHECKING) && !enabledSend() }
+        await("checking permission") { has(CHAT_PERMISSION_CHECKING) }
+        // Neither now nor once the answer is here: see the number of messages at the end.
+        check(nodes().first { it.contentDescription?.toString() == "发送" }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
         // The progress indicator animates continuously. Wait for the edit itself instead of waiting for idle.
         val field = nodes().first { it.className == "android.widget.EditText" }
         check(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {

@@ -5,17 +5,10 @@ import android.content.Intent
 import android.net.Uri
 import android.media.MediaMetadataRetriever
 import android.provider.OpenableColumns
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import org.telegram.messenger.*
@@ -144,16 +137,12 @@ internal const val MAX_DRAFT_ATTACHMENTS = 10
 internal fun LocalChatDraft.canAddCapture(): Boolean = submission.isEmpty() &&
     allAttachments.size < MAX_DRAFT_ATTACHMENTS && allAttachments.all { it.kind in GALLERY_KINDS }
 
-internal val LocalAttachmentPicker = staticCompositionLocalOf<(suspend (MediaKind) -> Uri?)?> { null }
+/** Photos and videos come from the gallery of the system, anything else from its files. */
 internal val LocalMultiAttachmentPicker = staticCompositionLocalOf<(suspend (MediaKind) -> List<Uri>)?> { null }
-internal fun attachmentIntent(kind: MediaKind) = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+internal fun filePickerIntent() = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
     addCategory(Intent.CATEGORY_OPENABLE)
-    type = when (kind) { MediaKind.Photo -> "*/*"; MediaKind.Video -> "video/*"; else -> "*/*" }
-    if (kind == MediaKind.Photo) {
-        // P1-4: the album picker mixes photos and videos.
-        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
-        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-    }
+    type = "*/*"
+    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
     putExtra(Intent.EXTRA_LOCAL_ONLY, true)
     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 }
@@ -410,27 +399,33 @@ internal fun mp4BoxesAreFastStart(types: List<String>): Boolean {
 internal fun isMp4FastStart(file: File): Boolean =
     runCatching { mp4BoxesAreFastStart(readMp4TopLevelBoxes(file)) }.getOrDefault(false)
 
-internal fun LocalChatDraft.canAppendSelection(kind: MediaKind): Boolean =
-    kind == MediaKind.Photo && allAttachments.all { it.kind in GALLERY_KINDS }
-
-@Composable
-internal fun ConfirmAttachmentReplacement(original: LocalChatDraft, onReplace: () -> Unit, onCancel: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onCancel,
-        title = { Text("替换现有附件？") },
-        text = { Text("将移除草稿中的 ${original.allAttachments.size} 个附件。文字和回复会保留。\n" +
-            original.allAttachments.joinToString("、") { it.name }.take(180)) },
-        confirmButton = { TextButton(onClick = onReplace) { Text("替换附件") } },
-        dismissButton = { TextButton(onClick = onCancel) { Text("保留原附件") } }
-    )
+/** Photos, videos and GIFs go out together, and so do files. A choice of the other sort replaces what is there. */
+internal fun LocalChatDraft.canAppendSelection(kind: MediaKind): Boolean = when (kind) {
+    MediaKind.Photo -> allAttachments.all { it.kind in GALLERY_KINDS }
+    MediaKind.Document -> allAttachments.all { it.kind == MediaKind.Document }
+    else -> false
 }
 
+/** What to say if more was picked than there is [room] for. */
+internal fun tooManyPicked(picked: Int, room: Int): String? =
+    if (picked <= room) null else "一次最多发送 $MAX_DRAFT_ATTACHMENTS 个附件，已加入前 $room 个。"
+
+@Composable
+internal fun ConfirmAttachmentReplacement(original: LocalChatDraft, onReplace: () -> Unit, onCancel: () -> Unit) =
+    AskDialog("替换已选的附件？", "替换", onAction = onReplace, onDismiss = onCancel) {
+        Text("会移除已选的 ${original.allAttachments.size} 个附件，文字和回复会保留。\n" +
+            original.allAttachments.joinToString("、") { it.name }.take(180))
+    }
+
 internal class AttachmentPickerController(
+    /** Something is being picked or taken, or copied to where it can be sent from. */
     val selecting: Boolean,
     val error: String?,
+    val closeError: () -> Unit,
+    val canPick: Boolean,
     val pick: (MediaKind) -> Unit,
-    val capture: ((Boolean) -> Unit)? = null,
-    val canCapture: Boolean = false,
+    /** Takes a photo, or a video if it is called with true. Null without a camera. */
+    val capture: ((Boolean) -> Unit)?,
     val previewIndex: Int?,
     val openPreview: (Int) -> Unit,
     val closePreview: () -> Unit
@@ -441,16 +436,17 @@ internal fun rememberAttachmentPickerController(
     key: ChatKey,
     draft: LocalChatDraft,
     store: ChatDraftStore? = null,
+    onNote: (String) -> Unit = {},
     onDraft: (LocalChatDraft) -> Unit
 ): AttachmentPickerController = key(key) {
-    val singlePicker = LocalAttachmentPicker.current
-    val multiPicker = LocalMultiAttachmentPicker.current
+    val picker = LocalMultiAttachmentPicker.current
     val cameraCapturer = LocalCameraCapturer.current
     val recoveredCapture = LocalRecoveredCameraCaptures.current.firstOrNull { it.target == key.cameraTarget }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val current by rememberUpdatedState(draft)
     val update by rememberUpdatedState(onDraft)
+    val say by rememberUpdatedState(onNote)
     var replace by remember { mutableStateOf<Pair<MediaKind, LocalChatDraft>?>(null) }
     fun unchanged(original: LocalChatDraft) = current.sameContent(original) &&
         (store == null || runCatching { store.read(key).sameContent(original) }.getOrDefault(false))
@@ -488,14 +484,11 @@ internal fun rememberAttachmentPickerController(
             capture.onConsumed()
             // onDraft writes through with apply(). Never publish an uncommitted or stale snapshot.
             val latest = drafts.read(key)
-            if (captureAllowed() && current.sameContent(original) && latest.sameContent(next)) {
-                update(latest)
-                previewIndex = latest.allAttachments.lastIndex
-            }
+            if (captureAllowed() && current.sameContent(original) && latest.sameContent(next)) update(latest)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            error = failure.message ?: "恢复拍摄内容失败。"
+            error = failureText(failure, "没有加入拍摄的内容")
         } finally {
             selecting = false
         }
@@ -519,10 +512,16 @@ internal fun rememberAttachmentPickerController(
             } }
         )
     }
-    val hasPicker = singlePicker != null || multiPicker != null
     fun choose(kind: MediaKind, original: LocalChatDraft) {
+        val pick = picker ?: return
         if (!unchanged(original) || original.submission.isNotEmpty()) {
             error = "草稿已变化，请重新选择。"
+            return
+        }
+        val existing = if (original.canAppendSelection(kind)) original.allAttachments else emptyList()
+        val room = MAX_DRAFT_ATTACHMENTS - existing.size
+        if (room <= 0) {
+            say("一次最多发送 $MAX_DRAFT_ATTACHMENTS 个附件。")
             return
         }
         selecting = true
@@ -530,24 +529,20 @@ internal fun rememberAttachmentPickerController(
         scope.launch {
             val imported = ArrayList<DraftAttachment>()
             try {
-                val uris = if (multiPicker != null) multiPicker(kind) else listOfNotNull(singlePicker?.invoke(kind))
-                if (uris.isEmpty()) return@launch
-                val append = original.canAppendSelection(kind)
-                val existing = if (append) original.allAttachments else emptyList()
-                require(existing.size + uris.size <= MAX_DRAFT_ATTACHMENTS) { "单组相册最多支持 $MAX_DRAFT_ATTACHMENTS 个媒体附件，已拒绝超限选择。" }
+                val picked = pick(kind)
+                if (picked.isEmpty()) return@launch
                 check(unchanged(original)) { "草稿已变化，所选附件未加入。" }
-                for (uri in uris) {
+                for (uri in picked.take(room)) {
                     imported.add(importAttachment(context, key, uri, pickedKind(kind, context.contentResolver.getType(uri))))
                 }
                 check(unchanged(original)) { "草稿已变化，所选附件未加入。" }
-                val nextList = existing + imported
-                update(current.withAttachments(nextList))
+                update(current.withAttachments(existing + imported))
                 imported.clear() // The draft owns these files now.
-                previewIndex = if (nextList.size == 1) 0 else null
+                tooManyPicked(picked.size, room)?.let(say)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                error = failure.message ?: "附件读取失败，原草稿已保留。"
+                error = failureText(failure, "没有读出所选的文件")
             } finally {
                 releaseDraftAttachmentFiles(imported)
                 selecting = false
@@ -560,8 +555,10 @@ internal fun rememberAttachmentPickerController(
     AttachmentPickerController(
         selecting = selecting,
         error = error,
+        closeError = { error = null },
+        canPick = picker != null,
         pick = { kind ->
-            if (hasPicker && !selecting && replace == null && current.submission.isEmpty()) {
+            if (!selecting && replace == null && current.submission.isEmpty()) {
                 if (current.hasAttachments && !current.canAppendSelection(kind)) replace = kind to current
                 else choose(kind, current)
             }
@@ -572,134 +569,37 @@ internal fun rememberAttachmentPickerController(
                 error = null
                 scope.launch {
                     try {
-                        check(current.canAddCapture()) { "请先移除非照片/视频附件或为相册留出空位。" }
+                        check(current.canAddCapture()) {
+                            if (current.allAttachments.size >= MAX_DRAFT_ATTACHMENTS) "一次最多发送 $MAX_DRAFT_ATTACHMENTS 个附件。"
+                            else "拍的内容不能和文件或录音一起发，请先移除它们。"
+                        }
                         cameraCapturer(key, isVideo, current)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
-                        error = failure.message ?: "拍摄失败，请重试。"
+                        error = failureText(failure, "没有拍成")
                     } finally {
                         selecting = false
                     }
                 }
             }
         }) else null,
-        canCapture = cameraCapturer != null,
         previewIndex = previewIndex,
-        openPreview = { previewIndex = it },
+        openPreview = { index ->
+            val file = current.allAttachments.getOrNull(index)
+            // What only other apps can show goes to one of them at once, like a file in a message.
+            if (file == null || !file.media().opensElsewhere) previewIndex = index else scope.launch {
+                try {
+                    openFileWithSystemApp(context, File(file.path), file.name, file.mime, file.kind).getOrThrow()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = failureText(failure, "没有打开这个文件")
+                }
+            }
+        },
         closePreview = { previewIndex = null }
     )
-}
-
-@Composable
-internal fun AttachmentBannerAndPreview(
-    draft: LocalChatDraft,
-    controller: AttachmentPickerController,
-    onDraft: (LocalChatDraft) -> Unit,
-    files: Boolean = true,
-    review: PhotoReview = rememberPhotoReview(draft.allAttachments, files)
-) {
-    if (controller.selecting) {
-        Text("正在读取所选文件…", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-    controller.error?.let {
-        Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
-    }
-    val all = draft.allAttachments
-    if (all.isNotEmpty()) {
-        val totalBytes = all.sumOf { it.bytes }
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-        ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (all.size == 1) {
-                    val attachment = all.first()
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        val icon = when (attachment.kind) {
-                            MediaKind.Photo, MediaKind.Gif -> ExpressiveIcons.Image
-                            MediaKind.Video -> ExpressiveIcons.Video
-                            MediaKind.Voice -> ExpressiveIcons.Mic
-                            else -> ExpressiveIcons.File
-                        }
-                        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        TextButton(onClick = { controller.openPreview(0) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
-                            Text("预览：${attachment.name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        TextButton(enabled = draft.submission.isEmpty(), onClick = {
-                            val removed = draft.allAttachments
-                            onDraft(draft.withAttachments(emptyList()))
-                            releaseDraftAttachmentFiles(removed)
-                        }) { Text("移除附件") }
-                    }
-                } else {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("已选 ${all.size} 个附件 · ${AndroidUtilities.formatFileSize(totalBytes)}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                        TextButton(enabled = draft.submission.isEmpty(), onClick = {
-                            val removed = draft.allAttachments
-                            onDraft(draft.withAttachments(emptyList()))
-                            releaseDraftAttachmentFiles(removed)
-                        }) { Text("清空全部") }
-                    }
-                    Row(
-                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        all.forEachIndexed { idx, att ->
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surface,
-                                modifier = Modifier.widthIn(min = 120.dp, max = 180.dp)
-                            ) {
-                                Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text("${idx + 1}. ${att.name}", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
-                                    if (att.kind == MediaKind.Photo) review[att.path]?.let { quality ->
-                                        Text(quality.label, style = MaterialTheme.typography.labelSmall)
-                                    }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        TextButton(onClick = { controller.openPreview(idx) }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("预览", style = MaterialTheme.typography.labelSmall) }
-                                        if (idx > 0) {
-                                            TextButton(
-                                                enabled = draft.submission.isEmpty(),
-                                                onClick = {
-                                                    val reordered = all.toMutableList()
-                                                    val moved = reordered.removeAt(idx)
-                                                    reordered.add(idx - 1, moved)
-                                                    onDraft(draft.withAttachments(reordered))
-                                                },
-                                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
-                                            ) { Text("前移", style = MaterialTheme.typography.labelSmall) }
-                                        }
-                                        TextButton(
-                                            enabled = draft.submission.isEmpty(),
-                                            onClick = {
-                                                onDraft(draft.withAttachments(all.filterIndexed { i, _ -> i != idx }))
-                                                releaseDraftAttachmentFiles(listOf(att))
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
-                                        ) { Text("移除", style = MaterialTheme.typography.labelSmall) }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                attachmentNote(all, review)?.let {
-                    val blocked = review.blockingReason != null && review.blockingReason != CHECKING_PHOTOS
-                    Text(it, Modifier.padding(horizontal = 6.dp), style = MaterialTheme.typography.bodySmall,
-                        color = if (blocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        }
-        controller.previewIndex?.let { idx ->
-            val selectedAtt = all.getOrNull(idx)
-            if (selectedAtt != null) {
-                LocalMediaViewer(listOf(CachedMessage(1, draft.text, 0, true, false, media = selectedAtt.media(review[selectedAtt.path] ?: PhotoQuality.Standard))), 1) { controller.closePreview() }
-            }
-        }
-    }
 }
 
 /** Copies [this] into [output] a chunk at a time, and onto the disk at the end. [checkSoFar] sees how much was read before each chunk is written. */

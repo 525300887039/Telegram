@@ -133,7 +133,10 @@ internal fun ReadOnlyDialogsCheck.checkAdaptivePerf(activity: Activity) {
             }
         }
     }
-    await("expanded empty detail card shown") { has("选择一个会话") && has("消息") }
+    val whole = activity.resources.displayMetrics.widthPixels
+    fun width(name: String) = nodes().firstOrNull { it.text?.toString() == name }?.andAround()?.firstOrNull { it.isClickable }
+        ?.let { row -> android.graphics.Rect().also(row::getBoundsInScreen).width() } ?: 0
+    await("without an open page the list has all of the window") { !has("写点什么…") && has("消息") && width("林晓") > whole * 0.7f }
     capture("expanded-empty")
 
     runOnMainSync { activeSelection = ChatSelection(account, 1L, longGroup, PeerKind.Group) }

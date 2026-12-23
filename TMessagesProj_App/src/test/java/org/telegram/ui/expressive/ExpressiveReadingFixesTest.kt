@@ -33,13 +33,18 @@ class ExpressiveReadingFixesTest {
 
     @Test
     fun searchInChat_stepsFromTheMessageTheListIsAt() {
-        val matches = listOf(2, 5, 9) // Rows, newest first.
-        assertEquals(5, nextSearchMatch(matches, from = 2, older = true))
-        assertEquals("a cloud result that is no match itself", 9, nextSearchMatch(matches, from = 7, older = true))
-        assertEquals(5, nextSearchMatch(matches, from = 7, older = false))
-        assertEquals("around the end", 2, nextSearchMatch(matches, from = 9, older = true))
-        assertEquals(9, nextSearchMatch(matches, from = 2, older = false))
-        assertEquals("not loaded any more", 2, nextSearchMatch(matches, from = -1, older = true))
+        fun step(shown: Int, older: Boolean, secret: Boolean = false): Int? {
+            val ids = listOf(90, 50, 20).map { if (secret) -it else it } // Newest first in either kind of chat.
+            return FoundMessages(ids, ids.indexOf(shown), shown, secret).next(older)
+        }
+        assertEquals("nothing is shown yet", 90, step(0, older = true))
+        assertEquals(50, step(90, older = true))
+        assertEquals("a quote led to one that is no match itself", 20, step(30, older = true))
+        assertEquals(50, step(30, older = false))
+        assertEquals("the oldest", null, step(20, older = true))
+        assertEquals("the newest", null, step(90, older = false))
+        assertEquals("in a secret chat the ids fall", -20, step(-30, older = true, secret = true))
+        assertEquals(-50, step(-30, older = false, secret = true))
     }
 
     @Test

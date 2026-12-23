@@ -63,35 +63,48 @@ internal fun ReadOnlyDialogsCheck.checkSearchStaysPut(activity: Activity, store:
     }
     var loaded by mutableStateOf(rows(61..100))
     var newer by mutableStateOf(false)
-    show(activity) {
-        CachedChatBody(
-            ChatKey(DialogAccount(0, 101, 81), -9221), Result.success(loaded), store, hasNewer = newer, autoOpenSearch = true,
-            onJumpToMessage = { loaded = rows(1..40); newer = true }, onRefresh = {} // What opening the history around a far message does.
-        )
+    val asked = ArrayList<String>()
+    val server: ChatSearchLoader = { request ->
+        asked += request.query
+        ChatSearchPage(listOf(99, 38, 5).map { CloudSearchHit(it, 1_700_000_000 + it * 60, "关键 $it") }, total = 3)
     }
-    await("search box has the focus") { nodes().firstOrNull { it.className == "android.widget.EditText" }?.isFocused == true }
+    show(activity) {
+        CompositionLocalProvider(LocalChatSearchLoader provides server) {
+            CachedChatBody(
+                ChatKey(DialogAccount(0, 101, 81), -9221), Result.success(loaded), store, hasNewer = newer, autoOpenSearch = true,
+                onJumpToMessage = { loaded = rows(1..40); newer = true }, onRefresh = {} // What opening the history around a far message does.
+            )
+        }
+    }
+    await("search box has the focus") { nodes().filter { it.className == "android.widget.EditText" }.let { it.size == 1 && it[0].isFocused } }
     search("关键")
-    await("the loaded messages are searched") { has("命中 1 / 1") && has("关键 99") }
-    tap("更早的内容") // A hit of the cloud search moves the list the same way.
-    await("jump") { has("消息 20") && has("命中 2 条") }
+    await("the server is asked without a further tap, and its messages count") { has("1 / 3") && has("关键 99") && onMain { asked.toList() } == listOf("关键") }
+    tap("更早的内容") // The way to a found message moves the list the same way.
+    await("jump") { has("消息 20") && has("3 条") }
+    settle()
+    fun place() = Rect().also { nodes().first { node -> node.text?.toString() == "消息 20" }.getBoundsInScreen(it) }
+    val there = place()
     SystemClock.sleep(1500)
-    check(has("消息 20") && !has("关键 38")) { "The list went back to the local match" }
-    tap("更早一条")
-    await("a step starts from where the list is") { has("关键 5") && has("命中 2 / 2") }
-    tap("较新一条")
-    await("and back") { has("关键 38") && has("命中 1 / 2") }
-    tap("更早一条")
-    await("older again") { has("关键 5") && has("命中 2 / 2") }
-    tap("较新一条")
+    check(place() == there) { "The list went on from the message, from $there to ${place()}" }
+    tapDescription("更早的结果")
+    await("a step starts from where the list is") { has("关键 5") && has("3 / 3") }
+    tapDescription("较新的结果")
+    await("and back") { has("关键 38") && has("2 / 3") }
+    tapDescription("更早的结果")
+    await("older again") { has("关键 5") && has("3 / 3") }
+    tapDescription("较新的结果")
     runOnMainSync { loaded = rows(1..100); newer = false } // Newer messages arrive while the list is still on its way.
-    await("the count follows the message when newer ones are loaded") { has("关键 38") && has("命中 2 / 3") }
+    await("the place stays when newer ones are loaded") { has("关键 38") && has("2 / 3") }
     SystemClock.sleep(1000)
     check(has("关键 38")) { "The list went past the match" }
-    tap("较新一条")
-    await("the newest match") { has("关键 99") && has("命中 1 / 3") }
-    val older = generateSequence(nodes().first { it.text?.toString() == "更早一条" }) { it.parent }.first { it.isClickable }
+    tapDescription("较新的结果")
+    await("the newest match") { has("关键 99") && has("1 / 3") }
+    val older = nodes().first { it.contentDescription?.toString() == "更早的结果" }.andAround().first { it.isClickable }
     repeat(2) { older.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
-    await("two quick taps are two steps") { has("关键 5") && has("命中 3 / 3") }
+    await("two quick taps are two steps") { has("关键 5") && has("3 / 3") }
+    check(onMain { asked.size } == 1) { "Asked again: $asked" }
+    tapDescription("返回")
+    await("the composer is back") { hasDescription("搜索") && !hasDescription("更早的结果") }
     checkCommentReturn(activity, store)
     checkOriginCancellationAndEmptyTopic(activity, store)
 }
@@ -342,12 +355,15 @@ internal fun ReadOnlyDialogsCheck.checkChannelProfile(activity: Activity) {
     check(visitor.username == "@sample_channel" && visitor.inviteLink == "https://t.me/sample_channel") { "Public name: ${visitor.username} / ${visitor.inviteLink}" }
     var snapshot by mutableStateOf(visitor)
     show(activity) { ExpressiveProfileScreen(snapshot, ProfileActions(), SharedMediaRepository()) }
-    await("profile") { has("@sample_channel") && has("搜索消息") }
-    check(!has("取消订阅频道")) { "A visitor is offered to leave" }
+    await("profile") { has("t.me/sample_channel") && has("搜索") }
+    check(!has("@sample_channel")) { "Its name is there twice" }
+    check(!hasDescription("更多操作")) { "A visitor is offered to leave" }
     channel.left = false
     val member = profile()
     runOnMainSync { snapshot = member }
-    await("a subscriber can leave") { has("取消订阅频道") }
+    await("a subscriber has a menu") { hasDescription("更多操作") }
+    tapDescription("更多操作")
+    await("a subscriber can leave") { has("退出频道") }
 }
 
 internal fun ReadOnlyDialogsCheck.checkCustomEmoji(activity: Activity) {

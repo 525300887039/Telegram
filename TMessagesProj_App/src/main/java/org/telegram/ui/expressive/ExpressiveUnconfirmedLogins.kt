@@ -82,7 +82,7 @@ internal fun UnconfirmedLoginCard(account: DialogAccount) {
                     answerUnconfirmedLogin(account.slot, login, mine)
                     if (!mine && !login.bot) endedSource = source
                 } catch (c: CancellationException) { throw c }
-                catch (e: Exception) { error = formatExpressiveRpcError(e, if (mine) "确认失败" else "终止失败") }
+                catch (e: Exception) { error = failureText(e, if (mine) "确认失败" else "终止失败") }
                 finally { busy = false }
             }
         }

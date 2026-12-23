@@ -20,7 +20,6 @@ import org.telegram.messenger.NotificationCenter
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.messenger.ChatObject
 import org.telegram.messenger.ExpressiveHostBridge
-import org.telegram.messenger.SharedConfig
 import org.telegram.messenger.UserConfig
 import org.telegram.messenger.voip.VoIPGroupNotification
 import org.telegram.messenger.voip.VoIPService
@@ -32,7 +31,7 @@ import java.io.File
  * 1. Unified ExpressiveNavState stack push/pop/popToChatOrOpen/clearForAccountChange.
  * 2. ExpressiveProfileScreen with SharedMediaRepository counts, tabs, error-retry, and anchor jump.
  * 3. GroupManagementScreen role & 4-permission driven rendering, member mute confirm, request approve/fail-preserve, topic rename/close.
- * 4. ExpressiveContactsBody search/sort/open & ExpressiveSettingsScreen theme/enhancements/privacy panel (offline fixture only).
+ * 4. ExpressiveContactsBody sort/open & ExpressiveSettingsScreen accounts/pages/logout (offline fixture only).
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
@@ -122,18 +121,19 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
         }
     }
     await("profile mounted with header") {
-        has("研发协作话题群") && has("群管理")
+        has("研发协作话题群") && has("频道管理")
     }
     capture("profile")
     tap("静音")
     await("mute updated") { muteToggled && has("取消静音") }
-    tap("群管理")
+    tap("频道管理")
     await("group management callback") { manageOpened }
-    if (!has("设计评审截图.png")) scrollDown()
-    await("profile mounted with shared media") { has("设计评审截图.png") }
-    if (!has("定位")) scrollDown()
-    await("shared media jump visible") { has("定位") }
-    tap("定位")
+    val picture = "设计评审截图.png，1.2 MB · 10:12"
+    if (!hasDescription(picture)) scrollDown()
+    await("profile mounted with shared media") { hasDescription(picture) }
+    gesture(picture, "更多操作")
+    await("shared media jump visible") { has("在聊天中查看") }
+    tap("在聊天中查看")
     await("shared media jump") { jumpedMessageId == 401 }
     tap("文件 · 1")
     await("shared media error shown") { has("模拟网络抖动，请重试") }
@@ -148,16 +148,16 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
             canBlockUsers = true,
             canAddUsers = true,
             canManageTopics = true,
-            canPost = true,
             isForum = true
         )
     )
     var restrictedUserId = 0L
+    var openedMemberId = 0L
     var failApproveOnce = true
     var approvedUserId = 0L
     var topicList = mutableListOf(
-        ManagedTopic(10L, "版本发布", pinned = false, closed = false, unreadCount = 3),
-        ManagedTopic(11L, "设计反馈", pinned = true, closed = false, unreadCount = 0)
+        ManagedTopic(10L, "版本发布", pinned = false, closed = false),
+        ManagedTopic(11L, "设计反馈", pinned = true, closed = false)
     )
     val mgmtProvider = GroupManagementProvider(
         permissions = { rolePerms },
@@ -202,7 +202,7 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
         checkNotNull(composeView(activity.window.decorView)).setContent {
             ExpressiveTheme(dark = false, dynamicColor = false) {
                 Column(Modifier.fillMaxSize().systemBarsPadding()) {
-                    GroupManagementScreen(sel, mgmtProvider)
+                    GroupManagementScreen(sel, mgmtProvider, onOpenMember = { openedMemberId = it })
                 }
             }
         }
@@ -210,10 +210,12 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     await("members section ready") { has("林晓") && has("陈越") }
     capture("management")
     tap("林晓")
+    await("a tap leads to the member") { openedMemberId == 1L && !has("禁言 1 小时") }
+    tapDescription("管理")
     await("member action sheet") { has("禁言 1 小时") }
     tap("禁言 1 小时")
-    await("mute confirm") { has("确认执行") }
-    tap("确认执行")
+    await("mute confirm") { has("将「林晓」禁言 1 小时？") && restrictedUserId == 0L }
+    tap("禁言")
     await("member muted") { restrictedUserId == 1L }
 
     tap("加入申请")
@@ -234,14 +236,14 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     runOnMainSync {
         rolePerms = ManagePermissions(role = ManageRole.Member, isForum = true)
     }
-    await("member read-only hides topic controls") { has("版本发布") && !hasDescription("管理话题 版本发布") }
+    await("member read-only only sees who is there") { has("林晓") && !has("话题") && !hasDescription("管理") && !hasDescription("管理话题 版本发布") }
 
-    progress("Expressive Contacts search & sort")
+    progress("Expressive Contacts sort & open")
     var openedContactId = 0L
     val fixtureContacts = listOf(
-        ContactRow(101L, "林晓", "linxiao", "13800138000", "在线", lastSeenOrder = 100),
-        ContactRow(102L, "陈越", "chenyue", "13900139000", "2 小时前上线", lastSeenOrder = 50),
-        ContactRow(103L, "Alice", "alice_dev", "", "昨天上线", lastSeenOrder = 10)
+        ContactRow(101L, "林晓", "linxiao", "13800138000", "在线", lastSeen = 100),
+        ContactRow(102L, "陈越", "chenyue", "13900139000", "2 小时前上线", lastSeen = 50),
+        ContactRow(103L, "Alice", "alice_dev", "", "昨天上线", lastSeen = 10)
     )
     runOnMainSync {
         checkNotNull(composeView(activity.window.decorView)).setContent {
@@ -249,7 +251,7 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
                 Column(Modifier.fillMaxSize().systemBarsPadding()) {
                     ExpressiveContactsBody(
                         contacts = fixtureContacts,
-                        onOpenContact = { openedContactId = it.userId }
+                        onOpen = { openedContactId = it.userId }
                     )
                 }
             }
@@ -257,50 +259,36 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     }
     await("contacts mounted") { has("林晓") && has("陈越") && has("Alice") }
     capture("contacts")
-    tap("按姓名首字母")
-    settle()
-    search("alice")
-    await("contact filtered") { has("Alice") && !has("林晓") }
+    fun row(name: String) = android.graphics.Rect().also { nodes().first { node -> node.text?.toString() == name }.getBoundsInScreen(it) }.top
+    check(row("林晓") < row("陈越") && row("陈越") < row("Alice")) { "The one who was here last is not the first" }
+    pullDown("Alice") // Around the camera of the emulator, the first row is under the status bar for a finger.
+    tap(ContactSort.Name.label)
+    await("contacts by name") { row("陈越") < row("林晓") }
     tap("Alice")
     await("contact opened") { openedContactId == 103L }
 
-    progress("Expressive Settings theme & fork enhancement switches (isolated fixture)")
-    var settingsState by mutableStateOf(
-        ExpressiveSettingsState(
-            accounts = listOf(
-                SettingsAccountInfo(0, 701L, "测试账号一", "+86 13800138000", "@tester1", "Expressive 测试号", active = true),
-                SettingsAccountInfo(1, 702L, "测试账号二", "+86 13900139000", "@tester2", active = false)
-            ),
-            themeMode = ExpressiveThemeMode.Light,
-            dynamicColor = true,
-            showDynamicColorOption = true,
-            adFreeEnabled = false,
-            downloadSpeedBoostMode = SharedConfig.DOWNLOAD_SPEED_BOOST_NONE,
-            antiDeleteEnabled = false
-        )
+    progress("Expressive Settings: whose they are, and the way to each page (isolated fixture)")
+    var settingsPage by mutableStateOf<SettingsSubSection?>(null)
+    var switchedTo by mutableIntStateOf(-1)
+    var addingAccount by mutableStateOf(false)
+    var loggedOut by mutableIntStateOf(-1)
+    val settingsAccounts = listOf(
+        SettingsAccountInfo(0, 701L, "测试账号一", "+86 13800138000", "@tester1", active = true),
+        SettingsAccountInfo(1, 702L, "测试账号二", "+86 13900139000", "@tester2")
     )
-    var openedNativeSetting = ""
     runOnMainSync {
         checkNotNull(composeView(activity.window.decorView)).setContent {
-            ExpressiveTheme(dark = settingsState.themeMode == ExpressiveThemeMode.Dark, dynamicColor = false) {
+            ExpressiveTheme(dark = false, dynamicColor = false) {
                 Column(Modifier.fillMaxSize().systemBarsPadding()) {
                     ExpressiveSettingsScreen(
-                        state = settingsState,
-                        callbacks = ExpressiveSettingsCallbacks(
-                            onSetThemeMode = { settingsState = settingsState.copy(themeMode = it) },
-                            onSetDynamicColor = { settingsState = settingsState.copy(dynamicColor = it) },
-                            onSetAdFree = { settingsState = settingsState.copy(adFreeEnabled = it) },
-                            onSetDownloadBoost = { settingsState = settingsState.copy(downloadSpeedBoostMode = it) },
-                            onSetAntiDelete = { settingsState = settingsState.copy(antiDeleteEnabled = it) },
-                            onSetConfirmBeforeSend = { settingsState = settingsState.copy(confirmBeforeSend = it) },
-                            onOpenNativeSetting = { openedNativeSetting = it }
-                        )
+                        settingsAccounts, onOpen = { settingsPage = it }, onSwitchAccount = { switchedTo = it },
+                        onAddAccount = { addingAccount = true }, onLogout = { loggedOut = it }
                     )
                 }
             }
         }
     }
-    await("settings mounted") { has("测试账号一") && has("外观与主题") && has("编辑资料") && has("退出当前账号") }
+    await("settings mounted") { has("测试账号一") && has("测试账号二") && has(SettingsSubSection.Notifications.title) }
     val attWithWf = DraftAttachment("/tmp/voice.ogg", "voice.ogg", "audio/ogg", MediaKind.Voice, 256L, byteArrayOf(1, 5, 9))
     check(DraftAttachment.fromJson(attWithWf.json()) == attWithWf)
     check(parseExpressiveIntent(android.content.Intent("voip_answer")) == null) { "Unbound action can answer an unrelated call" }
@@ -356,32 +344,25 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     check(parseExpressiveIntent(answer(1, 79).putExtra("group_call_invite_msg_id", 123)) == null)
     check(parseExpressiveIntent(answer(1, 79).addFlags(android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)) == null)
     capture("settings")
-    var scrollAttempts = 0
-    while (!has("发送前二次确认") && scrollAttempts++ < 4) scrollDown()
-    await("chat and media UX card visible") { has("聊天与媒体体验") && has("发送前二次确认") }
-    tap("发送前二次确认")
-    await("confirm-before-send toggled in fixture") { settingsState.confirmBeforeSend }
-    scrollAttempts = 0
-    while (!has("去广告模式") && scrollAttempts++ < 4) scrollDown()
-    await("enhancements visible") { has("增强功能") && has("去广告模式") }
-    tap("去广告模式")
-    await("ad-free toggled in fixture") { settingsState.adFreeEnabled }
-    scrollAttempts = 0
-    while (!has("极速") && scrollAttempts++ < 4) scrollDown()
-    tap("极速")
-    await("download boost updated") { settingsState.downloadSpeedBoostMode == SharedConfig.DOWNLOAD_SPEED_BOOST_EXTREME }
-    scrollAttempts = 0
-    while (!has("隐私控制面板") && scrollAttempts++ < 4) scrollDown()
-    tap("隐私控制面板")
-    scrollAttempts = 0
-    while (!has("防撤回（保留已删消息）") && scrollAttempts++ < 4) scrollDown()
-    await("privacy panel expanded") { has("防撤回（保留已删消息）") }
-    tap("防撤回（保留已删消息）")
-    await("anti-delete toggled in fixture") { settingsState.antiDeleteEnabled }
-    scrollAttempts = 0
-    while (!has("对话文件夹") && scrollAttempts++ < 6) scrollDown()
-    await("folders bridge visible") { has("对话文件夹") }
-    check(openedNativeSetting.isEmpty())
+    tap("测试账号一")
+    await("the account of now leads to its profile") { settingsPage == SettingsSubSection.EditProfile }
+    tap("测试账号二")
+    await("another account takes over") { switchedTo == 1 }
+    tapDescription("账号操作")
+    tap("添加账号")
+    await("an account can be added") { addingAccount }
+    tapDescription("账号操作")
+    tap("退出登录")
+    await("leaving is asked about by name") { has("退出 测试账号一？") && nodes().any { it.text?.contains("草稿和私密聊天会永久删除") == true } }
+    check(loggedOut == -1)
+    tap("退出登录")
+    await("the account is left") { loggedOut == 0 }
+    SettingsSubSection.entries.filter { it != SettingsSubSection.EditProfile }.forEach { page ->
+        var scrollAttempts = 0
+        while (!has(page.title) && scrollAttempts++ < 4) scrollDown()
+        tap(page.title)
+        await("a line leads to its page") { settingsPage == page }
+    }
     progress("Notification settings, separate background switches, two account slots and lifecycle refresh")
     val global = MessagesController.getGlobalNotificationsSettings()
     val original = global.all
@@ -409,6 +390,10 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
                 }
             }
         }
+        await("notification settings") { has("消息通知") }
+        reach("诊断")
+        tap("诊断")
+        reach("推送通道状态")
         await("both notification switches") { has("后台保活服务") && has("后台网络连接") && has("推送通道状态") }
         check(nodes().any { it.text?.contains("当前账号尚未确认注册") == true })
         tap("后台网络连接")

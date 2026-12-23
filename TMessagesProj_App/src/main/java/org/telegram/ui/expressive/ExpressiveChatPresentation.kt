@@ -3,9 +3,10 @@ package org.telegram.ui.expressive
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -241,6 +242,7 @@ internal fun FloatingDatePill(
 internal fun CachedAlbumGrid(
     items: List<CachedMessage>,
     onOpenItem: (Int) -> Unit,
+    onHold: (() -> Unit)? = null,
     /** How the file of an item is coming along, shown on its tile. */
     transfer: (@Composable (CachedMessage) -> Unit)? = null
 ) {
@@ -252,27 +254,27 @@ internal fun CachedAlbumGrid(
         when (items.size) {
             2 -> {
                 Row(Modifier.fillMaxWidth().height(168.dp), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    AlbumMediaTile(items[0], Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
-                    AlbumMediaTile(items[1], Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
+                    AlbumMediaTile(items[0], Modifier.weight(1f).fillMaxHeight(), onOpenItem, onHold, transfer)
+                    AlbumMediaTile(items[1], Modifier.weight(1f).fillMaxHeight(), onOpenItem, onHold, transfer)
                 }
             }
             3 -> {
                 Row(Modifier.fillMaxWidth().height(224.dp), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    AlbumMediaTile(items[0], Modifier.weight(1.25f).fillMaxHeight(), onOpenItem, transfer)
+                    AlbumMediaTile(items[0], Modifier.weight(1.25f).fillMaxHeight(), onOpenItem, onHold, transfer)
                     Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(gap)) {
-                        AlbumMediaTile(items[1], Modifier.weight(1f).fillMaxWidth(), onOpenItem, transfer)
-                        AlbumMediaTile(items[2], Modifier.weight(1f).fillMaxWidth(), onOpenItem, transfer)
+                        AlbumMediaTile(items[1], Modifier.weight(1f).fillMaxWidth(), onOpenItem, onHold, transfer)
+                        AlbumMediaTile(items[2], Modifier.weight(1f).fillMaxWidth(), onOpenItem, onHold, transfer)
                     }
                 }
             }
             4 -> {
                 Row(Modifier.fillMaxWidth().height(132.dp), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    AlbumMediaTile(items[0], Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
-                    AlbumMediaTile(items[1], Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
+                    AlbumMediaTile(items[0], Modifier.weight(1f).fillMaxHeight(), onOpenItem, onHold, transfer)
+                    AlbumMediaTile(items[1], Modifier.weight(1f).fillMaxHeight(), onOpenItem, onHold, transfer)
                 }
                 Row(Modifier.fillMaxWidth().height(132.dp), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    AlbumMediaTile(items[2], Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
-                    AlbumMediaTile(items[3], Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
+                    AlbumMediaTile(items[2], Modifier.weight(1f).fillMaxHeight(), onOpenItem, onHold, transfer)
+                    AlbumMediaTile(items[3], Modifier.weight(1f).fillMaxHeight(), onOpenItem, onHold, transfer)
                 }
             }
             else -> {
@@ -281,7 +283,7 @@ internal fun CachedAlbumGrid(
                 items.chunked(cols).forEach { rowItems ->
                     Row(Modifier.fillMaxWidth().height(rowHeight), horizontalArrangement = Arrangement.spacedBy(gap)) {
                         rowItems.forEach { tile ->
-                            AlbumMediaTile(tile, Modifier.weight(1f).fillMaxHeight(), onOpenItem, transfer)
+                            AlbumMediaTile(tile, Modifier.weight(1f).fillMaxHeight(), onOpenItem, onHold, transfer)
                         }
                     }
                 }
@@ -290,11 +292,13 @@ internal fun CachedAlbumGrid(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AlbumMediaTile(
     message: CachedMessage,
     modifier: Modifier,
     onOpenItem: (Int) -> Unit,
+    onHold: (() -> Unit)?,
     transfer: (@Composable (CachedMessage) -> Unit)?
 ) {
     val media = message.media
@@ -306,7 +310,8 @@ private fun AlbumMediaTile(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .clickable(onClickLabel = "打开相册媒体") { onOpenItem(message.id) },
+            // The pictures cover the bubble, so they also pass its long press on.
+            .combinedClickable(onClickLabel = "打开相册媒体", onLongClick = onHold) { onOpenItem(message.id) },
         contentAlignment = Alignment.Center
     ) {
         if (bitmap != null) {

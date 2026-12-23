@@ -10,10 +10,19 @@ import kotlinx.coroutines.Job
 import org.telegram.tgnet.TLRPC
 
 /** Null while resolving an unread target, zero for latest. Even equal ids have separate owners. */
-internal class ChatJump(val id: Int?, val fromSearch: Boolean, val unread: CachedMessage? = null) {
+internal class ChatJump(
+    val id: Int?,
+    val fromSearch: Boolean,
+    val unread: CachedMessage? = null,
+    /** On the way back to where the reader was: how far that row was scrolled. */
+    val offset: Int? = null
+) {
     var loading: Job? = null
     var scroll: Job? = null
 }
+
+/** What opens below the field, in the place of the keyboard. */
+internal enum class ComposerPanel { Attach, Emoji, Bot }
 
 /**
  * What is open, picked and reported on the screen of one chat. These are no variables of CachedChatBody, because each of
@@ -31,6 +40,10 @@ internal class ChatScreenState {
     var unreadFromJump by mutableStateOf<CachedMessage?>(null)
     var jump by mutableStateOf<ChatJump?>(null)
         private set
+    /** Where quotes and pinned messages led away from, the last place at the end. */
+    var cameFrom by mutableStateOf<List<ChatPlace>>(emptyList())
+    /** Takes the reader back there. False if there is nowhere to go back to. */
+    var wayBack: () -> Boolean = { false }
 
     val resolvingUnread get() = jump?.let { it.id == null } == true
 
@@ -47,6 +60,8 @@ internal class ChatScreenState {
 
     var selectedIds by mutableStateOf<Set<Int>>(emptySet())
     var batchForwardOpen by mutableStateOf(false)
+    /** A single message that is being forwarded from the viewer. */
+    var forwarding by mutableStateOf<CachedMessage?>(null)
     var batchDeleteOpen by mutableStateOf(false)
 
     // Bound to this login, chat and topic along with the rest of the screen.
@@ -54,7 +69,9 @@ internal class ChatScreenState {
 
     // Composer
     var tooLong by mutableStateOf(false)
-    var emojiPanelOpen by mutableStateOf(false)
+    /** There is room for a single one. */
+    var panel by mutableStateOf<ComposerPanel?>(null)
+    var unsentOpen by mutableStateOf(false)
     var pollOpen by mutableStateOf(false)
     var sendReviewActive by mutableStateOf(false)
     var externalSendNonce by mutableIntStateOf(0)
@@ -69,8 +86,8 @@ internal class ChatScreenState {
     var scheduledRefreshNonce by mutableIntStateOf(0)
 
     // Bots
-    var replyKeyboardOpen by mutableStateOf(false)
-    var dismissedReplyKeyboardMsgId by mutableIntStateOf(0)
+    /** The message whose keyboard already had its turn to open by itself. */
+    var offeredKeyboard by mutableIntStateOf(0)
     var keyboardSending by mutableStateOf(false)
     var keyboardConfirm by mutableStateOf<Pair<ActiveReplyKeyboard, String>?>(null)
     var pendingBotCallbackKey by mutableStateOf<String?>(null)

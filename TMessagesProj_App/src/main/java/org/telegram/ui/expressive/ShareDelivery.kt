@@ -90,7 +90,7 @@ internal class ShareSession(pending: ExpressivePendingShare, val owner: DialogAc
                     throw cancelled
                 } catch (failure: Exception) {
                     results[key] = ShareResult(if (started) ShareStatus.Uncertain else ShareStatus.Failed,
-                        failure.message ?: "请检查目标和附件")
+                        ownWords(failure) ?: "请检查目标和附件")
                 } finally {
                     files.releaseIfUnsent()
                 }

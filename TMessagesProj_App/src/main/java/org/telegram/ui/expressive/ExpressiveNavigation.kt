@@ -1,6 +1,7 @@
 package org.telegram.ui.expressive
 
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 
 internal const val CHAT_MODE_DEFAULT = 0
 
@@ -27,19 +28,17 @@ internal enum class ManageSection(val label: String) {
     Invites("邀请链接")
 }
 
-internal enum class SettingsSubSection(val key: String, val title: String) {
-    Notifications("notifications", "通知与声音"),
-    Privacy("privacy", "隐私与安全"),
-    DataStorage("data", "数据与存储"),
-    Sessions("sessions", "设备与登录会话"),
-    Proxy("proxy", "代理设置"),
-    Folders("folders", "对话文件夹"),
-    EditProfile("edit_profile", "编辑个人资料"),
-    Language("language", "语言");
-
-    companion object {
-        fun fromKey(key: String): SettingsSubSection? = entries.firstOrNull { it.key == key }
-    }
+internal enum class SettingsSubSection(val title: String) {
+    Notifications("通知与声音"),
+    Privacy("隐私与安全"),
+    /** How the app looks as well. */
+    Chat("外观与聊天"),
+    DataStorage("数据与存储"),
+    Sessions("已登录的设备"),
+    Proxy("代理"),
+    Folders("文件夹"),
+    EditProfile("编辑个人资料"),
+    Language("语言")
 }
 
 /** One visit to a chat. The message or the search that it begins with is for the arrival: whoever comes back finds the chat as they left it. */
@@ -57,6 +56,53 @@ internal class ChatVisit {
     fun topicFor(selection: ChatSelection): Long = selectedKey?.takeIf {
         !it.isCommentThread && it.account == selection.account && it.dialogId == selection.dialogId
     }?.topicId ?: selection.initialTopicId
+}
+
+/** What a page has loaded. It is kept while other pages lie over it, so that whoever comes back finds the same list at the same place. */
+internal class PageMemory {
+    private val kept = HashMap<String, Any>()
+
+    /** What the page does before something else is opened in its place: it asks, if something on it was not saved. */
+    var asking: ((go: () -> Unit) -> Unit)? = null
+
+    @Suppress("UNCHECKED_CAST")
+    fun <T : Any> keep(name: String, load: () -> T): T = kept.getOrPut(name, load) as T
+}
+
+private val LocalPageMemory = staticCompositionLocalOf<PageMemory?> { null }
+
+/** Like remember, but for as long as the page can be gone back to. */
+@Composable
+internal fun <T : Any> rememberInPage(name: String, load: () -> T): T {
+    val page = LocalPageMemory.current
+    return remember(page, name) { page?.keep(name, load) ?: load() }
+}
+
+/** As long as something on this page is [changed], nothing leads away from it without a question: no arrow, no tab and no other line of the list. */
+@Composable
+internal fun AskBeforeLeaving(changed: Boolean, onLeave: () -> Unit) {
+    val ask = askingFirst(changed)
+    OnBack(enabled = changed) { ask(onLeave) }
+    val page = LocalPageMemory.current ?: return
+    DisposableEffect(page, changed) {
+        if (changed) page.asking = ask
+        onDispose { page.asking = null }
+    }
+}
+
+/** The open page. The ones under it keep what they saved and what they loaded until they are closed. */
+@Composable
+internal fun OpenPage(nav: ExpressiveNavState, page: ExpressiveDestination, content: @Composable () -> Unit) {
+    val holder = rememberSaveableStateHolder()
+    val memory = remember(page) { nav.memoryOf(page) }
+    val shown = remember { HashSet<PageMemory>() }
+    SideEffect {
+        shown += memory
+        shown.filterNot(nav::remembers).forEach { shown -= it; holder.removeState(System.identityHashCode(it)) }
+    }
+    CompositionLocalProvider(LocalPageMemory provides memory) {
+        holder.SaveableStateProvider(System.identityHashCode(memory), content)
+    }
 }
 
 internal sealed interface ExpressiveDestination {
@@ -111,6 +157,18 @@ internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
         it.account == selection.account && it.dialogId == selection.dialogId
     }?.topicId ?: (current as? ExpressiveDestination.Chat)?.visit?.topicFor(selection) ?: selection.initialTopicId
     val backStack = mutableStateListOf<ExpressiveDestination>(ExpressiveDestination.Home)
+    private val memories = java.util.IdentityHashMap<ExpressiveDestination, PageMemory>()
+
+    /** What the open page keeps, and with it what the pages under it keep. That of a closed page is gone. */
+    fun memoryOf(page: ExpressiveDestination): PageMemory {
+        memories.keys.retainAll { known -> backStack.any { it === known } }
+        return memories.getOrPut(page) { PageMemory() }
+    }
+
+    fun remembers(memory: PageMemory): Boolean = memories.values.any { it === memory }
+
+    /** Goes somewhere else, unless the open page has something to ask first. */
+    fun leaving(go: () -> Unit) { memories[current]?.asking?.invoke(go) ?: go() }
 
     val current: ExpressiveDestination
         get() = backStack.lastOrNull() ?: ExpressiveDestination.Home
@@ -126,12 +184,31 @@ internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
         backStack.add(destination)
     }
 
+    private fun chat(selection: ChatSelection, anchorId: Int, search: Boolean = false) =
+        ExpressiveDestination.Chat(selection.copy(initialAnchorId = anchorId), anchorId, search)
+
+    private fun ExpressiveDestination?.shows(selection: ChatSelection): Boolean =
+        this is ExpressiveDestination.Chat && this.selection.dialogId == selection.dialogId && this.selection.account == selection.account
+
     fun openChat(selection: ChatSelection, initialAnchorId: Int = 0, autoOpenSearch: Boolean = false) {
-        val next = ExpressiveDestination.Chat(selection.copy(initialAnchorId = initialAnchorId), initialAnchorId, autoOpenSearch)
-        val top = current
-        if (top is ExpressiveDestination.Chat && top.selection.dialogId == selection.dialogId && top.selection.account == selection.account) {
-            visitAgain(backStack.lastIndex, next)
-        } else push(next)
+        val next = chat(selection, initialAnchorId, autoOpenSearch)
+        if (current.shows(selection)) visitAgain(backStack.lastIndex, next) else push(next)
+    }
+
+    /** Whether the way back from the open page leads to this chat. */
+    fun cameFrom(selection: ChatSelection): Boolean = backStack.getOrNull(backStack.lastIndex - 1).shows(selection)
+
+    /** A message that a page names is shown over that page, which stays as it is for the way back. */
+    fun openMessage(selection: ChatSelection, messageId: Int) = push(chat(selection, messageId))
+
+    fun openFromList(selection: ChatSelection, initialAnchorId: Int = 0) = openFromList(chat(selection, initialAnchorId))
+
+    /** What is chosen in the list takes the place of all that is open beside it. A chat that is open there already stays as it is. */
+    fun openFromList(next: ExpressiveDestination) {
+        val open = backStack.getOrNull(1)
+        val stays = open == next || next is ExpressiveDestination.Chat && open.shows(next.selection)
+        while (backStack.size > if (stays) 2 else 1) backStack.removeAt(backStack.lastIndex)
+        if (!stays) push(next) else if (next is ExpressiveDestination.Chat) visitAgain(1, next)
     }
 
     /** The chat at [index] stays as it is, unless the visit leads to a message or the search in it. */
@@ -152,6 +229,15 @@ internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
         return false
     }
 
+    /** Leads back to the chat that was read last, if one is open. */
+    fun wayToOpenChat(): ExpressiveIncomingAction.OpenChatById? = backStack.asReversed().firstNotNullOfOrNull { page ->
+        when (page) {
+            is ExpressiveDestination.Chat -> page.selection to page.visit.topicFor(page.selection)
+            is ExpressiveDestination.ChannelComments -> page.selection to 0L
+            else -> null
+        }
+    }?.let { (chat, topic) -> ExpressiveIncomingAction.OpenChatById(chat.account.slot, chat.dialogId, topicId = topic, accountKey = chat.account.key) }
+
     /** Only the owner of the visible sheet can complete or cancel it. */
     fun finishShare(token: Long, target: ChatSelection? = null): Boolean {
         if ((current as? ExpressiveDestination.ShareSheet)?.pending?.token != token) return false
@@ -161,16 +247,12 @@ internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
     }
 
     fun popToChatOrOpen(selection: ChatSelection, initialAnchorId: Int = 0, autoOpenSearch: Boolean = false) {
-        val chatIndex = backStack.indexOfLast {
-            it is ExpressiveDestination.Chat &&
-                it.selection.dialogId == selection.dialogId &&
-                it.selection.account == selection.account
-        }
+        val chatIndex = backStack.indexOfLast { it.shows(selection) }
         if (chatIndex >= 0) {
             while (backStack.lastIndex > chatIndex) {
                 backStack.removeAt(backStack.lastIndex)
             }
-            visitAgain(chatIndex, ExpressiveDestination.Chat(selection.copy(initialAnchorId = initialAnchorId), initialAnchorId, autoOpenSearch))
+            visitAgain(chatIndex, chat(selection, initialAnchorId, autoOpenSearch))
         } else {
             openChat(selection, initialAnchorId, autoOpenSearch)
         }
@@ -182,12 +264,14 @@ internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
             list?.cancelSelection()
             list?.stopSearch()
         }
-        if (beside) homeTab = tab else resetToHome(tab)
+        // A page of settings belongs to its tab. A chat stays open beside any of them.
+        val settings = tab != HomeTab.Settings && backStack.getOrNull(1) is ExpressiveDestination.SettingsSub
+        if (beside && !settings) homeTab = tab else resetToHome(tab)
     }
 
     /** The search of the rail, from any page. */
     fun searchChats(list: DialogListView, beside: Boolean) {
-        if (beside) homeTab = HomeTab.Chats else resetToHome(HomeTab.Chats)
+        if (beside && backStack.getOrNull(1) !is ExpressiveDestination.SettingsSub) homeTab = HomeTab.Chats else resetToHome(HomeTab.Chats)
         list.search()
     }
 

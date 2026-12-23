@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import org.telegram.messenger.ExpressiveHostBridge
 import org.telegram.messenger.LocaleController
 import org.telegram.messenger.UserConfig
@@ -164,6 +165,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         val b = DialogAccount(1, 202)
         var accounts by mutableStateOf(listOf(a, b))
         var visible by mutableStateOf(true)
+        var slot by mutableStateOf(0)
         var rows by mutableStateOf(mapOf(
             a.key to List(100) { DialogRow(it.toLong(), "Alpha %03d".format(it), 1, false) },
             b.key to listOf(DialogRow(0, "Twin", 0, true), DialogRow(1, "Twin", 7, false), DialogRow(2, "Read", 0, false))
@@ -186,7 +188,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
             view.setContent {
                 MaterialExpressiveTheme {
                     Column(Modifier.fillMaxSize().systemBarsPadding()) {
-                        ReadOnlyDialogAccounts(visible, accounts, 0) { selected ->
+                        ReadOnlyDialogAccounts(visible, accounts, slot) { selected ->
                             val position = rememberLazyListState()
                             SideEffect { currentPosition = position; renderedAccount = selected }
                             ReadOnlyDialogRows(rows[selected.key].orEmpty(), position)
@@ -221,7 +223,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         }
         val anchor = point()
         check(anchor.first is Long && (anchor.first as Long) > 0) { "List did not scroll: $anchor" }
-        tap("账号 2")
+        runOnMainSync { slot = 1 }
         await("second account") { has("Twin") }
         check(listQuery().isEmpty() && !unreadSelected()) { "Account state leaked" }
         check(nodes().count { it.text?.toString() == "Twin" } == 2) { "Duplicate names lost" }
@@ -233,7 +235,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
             nodes().count { it.text?.toString() == "Twin" } == 1 && hasDescription("9 条未读") && !hasDescription("已标为未读")
         }
         searchList("Twin")
-        tap("账号 1")
+        runOnMainSync { slot = 0 }
         await("account scroll restored to $anchor") { renderedAccount == a && point() == anchor }
         await("query/filter restored") { listQuery() == " aLpHa " && unreadSelected() }
         runOnMainSync { visible = false }
@@ -251,20 +253,18 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         runOnMainSync { visible = false; accounts = listOf(b) }
         await("hidden logout") { !has("仅未读") }
         settle()
-        runOnMainSync { accounts = listOf(a, b); visible = true }
+        runOnMainSync { visible = true }
         await("fallback account") { has("Twin") }
-        tap("账号 1")
+        runOnMainSync { accounts = listOf(a, b) }
         await("same identity re-added cleanly") { has("Alpha new") }
         check(listQuery().isEmpty() && !unreadSelected()) { "Logged-out state restored" }
-        tap("账号 2")
+        runOnMainSync { slot = 1 }
         await("other account state retained") { has("Twin") && listQuery() == "Twin" && unreadSelected() }
         val replacement = DialogAccount(1, 303)
         runOnMainSync {
             rows = rows + (replacement.key to listOf(DialogRow(0, "Gamma", 0, false)))
             accounts = listOf(a, replacement)
         }
-        settle()
-        tap("账号 2")
         await("slot replacement") { has("Gamma") }
         check(listQuery().isEmpty() && !unreadSelected() && !has("Twin")) { "Slot inherited previous user state" }
         runOnMainSync { accounts = emptyList() }
@@ -343,7 +343,6 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         contained(name); contained(count)
         check(!Rect.intersects(name, count)) { "Unread badge overlaps name" }
         check((count.centerX() < name.centerX()) == rtl) { "Unread badge direction mismatch" }
-        check((textBounds("账号 1").centerX() > textBounds("账号 2").centerX()) == rtl)
         shot("readonly")
     }
 
@@ -376,18 +375,24 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         return top ?: uiAutomation.rootInActiveWindow
     }
 
-    internal fun nodes(): List<AccessibilityNodeInfo> {
+    internal fun nodes(): List<AccessibilityNodeInfo> = topAppRoot()?.let(::nodesOf).orEmpty()
+    /** Those of every window of the app: the ends of a text that is chosen have windows of their own above the others. */
+    internal fun allNodes(): List<AccessibilityNodeInfo> = uiAutomation.windows.mapNotNull { it.root }
+        .filter { it.packageName?.toString() == targetContext.packageName }.flatMap(::nodesOf)
+    private fun nodesOf(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
         val result = mutableListOf<AccessibilityNodeInfo>()
         fun visit(node: AccessibilityNodeInfo) {
             node.refresh()
             result.add(node)
             for (i in 0 until node.childCount) node.getChild(i)?.let { visit(it) }
         }
-        topAppRoot()?.let { visit(it) }
+        visit(root)
         return result
     }
     internal fun has(text: String) = nodes().any { it.text?.toString() == text }
     internal fun hasDescription(text: String) = nodes().any { it.contentDescription?.toString() == text }
+    /** Whether a window is open that says its [name] only to a screen reader. */
+    internal fun hasPane(name: String) = nodes().any { AccessibilityNodeInfoCompat.wrap(it).paneTitle?.toString() == name }
     private fun firstAlpha() = nodes().firstOrNull { it.isVisibleToUser && it.text?.startsWith("Alpha ") == true }?.text?.toString()
     internal fun searchText() = nodes().first { it.className == "android.widget.EditText" }.text?.toString().orEmpty()
     /** What the chat list is searched for. Nothing while its search is closed. */

@@ -18,19 +18,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.messenger.ChatObject
 import org.telegram.messenger.DialogObject
 import org.telegram.messenger.Emoji
-import org.telegram.messenger.FileLoader
 import org.telegram.messenger.MediaDataController
 import org.telegram.messenger.MessageObject
 import org.telegram.messenger.MessagesController
 import org.telegram.messenger.MessagesStorage
-import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.UserConfig
 import org.telegram.messenger.Utilities
 import org.telegram.tgnet.TLRPC
@@ -462,17 +459,23 @@ internal fun ReadOnlyDialogsCheck.checkRecentEmoji(activity: Activity) {
         val typed = Collections.synchronizedList(ArrayList<String>())
         var open by mutableStateOf(true)
         val provider = StickerPanelProvider(recentEmojis = RecentEmoji::list, emojiPicked = RecentEmoji::picked)
-        show(activity) { if (open) ChatEmojiStickerPanel(provider, onInsertEmoji = { typed += it }, onStickerSent = {}, onClose = {}) }
-        fun inPanel() = nodes().mapNotNull { it.text?.toString() }.filter { it in setOf("😂", "👍", "🥳") }
+        show(activity) { if (open) ChatEmojiStickerPanel(provider, onInsertEmoji = { typed += it }, onDelete = {}, onSent = {}) }
+        /** What stands under the first heading, as far as it is on the screen. */
+        fun inPanel() = nodes().mapNotNull { it.text?.toString() }.dropWhile { it != "最近" }.drop(1).takeWhile { it != "表情与人物" }
         await("those from before") { inPanel() == listOf("😂", "👍") }
-        tap("常用")
-        await("a page of emoji") { has("🥳") }
-        tap("🥳")
-        tap("最近")
-        await("the new one is the first") { inPanel() == listOf("🥳", "😂", "👍") }
+        await("every kind of emoji") { hasDescription("食物与饮料") }
+        tapDescription("食物与饮料")
+        await("another kind of emoji") { has("🍋") && inPanel().isEmpty() }
+        tap("🍋")
+        if (!hasDescription("最近")) { // The kinds are wider than a phone.
+            check(nodes().first { it.isScrollable }.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
+            settle()
+        }
+        tapDescription("最近")
+        await("the new one is the first") { inPanel() == listOf("🍋", "😂", "👍") }
         tap("👍")
-        check(typed.toList() == listOf("🥳", "👍")) { "Typed $typed" }
-        check(inPanel() == listOf("🥳", "😂", "👍")) { "They move under the finger: ${inPanel()}" }
+        check(typed.toList() == listOf("🍋", "👍")) { "Typed $typed" }
+        check(inPanel() == listOf("🍋", "😂", "👍")) { "They move under the finger: ${inPanel()}" }
         runOnMainSync { open = false }
         await("the panel is closed") { inPanel().isEmpty() }
         runOnMainSync { // Like a new start of the app.
@@ -481,9 +484,9 @@ internal fun ReadOnlyDialogsCheck.checkRecentEmoji(activity: Activity) {
             Emoji::class.java.getDeclaredField("recentEmojiLoaded").apply { isAccessible = true }.setBoolean(null, false)
             open = true
         }
-        await("kept over a restart, the last one first") { inPanel() == listOf("👍", "🥳", "😂") }
+        await("kept over a restart, the last one first") { inPanel() == listOf("👍", "🍋", "😂") }
         val hearts = onMain { RecentEmoji.picked("❤"); RecentEmoji.picked("❤\uFE0F"); RecentEmoji.list() }
-        check(hearts == listOf("❤\uFE0F", "👍", "🥳", "😂")) { "A heart is a heart: $hearts" }
+        check(hearts == listOf("❤\uFE0F", "👍", "🍋", "😂")) { "A heart is a heart: $hearts" }
         val faces = (0x1F600..0x1F63B).map { String(Character.toChars(it)) }
         val many = onMain { faces.forEach(RecentEmoji::picked); RecentEmoji.list() }
         check(many == faces.reversed().take(48)) { "The last ones: $many" }

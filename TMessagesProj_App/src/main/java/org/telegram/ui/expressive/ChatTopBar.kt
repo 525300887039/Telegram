@@ -1,21 +1,71 @@
 package org.telegram.ui.expressive
 
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
-/** The place for the tools of the open chat in the bar that has its name. */
+/** The place for what the open page has to say and to offer in the bar above it. Every page has one of its own. */
 internal class ChatBarSlot {
     var tools by mutableStateOf<(@Composable () -> Unit)?>(null)
+    /** What has the bar for itself, instead of the name and the tools of the page: the last of these. */
+    val taken = mutableStateListOf<TakenBar>()
+    /** What the arrow does instead of leaving the page: the last of these. */
+    val back = mutableStateListOf<() -> Unit>()
+
+    val title: (@Composable () -> Unit)? get() = taken.lastOrNull()?.title
+    val shownTools: (@Composable () -> Unit)? get() = if (taken.isEmpty()) tools else taken.last().tools
 }
 
-internal val LocalChatBar = staticCompositionLocalOf<ChatBarSlot?> { null }
+/** The field of a search, or the name of a page within the page, and what can be done there. */
+internal class TakenBar(val title: @Composable () -> Unit, val tools: @Composable () -> Unit)
 
-/** Puts [tools] beside the name of the chat. Where no bar has a place for them they stand above the messages. */
+internal val LocalChatBar = compositionLocalOf<ChatBarSlot?> { null }
+
+/** What the back key and the arrow in the bar do instead of leaving the page, for as long as this is called and [enabled]. */
+@Composable
+internal fun OnBack(enabled: Boolean = true, run: () -> Unit) {
+    val latest by rememberUpdatedState(run)
+    val slot = LocalChatBar.current
+    val activity = LocalContext.current as? ComponentActivity
+    DisposableEffect(slot, activity, enabled) {
+        if (!enabled) return@DisposableEffect onDispose {}
+        val back = { latest() }
+        val key = object : OnBackPressedCallback(true) { override fun handleOnBackPressed() = back() }
+        activity?.onBackPressedDispatcher?.addCallback(key)
+        slot?.back?.add(back)
+        onDispose { key.remove(); slot?.back?.remove(back) }
+    }
+}
+
+/**
+ * Has the bar for itself for as long as this is called: for a search, or for a page within the page. The arrow and the back key
+ * call [onBack]. Where there is no bar, it stands above what follows.
+ */
+@Composable
+internal fun TakeBar(onBack: () -> Unit, tools: @Composable () -> Unit = {}, title: @Composable () -> Unit) {
+    OnBack(run = onBack)
+    val slot = LocalChatBar.current
+    if (slot == null) {
+        BarRow({ BarButton(ExpressiveIcons.Back, "返回", onClick = onBack) }, title, tools)
+        return
+    }
+    val latestTitle by rememberUpdatedState(title)
+    val latestTools by rememberUpdatedState(tools)
+    DisposableEffect(slot) {
+        val bar = TakenBar({ latestTitle() }, { latestTools() })
+        slot.taken.add(bar)
+        onDispose { slot.taken.remove(bar) }
+    }
+}
+
+/** Puts [tools] beside the name of the page. Where no bar has a place for them they stand above it. */
 @Composable
 internal fun ChatBarTools(tools: @Composable () -> Unit) {
     val slot = LocalChatBar.current
@@ -35,7 +85,6 @@ internal fun ChatBarTools(tools: @Composable () -> Unit) {
 /** What can be done with a whole chat. Only the search has a button of its own, and what waits to be sent later while there is any. */
 @Composable
 internal fun ChatTools(
-    searchOpen: Boolean,
     onSearch: (() -> Unit)?,
     scheduled: Int,
     onScheduled: () -> Unit,
@@ -44,24 +93,29 @@ internal fun ChatTools(
     onPins: (() -> Unit)?,
     onReactions: (() -> Unit)?,
     onSecretInfo: (() -> Unit)?,
+    /** Whether something was written here that did not go out. Asked when the menu opens. */
+    unsent: () -> Boolean,
+    onUnsent: () -> Unit,
     onReload: (() -> Unit)?
 ) {
     if (scheduled > 0) IconButton(onClick = onScheduled) {
         BadgedBox({ Badge { Text("$scheduled") } }) { Icon(ExpressiveIcons.Clock, contentDescription = "定时消息，$scheduled 条", modifier = Modifier.size(22.dp)) }
     }
     if (onSearch != null) IconButton(onClick = onSearch) {
-        Icon(if (searchOpen) ExpressiveIcons.Close else ExpressiveIcons.Search, contentDescription = if (searchOpen) "收起搜索" else "搜索", modifier = Modifier.size(22.dp))
+        Icon(ExpressiveIcons.Search, contentDescription = "搜索", modifier = Modifier.size(22.dp))
     }
     var open by remember { mutableStateOf(false) }
+    var left by remember { mutableStateOf(false) }
     val actions = listOfNotNull(
         onMarkRead?.let { Triple(if (unread > 0) "标为已读 ($unread)" else "标为已读", ExpressiveIcons.DoneAll, it) },
         onPins?.let { Triple("全部置顶消息", ExpressiveIcons.Pin, it) },
         onReactions?.let { Triple("回应排行", ExpressiveIcons.Trophy, it) },
         onSecretInfo?.let { Triple("加密信息", ExpressiveIcons.Shield, it) },
+        if (left) Triple("没有发出的内容", ExpressiveIcons.Edit, onUnsent) else null,
         onReload?.let { Triple("重新加载", ExpressiveIcons.Refresh, it) }
     )
     Box {
-        IconButton(onClick = { open = true }) { Icon(ExpressiveIcons.MoreVert, contentDescription = "更多会话操作") }
+        IconButton(onClick = { left = unsent(); open = true }) { Icon(ExpressiveIcons.MoreVert, contentDescription = "更多会话操作") }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             actions.forEach { (label, icon, run) ->
                 DropdownMenuItem(text = { Text(label) }, leadingIcon = { Icon(icon, null, Modifier.size(20.dp)) }, onClick = { open = false; run() })

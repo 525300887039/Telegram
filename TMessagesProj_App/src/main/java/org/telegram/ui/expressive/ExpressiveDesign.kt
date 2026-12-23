@@ -1,6 +1,5 @@
 package org.telegram.ui.expressive
 
-import android.graphics.Bitmap
 import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -18,7 +17,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.layout.ContentScale
@@ -483,6 +481,18 @@ internal object ExpressiveIcons {
             )
         }
     }
+    val SelectText: ImageVector by lazy {
+        stroke("SelectText") {
+            linePath(
+                { moveTo(4f, 6f); lineTo(20f, 6f) },
+                { moveTo(4f, 12f); lineTo(11f, 12f) },
+                { moveTo(4f, 18f); lineTo(11f, 18f) },
+                { moveTo(16.5f, 11f); lineTo(16.5f, 20f) },
+                { moveTo(14.5f, 11f); lineTo(18.5f, 11f) },
+                { moveTo(14.5f, 20f); lineTo(18.5f, 20f) }
+            )
+        }
+    }
     val Edit: ImageVector by lazy {
         stroke("Edit") {
             linePath(
@@ -572,6 +582,46 @@ internal object ExpressiveIcons {
             )
         }
     }
+    val MicOff: ImageVector by lazy {
+        stroke("MicOff") {
+            linePath(
+                { moveTo(9f, 9f); lineTo(9f, 12f); curveTo(9f, 13.7f, 10.3f, 15f, 12f, 15f); curveTo(12.9f, 15f, 13.7f, 14.6f, 14.3f, 14f) },
+                { moveTo(9.3f, 5.7f); curveTo(9.8f, 4.7f, 10.8f, 4f, 12f, 4f); curveTo(13.7f, 4f, 15f, 5.3f, 15f, 7f); lineTo(15f, 11f) },
+                { moveTo(6.5f, 11.5f); curveTo(6.5f, 15f, 9f, 17.5f, 12f, 17.5f); curveTo(13.5f, 17.5f, 14.9f, 16.9f, 15.9f, 15.9f) },
+                { moveTo(12f, 17.5f); lineTo(12f, 20.5f) },
+                { moveTo(4.5f, 4.5f); lineTo(19.5f, 19.5f) }
+            )
+        }
+    }
+    val VideoOff: ImageVector by lazy {
+        stroke("VideoOff") {
+            linePath(
+                { moveTo(9f, 6.5f); lineTo(15.5f, 6.5f); lineTo(15.5f, 13f) },
+                { moveTo(15f, 17.5f); lineTo(3.5f, 17.5f); lineTo(3.5f, 6.5f); lineTo(4.5f, 6.5f) },
+                { moveTo(15.5f, 10.5f); lineTo(20.5f, 7.5f); lineTo(20.5f, 16.5f); lineTo(17.5f, 14.7f) },
+                { moveTo(4f, 4f); lineTo(20f, 20f) }
+            )
+        }
+    }
+    val SwitchCamera: ImageVector by lazy {
+        stroke("SwitchCamera") {
+            linePath(
+                { moveTo(5f, 10.5f); curveTo(6.5f, 6.3f, 12.5f, 4.6f, 17f, 8f) },
+                { moveTo(17.5f, 4f); lineTo(17.5f, 8.5f); lineTo(13f, 8.5f) },
+                { moveTo(19f, 13.5f); curveTo(17.5f, 17.7f, 11.5f, 19.4f, 7f, 16f) },
+                { moveTo(6.5f, 20f); lineTo(6.5f, 15.5f); lineTo(11f, 15.5f) }
+            )
+        }
+    }
+    /** A receiver that lies down. */
+    val HangUp: ImageVector by lazy {
+        stroke("HangUp") {
+            linePath({
+                moveTo(3.4f, 13.4f); curveTo(8f, 8.6f, 16f, 8.6f, 20.6f, 13.4f); lineTo(18.4f, 16.6f); lineTo(14.9f, 15f); lineTo(14.9f, 12.6f)
+                curveTo(13f, 12.1f, 11f, 12.1f, 9.1f, 12.6f); lineTo(9.1f, 15f); lineTo(5.6f, 16.6f); close()
+            })
+        }
+    }
     val Emoji: ImageVector by lazy {
         stroke("Emoji") {
             linePath(
@@ -579,6 +629,23 @@ internal object ExpressiveIcons {
                 { moveTo(9f, 10f); lineTo(9.05f, 10f) },
                 { moveTo(15f, 10f); lineTo(15.05f, 10f) },
                 { moveTo(8.5f, 14.5f); curveTo(9.8f, 16.5f, 14.2f, 16.5f, 15.5f, 14.5f) }
+            )
+        }
+    }
+    val ArrowUp: ImageVector by lazy {
+        stroke("ArrowUp") {
+            linePath(
+                { moveTo(12f, 19f); lineTo(12f, 5f) },
+                { moveTo(6f, 11f); lineTo(12f, 5f); lineTo(18f, 11f) }
+            )
+        }
+    }
+    val Share: ImageVector by lazy {
+        stroke("Share") {
+            linePath(
+                { moveTo(12f, 15f); lineTo(12f, 4f) },
+                { moveTo(8f, 7.5f); lineTo(12f, 4f); lineTo(16f, 7.5f) },
+                { moveTo(8f, 11f); lineTo(5.5f, 11f); lineTo(5.5f, 20f); lineTo(18.5f, 20f); lineTo(18.5f, 11f); lineTo(16f, 11f) }
             )
         }
     }
@@ -682,6 +749,67 @@ internal object ExpressiveIcons {
             linePath(
                 { moveTo(12f, 5f); lineTo(12f, 19f) },
                 { moveTo(5f, 12f); lineTo(19f, 12f) }
+            )
+        }
+    }
+    val Bell: ImageVector by lazy {
+        stroke("Bell") {
+            linePath(
+                { moveTo(6f, 16.5f); lineTo(6f, 10.5f); curveTo(6f, 7f, 8.5f, 4.5f, 12f, 4.5f); curveTo(15.5f, 4.5f, 18f, 7f, 18f, 10.5f); lineTo(18f, 16.5f) },
+                { moveTo(4f, 16.5f); lineTo(20f, 16.5f) },
+                { moveTo(10f, 19.5f); curveTo(10.8f, 20.6f, 13.2f, 20.6f, 14f, 19.5f) }
+            )
+        }
+    }
+    val Folder: ImageVector by lazy {
+        stroke("Folder") {
+            linePath({ moveTo(3.5f, 5.5f); lineTo(9.5f, 5.5f); lineTo(11.5f, 8.5f); lineTo(20.5f, 8.5f); lineTo(20.5f, 18.5f); lineTo(3.5f, 18.5f); close() })
+        }
+    }
+    val Storage: ImageVector by lazy {
+        stroke("Storage") {
+            linePath(
+                { moveTo(4f, 4.5f); lineTo(20f, 4.5f); lineTo(20f, 10.5f); lineTo(4f, 10.5f); close() },
+                { moveTo(4f, 13.5f); lineTo(20f, 13.5f); lineTo(20f, 19.5f); lineTo(4f, 19.5f); close() },
+                { moveTo(7.5f, 7.5f); lineTo(7.55f, 7.5f) },
+                { moveTo(7.5f, 16.5f); lineTo(7.55f, 16.5f) }
+            )
+        }
+    }
+    val Exchange: ImageVector by lazy {
+        stroke("Exchange") {
+            linePath(
+                { moveTo(4f, 8f); lineTo(20f, 8f) },
+                { moveTo(16f, 4f); lineTo(20f, 8f); lineTo(16f, 12f) },
+                { moveTo(20f, 16f); lineTo(4f, 16f) },
+                { moveTo(8f, 12f); lineTo(4f, 16f); lineTo(8f, 20f) }
+            )
+        }
+    }
+    val Globe: ImageVector by lazy {
+        stroke("Globe") {
+            linePath(
+                { moveTo(12f, 3.5f); arcTo(8.5f, 8.5f, 0f, true, true, 11.99f, 3.5f); close() },
+                { moveTo(3.5f, 12f); lineTo(20.5f, 12f) },
+                { moveTo(12f, 3.5f); curveTo(7.2f, 8f, 7.2f, 16f, 12f, 20.5f); curveTo(16.8f, 16f, 16.8f, 8f, 12f, 3.5f) }
+            )
+        }
+    }
+    val Devices: ImageVector by lazy {
+        stroke("Devices") {
+            linePath(
+                { moveTo(12f, 17f); lineTo(3.5f, 17f); lineTo(3.5f, 5f); lineTo(19.5f, 5f); lineTo(19.5f, 7.5f) },
+                { moveTo(15f, 10.5f); lineTo(20.5f, 10.5f); lineTo(20.5f, 20f); lineTo(15f, 20f); close() },
+                { moveTo(8f, 20f); lineTo(12f, 20f) }
+            )
+        }
+    }
+    val Info: ImageVector by lazy {
+        stroke("Info") {
+            linePath(
+                { moveTo(12f, 3.5f); arcTo(8.5f, 8.5f, 0f, true, true, 11.99f, 3.5f); close() },
+                { moveTo(12f, 11.2f); lineTo(12f, 16.5f) },
+                { moveTo(12f, 7.6f); lineTo(12.05f, 7.6f) }
             )
         }
     }

@@ -105,6 +105,7 @@ internal fun albumPlace(items: List<CachedMessage>, row: CachedMessage?): String
 private class ViewerExport(private val scope: CoroutineScope) {
     var allowed: (CachedMessage) -> Boolean = { false }
     var open: (suspend (CachedMessage) -> Unit)? = null
+    var share: (suspend (CachedMessage) -> Unit)? = null
     var save: (suspend (CachedMessage) -> Result<String>)? = null
 
     /** The message whose file is being saved. */
@@ -116,9 +117,8 @@ private class ViewerExport(private val scope: CoroutineScope) {
 
     fun offers(row: CachedMessage) = row.media?.file != null && allowed(row)
 
-    fun open(row: CachedMessage) {
-        val open = open ?: return
-        scope.launch { runCatching { open(row) }.onFailure { outcome = it.message ?: "无法使用系统应用打开" } }
+    fun handOver(row: CachedMessage, to: suspend (CachedMessage) -> Unit) {
+        scope.launch { runCatching { to(row) }.onFailure { outcome = failureText(it, "没有交给其他应用") } }
     }
 
     fun save(row: CachedMessage) {
@@ -126,7 +126,7 @@ private class ViewerExport(private val scope: CoroutineScope) {
         if (saving != null) return
         saving = row.id
         scope.launch {
-            try { outcome = save(row).getOrElse { it.message ?: "保存失败" } } finally { saving = null }
+            try { outcome = save(row).getOrElse { failureText(it, "没有保存成功") } } finally { saving = null }
         }
     }
 }
@@ -139,6 +139,11 @@ private class ViewerExport(private val scope: CoroutineScope) {
     canExport: (CachedMessage) -> Boolean = { true },
     onOpenExternal: (suspend (CachedMessage) -> Unit)? = null,
     onSaveToLocal: (suspend (CachedMessage) -> Result<String>)? = null,
+    onShare: (suspend (CachedMessage) -> Unit)? = null,
+    /** Forwards a message, or null where that is not allowed. */
+    onForward: (CachedMessage) -> (() -> Unit)? = { null },
+    /** Goes to a message in its chat. */
+    onShowInChat: ((CachedMessage) -> Unit)? = null,
     onShown: (CachedMessage) -> Unit = {},
     onClose: () -> Unit
 ) {
@@ -162,6 +167,7 @@ private class ViewerExport(private val scope: CoroutineScope) {
     val export = remember(scope) { ViewerExport(scope) }
     export.allowed = canExport
     export.open = onOpenExternal
+    export.share = onShare
     export.save = onSaveToLocal
     LaunchedEffect(current) { export.outcome = null }
     val forceSecure = !SharedConfig.disableFlagSecureEnabled &&
@@ -195,7 +201,11 @@ private class ViewerExport(private val scope: CoroutineScope) {
                         }
                     }
                     AnimatedVisibility(viewer.controls || !onPicture, enter = fadeIn(), exit = fadeOut()) {
-                        ViewerBar(row, albumPlace(items, row), viewer, export, Modifier.onSizeChanged { barHeight = with(density) { it.height.toDp() } })
+                        val leads = listOfNotNull(
+                            row?.let(onForward)?.let { "转发" to it },
+                            onShowInChat?.let { show -> row?.let { "在聊天中查看" to { show(it) } } }
+                        )
+                        ViewerBar(row, albumPlace(items, row), viewer, export, leads, Modifier.onSizeChanged { barHeight = with(density) { it.height.toDp() } })
                     }
                     export.outcome?.let { ViewerNote(it, Modifier.align(Alignment.TopCenter).padding(top = barHeight)) { export.outcome = null } }
                 }
@@ -203,6 +213,9 @@ private class ViewerExport(private val scope: CoroutineScope) {
         }
     }
 }
+
+/** A file that only other apps can show. */
+internal val CachedMedia.opensElsewhere: Boolean get() = kind == MediaKind.Document && file != null && !fillsPage
 
 /** The page is the picture or the video, with everything else on top of it. Pictures sent as files have to be here for that. */
 private val CachedMedia.fillsPage: Boolean
@@ -256,7 +269,11 @@ private val BAR_SHADE = Brush.verticalGradient(0f to Color.Black.copy(alpha = 0.
 
 /** A way out, and what can be done with the page. A file says what it is; a picture shows that itself. */
 @Composable
-private fun ViewerBar(row: CachedMessage?, place: String?, viewer: ViewerState, export: ViewerExport, modifier: Modifier) {
+private fun ViewerBar(
+    row: CachedMessage?, place: String?, viewer: ViewerState, export: ViewerExport,
+    /** What leads away from the page. */
+    leads: List<Pair<String, () -> Unit>>, modifier: Modifier
+) {
     val media = row?.media
     val onPicture = media?.fillsPage == true
     @Composable fun number() { if (place != null) Text(place, Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.labelLarge) }
@@ -284,22 +301,23 @@ private fun ViewerBar(row: CachedMessage?, place: String?, viewer: ViewerState, 
         // The page of a file that nothing here can show has buttons of its own.
         if (row != null && (onPicture || media?.kind != MediaKind.Document)) {
             if (export.save != null && export.offers(row)) IconButton(enabled = export.saving == null, onClick = { export.save(row) }) {
-                if (export.saving == null) Icon(ExpressiveIcons.Download, contentDescription = "保存到本地")
+                if (export.saving == null) Icon(ExpressiveIcons.Download, contentDescription = "保存")
                 else CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = "保存中…" }, color = LocalContentColor.current, strokeWidth = 2.dp)
             }
-            ViewerMenu(row, viewer, export)
+            ViewerMenu(row, viewer, export, leads)
         }
     }
 }
 
 /** What is needed less often. Without anything to offer there is no menu. */
 @Composable
-private fun ViewerMenu(row: CachedMessage, viewer: ViewerState, export: ViewerExport) {
+private fun ViewerMenu(row: CachedMessage, viewer: ViewerState, export: ViewerExport, leads: List<Pair<String, () -> Unit>>) {
     val media = row.media ?: return
     val video = media.kind == MediaKind.Video
     val offer = viewer.offer
-    val external = export.open != null && export.offers(row)
-    if (!video && offer == null && !external) return
+    val open = export.open.takeIf { export.offers(row) }
+    val share = export.share.takeIf { export.offers(row) }
+    if (!video && offer == null && open == null && share == null && leads.isEmpty()) return
     val screen = LocalConfiguration.current
     // A tablet is large enough either way, and its system does not let an app turn it.
     val turns = video && screen.smallestScreenWidthDp < 600 && (viewer.landscape || (media.width > media.height && screen.screenHeightDp > screen.screenWidthDp))
@@ -315,7 +333,9 @@ private fun ViewerMenu(row: CachedMessage, viewer: ViewerState, export: ViewerEx
                 if (turns) choice(if (viewer.landscape) "恢复竖屏" else "横屏观看") { viewer.landscape = !viewer.landscape }
             }
             if (offer != null) choice(offer.label, offer.run)
-            if (external) choice("用其他应用打开") { export.open(row) }
+            leads.forEach { (label, run) -> choice(label, run) }
+            if (share != null) choice("分享到其他应用") { export.handOver(row, share) }
+            if (open != null) choice("用其他应用打开") { export.handOver(row, open) }
             if (media.fillsPage && media.detail.isNotBlank()) {
                 HorizontalDivider(Modifier.padding(vertical = 4.dp))
                 Column(Modifier.widthIn(max = 280.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
@@ -431,15 +451,12 @@ private fun ViewerFile(row: CachedMessage, accountSlot: Int, media: CachedMedia,
             if (media.file == null) {
                 Text("文件还没下载", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 ViewerFileDownload(row, accountSlot)
-            } else {
-                Text("此文件暂不支持内置预览。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (export.offers(row)) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (export.open != null) FilledTonalButton(onClick = { export.open(row) }, shape = RoundedCornerShape(14.dp)) { Text("用系统应用打开") }
-                    if (export.save != null) OutlinedButton(enabled = export.saving == null, onClick = { export.save(row) }, shape = RoundedCornerShape(14.dp)) {
-                        Text(if (export.saving != null) "保存中…" else "保存到本地")
-                    }
+            } else if (export.offers(row)) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                export.open?.let { open -> FilledTonalButton(onClick = { export.handOver(row, open) }, shape = RoundedCornerShape(16.dp)) { Text("用其他应用打开") } }
+                if (export.save != null) OutlinedButton(enabled = export.saving == null, onClick = { export.save(row) }, shape = RoundedCornerShape(16.dp)) {
+                    Text(if (export.saving != null) "保存中…" else "保存")
                 }
-            }
+            } else Text("这里不能预览这个文件，发送者也不允许保存。", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

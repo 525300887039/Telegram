@@ -2,11 +2,12 @@ package org.telegram.ui.expressive
 
 import android.os.Looper
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -18,44 +19,41 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeout
 import org.telegram.messenger.*
-import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 import org.telegram.tgnet.tl.TL_forum
 import java.io.File
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
-internal enum class ManageRole(val label: String) {
-    Owner("所有者"),
-    Admin("管理员"),
-    Member("普通成员")
-}
+internal enum class ManageRole { Owner, Admin, Member }
 
 internal data class ManagePermissions(
     val role: ManageRole = ManageRole.Member,
     val canBlockUsers: Boolean = false,
     val canAddUsers: Boolean = false,
     val canManageTopics: Boolean = false,
-    val canPost: Boolean = false,
     val isForum: Boolean = false,
     val canChangeInfo: Boolean = false,
     val canAddAdmins: Boolean = false,
-    val canCreateTopic: Boolean = false
+    val canCreateTopic: Boolean = false,
+    val isBroadcast: Boolean = false,
+    /** How many ask to join, as far as that is known. */
+    val pendingRequests: Int = 0
 )
 
-/** P2-B4: page size used by channels.getParticipants; a full page means more may follow. */
-internal const val MEMBER_PAGE_SIZE = 50
+/** Whoever does not manage the group only sees who is there, and its topics if they may add one. */
+internal fun manageSections(perms: ManagePermissions): List<ManageSection> = buildList {
+    val manages = perms.role != ManageRole.Member
+    add(ManageSection.Members)
+    if (manages && perms.canAddUsers) add(ManageSection.Requests)
+    if (perms.isForum && (manages || perms.canCreateTopic)) add(ManageSection.Topics)
+    if (manages) add(ManageSection.Settings)
+    if (manages && perms.canAddUsers) add(ManageSection.Invites)
+}
 
-internal const val JOIN_REQUEST_PAGE_SIZE = 30
-
-internal fun mergeMemberPage(current: List<ManagedMember>, page: List<ManagedMember>, offset: Int): List<ManagedMember> =
-    if (offset <= 0) page.distinctBy { it.userId }
-    else (current + page).distinctBy { it.userId }
+/** How many are asked for at a time. */
+private const val MEMBER_PAGE_SIZE = 50
+private const val JOIN_REQUEST_PAGE_SIZE = 30
 
 internal enum class MemberFilter(val label: String) {
     All("全部"),
@@ -68,13 +66,15 @@ internal enum class MemberFilter(val label: String) {
 internal data class ManagedMember(
     val userId: Long,
     val name: String,
+    /** When they were last there. */
     val subtitle: String = "",
     val role: ManageRole = ManageRole.Member,
     val restricted: Boolean = false,
     val avatarFile: File? = null,
     val kicked: Boolean = false,
     val adminRights: TLRPC.TL_chatAdminRights? = null,
-    val adminRank: String = ""
+    val adminRank: String = "",
+    val online: Boolean = false
 )
 
 internal data class JoinRequestRow(
@@ -89,8 +89,7 @@ internal data class ManagedTopic(
     val id: Long,
     val title: String,
     val pinned: Boolean = false,
-    val closed: Boolean = false,
-    val unreadCount: Int = 0
+    val closed: Boolean = false
 )
 
 internal class GroupManagementProvider(
@@ -98,10 +97,21 @@ internal class GroupManagementProvider(
     val loadMembers: suspend (MemberFilter, String, Int) -> List<ManagedMember> = { _, _, _ -> emptyList() },
     /** (userId, untilDate, remove): remove bans the member; otherwise untilDate mutes (0 = forever) and -1 lifts every limit. */
     val editMemberRestriction: suspend (Long, Int, Boolean) -> Unit = { _, _, _ -> error("不支持管理成员") },
+    /** (userId, rights, title): without rights the member is no longer an admin. */
+    val setAdmin: suspend (Long, TLRPC.TL_chatAdminRights?, String) -> Unit = { _, _, _ -> error("不支持设置管理员") },
+    /** Who can be added. Null until that is known. */
+    val contacts: @Composable () -> List<ContactRow>? = { emptyList() },
+    /** Adds them, and says how many that worked for. */
+    val addMembers: suspend (List<Long>) -> String = { error("不支持添加成员") },
     /** P2-B4: pass the last loaded row to fetch the next page (offset_date + offset_user). */
     val loadJoinRequests: suspend (JoinRequestRow?) -> List<JoinRequestRow> = { emptyList() },
     val handleJoinRequest: suspend (Long, Boolean) -> Unit = { _, _ -> error("不支持审批申请") },
+    /** The topics that are known so far. */
     val loadTopics: () -> List<ManagedTopic> = { emptyList() },
+    val hasAllTopics: () -> Boolean = { true },
+    val loadsTopics: () -> Boolean = { false },
+    val requestTopics: () -> Unit = {},
+    val createTopic: suspend (String) -> Unit = { error("不支持新建话题") },
     val renameTopic: suspend (Long, String) -> Unit = { _, _ -> error("不支持重命名话题") },
     val toggleTopicClosed: suspend (Long, Boolean) -> Unit = { _, _ -> error("不支持开关话题") },
     val toggleTopicPinned: suspend (Long, Boolean) -> Unit = { _, _ -> error("不支持置顶话题") }
@@ -133,6 +143,14 @@ internal fun muteRights(base: TLRPC.TL_chatBannedRights, untilDate: Int): TLRPC.
     until_date = untilDate
 }
 
+/** When [user] was last there, and whether that is now. */
+private fun lastSeen(slot: Int, user: TLRPC.User?): Pair<String, Boolean> {
+    if (user == null) return "" to false
+    if (user.bot) return "机器人" to false
+    val online = BooleanArray(1)
+    return runCatching { LocaleController.formatUserStatus(slot, user, online) }.getOrNull().orEmpty() to online[0]
+}
+
 private suspend fun sendManageRequest(key: ChatKey, request: TLObject, timeoutMillis: Long = 20_000): TLObject =
     sendGuardedRpc(key.account.slot, request, "管理请求失败", "账号或锁定状态已变化，请重新打开管理页。", { permissionIdentityValid(key) }, timeoutMillis)
 
@@ -155,17 +173,18 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
             else ManagePermissions(
                 role = when {
                     chat.creator -> ManageRole.Owner
-                    chat.admin_rights != null -> ManageRole.Admin
+                    ChatObject.hasAdminRights(chat) -> ManageRole.Admin
                     else -> ManageRole.Member
                 },
                 canBlockUsers = ChatObject.canBlockUsers(chat),
                 canAddUsers = ChatObject.canAddUsers(chat),
                 canManageTopics = ChatObject.canManageTopics(chat),
-                canPost = ChatObject.canPost(chat),
                 isForum = ChatObject.isForum(chat) && !ChatObject.isMonoForum(chat),
                 canChangeInfo = ChatObject.canChangeChatInfo(chat),
                 canAddAdmins = ChatObject.canAddAdmins(chat),
-                canCreateTopic = ChatObject.canCreateTopic(chat)
+                canCreateTopic = ChatObject.canCreateTopic(chat),
+                isBroadcast = ChatObject.isChannelAndNotMegaGroup(chat),
+                pendingRequests = controller.getChatFull(chat.id)?.requests_pending ?: 0
             )
         },
         loadMembers = { filter, query, pageOffset ->
@@ -173,12 +192,11 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
             if (ChatObject.isChannel(chat)) {
                 val req = TLRPC.TL_channels_getParticipants().apply {
                     channel = controller.getInputChannel(chat.id)
-                    this.filter = when {
-                        query.isNotBlank() -> TLRPC.TL_channelParticipantsSearch().apply { q = query.trim() }
-                        filter == MemberFilter.Admins -> TLRPC.TL_channelParticipantsAdmins()
-                        filter == MemberFilter.Restricted -> TLRPC.TL_channelParticipantsBanned().apply { q = "" }
-                        filter == MemberFilter.Kicked -> TLRPC.TL_channelParticipantsKicked().apply { q = "" }
-                        else -> TLRPC.TL_channelParticipantsRecent()
+                    this.filter = when (filter) {
+                        MemberFilter.Admins -> TLRPC.TL_channelParticipantsAdmins()
+                        MemberFilter.Restricted -> TLRPC.TL_channelParticipantsBanned().apply { q = query }
+                        MemberFilter.Kicked -> TLRPC.TL_channelParticipantsKicked().apply { q = query }
+                        MemberFilter.All -> if (query.isEmpty()) TLRPC.TL_channelParticipantsRecent() else TLRPC.TL_channelParticipantsSearch().apply { q = query }
                     }
                     offset = pageOffset
                     limit = MEMBER_PAGE_SIZE
@@ -203,51 +221,42 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
                         is TLRPC.TL_channelParticipantAdmin -> ManageRole.Admin
                         else -> ManageRole.Member
                     }
-                    val admin = p as? TLRPC.TL_channelParticipantAdmin
                     val restricted = p is TLRPC.TL_channelParticipantBanned
                     val limits = (p as? TLRPC.TL_channelParticipantBanned)?.banned_rights
                     val kicked = limits?.view_messages == true
                     knownLimits[uid] = limits
-                    if (filter == MemberFilter.Admins && role == ManageRole.Member) return@mapNotNull null
-                    if (filter == MemberFilter.Restricted && (!restricted || kicked)) return@mapNotNull null
-                    if (filter == MemberFilter.Kicked && !kicked) return@mapNotNull null
+                    val name = DialogObject.getDialogTitle(user).ifBlank { "用户 $uid" }
+                    // The server does not look for a name among the admins.
+                    if (filter == MemberFilter.Admins && !name.contains(query, ignoreCase = true)) return@mapNotNull null
+                    val (seen, online) = lastSeen(slot, user)
                     ManagedMember(
                         userId = uid,
-                        name = DialogObject.getDialogTitle(user).ifBlank { "用户 $uid" },
-                        subtitle = admin?.rank?.takeIf { it.isNotBlank() }
-                            ?: UserObject.getPublicUsername(user)?.let { "@$it" }
-                            ?: when { kicked -> "已封禁"; restricted -> "受限成员"; else -> role.label },
+                        name = name,
+                        subtitle = seen,
                         role = role,
                         restricted = restricted,
                         avatarFile = localAvatarFile(slot, user),
                         kicked = kicked,
-                        adminRights = admin?.admin_rights,
-                        adminRank = admin?.rank.orEmpty()
-                    )
+                        adminRights = (p as? TLRPC.TL_channelParticipantAdmin)?.admin_rights,
+                        adminRank = p.rank.orEmpty(),
+                        online = online
+                    ).takeIf(filter::fits)
                 }
             } else if (pageOffset > 0) {
                 emptyList()
             } else {
                 val full = controller.getChatFull(chat.id)
-                val q = query.trim()
                 full?.participants?.participants.orEmpty().mapNotNull { p ->
                     val user = controller.getUser(p.user_id)
                     val name = DialogObject.getDialogTitle(user).ifBlank { "用户 ${p.user_id}" }
-                    if (q.isNotEmpty() && !name.contains(q, ignoreCase = true)) return@mapNotNull null
+                    if (!name.contains(query, ignoreCase = true)) return@mapNotNull null
                     val role = when (p) {
                         is TLRPC.TL_chatParticipantCreator -> ManageRole.Owner
                         is TLRPC.TL_chatParticipantAdmin -> ManageRole.Admin
                         else -> ManageRole.Member
                     }
-                    if (filter == MemberFilter.Admins && role == ManageRole.Member) return@mapNotNull null
-                    if (filter == MemberFilter.Restricted || filter == MemberFilter.Kicked) return@mapNotNull null
-                    ManagedMember(
-                        userId = p.user_id,
-                        name = name,
-                        subtitle = role.label,
-                        role = role,
-                        avatarFile = localAvatarFile(slot, user)
-                    )
+                    val (seen, online) = lastSeen(slot, user)
+                    ManagedMember(p.user_id, name, seen, role, avatarFile = localAvatarFile(slot, user), online = online).takeIf(filter::fits)
                 }
             }
         },
@@ -288,6 +297,57 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
             currentCoroutineContext().ensureActive()
             checkActiveWrite()
             controller.processUpdates(updates, false)
+        },
+        setAdmin = { userId, rights, rank ->
+            checkActiveWrite()
+            val chat = currentChat() ?: error("群组资料尚未加载。")
+            val user = controller.getUser(userId) ?: error("目标用户资料未就绪。")
+            if (ChatObject.isChannel(chat)) {
+                adminRpc(slot, TLRPC.TL_channels_editAdmin().apply {
+                    channel = controller.getInputChannel(chat.id)
+                    user_id = controller.getInputUser(user)
+                    admin_rights = rights ?: TLRPC.TL_chatAdminRights()
+                    this.rank = rank
+                    if (rank.isNotEmpty()) flags = flags or 1
+                })
+            } else {
+                sendExpressiveRpc(slot, TLRPC.TL_messages_editChatAdmin().apply {
+                    chat_id = chat.id
+                    user_id = controller.getInputUser(user)
+                    is_admin = rights != null
+                })
+            }
+            refreshChat(slot, chat.id)
+        },
+        contacts = { rememberContacts(selection.account) },
+        addMembers = { ids ->
+            checkActiveWrite()
+            val chat = currentChat() ?: error("群组资料尚未加载。")
+            var failed = 0
+            var missing = 0
+            var reason: Throwable? = null
+            fun count(result: TLObject) { if (result is TLRPC.TL_messages_invitedUsers) missing += result.missing_invitees.size }
+            if (ChatObject.isChannel(chat)) {
+                runCatching {
+                    count(adminRpc(slot, TLRPC.TL_channels_inviteToChannel().apply {
+                        channel = controller.getInputChannel(chat.id)
+                        ids.forEach { id -> controller.getUser(id)?.let { users.add(controller.getInputUser(it)) } }
+                    }))
+                }.onFailure { failed = ids.size; reason = it }
+            } else ids.forEach { id ->
+                val user = controller.getUser(id) ?: return@forEach
+                runCatching {
+                    count(adminRpc(slot, TLRPC.TL_messages_addChatUser().apply { chat_id = chat.id; user_id = controller.getInputUser(user); fwd_limit = 50 }))
+                }.onFailure { failed++; reason = it }
+            }
+            refreshChat(slot, chat.id)
+            val added = (ids.size - failed - missing).coerceAtLeast(0)
+            when {
+                failed > 0 -> error(failureText(reason ?: IllegalStateException(), "$failed 位成员未能加入"))
+                missing == 0 -> "已添加 $added 位成员"
+                added > 0 -> "已添加 $added 位成员，另有 $missing 位因隐私设置无法直接邀请"
+                else -> error("所选成员因隐私设置无法直接拉入群组，请改用邀请链接。")
+            }
         },
         loadJoinRequests = { after ->
             val chat = currentChat() ?: error("群组资料尚未加载。")
@@ -347,10 +407,21 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
                     id = topic.id.toLong(),
                     title = topic.title.orEmpty().ifBlank { "话题 #${topic.id}" },
                     pinned = topic.pinned,
-                    closed = topic.closed,
-                    unreadCount = topic.unread_count
+                    closed = topic.closed
                 )
             }
+        },
+        hasAllTopics = { controller.topicsController.endIsReached(-selection.dialogId) },
+        loadsTopics = { controller.topicsController.isLoading(-selection.dialogId) },
+        requestTopics = { controller.topicsController.loadTopics(-selection.dialogId) },
+        createTopic = { title ->
+            checkActiveWrite()
+            adminRpc(slot, TL_forum.TL_messages_createForumTopic().apply {
+                peer = controller.getInputPeer(selection.dialogId)
+                this.title = title
+                random_id = Utilities.random.nextLong()
+            })
+            controller.topicsController.loadTopics(-selection.dialogId)
         },
         renameTopic = { topicId, newTitle ->
             checkActiveWrite()
@@ -407,547 +478,149 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
     )
 }
 
+/** What the page is called: everybody else only sees who is there. */
+internal fun manageTitle(selection: ChatSelection): String {
+    val chat = MessagesController.getInstance(selection.account.slot).getChat(-selection.dialogId)
+    return if (!ChatObject.hasAdminRights(chat)) ManageSection.Members.label else if (ChatObject.isChannelAndNotMegaGroup(chat)) "频道管理" else "群管理"
+}
+
+/** What was open there and how far down it was read, for whoever comes back to it from a member. */
+@Stable
+internal class ManageVisit(section: ManageSection) {
+    var section by mutableStateOf(section)
+        private set
+    var filter by mutableStateOf(MemberFilter.All)
+    var query by mutableStateOf("")
+    val members = RowList<ManagedMember> { it.userId }
+    val memberPosition = LazyListState()
+    val requests = RowList<JoinRequestRow> { it.userId }
+    val requestPosition = LazyListState()
+
+    /** Goes to [next]. Its lists are asked for afresh. */
+    fun open(next: ManageSection) {
+        section = next
+        members.again()
+        requests.again()
+    }
+}
+
 @Composable
 internal fun GroupManagementScreen(
     selection: ChatSelection,
     provider: GroupManagementProvider,
     initialSection: ManageSection = ManageSection.Members,
-    onChatDeleted: () -> Unit = {}
+    onOpenMember: (Long) -> Unit = {},
+    onOpenTopic: (Long) -> Unit = {},
+    onChatDeleted: () -> Unit = {},
+    visit: ManageVisit = rememberInPage("group") { ManageVisit(initialSection) }
 ) {
+    // The rights are not Compose state, but this comes when they have changed.
+    rememberNotificationRevision(selection.account.slot, NotificationCenter.chatInfoDidLoad)
     val perms = provider.permissions()
-    val availableSections = remember(perms) {
-        buildList {
-            add(ManageSection.Members)
-            add(ManageSection.Requests)
-            if (perms.isForum) add(ManageSection.Topics)
-            if (perms.role != ManageRole.Member) add(ManageSection.Settings)
-            if (perms.canAddUsers) add(ManageSection.Invites)
-        }
-    }
-    var section by remember(selection, initialSection) {
-        mutableStateOf(if (initialSection in availableSections) initialSection else ManageSection.Members)
-    }
-    val scope = rememberCoroutineScope()
-    var feedback by remember(selection) { mutableStateOf<String?>(null) }
-    var error by remember(selection) { mutableStateOf<String?>(null) }
-    var busy by remember(selection) { mutableStateOf(false) }
-
-    // Members state
-    var memberFilter by remember(selection) { mutableStateOf(MemberFilter.All) }
-    var memberQuery by remember(selection) { mutableStateOf("") }
-    var members by remember(selection) { mutableStateOf<List<ManagedMember>>(emptyList()) }
-    var membersLoading by remember(selection) { mutableStateOf(false) }
-    var membersError by remember(selection) { mutableStateOf<String?>(null) }
-    var membersReload by remember(selection) { mutableIntStateOf(0) }
-    var memberSheet by remember(selection) { mutableStateOf<ManagedMember?>(null) }
-    var pendingMemberAction by remember(selection) { mutableStateOf<Triple<ManagedMember, String, Pair<Int, Boolean>>?>(null) }
-    var membersHasMore by remember(selection) { mutableStateOf(false) }
-    var membersLoadingMore by remember(selection) { mutableStateOf(false) }
-    var promoteTarget by remember(selection) { mutableStateOf<ManagedMember?>(null) }
-    var addMembersOpen by remember(selection) { mutableStateOf(false) }
-    var createTopicOpen by remember(selection) { mutableStateOf(false) }
-
-    // Join requests state
-    var requests by remember(selection) { mutableStateOf<List<JoinRequestRow>>(emptyList()) }
-    var requestsLoading by remember(selection) { mutableStateOf(false) }
-    var requestsError by remember(selection) { mutableStateOf<String?>(null) }
-    var requestsReload by remember(selection) { mutableIntStateOf(0) }
-    var requestsHasMore by remember(selection) { mutableStateOf(false) }
-    var requestsLoadingMore by remember(selection) { mutableStateOf(false) }
-
-    // Topics state
-    var topics by remember(selection) { mutableStateOf(provider.loadTopics()) }
-    var renameTopicTarget by remember(selection) { mutableStateOf<ManagedTopic?>(null) }
-    var renameTopicText by remember(selection) { mutableStateOf("") }
-
-    LaunchedEffect(selection, section, memberFilter, memberQuery, membersReload, provider) {
-        if (section != ManageSection.Members) return@LaunchedEffect
-        // P2-A6: typing in the search box must not fire one participants request per key.
-        if (memberQuery.isNotBlank()) kotlinx.coroutines.delay(300)
-        membersLoading = true
-        membersError = null
-        try {
-            val page = provider.loadMembers(memberFilter, memberQuery, 0)
-            members = mergeMemberPage(emptyList(), page, 0)
-            membersHasMore = page.size >= MEMBER_PAGE_SIZE
-        } catch (c: CancellationException) { throw c }
-        catch (e: Exception) { membersError = e.message ?: "成员加载失败，请重试。" }
-        finally { membersLoading = false }
-    }
-
-    LaunchedEffect(selection, section, requestsReload, provider, perms.canAddUsers) {
-        if (section != ManageSection.Requests || !perms.canAddUsers) return@LaunchedEffect
-        requestsLoading = true
-        requestsError = null
-        try {
-            val page = provider.loadJoinRequests(null)
-            requests = page
-            requestsHasMore = page.size >= JOIN_REQUEST_PAGE_SIZE
-        } catch (c: CancellationException) { throw c }
-        catch (e: Exception) { requestsError = e.message ?: "加入申请加载失败，请重试。" }
-        finally { requestsLoading = false }
-    }
-
-    LaunchedEffect(selection, section, provider) {
-        if (section == ManageSection.Topics) topics = provider.loadTopics()
-    }
-
-    memberSheet?.let { member ->
-        AlertDialog(
-            onDismissRequest = { if (!busy) memberSheet = null },
-            shape = RoundedCornerShape(28.dp),
-            title = { Text("管理成员：${member.name}") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("角色：${member.role.label}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (perms.canAddAdmins && !member.kicked && (member.role == ManageRole.Member || member.role == ManageRole.Admin)) {
-                        Button(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                            onClick = { memberSheet = null; promoteTarget = member }
-                        ) { Text(if (member.role == ManageRole.Admin) "编辑或撤销管理员" else "设为管理员") }
-                    }
-                    if (perms.canBlockUsers && !member.kicked && member.role == ManageRole.Member) {
-                        // Server time: with a wrong phone clock a short mute would end at once or never.
-                        val nowSec = ConnectionsManager.getInstance(selection.account.slot).currentTime
-                        FilledTonalButton(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                            onClick = {
-                                memberSheet = null
-                                pendingMemberAction = Triple(member, "禁言 1 小时", (nowSec + 3600) to false)
-                            }
-                        ) { Text("禁言 1 小时") }
-                        FilledTonalButton(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                            onClick = {
-                                memberSheet = null
-                                pendingMemberAction = Triple(member, "禁言 24 小时", (nowSec + 86400) to false)
-                            }
-                        ) { Text("禁言 24 小时") }
-                        FilledTonalButton(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                            onClick = {
-                                memberSheet = null
-                                pendingMemberAction = Triple(member, "永久禁言", 0 to false)
-                            }
-                        ) { Text("永久禁言") }
-                    }
-                    if (perms.canBlockUsers && member.restricted && member.role == ManageRole.Member) {
-                        val unbanLabel = if (member.kicked) "解除封禁" else "解除限制"
-                        FilledTonalButton(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                            onClick = {
-                                memberSheet = null
-                                pendingMemberAction = Triple(member, unbanLabel, -1 to false)
-                            }
-                        ) { Text(unbanLabel) }
-                    }
-                    if (perms.canBlockUsers && !member.kicked && member.role == ManageRole.Member) {
-                        OutlinedButton(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                            onClick = {
-                                memberSheet = null
-                                pendingMemberAction = Triple(member, "移出群组", 0 to true)
-                            }
-                        ) { Text("移出群组") }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { memberSheet = null }) { Text(Ex.close) } }
-        )
-    }
-
-    pendingMemberAction?.let { (member, label, spec) ->
-        val (untilDate, remove) = spec
-        AlertDialog(
-            onDismissRequest = { if (!busy) pendingMemberAction = null },
-            shape = RoundedCornerShape(28.dp),
-            title = {
-                Text(
-                    "确认$label？",
-                    color = if (remove) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
-                )
-            },
-            text = { Text("确定对成员「${member.name}」执行「$label」吗？") },
-            confirmButton = {
-                Button(
-                    enabled = !busy,
-                    colors = if (remove) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError)
-                    else ButtonDefaults.buttonColors(),
-                    onClick = {
-                        busy = true; error = null
-                        scope.launch {
-                            try {
-                                provider.editMemberRestriction(member.userId, untilDate, remove)
-                                feedback = "已对 ${member.name} 执行$label"
-                                pendingMemberAction = null
-                                membersReload++
-                            } catch (c: CancellationException) { throw c }
-                            catch (e: Exception) { error = e.message ?: "操作失败，请重试。"; pendingMemberAction = null }
-                            finally { busy = false }
-                        }
-                    }
-                ) { Text("确认执行") }
-            },
-            dismissButton = { TextButton(enabled = !busy, onClick = { pendingMemberAction = null }) { Text(Ex.cancel) } }
-        )
-    }
-
-    promoteTarget?.let { member ->
-        PromoteAdminDialog(
-            selection = selection,
-            member = member,
-            onDone = { msg -> feedback = msg; promoteTarget = null; membersReload++ },
-            onDismiss = { promoteTarget = null }
-        )
-    }
-    if (addMembersOpen) {
-        AddMembersDialog(
-            selection = selection,
-            onDone = { msg -> feedback = msg; addMembersOpen = false; membersReload++ },
-            onDismiss = { addMembersOpen = false }
-        )
-    }
-    if (createTopicOpen) {
-        CreateTopicDialog(
-            selection = selection,
-            onDone = { msg ->
-                feedback = msg
-                createTopicOpen = false
-                scope.launch {
-                    kotlinx.coroutines.delay(800)
-                    topics = provider.loadTopics()
-                }
-            },
-            onDismiss = { createTopicOpen = false }
-        )
-    }
-
-    renameTopicTarget?.let { topic ->
-        AlertDialog(
-            onDismissRequest = { if (!busy) renameTopicTarget = null },
-            shape = RoundedCornerShape(28.dp),
-            title = { Text("重命名话题") },
-            text = {
-                OutlinedTextField(
-                    value = renameTopicText,
-                    onValueChange = { renameTopicText = it },
-                    singleLine = true,
-                    shape = RoundedCornerShape(18.dp),
-                    placeholder = { Text("输入新话题名称") },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
-                    enabled = !busy && renameTopicText.trim().isNotEmpty(),
-                    onClick = {
-                        busy = true; error = null
-                        scope.launch {
-                            try {
-                                provider.renameTopic(topic.id, renameTopicText.trim())
-                                feedback = "话题已重命名为「${renameTopicText.trim()}」"
-                                renameTopicTarget = null
-                                topics = provider.loadTopics()
-                            } catch (c: CancellationException) { throw c }
-                            catch (e: Exception) { error = e.message ?: "重命名失败，请重试。"; renameTopicTarget = null }
-                            finally { busy = false }
-                        }
-                    }
-                ) { Text("确认保存") }
-            },
-            dismissButton = { TextButton(enabled = !busy, onClick = { renameTopicTarget = null }) { Text(Ex.cancel) } }
-        )
-    }
-
-    Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        // Section chips
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            availableSections.forEach { item ->
-                FilterChip(
-                    selected = section == item,
-                    onClick = { section = item },
-                    label = {
-                        val suffix = if (item == ManageSection.Requests && requests.isNotEmpty()) " · ${requests.size}" else ""
-                        Text("${item.label}$suffix")
-                    },
-                    shape = RoundedCornerShape(16.dp)
-                )
+    val sections = manageSections(perms)
+    val section = visit.section.takeIf { it in sections } ?: ManageSection.Members
+    val task = rememberPageTask()
+    val asking = visit.requests.rows
+    val waiting = if (asking == null || visit.requests.more) maxOf(perms.pendingRequests, asking.orEmpty().size) else asking.size
+    Column(Modifier.fillMaxSize()) {
+        if (sections.size > 1) LazyRow(
+            Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = PAGE_EDGE), horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(sections, { it }) { item ->
+                val count = if (item == ManageSection.Requests && waiting > 0) " · $waiting" else ""
+                FilterChip(section == item, { visit.open(item) }, { Text(item.label + count) }, shape = RoundedCornerShape(14.dp))
             }
         }
-
-        if (feedback != null || error != null) {
-            val isErr = error != null
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = if (isErr) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = if (isErr) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(error ?: feedback.orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = { feedback = null; error = null }) { Text(Ex.close) }
-                }
-            }
-        }
-
         when (section) {
-            ManageSection.Members -> {
-                OutlinedTextField(
-                    value = memberQuery,
-                    onValueChange = { memberQuery = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    shape = RoundedCornerShape(24.dp),
-                    leadingIcon = { Icon(ExpressiveIcons.Search, null, Modifier.size(18.dp)) },
-                    trailingIcon = if (perms.canAddUsers) ({
-                        IconButton(onClick = { addMembersOpen = true }) { Icon(ExpressiveIcons.Add, contentDescription = "添加成员", modifier = Modifier.size(20.dp)) }
-                    }) else null,
-                    placeholder = { Text("搜索成员姓名或用户名") }
-                )
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MemberFilter.entries.forEach { f ->
-                        FilterChip(
-                            selected = memberFilter == f,
-                            onClick = { memberFilter = f },
-                            label = { Text(f.label) },
-                            shape = RoundedCornerShape(14.dp)
-                        )
-                    }
-                }
-                if (membersLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                membersError?.let { err ->
-                    Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
-                            TextButton(onClick = { membersReload++ }) { Text(Ex.retry) }
-                        }
-                    }
-                }
-                LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    if (!membersLoading && members.isEmpty()) {
-                        item("empty-members") {
-                            Text("暂无匹配的群成员", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                    items(members, key = { it.userId }) { member ->
-                        val actionable = ((perms.canBlockUsers || perms.canAddAdmins) && member.role == ManageRole.Member) ||
-                            (perms.canAddAdmins && member.role == ManageRole.Admin)
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth().then(
-                                if (actionable) Modifier.clickable { memberSheet = member } else Modifier
-                            )
-                        ) {
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                ExpressiveAvatar(member.name, member.userId, PeerKind.User, member.avatarFile, size = 40.dp)
-                                Column(Modifier.weight(1f)) {
-                                    Text(member.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    // What the role says already is not worth a line.
-                                    if (member.subtitle != member.role.label) {
-                                        Text(member.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                                if (member.role != ManageRole.Member) {
-                                    Text(member.role.label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                }
-                            }
-                        }
-                    }
-                    if (membersHasMore && !membersLoading) {
-                        item("members-more") {
-                            TextButton(
-                                enabled = !membersLoadingMore,
-                                modifier = Modifier.fillMaxWidth(),
-                                onClick = {
-                                    membersLoadingMore = true
-                                    val offset = members.size
-                                    scope.launch {
-                                        try {
-                                            val page = provider.loadMembers(memberFilter, memberQuery, offset)
-                                            members = mergeMemberPage(members, page, offset)
-                                            membersHasMore = page.size >= MEMBER_PAGE_SIZE
-                                        } catch (c: CancellationException) { throw c }
-                                        catch (e: Exception) { membersError = e.message ?: "成员加载失败，请重试。" }
-                                        finally { membersLoadingMore = false }
-                                    }
-                                }
-                            ) { Text(if (membersLoadingMore) "加载中…" else "加载更多成员") }
-                        }
-                    }
-                }
-            }
+            ManageSection.Members -> MembersSection(selection.account.slot, perms, provider, visit, task, onOpenMember)
+            ManageSection.Requests -> RequestsSection(provider, visit, task, onOpenMember)
+            ManageSection.Topics -> TopicsSection(selection.account.slot, perms, provider, task, onOpenTopic)
+            ManageSection.Settings -> GroupSettingsPanel(selection, task, onChatDeleted, Modifier.weight(1f))
+            ManageSection.Invites -> InvitesSection(selection, task)
+        }
+        PageTaskNote(task)
+    }
+}
 
-            ManageSection.Requests -> {
-                if (!perms.canAddUsers) {
-                    Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
-                        Text("当前角色没有审批加入申请的权限。", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                } else {
-                    if (requestsLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    requestsError?.let { err ->
-                        Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
-                                TextButton(onClick = { requestsReload++ }) { Text(Ex.retry) }
-                            }
-                        }
-                    }
-                    LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        if (!requestsLoading && requests.isEmpty()) {
-                            item("empty-requests") {
-                                Text("暂无待审批的加入申请", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                        items(requests, key = { it.userId }) { req ->
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                FlowRow(
-                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Row(Modifier.widthIn(max = 420.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        ExpressiveAvatar(req.name, req.userId, PeerKind.User, req.avatarFile, size = 40.dp)
-                                        Column(Modifier.weight(1f, fill = false)) {
-                                            Text(req.name, style = MaterialTheme.typography.titleSmall)
-                                            if (req.about.isNotBlank()) {
-                                                Text(req.about, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                            }
-                                            if (req.date > 0) {
-                                                Text(formatDialogTime(req.date), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                            }
-                                        }
-                                    }
-                                    Row(Modifier.align(Alignment.CenterVertically), verticalAlignment = Alignment.CenterVertically) {
-                                        OutlinedButton(
-                                            enabled = !busy,
-                                            onClick = {
-                                                busy = true; error = null
-                                                scope.launch {
-                                                    try {
-                                                        provider.handleJoinRequest(req.userId, false)
-                                                        requests = requests.filterNot { it.userId == req.userId }
-                                                        feedback = "已拒绝 ${req.name} 的加入申请"
-                                                    } catch (c: CancellationException) { throw c }
-                                                    catch (e: Exception) { error = e.message ?: "拒绝申请失败，已保留原记录。" }
-                                                    finally { busy = false }
-                                                }
-                                            }
-                                        ) { Text("拒绝") }
-                                        Spacer(Modifier.width(8.dp))
-                                        Button(
-                                            enabled = !busy,
-                                            onClick = {
-                                                busy = true; error = null
-                                                scope.launch {
-                                                    try {
-                                                        provider.handleJoinRequest(req.userId, true)
-                                                        requests = requests.filterNot { it.userId == req.userId }
-                                                        feedback = "已同意 ${req.name} 加入群组"
-                                                    } catch (c: CancellationException) { throw c }
-                                                    catch (e: Exception) { error = e.message ?: "同意申请失败，已保留原记录。" }
-                                                    finally { busy = false }
-                                                }
-                                            }
-                                        ) { Text("同意") }
-                                    }
-                                }
-                            }
-                        }
-                        if (requestsHasMore && !requestsLoading) {
-                            item("requests-more", contentType = "more") {
-                                TextButton(
-                                    enabled = !requestsLoadingMore,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    onClick = {
-                                        requestsLoadingMore = true
-                                        scope.launch {
-                                            try {
-                                                val page = provider.loadJoinRequests(requests.lastOrNull())
-                                                requests = (requests + page).distinctBy { it.userId }
-                                                requestsHasMore = page.size >= JOIN_REQUEST_PAGE_SIZE
-                                            } catch (c: CancellationException) { throw c }
-                                            catch (e: Exception) { requestsError = e.message ?: "加入申请加载失败，请重试。" }
-                                            finally { requestsLoadingMore = false }
-                                        }
-                                    }
-                                ) { Text(if (requestsLoadingMore) "加载中…" else "加载更多申请") }
-                            }
-                        }
-                    }
-                }
-            }
+/** The topics of a forum. A tap leads to one. */
+@Composable
+private fun ColumnScope.TopicsSection(slot: Int, perms: ManagePermissions, provider: GroupManagementProvider, task: PageTask, onOpenTopic: (Long) -> Unit) {
+    var changes by remember { mutableIntStateOf(0) }
+    val revision = rememberNotificationRevision(slot, NotificationCenter.topicsDidLoaded)
+    val topics = remember(provider, revision, changes) { provider.loadTopics() }
+    /** That they were refused is only told by none being on their way any more. */
+    var asked by remember(provider) { mutableStateOf(false) }
+    val loading = remember(provider, revision, changes, asked) { provider.loadsTopics() }
+    val latest by rememberUpdatedState(topics)
+    var managed by remember { mutableStateOf<ManagedTopic?>(null) }
+    var renamed by remember { mutableStateOf<ManagedTopic?>(null) }
+    var creating by remember { mutableStateOf(false) }
+    val position = rememberLazyListState()
+    LaunchedEffect(provider) {
+        snapshotFlow {
+            val layout = position.layoutInfo
+            if ((layout.visibleItemsInfo.lastOrNull()?.index ?: 0) >= layout.totalItemsCount - 10) latest.size else -1
+        }.collect { if (it >= 0 && !provider.hasAllTopics()) { provider.requestTopics(); asked = true } }
+    }
+    fun change(work: suspend () -> Unit) = task.run("没有成功") { work(); changes++; null }
 
-            ManageSection.Settings -> {
-                GroupSettingsPanel(selection = selection, onDeleted = onChatDeleted, modifier = Modifier.weight(1f))
-            }
-
-            ManageSection.Invites -> {
-                InviteLinksPanel(selection = selection, modifier = Modifier.weight(1f))
-            }
-
-            ManageSection.Topics -> {
-                if (perms.canCreateTopic || perms.canManageTopics) {
-                    FilledTonalButton(onClick = { createTopicOpen = true }) { Text("新建话题") }
-                }
-                LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    if (topics.isEmpty()) {
-                        item("empty-topics") {
-                            Text("暂无已加载话题", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                    items(topics, key = { it.id }) { topic ->
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 14.dp, end = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(topic.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                                if (topic.pinned) Text("置顶", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                if (topic.closed) Text("已关闭", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
-                                if (topic.unreadCount > 0) Badge { Text(topic.unreadCount.toString()) }
-                                if (perms.canManageTopics) Box {
-                                    var open by remember { mutableStateOf(false) }
-                                    fun change(done: String, action: suspend () -> Unit) {
-                                        open = false; busy = true; error = null
-                                        scope.launch {
-                                            try {
-                                                action()
-                                                topics = provider.loadTopics()
-                                                feedback = done
-                                            } catch (c: CancellationException) { throw c }
-                                            catch (e: Exception) { error = e.message }
-                                            finally { busy = false }
-                                        }
-                                    }
-                                    IconButton(enabled = !busy, onClick = { open = true }) { Icon(ExpressiveIcons.MoreVert, contentDescription = "管理话题 ${topic.title}") }
-                                    DropdownMenu(open, { open = false }) {
-                                        DropdownMenuItem({ Text("重命名") }, { open = false; renameTopicTarget = topic; renameTopicText = topic.title })
-                                        DropdownMenuItem({ Text(if (topic.closed) "重新开放" else "关闭话题") }, {
-                                            change(if (topic.closed) "已重新开放话题" else "已关闭话题") { provider.toggleTopicClosed(topic.id, !topic.closed) }
-                                        })
-                                        DropdownMenuItem({ Text(if (topic.pinned) "取消置顶" else "置顶话题") }, {
-                                            change(if (topic.pinned) "已取消置顶话题" else "已置顶话题") { provider.toggleTopicPinned(topic.id, !topic.pinned) }
-                                        })
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    if (perms.canCreateTopic || perms.canManageTopics) ChatBarTools { BarButton(ExpressiveIcons.Add, "新建话题") { creating = true } }
+    LazyColumn(Modifier.weight(1f).fillMaxWidth(), position) {
+        items(topics, { it.id }) { topic ->
+            Row(
+                Modifier.fillMaxWidth().clickable { onOpenTopic(topic.id) }.heightIn(min = 52.dp).padding(start = PAGE_EDGE, end = 4.dp),
+                Arrangement.spacedBy(8.dp), Alignment.CenterVertically
+            ) {
+                Text(topic.title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (topic.pinned) Text("置顶", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                if (topic.closed) Text("已关闭", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (perms.canManageTopics) BarButton(ExpressiveIcons.MoreVert, "管理话题 ${topic.title}", enabled = !task.busy) { managed = topic }
             }
         }
+        if (topics.isEmpty()) item("none") {
+            when {
+                provider.hasAllTopics() -> PageNote("没有话题")
+                asked && !loading -> PageNote("话题没有加载出来") { provider.requestTopics(); changes++ }
+                else -> PageLoading()
+            }
+        }
+    }
+
+    managed?.let { topic ->
+        ActionMenu(topic.title, { managed = null }) {
+            ActionItem(ExpressiveIcons.Edit, "重命名") { managed = null; renamed = topic }
+            ActionItem(if (topic.pinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin, if (topic.pinned) "取消置顶" else "置顶话题") {
+                managed = null
+                change { provider.toggleTopicPinned(topic.id, !topic.pinned) }
+            }
+            ActionItem(if (topic.closed) ExpressiveIcons.Check else ExpressiveIcons.Block, if (topic.closed) "重新开放" else "关闭话题") {
+                managed = null
+                change { provider.toggleTopicClosed(topic.id, !topic.closed) }
+            }
+        }
+    }
+    renamed?.let { topic ->
+        TopicNameDialog(topic.title, onSave = { provider.renameTopic(topic.id, it); changes++; renamed = null }) { renamed = null }
+    }
+    if (creating) TopicNameDialog("", onSave = { provider.createTopic(it); changes++; creating = false }) { creating = false }
+}
+
+/** Asks what a topic is to be called. A new one had no name [before]. */
+@Composable
+private fun TopicNameDialog(before: String, onSave: suspend (String) -> Unit, onDismiss: () -> Unit) {
+    val task = rememberPageTask()
+    var name by remember { mutableStateOf(before) }
+    val changed = name.trim() != before
+    AskDialog(
+        title = if (before.isEmpty()) "新建话题" else "重命名话题",
+        action = if (before.isEmpty()) "新建" else "保存",
+        onAction = { task.run(if (before.isEmpty()) "没有新建成功" else "没有保存成功") { onSave(name.trim()); null } },
+        onDismiss = askingToLeave(changed) { if (!task.busy) onDismiss() },
+        enabled = !task.busy && changed && name.isNotBlank()
+    ) {
+        OutlinedTextField(
+            name, { name = it.take(128) }, Modifier.fillMaxWidth(), label = { Text("话题名称") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+            isError = task.note != null, supportingText = task.note?.let { { Text(it) } }
+        )
     }
 }

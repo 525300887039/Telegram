@@ -2,13 +2,12 @@ package org.telegram.ui.expressive
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -17,7 +16,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import org.telegram.messenger.MessagesController
 import org.telegram.messenger.NotificationCenter
-import org.telegram.messenger.UserConfig
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.SerializedData
 import org.telegram.tgnet.TLRPC
@@ -29,10 +27,12 @@ internal data class ScheduledMessageItem(
     val mediaKind: String?,
     private val text: String,
     private val editDate: Int,
-    private val repeatPeriod: Int,
+    val repeatPeriod: Int,
     private val payload: ScheduledPayload
 ) {
     val preview = text.trim().ifEmpty { mediaKind?.let { "[$it]" } ?: "定时消息" }
+    /** With a caption, the kind of what it belongs to is not lost. */
+    val summary get() = if (text.isBlank() || mediaKind == null) preview else "[$mediaKind] $preview"
 }
 
 internal class ScheduledPayload(message: TLRPC.Message) {
@@ -83,7 +83,8 @@ internal enum class ScheduledSendResult { Sent, Changed }
 internal class ScheduledMessagesProvider(
     val load: suspend () -> List<ScheduledMessageItem> = { emptyList() },
     val sendNow: suspend (List<ScheduledMessageItem>) -> ScheduledSendResult = { throw NotSubmitted("请重新打开会话后立即发送。") },
-    val delete: suspend (List<Int>) -> Unit = {}
+    val delete: suspend (List<Int>) -> Unit = {},
+    val reschedule: suspend (ScheduledMessageItem, Int) -> Unit = { _, _ -> throw NotSubmitted("请重新打开会话后改时间。") }
 )
 
 internal fun scheduledSendKind(media: TLRPC.MessageMedia?): MediaKind? = when (media) {
@@ -228,6 +229,25 @@ internal fun nativeScheduledMessagesProvider(key: ChatKey, business: ChatBusines
                     controller.processUpdates(updates, false)
                 }
             }
+        },
+        reschedule = { item, date ->
+            queueVersion++
+            check(current()) { "当前账号已切换或锁定，请重新打开会话。" }
+            validateScheduleDate(date, ConnectionsManager.getInstance(key.account.slot).currentTime)?.let { error(it) }
+            // Without a text it only changes the time.
+            val req = TLRPC.TL_messages_editMessage().apply {
+                this.peer = controller.inputPeerOrNull(key.dialogId) ?: error("会话地址尚未加载。")
+                id = item.id
+                schedule_date = date
+                flags = flags or (1 shl 15)
+                if (item.repeatPeriod != 0) {
+                    schedule_repeat_period = item.repeatPeriod
+                    flags = flags or (1 shl 18)
+                }
+            }
+            val updates = sendTimedExpressiveRpc(key.account.slot, req, "不确定时间有没有改好，请重新打开定时消息查看。")
+                as? TLRPC.Updates ?: error("时间没有改好，请重试。")
+            if (key.account.isCurrent()) controller.processUpdates(updates, false)
         }
     )
 }
@@ -237,7 +257,6 @@ internal fun ChatScheduledQueueDialog(
     provider: ScheduledMessagesProvider,
     initialItems: List<ScheduledMessageItem>,
     onChanged: (List<ScheduledMessageItem>) -> Unit,
-    onFeedback: (String) -> Unit,
     onDismiss: () -> Unit
 ): Unit = key(provider) {
     val scope = rememberCoroutineScope()
@@ -245,7 +264,10 @@ internal fun ChatScheduledQueueDialog(
     var loading by remember { mutableStateOf(false) }
     var busyId by remember { mutableStateOf<Int?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    /** The list did not load: nothing can be done with what it still shows. */
     var refreshRequired by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf<ScheduledMessageItem?>(null) }
+    var moving by remember { mutableStateOf<ScheduledMessageItem?>(null) }
     val scroll = rememberScrollState()
     LaunchedEffect(error) { if (error != null) scroll.scrollTo(0) }
 
@@ -263,12 +285,34 @@ internal fun ChatScheduledQueueDialog(
             } catch (c: CancellationException) {
                 throw c
             } catch (err: Exception) {
-                val retry = if (refreshRequired) "请先刷新队列。" else null
-                error = listOfNotNull(notice, err.message ?: "刷新定时队列失败", retry).joinToString("\n")
+                refreshRequired = true
+                error = listOfNotNull(notice, failureText(err, "没有加载出来")).joinToString("\n")
             } finally {
                 loading = false
             }
         }
+    }
+    fun act(item: ScheduledMessageItem, failure: String, action: suspend () -> Unit) {
+        if (loading || refreshRequired || busyId != null) return
+        busyId = item.id
+        error = null
+        scope.launch {
+            try {
+                action()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (err: Exception) {
+                error = failureText(err, failure)
+            } finally {
+                busyId = null
+            }
+        }
+    }
+    /** It is not waiting any more. With the last one, there is nothing left to look at here. */
+    fun gone(item: ScheduledMessageItem) {
+        items = items.filterNot { it.id == item.id }
+        onChanged(items)
+        if (items.isEmpty()) onDismiss()
     }
 
     LaunchedEffect(Unit) {
@@ -277,108 +321,36 @@ internal fun ChatScheduledQueueDialog(
 
     AlertDialog(
         onDismissRequest = { if (busyId == null) onDismiss() },
-        shape = RoundedCornerShape(26.dp),
-        title = {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(if (items.isEmpty()) "定时消息" else "定时消息（${items.size}）", fontWeight = FontWeight.SemiBold)
-                TextButton(enabled = !loading && busyId == null, onClick = { reload() }) { Text("刷新") }
-            }
-        },
+        title = { Text("定时消息") },
         text = {
-            Column(
-                Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(scroll),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                error?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(scroll)) {
+                val problem = error
+                when {
+                    items.isEmpty() && loading -> PageLoading()
+                    items.isEmpty() -> PageNote(problem ?: "没有定时消息", onRetry = if (problem == null) null else ({ reload() }))
+                    problem != null -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(problem, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        if (refreshRequired) TextButton(enabled = !loading, onClick = { reload() }) { Text("重试") }
+                    }
                 }
-                if (loading) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                if (items.isEmpty()) {
-                    if (!loading) Text("没有定时消息", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else {
-                    items.forEach { item ->
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        formatScheduleLabel(item.date),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    item.mediaKind?.let { kind ->
-                                        Text(kind, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                items.forEachIndexed { index, item ->
+                    if (index > 0) HorizontalDivider()
+                    ScheduledRow(
+                        item, enabled = !loading && !refreshRequired && busyId == null,
+                        onDelete = { deleting = item },
+                        onMove = { moving = item },
+                        onSend = {
+                            act(item, "没有发送成功") {
+                                when (provider.sendNow(listOf(item))) {
+                                    ScheduledSendResult.Changed -> {
+                                        refreshRequired = true
+                                        reload("这条消息刚刚有变化，没有发送。请看过后再点。")
                                     }
-                                }
-                                Text(
-                                    item.preview,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 3,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-                                    TextButton(
-                                        enabled = !loading && !refreshRequired && busyId == null,
-                                        onClick = {
-                                            if (loading || refreshRequired || busyId != null) return@TextButton
-                                            busyId = item.id
-                                            error = null
-                                            scope.launch {
-                                                try {
-                                                    provider.delete(listOf(item.id))
-                                                    val next = items.filterNot { it.id == item.id }
-                                                    items = next
-                                                    onChanged(next)
-                                                    onFeedback("已取消该定时消息")
-                                                } catch (c: CancellationException) {
-                                                    throw c
-                                                } catch (err: Exception) {
-                                                    error = err.message ?: "删除失败"
-                                                } finally {
-                                                    busyId = null
-                                                }
-                                            }
-                                        }
-                                    ) { Text("取消定时", color = MaterialTheme.colorScheme.error) }
-                                    FilledTonalButton(
-                                        enabled = !loading && !refreshRequired && busyId == null,
-                                        shape = RoundedCornerShape(14.dp),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        onClick = {
-                                            if (loading || refreshRequired || busyId != null) return@FilledTonalButton
-                                            busyId = item.id
-                                            error = null
-                                            scope.launch {
-                                                try {
-                                                    when (provider.sendNow(listOf(item))) {
-                                                        ScheduledSendResult.Changed -> {
-                                                            refreshRequired = true
-                                                            reload("定时消息已变化，未立即发送。请核对最新内容后重新点击。")
-                                                        }
-                                                        ScheduledSendResult.Sent -> {
-                                                            val next = items.filterNot { it.id == item.id }
-                                                            items = next
-                                                            onChanged(next)
-                                                            onFeedback("已立即发送该定时消息")
-                                                        }
-                                                    }
-                                                } catch (c: CancellationException) {
-                                                    throw c
-                                                } catch (err: Exception) {
-                                                    error = err.message ?: "立即发送失败"
-                                                } finally {
-                                                    busyId = null
-                                                }
-                                            }
-                                        }
-                                    ) { Text(if (busyId == item.id) "处理中…" else "立即发送") }
+                                    ScheduledSendResult.Sent -> gone(item)
                                 }
                             }
                         }
-                    }
+                    )
                 }
             }
         },
@@ -386,4 +358,48 @@ internal fun ChatScheduledQueueDialog(
             TextButton(enabled = busyId == null, onClick = onDismiss) { Text(Ex.close) }
         }
     )
+    deleting?.let { item ->
+        AskDialog("取消定时并删除这条消息？", "删除", onAction = {
+            deleting = null
+            act(item, "没有删除成功") { provider.delete(listOf(item.id)); gone(item) }
+        }, onDismiss = { deleting = null }, dangerous = true)
+    }
+    moving?.let { item ->
+        ScheduleTimeDialog(item.date, onDismiss = { moving = null }) { date ->
+            moving = null
+            act(item, "时间没有改好") { provider.reschedule(item, date); reload() }
+        }
+    }
+}
+
+@Composable
+private fun ScheduledRow(item: ScheduledMessageItem, enabled: Boolean, onDelete: () -> Unit, onMove: () -> Unit, onSend: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+        Text(formatScheduleLabel(item.date), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+        Text(item.summary, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        Row(Modifier.fillMaxWidth(), Arrangement.End) {
+            val padding = PaddingValues(horizontal = 8.dp)
+            TextButton(onClick = onDelete, enabled = enabled, contentPadding = padding) {
+                Text("取消定时", color = if (enabled) MaterialTheme.colorScheme.error else LocalContentColor.current)
+            }
+            TextButton(onClick = onMove, enabled = enabled, contentPadding = padding) { Text("改时间") }
+            TextButton(onClick = onSend, enabled = enabled, contentPadding = padding) { Text("立即发送") }
+        }
+    }
+}
+
+/** Another time for a message that is already waiting. */
+@Composable
+internal fun ScheduleTimeDialog(current: Int, onDismiss: () -> Unit, onSchedule: (Int) -> Unit) {
+    var date by rememberSaveable { mutableIntStateOf(current) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    AskDialog("改时间", "定时发送", onAction = {
+        problem = validateScheduleDate(date, (System.currentTimeMillis() / 1000).toInt())
+        if (problem == null) onSchedule(date)
+    }, onDismiss = onDismiss, enabled = date != current) {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ScheduleChoice(date, now = false) { date = it; problem = null }
+            problem?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+        }
+    }
 }

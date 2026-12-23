@@ -53,7 +53,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
     var automaticReturns = 0
     val events = NotificationCenter(chat.account.slot)
     val sender = ChatBusiness({ NativeDraft() }, { null }, { _, _, _ -> error("Unexpected send") }, {}, notifications = events)
-    val matches = List(51) { CloudSearchHit(500 - it * 2, message.date - it, "猫${it + 1}") }
+    val matches = List(3) { CloudSearchHit(500 - it * 2, message.date - it, "猫${it + 1}") }
     val pins = List(101) { CloudSearchHit(2000 - it * 3, message.date - it, "置顶${it + 1}") }
     val delayed = listOf("旧", "迟", "题", "选", "链", "帖").associateWith { DelayedOperation() }
     val opening = DelayedOperation()
@@ -66,9 +66,11 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
             request.pinnedOnly -> pins
             request.query == "猫" -> matches
             request.query == "慢" -> listOf(CloudSearchHit(901, message.date, "定位中"))
+            request.query == "新" -> emptyList()
             else -> listOf(CloudSearchHit(902, message.date, "过期结果"))
         }
-        val page = hits.dropWhile { request.offsetId > 0 && it.id >= request.offsetId }.take(request.limit)
+        // Two at a time are enough to see how it goes on.
+        val page = hits.dropWhile { request.offsetId > 0 && it.id >= request.offsetId }.take(if (request.pinnedOnly) request.limit else 2)
         ChatSearchPage(page, total = hits.size)
     }
     var target by mutableStateOf(chat)
@@ -95,15 +97,14 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
         check(actual == ids.toList()) { "期望跳转 ${ids.toList()}，实际为 $actual" }
     }
     fun cloud(query: String) {
-        if (!hasDescription("关闭搜索")) tapDescription("搜索")
-        await("会话搜索框") { hasDescription("关闭搜索") }
+        if (!hasDescription("返回")) tapDescription("搜索")
+        await("会话搜索框") { hasDescription("返回") }
         search(query)
         runOnMainSync {
             val keyboard = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
             keyboard.hideSoftInputFromWindow(activity.window.decorView.windowToken, 0)
         }
-        await("单字云端搜索 $query") { has("云端搜索") }
-        tap("云端搜索")
+        await("停止输入后自动查询 $query") { onMain { requests.any { it.query == query } } }
         delayed[query]?.let { gate -> await("等待查询 $query") { gate.started.isCompleted } }
     }
     fun deliver(gate: DelayedOperation) {
@@ -120,38 +121,35 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
         cloud("旧")
         cloud("猫")
         deliver(delayed.getValue("旧"))
-        expectJumps(matches.first().id)
-        await("保留新词的首批结果") { nodes().any { it.text?.startsWith("云端 1 / 50") == true } }
-        // At 200% font scale the last button can be outside the horizontal viewport.
-        if (!has("加载更多")) {
-            val older = nodes().first { it.text?.toString() == "上一条" }
-            val strip = generateSequence(older) { it.parent }.first { it.isScrollable }
-            check(strip.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD))
-            settle()
-        }
-        tap("加载更多")
-        await("定位第 51 条") { nodes().any { it.text?.startsWith("云端 51 / 51") == true } }
-        expectJumps(matches.first().id, matches.last().id)
+        await("保留新词的首批结果") { has("1 / 3") }
+        expectJumps(matches[0].id)
+        tapDescription("更早的结果")
+        await("第二条已在首批里") { has("2 / 3") }
+        tapDescription("更早的结果")
+        await("再往前自动取下一批") { has("3 / 3") }
+        val steps = matches.map { it.id }.toIntArray()
+        expectJumps(*steps)
         check(onMain { requests.filter { it.query == "猫" }.map { it.offsetId to it.limit } } ==
-            listOf(0 to 50, matches[49].id to 50))
+            listOf(0 to 50, matches[1].id to 50))
 
         cloud("迟")
-        tapDescription("关闭搜索")
+        tapDescription("返回")
         deliver(delayed.getValue("迟"))
-        check(hasDescription("搜索") && !hasDescription("关闭搜索"))
-        expectJumps(matches.first().id, matches.last().id)
+        check(hasDescription("搜索") && !hasDescription("返回"))
+        expectJumps(*steps)
         cloud("慢")
         await("定位正在等待历史数据") { opening.started.isCompleted }
         search("新")
         deliver(opening)
-        expectJumps(matches.first().id, matches.last().id)
+        await("没有结果时说明") { has("没有找到") }
+        expectJumps(*steps)
         cloud("链")
         await("跨会话引用") { has("另一会话") }
         tap("另一会话")
         await("正在解析新的原文") { onMain { pendingLink == (-9555L to 33) } }
         deliver(delayed.getValue("链"))
         check(onMain { pendingLink == (-9555L to 33) }) { "旧搜索取消了新链接" }
-        expectJumps(matches.first().id, matches.last().id)
+        expectJumps(*steps)
         cloud("帖")
         tap("频道原帖")
         await("频道原帖请求已登记") { onMain { pendingLink == (-9566L to 22) } }
@@ -166,21 +164,21 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
         deliver(delayed.getValue("帖"))
         check(onMain { automaticReturns == 0 }) { "较早的发送回执取消了原帖跳转" }
         check(onMain { pendingLink == (-9566L to 22) }) { "旧搜索覆盖了顶部原帖" }
-        expectJumps(matches.first().id, matches.last().id)
+        expectJumps(*steps)
         cloud("选")
         val bubble = generateSequence(nodes().first { it.text?.toString() == "另一会话" }) { it.parent }
             .first { it.isLongClickable }
         check(bubble.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK))
         await("搜索期间长按选择") { has("已选 1 条消息") }
         deliver(delayed.getValue("选"))
-        check(has("已选 1 条消息") && !hasDescription("关闭搜索"))
-        expectJumps(matches.first().id, matches.last().id)
+        check(has("已选 1 条消息") && !hasDescription("返回"))
+        expectJumps(*steps)
         tapDescription("退出多选")
         cloud("题")
         runOnMainSync { target = other }
-        await("切换话题退出搜索") { has("全部") && hasDescription("搜索") && !hasDescription("关闭搜索") }
+        await("切换话题退出搜索") { has("全部") && hasDescription("搜索") && !hasDescription("返回") }
         deliver(delayed.getValue("题"))
-        expectJumps(matches.first().id, matches.last().id)
+        expectJumps(*steps)
 
         tap("全部")
         await("首批 100 条置顶") { has("全部置顶消息 · 100") && has("加载更多") }
@@ -194,10 +192,10 @@ internal fun ReadOnlyDialogsCheck.checkDailyOperations(activity: Activity) {
         await("第 101 条置顶可选") { has(pins.last().preview) }
         check(onMain { requests.all { it.key == if (it.pinnedOnly) other else chat } &&
             requests.filter { it.pinnedOnly }.map { it.offsetId to it.limit } == listOf(0 to 100, pins[99].id to 100) })
-        expectJumps(matches.first().id, matches.last().id)
+        expectJumps(*steps)
         tap(pins.last().preview)
         await("选中置顶后回到会话") { hasDescription("搜索") && !has("全部置顶消息 · 101") }
-        expectJumps(matches.first().id, matches.last().id, pins.last().id)
+        expectJumps(*steps, pins.last().id)
         check(store.read(chat).sameContent(original) && store.read(other).sameContent(otherDraft))
     } finally {
         (delayed.values + opening).forEach { it.release.complete(Unit) }

@@ -117,7 +117,7 @@ internal fun ReadOnlyDialogsCheck.checkCompactOperations(activity: Activity) {
                 settle()
             } else {
                 click(message.text)
-                click("回复此消息")
+                click("回复")
             }
             draft(true)
 
@@ -125,7 +125,7 @@ internal fun ReadOnlyDialogsCheck.checkCompactOperations(activity: Activity) {
             val menu = visible("更多会话操作", button = true).screenBounds()
             check(if (direction == LayoutDirection.Ltr) search.right <= menu.left else menu.right <= search.left) { "$step $search $menu" }
             click("搜索")
-            val close = visible("关闭搜索", button = true).screenBounds()
+            val close = visible("返回", button = true).screenBounds()
             val input = visible("搜索输入框") {
                 it.className == "android.widget.EditText" && it.isFocused && it.text?.toString() != original.text &&
                     it.screenBounds().let { field -> close.centerY() in field.top until field.bottom }
@@ -133,9 +133,9 @@ internal fun ReadOnlyDialogsCheck.checkCompactOperations(activity: Activity) {
             check(input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "松")
             })) { "$step 搜索输入失败" }
-            visible("命中 1 / 1")
-            click("关闭搜索")
-            check(!hasDescription("关闭搜索") && hasDescription("搜索")) { "$step 搜索未关闭" }
+            visible("1 / 1")
+            click("返回")
+            check(!hasDescription("返回") && hasDescription("搜索")) { "$step 搜索未关闭" }
             draft(true)
 
             runOnMainSync { failed = true }

@@ -1,22 +1,38 @@
 package org.telegram.ui.expressive
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -169,14 +185,8 @@ internal object RecentEmoji {
     }
 
     /** The core writes some, such as the heart, without the mark that tells them from a plain character. */
-    private fun inColour(emoji: String): String = if ('\uFE0F' in emoji) emoji else Emoji.fixEmoji(emoji)
+    fun inColour(emoji: String): String = if (emoji.any { it.code == 0xFE0F }) emoji else Emoji.fixEmoji(emoji)
 }
-
-private val EMOJI_CATEGORIES: List<Pair<String, List<String>>> = listOf(
-    "常用" to listOf("😀", "😁", "😂", "🤣", "😊", "😍", "😘", "🤔", "😎", "🥳", "😭", "😮", "👍", "👎", "👏", "🙏", "🔥", "❤️", "✨", "🎉", "💯", "✅", "⚡", "🌟"),
-    "手势" to listOf("👋", "🤚", "🖐️", "✋", "👌", "✌️", "🤞", "🤟", "🤘", "🤙", "👈", "👉", "👆", "👇", "👍", "👎", "✊", "👊", "🤝", "🙏", "💪", "🫶"),
-    "符号" to listOf("❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍", "💔", "❗", "❓", "⭐", "🔥", "💥", "💬", "📌", "📎", "🔔", "🎵", "🚀", "☕", "🍀")
-)
 
 /** What a preview of [doc] is loaded from: its best thumbnail, else a small document itself. */
 internal fun panelThumbSource(doc: TLRPC.Document): TLObject? {
@@ -531,477 +541,303 @@ internal fun nativeStickerPanelProvider(key: ChatKey, restriction: (MediaKind) -
     )
 }
 
+private enum class PanelPage(val label: String) { Emoji("表情"), Stickers("贴纸"), Gifs("GIF") }
+
+/** What a tap in the panel sends. */
+private class PanelSending(val name: String, val failure: String, val send: suspend () -> Unit)
+
+/** Emoji, stickers and GIFs. A single row leads to each of them, and on to every kind and every pack. */
 @Composable
 internal fun ChatEmojiStickerPanel(
     provider: StickerPanelProvider,
     onInsertEmoji: (String) -> Unit,
-    onStickerSent: (String) -> Unit,
-    onClose: () -> Unit,
+    onDelete: () -> Unit,
+    onSent: () -> Unit,
     confirmBeforeSend: Boolean = false,
     confirmationTarget: (() -> String)? = null,
     replyToId: Int = 0
 ) {
-    var tab by remember { mutableIntStateOf(0) } // 0 = Emoji, 1 = Stickers, 2 = GIF
-    var categoryIndex by remember { mutableIntStateOf(0) }
-    var selectedPackId by remember { mutableStateOf<Long?>(null) }
-    var gifSearchQuery by remember { mutableStateOf("") }
-    var onlineGifs by remember { mutableStateOf<List<GifChoice>>(emptyList()) }
-    var onlineGifLoading by remember { mutableStateOf(false) }
-    var onlineGifError by remember { mutableStateOf<String?>(null) }
-    var previewSticker by remember { mutableStateOf<StickerChoice?>(null) }
-    var previewGif by remember { mutableStateOf<GifChoice?>(null) }
+    var page by remember { mutableStateOf(PanelPage.Emoji) }
+    var asked by remember { mutableStateOf<PanelSending?>(null) }
     var sending by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var mediaRevision by remember { mutableIntStateOf(0) }
-    // Confirmed sends outlive panel dismissal, just like a confirmed composer submission.
-    val scope = submissionScope
+    val revision = rememberPanelRevision(provider.accountSlot, page)
+    fun send(item: PanelSending, destination: String?) {
+        if (sending) return
+        sending = true
+        error = null
+        // Outlives the panel, just like a submission of the composer.
+        submissionScope.launch {
+            try {
+                check(destination == confirmationTarget?.invoke()) { "发言身份已变化，请重新核对。" }
+                item.send()
+                onSent()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error = failureText(failure, item.failure)
+            } finally {
+                sending = false
+                asked = null
+            }
+        }
+    }
+    fun tapped(item: PanelSending) { if (confirmBeforeSend) asked = item else send(item, confirmationTarget?.invoke()) }
 
-    val slot = provider.accountSlot
+    val insert by rememberUpdatedState(onInsertEmoji)
+    val grid = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+    var recent by remember(provider) { mutableStateOf(provider.recentEmojis()) }
+    val catalog by produceState(EmojiCatalog.sections) { value = EmojiCatalog.load() }
+    val kinds = remember(recent, catalog) { listOf(EmojiSection("最近", "", recent)) + catalog }
+    val starts = remember(kinds) { kinds.runningFold(0) { at, kind -> at + 1 + kind.emoji.size } }
+    val shown by remember(starts) { derivedStateOf { starts.indexOfLast { it <= grid.firstVisibleItemIndex }.coerceIn(0, kinds.lastIndex) } }
+    // An emoji that is about to be tapped again stays in its place: the list of the last ones only changes while it is out of sight.
+    var picks by remember { mutableIntStateOf(0) }
+    LaunchedEffect(page, shown == 0, picks) { if (page != PanelPage.Emoji || shown != 0) recent = provider.recentEmojis() }
+
+    var packId by remember { mutableStateOf<Long?>(null) }
+    val packs = remember(provider, page, revision) { if (page == PanelPage.Stickers) provider.stickerPacks() else emptyList() }
+    val pack = packs.firstOrNull { it.id == packId } ?: packs.firstOrNull()
+    var query by remember { mutableStateOf("") }
+    var searching by remember { mutableStateOf(false) }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth().panelHeight(typing = page == PanelPage.Gifs && searching)
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), Arrangement.spacedBy(2.dp), Alignment.CenterVertically) {
+                PanelPage.entries.forEach { PanelTab(page == it, { page = it; error = null }) { Text(it.label, style = MaterialTheme.typography.labelLarge) } }
+                VerticalDivider(Modifier.padding(horizontal = 4.dp).height(20.dp))
+                Box(Modifier.weight(1f)) {
+                    when (page) {
+                        PanelPage.Emoji -> KindRow(kinds, shown) { scope.launch { grid.scrollToItem(starts[it]) } }
+                        PanelPage.Stickers -> if (packs.size > 1) LazyRow {
+                            items(packs, key = { it.id }) { set ->
+                                PanelTab(set.id == pack?.id, { packId = set.id }) {
+                                    Text(set.title, Modifier.widthIn(max = 140.dp), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                        PanelPage.Gifs -> SearchField(
+                            query, { query = it.take(64) }, Modifier.padding(vertical = 4.dp).onFocusChanged { searching = it.hasFocus }, hint = "搜索动图"
+                        )
+                    }
+                }
+                if (page == PanelPage.Emoji) DeleteKey(onDelete)
+            }
+            error?.let { ChatNote(it, failed = true) { error = null } }
+            when (page) {
+                PanelPage.Emoji -> EmojiGrid(kinds, grid) { insert(it); provider.emojiPicked(it); picks++ }
+                PanelPage.Stickers -> StickerPage(provider, pack, revision, enabled = !sending) { sticker ->
+                    tapped(PanelSending("贴纸 ${sticker.emoji}", "贴纸没有发送") { provider.sendSticker(sticker, replyToId) })
+                }
+                PanelPage.Gifs -> GifPage(provider, query, revision, enabled = !sending) { gif ->
+                    tapped(PanelSending("动图", "动图没有发送") { provider.sendGif(gif, replyToId) })
+                }
+            }
+        }
+    }
+    asked?.let { item ->
+        val destination = remember(item) { confirmationTarget?.invoke() }
+        AskDialog(
+            "发送${item.name}？", "发送", onAction = { send(item, destination) }, onDismiss = { if (!sending) asked = null }, enabled = !sending,
+            content = destination?.let { { Text(it) } }
+        )
+    }
+}
+
+/** Goes up when a sticker, a GIF or a picture of one was loaded. Has the core load the lists of [page]. */
+@Composable
+private fun rememberPanelRevision(slot: Int, page: PanelPage): Int {
+    var revision by remember(slot) { mutableIntStateOf(0) }
+    val known = slot >= 0 && UserConfig.isValidAccount(slot)
     val pulse = remember(slot) { Channel<Unit>(Channel.CONFLATED) }
     LaunchedEffect(pulse) {
         for (ignored in pulse) {
             delay(100)
-            mediaRevision++
+            revision++
         }
     }
-    DisposableEffect(slot) {
-        if (slot >= 0 && UserConfig.isValidAccount(slot)) {
-            val nc = NotificationCenter.getInstance(slot)
-            val events = intArrayOf(
-                NotificationCenter.stickersDidLoad,
-                NotificationCenter.recentDocumentsDidLoad,
-                NotificationCenter.fileLoaded,
-                NotificationCenter.fileLoadFailed
-            )
-            val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> pulse.trySend(Unit) }
-            events.forEach { nc.addObserver(obs, it) }
-            onDispose { events.forEach { nc.removeObserver(obs, it) } }
-        } else {
-            onDispose {}
-        }
+    if (known) DisposableEffect(slot) {
+        val center = NotificationCenter.getInstance(slot)
+        val events = intArrayOf(
+            NotificationCenter.stickersDidLoad, NotificationCenter.recentDocumentsDidLoad, NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed
+        )
+        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> pulse.trySend(Unit) }
+        events.forEach { center.addObserver(observer, it) }
+        onDispose { events.forEach { center.removeObserver(observer, it) } }
     }
+    LaunchedEffect(page, slot) {
+        if (!known || page == PanelPage.Emoji) return@LaunchedEffect
+        val media = MediaDataController.getInstance(slot)
+        if (page == PanelPage.Stickers) runCatching { media.checkStickers(MediaDataController.TYPE_IMAGE) }
+        runCatching { media.loadRecents(MediaDataController.TYPE_IMAGE, page == PanelPage.Gifs, true, false) }
+    }
+    return revision
+}
 
-    LaunchedEffect(tab, slot) {
-        if (slot >= 0 && UserConfig.isValidAccount(slot)) {
-            val mdc = MediaDataController.getInstance(slot)
-            if (tab == 1) {
-                runCatching { mdc.checkStickers(MediaDataController.TYPE_IMAGE) }
-                runCatching { mdc.loadRecents(MediaDataController.TYPE_IMAGE, false, true, false) }
-            } else if (tab == 2) {
-                runCatching { mdc.loadRecents(MediaDataController.TYPE_IMAGE, true, true, false) }
+/** One of the places that the row above the panel leads to. */
+@Composable
+private fun PanelTab(chosen: Boolean, onChoose: () -> Unit, modifier: Modifier = Modifier, content: @Composable () -> Unit) = Box(
+    modifier.padding(vertical = 4.dp).clip(RoundedCornerShape(12.dp))
+        .background(if (chosen) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+        .selectable(chosen, role = Role.Tab, onClick = onChoose).defaultMinSize(minWidth = 38.dp, minHeight = 40.dp).padding(horizontal = 8.dp),
+    Alignment.Center
+) { content() }
+
+@Composable
+private fun KindRow(kinds: List<EmojiSection>, chosen: Int, onChoose: (Int) -> Unit) {
+    val row = rememberLazyListState()
+    LaunchedEffect(chosen) { row.animateScrollToItem((chosen - 1).coerceAtLeast(0)) }
+    LazyRow(state = row) {
+        itemsIndexed(kinds, key = { _, kind -> kind.name }) { index, kind ->
+            PanelTab(index == chosen, { onChoose(index) }, Modifier.semantics { contentDescription = kind.name }) {
+                if (kind.sign.isEmpty()) Icon(ExpressiveIcons.Clock, contentDescription = null, Modifier.size(20.dp))
+                else Text(kind.sign, style = MaterialTheme.typography.titleMedium)
             }
         }
     }
+}
 
-    LaunchedEffect(tab, gifSearchQuery, provider.searchOnlineGifs) {
-        val searchFn = provider.searchOnlineGifs
-        val trimmed = gifSearchQuery.trim()
-        if (tab != 2 || trimmed.isEmpty() || searchFn == null) {
-            onlineGifs = emptyList()
-            onlineGifLoading = false
-            onlineGifError = null
+/** Takes away one character, and goes on for as long as it is held down. */
+@Composable
+private fun DeleteKey(onDelete: () -> Unit) {
+    val delete by rememberUpdatedState(onDelete)
+    val scope = rememberCoroutineScope()
+    Box(
+        Modifier.size(44.dp).semantics {
+            contentDescription = "删除前一个字"
+            role = Role.Button
+            onClick { delete(); true }
+        }.pointerInput(Unit) {
+            detectTapGestures(onPress = {
+                delete()
+                val held = scope.launch { delay(400); while (true) { delete(); delay(60) } }
+                tryAwaitRelease()
+                held.cancel()
+            })
+        },
+        Alignment.Center
+    ) { Icon(BackspaceIcon, contentDescription = null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+}
+
+@Composable
+private fun EmojiGrid(kinds: List<EmojiSection>, grid: LazyGridState, onPick: (String) -> Unit) {
+    // The cells do not grow with the letters of the system.
+    val size = with(LocalDensity.current) { 27.dp.toSp() }
+    LazyVerticalGrid(GridCells.Adaptive(44.dp), Modifier.fillMaxSize(), grid, PaddingValues(horizontal = 6.dp)) {
+        kinds.forEach { kind ->
+            item(key = kind.name, span = { GridItemSpan(maxLineSpan) }, contentType = "name") {
+                Text(
+                    kind.name, Modifier.padding(start = 10.dp, top = 6.dp, bottom = 2.dp),
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            items(kind.emoji, key = { "${kind.name} $it" }, contentType = { "emoji" }) { emoji ->
+                Box(Modifier.height(44.dp).clip(RoundedCornerShape(12.dp)).clickable { onPick(emoji) }, Alignment.Center) { Text(emoji, fontSize = size) }
+            }
+        }
+    }
+}
+
+/** The picture of a sticker or a GIF, as far as it was loaded. */
+@Composable
+private fun rememberPanelPicture(file: File?, size: Int): ImageBitmap? = produceState<ImageBitmap?>(null, file) {
+    value = file?.let { runCatching { ExpressiveBitmapCache.getOrDecode(it, size, decoder = ::decodePanelPreview) }.getOrNull() }
+}.value
+
+@Composable
+private fun StickerPage(provider: StickerPanelProvider, pack: StickerPackChoice?, revision: Int, enabled: Boolean, onPick: (StickerChoice) -> Unit) {
+    val allowed = remember(provider, revision) { provider.canSendStickers() }
+    val stickers = remember(provider, revision, pack) { pack?.stickers ?: provider.stickers() }
+    if (!allowed) PageNote("这个会话不能发贴纸")
+    else if (stickers.isEmpty()) PageNote("还没有贴纸")
+    else LazyVerticalGrid(
+        GridCells.Adaptive(64.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        items(stickers, key = { it.id }) { sticker ->
+            val file = rememberPanelThumb(sticker.thumbFile, sticker.document, revision, provider.prefetchThumb) { resolveStickerThumbFile(provider.accountSlot, it) }
+            val picture = rememberPanelPicture(file, 160)
+            Box(Modifier.size(64.dp).clip(RoundedCornerShape(14.dp)).clickable(enabled = enabled) { onPick(sticker) }, Alignment.Center) {
+                if (picture != null) Image(picture, contentDescription = sticker.title, Modifier.size(56.dp), contentScale = ContentScale.Fit)
+                else Text(sticker.emoji, style = MaterialTheme.typography.headlineSmall)
+            }
+        }
+    }
+}
+
+/** The GIFs that were used last, or what was found for [query], first of all by the server. */
+@Composable
+private fun GifPage(provider: StickerPanelProvider, query: String, revision: Int, enabled: Boolean, onPick: (GifChoice) -> Unit) {
+    var online by remember { mutableStateOf<List<GifChoice>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    var attempt by remember { mutableIntStateOf(0) }
+    val words = query.trim()
+    LaunchedEffect(words, provider.searchOnlineGifs, attempt) {
+        failed = false
+        val search = provider.searchOnlineGifs
+        if (words.isEmpty() || search == null) {
+            online = emptyList()
             return@LaunchedEffect
         }
         delay(350)
-        onlineGifLoading = true
-        onlineGifError = null
+        loading = true
         try {
-            onlineGifs = searchFn(trimmed)
-        } catch (c: CancellationException) {
-            throw c
-        } catch (err: Exception) {
-            onlineGifs = emptyList()
-            onlineGifError = "在线检索失败，已显示本地匹配"
+            online = search(words)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            online = emptyList()
+            failed = true
         } finally {
-            onlineGifLoading = false
+            loading = false
         }
     }
-
-    LaunchedEffect(mediaRevision) {
-        if (mediaRevision > 0 && onlineGifs.isNotEmpty()) {
-            onlineGifs = withContext(Dispatchers.IO) { onlineGifs.map(provider.refreshGif) }
+    LaunchedEffect(revision) {
+        if (revision > 0 && online.isNotEmpty()) online = withContext(Dispatchers.IO) { online.map(provider.refreshGif) }
+    }
+    val allowed = remember(provider, revision) { provider.canSendGifs() }
+    val used = remember(provider, revision) { provider.gifs() }
+    val gifs = remember(used, online, words) {
+        if (words.isEmpty()) used else (online + filterLocalGifs(used, words)).distinctBy { it.id to it.inlineResultId }
+    }
+    when {
+        !allowed -> PageNote("这个会话不能发动图")
+        gifs.isNotEmpty() -> LazyVerticalGrid(
+            GridCells.Adaptive(96.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            items(gifs, key = { "${it.id}:${it.inlineResultId}" }) { gif -> GifTile(provider, gif, revision, enabled) { onPick(gif) } }
         }
+        loading -> PageLoading()
+        failed -> PageNote("没有搜到，请检查网络。", onRetry = { attempt++ })
+        else -> PageNote(if (words.isEmpty() && provider.searchOnlineGifs != null) "输入关键词搜索动图" else "没有找到动图")
     }
+}
 
-    // Read when their page is opened, not while it is on the screen: there, an emoji that is about to be tapped again stays in its place.
-    val recent = remember(provider, tab, categoryIndex) { if (tab == 0 && categoryIndex == 0) provider.recentEmojis() else emptyList() }
-    val packs = remember(provider, tab, mediaRevision) {
-        if (tab == 1) provider.stickerPacks() else emptyList()
-    }
-    val stickers = remember(provider, tab, mediaRevision, packs, selectedPackId) {
-        if (tab != 1) emptyList()
-        else if (packs.isNotEmpty()) {
-            val targetPack = packs.firstOrNull { it.id == selectedPackId } ?: packs.first()
-            targetPack.stickers
-        } else {
-            provider.stickers()
-        }
-    }
-    val activePackId = packs.firstOrNull { it.id == selectedPackId }?.id ?: packs.firstOrNull()?.id
-    val canStickers = remember(provider, tab, mediaRevision) { provider.canSendStickers() }
-    val localGifs = remember(provider, tab, mediaRevision) { if (tab == 2) provider.gifs() else emptyList() }
-    val filteredLocalGifs = remember(localGifs, gifSearchQuery) { filterLocalGifs(localGifs, gifSearchQuery) }
-    val displayGifs = remember(filteredLocalGifs, onlineGifs, gifSearchQuery) {
-        if (gifSearchQuery.trim().isEmpty()) localGifs
-        else (onlineGifs + filteredLocalGifs).distinctBy { it.id to it.inlineResultId }
-    }
-    val canGifs = remember(provider, tab, mediaRevision) { provider.canSendGifs() }
-
-    fun handleStickerTap(chosen: StickerChoice) {
-        if (confirmBeforeSend) {
-            previewSticker = chosen
-        } else if (!sending) {
-            sending = true
-            error = null
-            scope.launch {
-                try {
-                    provider.sendSticker(chosen, replyToId)
-                    onStickerSent("已提交贴纸 ${chosen.emoji}")
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    error = failure.message ?: "贴纸发送失败，请重试。"
-                } finally {
-                    sending = false
-                }
-            }
-        }
-    }
-
-    fun handleGifTap(chosen: GifChoice) {
-        if (confirmBeforeSend) {
-            previewGif = chosen
-        } else if (!sending) {
-            sending = true
-            error = null
-            scope.launch {
-                try {
-                    provider.sendGif(chosen, replyToId)
-                    onStickerSent("已提交 GIF 动图，请在聊天记录中核对。")
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    error = failure.message ?: "GIF 发送失败，请重试。"
-                } finally {
-                    sending = false
-                }
-            }
-        }
-    }
-
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        tonalElevation = 2.dp,
-        modifier = Modifier.fillMaxWidth().height(310.dp)
+@Composable
+private fun GifTile(provider: StickerPanelProvider, gif: GifChoice, revision: Int, enabled: Boolean, onPick: () -> Unit) {
+    val file = rememberPanelThumb(gif.thumbFile, gif.document, revision, provider.prefetchThumb) { resolveGifThumbFile(provider.accountSlot, it) }
+    val picture = rememberPanelPicture(file, 220)
+    Box(
+        Modifier.height(84.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .clickable(enabled = enabled, onClick = onPick),
+        Alignment.Center
     ) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = tab == 0,
-                        onClick = { tab = 0; error = null },
-                        label = { Text("Emoji") },
-                        shape = RoundedCornerShape(14.dp)
-                    )
-                    FilterChip(
-                        selected = tab == 1,
-                        onClick = { tab = 1; error = null },
-                        label = { Text("贴纸") },
-                        shape = RoundedCornerShape(14.dp)
-                    )
-                    FilterChip(
-                        selected = tab == 2,
-                        onClick = { tab = 2; error = null },
-                        label = { Text("GIF") },
-                        shape = RoundedCornerShape(14.dp)
-                    )
-                }
-                IconButton(onClick = onClose) {
-                    Icon(ExpressiveIcons.Close, contentDescription = "收起表情面板", modifier = Modifier.size(18.dp))
-                }
-            }
-            error?.let {
-                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-            }
-            if (tab == 0) {
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    FilterChip(
-                        selected = categoryIndex == 0,
-                        onClick = { categoryIndex = 0 },
-                        label = { Text("最近") },
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    EMOJI_CATEGORIES.forEachIndexed { idx, (label, _) ->
-                        FilterChip(
-                            selected = categoryIndex == idx + 1,
-                            onClick = { categoryIndex = idx + 1 },
-                            label = { Text(label) },
-                            shape = RoundedCornerShape(12.dp)
-                        )
-                    }
-                }
-                val itemsList = if (categoryIndex == 0) recent else EMOJI_CATEGORIES[categoryIndex - 1].second
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 44.dp),
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    items(itemsList) { emoji ->
-                        Box(
-                            Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { onInsertEmoji(emoji); provider.emojiPicked(emoji) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(emoji, style = MaterialTheme.typography.titleLarge)
-                        }
-                    }
-                }
-            } else if (tab == 1) {
-                if (packs.size > 1) {
-                    Row(
-                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        packs.forEach { pack ->
-                            FilterChip(
-                                selected = pack.id == activePackId,
-                                onClick = { selectedPackId = pack.id },
-                                label = { Text("${pack.title} · ${pack.stickers.size}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                shape = RoundedCornerShape(12.dp)
-                            )
-                        }
-                    }
-                }
-                if (!canStickers) {
-                    Text(
-                        "当前会话不支持或无权限发送贴纸。",
-                        Modifier.padding(12.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else if (stickers.isEmpty()) {
-                    Text(
-                        "还没有贴纸",
-                        Modifier.padding(12.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 64.dp),
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(stickers, key = { it.id }) { sticker ->
-                            val thumbFile = rememberPanelThumb(sticker.thumbFile, sticker.document, mediaRevision, provider.prefetchThumb) {
-                                resolveStickerThumbFile(slot, it)
-                            }
-                            val bitmap by produceState<android.graphics.Bitmap?>(null, thumbFile) {
-                                value = thumbFile?.let { file ->
-                                    runCatching { ExpressiveBitmapCache.getOrDecode(file, 160, decoder = ::decodePanelPreview)?.asAndroidBitmap() }.getOrNull()
-                                }
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.size(64.dp).clickable(enabled = !sending) { handleStickerTap(sticker) }
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    if (bitmap != null) {
-                                        Image(
-                                            bitmap!!.asImageBitmap(),
-                                            contentDescription = sticker.title,
-                                            modifier = Modifier.size(54.dp),
-                                            contentScale = ContentScale.Fit
-                                        )
-                                    } else {
-                                        Text(sticker.emoji, style = MaterialTheme.typography.headlineSmall)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                if (canGifs) {
-                    OutlinedTextField(
-                        value = gifSearchQuery,
-                        onValueChange = { gifSearchQuery = it.take(64) },
-                        placeholder = { Text("搜索动图") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(18.dp),
-                        trailingIcon = if (gifSearchQuery.isNotEmpty()) ({
-                            IconButton(onClick = { gifSearchQuery = "" }) {
-                                Icon(ExpressiveIcons.Close, contentDescription = "清除 GIF 搜索", modifier = Modifier.size(16.dp))
-                            }
-                        }) else null,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                if (!canGifs) {
-                    Text(
-                        "当前会话不支持或无权限发送 GIF。",
-                        Modifier.padding(12.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else if (onlineGifLoading && displayGifs.isEmpty()) {
-                    CircularProgressIndicator(Modifier.padding(12.dp).size(16.dp), strokeWidth = 2.dp)
-                } else if (displayGifs.isEmpty()) {
-                    Text(
-                        onlineGifError ?: if (gifSearchQuery.isBlank() && provider.searchOnlineGifs != null) "输入关键词搜索动图" else "没有找到动图",
-                        Modifier.padding(12.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    onlineGifError?.let {
-                        Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 96.dp),
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(displayGifs, key = { "${it.id}:${it.inlineResultId}" }) { gif ->
-                            val thumbFile = rememberPanelThumb(gif.thumbFile, gif.document, mediaRevision, provider.prefetchThumb) {
-                                resolveGifThumbFile(slot, it)
-                            }
-                            val bitmap by produceState<android.graphics.Bitmap?>(null, thumbFile) {
-                                value = thumbFile?.let { file ->
-                                    runCatching { ExpressiveBitmapCache.getOrDecode(file, 220, decoder = ::decodePanelPreview)?.asAndroidBitmap() }.getOrNull()
-                                }
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.height(84.dp).fillMaxWidth().clickable(enabled = !sending) { handleGifTap(gif) }
-                            ) {
-                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                    if (bitmap != null) {
-                                        Image(
-                                            bitmap!!.asImageBitmap(),
-                                            contentDescription = gif.title,
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentScale = ContentScale.Crop
-                                        )
-                                    } else {
-                                        Text(
-                                            gif.title,
-                                            modifier = Modifier.padding(horizontal = 6.dp),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Surface(
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f),
-                                        modifier = Modifier.align(Alignment.BottomStart).padding(6.dp)
-                                    ) {
-                                        Text(
-                                            formatGifDuration(gif.durationSec),
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                            style = MaterialTheme.typography.labelSmall
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    previewSticker?.let { chosen ->
-        val destination = remember(chosen) { confirmationTarget?.invoke() }
-        AlertDialog(
-            onDismissRequest = { if (!sending) previewSticker = null },
-            shape = RoundedCornerShape(26.dp),
-            title = { Text("发送贴纸 ${chosen.emoji}") },
-            text = {
-                Column {
-                    destination?.let { Text(it) }
-                    Text("确认发送贴纸「${chosen.title}」到当前会话？", maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-            },
-            confirmButton = {
-                Button(
-                    enabled = !sending,
-                    onClick = {
-                        sending = true; error = null
-                        scope.launch {
-                            try {
-                                check(destination == confirmationTarget?.invoke()) { "发言身份已变化，请重新核对。" }
-                                provider.sendSticker(chosen, replyToId)
-                                sending = false
-                                previewSticker = null
-                                onStickerSent("已提交贴纸 ${chosen.emoji}")
-                            } catch (cancelled: CancellationException) {
-                                sending = false; throw cancelled
-                            } catch (failure: Exception) {
-                                sending = false
-                                previewSticker = null
-                                error = failure.message ?: "贴纸发送失败，请重试。"
-                            }
-                        }
-                    }
-                ) { Text(if (sending) "发送中…" else "确认发送") }
-            },
-            dismissButton = {
-                TextButton(enabled = !sending, onClick = { previewSticker = null }) { Text(Ex.cancel) }
-            }
+        if (picture != null) Image(picture, contentDescription = gif.title, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else Text(
+            gif.title, Modifier.padding(horizontal = 6.dp), style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis
         )
-    }
-
-    previewGif?.let { chosen ->
-        val destination = remember(chosen) { confirmationTarget?.invoke() }
-        AlertDialog(
-            onDismissRequest = { if (!sending) previewGif = null },
-            shape = RoundedCornerShape(26.dp),
-            title = { Text("发送 GIF 动图") },
-            text = {
-                Column {
-                    destination?.let { Text(it) }
-                    Text("确认发送「${chosen.title}」到当前会话？", maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-            },
-            confirmButton = {
-                Button(
-                    enabled = !sending,
-                    onClick = {
-                        sending = true; error = null
-                        scope.launch {
-                            try {
-                                check(destination == confirmationTarget?.invoke()) { "发言身份已变化，请重新核对。" }
-                                provider.sendGif(chosen, replyToId)
-                                sending = false
-                                previewGif = null
-                                onStickerSent("已提交 GIF 动图，请在聊天记录中核对。")
-                            } catch (cancelled: CancellationException) {
-                                sending = false; throw cancelled
-                            } catch (failure: Exception) {
-                                sending = false
-                                previewGif = null
-                                error = failure.message ?: "GIF 发送失败，请重试。"
-                            }
-                        }
-                    }
-                ) { Text(if (sending) "发送中…" else "确认发送") }
-            },
-            dismissButton = {
-                TextButton(enabled = !sending, onClick = { previewGif = null }) { Text(Ex.cancel) }
-            }
+        Text(
+            formatGifDuration(gif.durationSec),
+            Modifier.align(Alignment.BottomStart).padding(6.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f), RoundedCornerShape(8.dp))
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            style = MaterialTheme.typography.labelSmall
         )
     }
 }

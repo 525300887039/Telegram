@@ -177,18 +177,17 @@ internal data class SubmissionReview(val entries: List<DispatchEntry> = emptyLis
         (entries.isEmpty() || handoff && attempted == 0)
 
     fun hint(failures: List<SubmissionFailure> = emptyList()): String? {
-        if (entries.isEmpty()) return "提交记录缺失或异常，请核对会话，避免重复发送。"
+        val look = "先看看会话里有没有这条，避免重复发送。"
         if (canRestore) return null
-        if (attempted == 0) return "已记录交接，请核对原消息，避免重复发送。"
+        if (attempted == 0) return look
         val remaining = entries.size - attempted
         val scheduled = failures.count { it == SubmissionFailure.Scheduled }
         val ordinary = failures.size - scheduled
         return buildString {
-            append("已有 $attempted 项尝试提交，")
-            if (failures.isEmpty()) append("请核对原消息，避免重复发送。")
-            if (ordinary > 0) append("其中 $ordinary 项发送失败，请从原消息重试。")
-            if (scheduled > 0) append("$scheduled 项定时提交失败。本机失败项无法直接重试。请核对会话，如有定时列表也请一并核对，避免重复发送。")
-            if (remaining > 0) append("写新草稿时将保留其余 $remaining 个附件。")
+            if (failures.isEmpty()) append(look)
+            if (ordinary > 0) append("$ordinary 项发送失败，请在会话里的那条消息上重试。")
+            if (scheduled > 0) append("$scheduled 项定时发送失败，不能直接重新发送。先看看会话和定时消息里有没有，避免重复发送。")
+            if (remaining > 0) append("其余 $remaining 个附件会留在输入框里。")
         }
     }
 }

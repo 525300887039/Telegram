@@ -151,7 +151,7 @@ internal fun SecretChatInfoDialog(slot: Int, dialogId: Long, onFeedback: (String
                                 onClick = {
                                     runCatching { applySecretChatTtl(slot, chat, sec) }
                                         .onSuccess { onFeedback("自毁计时器已设为 ${formatSecretTtl(sec)}"); revision++ }
-                                        .onFailure { onFeedback(it.message ?: "设置失败") }
+                                        .onFailure { onFeedback(failureText(it, "没有设好")) }
                                 },
                                 label = { Text(formatSecretTtl(sec)) }
                             )

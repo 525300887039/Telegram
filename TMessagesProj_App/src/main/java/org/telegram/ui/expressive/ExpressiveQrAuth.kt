@@ -1,6 +1,5 @@
 package org.telegram.ui.expressive
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -108,7 +107,7 @@ internal fun ExpressiveQrAuthPanel(
                             val loginUrl = encodeQrLoginUrl(tokenBytes)
                             qrImage = withContext(Dispatchers.Default) { renderQrBitmap(loginUrl) }
                         }
-                        statusText = "请使用手机端 Telegram「设置 -> 设备 -> 关联桌面设备」扫描此二维码"
+                        statusText = "用手机上的 Telegram 扫描：设置 → 设备 → 关联桌面设备"
                         errorText = null
                     }
                     is TLRPC.TL_auth_loginTokenMigrateTo -> {
@@ -212,21 +211,22 @@ internal fun ExpressiveQrAuthPanel(
                 textAlign = TextAlign.Center
             )
         }
-        FilledTonalButton(
+        // The code renews itself. Only where that failed there is something to do.
+        if (pollingStopped || errorText != null || slowConnection) FilledTonalButton(
             onClick = {
                 lastToken = null
                 qrImage = null
                 refreshNonce++
             },
             shape = RoundedCornerShape(16.dp)
-        ) { Text(if (pollingStopped) "重试" else "刷新二维码") }
+        ) { Text(Ex.retry) }
     }
 }
 
 internal const val QR_MAX_CONSECUTIVE_ERRORS = 6
 internal const val QR_SLOW_CONNECTION_HINT_MS = 15_000L
 internal const val QR_SLOW_CONNECTION_HINT =
-    "连接 Telegram 服务器超时。请检查网络；国内网络通常需要开启 VPN，或点击上方「配置代理」。"
+    "连接 Telegram 服务器超时。请检查网络；国内网络通常需要开启 VPN，或点下面的「代理」。"
 private const val QR_BASE_POLL_MS = 3_000L
 private const val QR_MAX_BACKOFF_MS = 60_000L
 

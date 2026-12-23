@@ -352,13 +352,14 @@ internal fun GifBubbleView(
     accountSlot: Int,
     onOpen: (() -> Unit)? = null,
     onLongPress: (() -> Unit)? = null,
-    transfer: (@Composable () -> Unit)? = null
+    transfer: (@Composable () -> Unit)? = null,
+    room: PictureRoom = PictureRoom.Alone
 ) {
     val active = LocalChatMediaActive.current
     val preview = rememberInlinePreview(media.preview)
     Box(
         modifier = Modifier
-            .pictureBounds(pictureRatio(media.width, media.height) ?: 1.4f)
+            .pictureBounds(pictureRatio(media.width, media.height) ?: 1.4f, room = room)
             .clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .then(if (onOpen != null) Modifier.combinedClickable(onLongClick = onLongPress, onClick = onOpen) else Modifier)

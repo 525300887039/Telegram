@@ -6,7 +6,6 @@ import android.net.Uri
 import android.os.Parcelable
 import android.provider.ContactsContract
 import android.provider.OpenableColumns
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -231,7 +230,7 @@ internal suspend fun stageShareUris(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                error("第 ${idx + 1} 个附件「$displayName」准备失败。${failure.message.orEmpty()}")
+                error("第 ${idx + 1} 个附件「$displayName」没有准备好。${ownWords(failure).orEmpty()}")
             }
         }
         out
@@ -356,16 +355,13 @@ internal fun ExpressiveShareSheetScreen(
     chooseTopic?.let { target ->
         ShareTopicPicker(target, onSelect = { chooseTopic = null; select(it) }, onDismiss = { chooseTopic = null })
     }
-    if (discard) AlertDialog(
-        onDismissRequest = { discard = false },
-        title = { Text("放弃所有附件？") },
-        text = { Text("之后点发送只会分享文字。") },
-        confirmButton = { TextButton(onClick = {
+    if (discard) AskDialog(
+        "放弃所有附件？", "放弃附件", dangerous = true, onDismiss = { discard = false },
+        onAction = {
             discard = false
             session.prepareAgain(pending.copy(uris = emptyList(), attachmentIssue = null))
-        }) { Text("放弃附件，仅保留文字") } },
-        dismissButton = { TextButton(onClick = { discard = false }) { Text(Ex.cancel) } }
-    )
+        }
+    ) { Text("之后点发送只会分享文字。") }
     LaunchedEffect(pending.token) {
         if (pending.preselectedDialogId != 0L && pending.preselectedAccountKey == account.key && !session.preselectionDone && account.isCurrent()) {
             runCatching { loadStoredChat(account, pending.preselectedDialogId) }.onFailure { if (it is CancellationException) throw it }
@@ -380,7 +376,7 @@ internal fun ExpressiveShareSheetScreen(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            session.fileError = failure.message ?: "读取分享文件失败。"
+            session.fileError = failureText(failure, "没有读出要分享的文件")
         }
         session.preparing = false
     }
@@ -390,21 +386,21 @@ internal fun ExpressiveShareSheetScreen(
     val filteredTargets = if (needle.isEmpty()) targets
         else (targets.filter { it.name.contains(needle, ignoreCase = true) } + found).distinctBy { it.dialogId }
     val listState = rememberLazyListState()
+    HideKeyboardWhileMoving(listState)
     LoadAtEnd(listState, enabled = !session.locked && needle.isEmpty()) { loadMoreChats(account) }
 
     Column(Modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
         ) {
             item("share-preview") {
                 // It matters who sends it if there is more than one.
                 val sender = remember(account) {
                     if (UserConfig.getActivatedAccountsCount() > 1) UserObject.getUserName(UserConfig.getInstance(account.slot).currentUser) else null
                 }
-                SettingsCard(sender?.let { "用「$it」发送" }) {
+                Box(Modifier.padding(horizontal = 8.dp)) { SettingsCard(sender?.let { "用「$it」发送" }) {
                     if (staging) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -456,28 +452,24 @@ internal fun ExpressiveShareSheetScreen(
                                         if (uris.isNotEmpty() && !session.locked) session.prepareAgain(pending.copy(
                                             uris = uris, attachmentIssue = null, mimeType = null))
                                     } catch (cancelled: CancellationException) { throw cancelled }
-                                    catch (e: Exception) { session.fileError = e.message ?: "重新选择失败。" }
+                                    catch (e: Exception) { session.fileError = failureText(e, "没有换成新选的文件") }
                                 }
                             }) { Text("重新选择文件") }
                             TextButton(onClick = { discard = true }) { Text("放弃附件") }
                         }
                     }
-                }
+                } }
             }
-            items(selected, key = { "selected:${it.shareKey.storageKey}" }) { target ->
+            // How it went with each of them. Until then their names stand above the button.
+            if (session.locked || session.results.isNotEmpty()) items(selected, key = { "selected:${it.shareKey.storageKey}" }) { target ->
                 val status = session.results[target.shareKey]
                 val state = when (status?.status) {
                     ShareStatus.Submitted -> "已提交"
                     ShareStatus.Failed -> "未提交 · ${status.reason}"
                     ShareStatus.Uncertain -> "待核对，请查看会话，避免重复发送"
-                    null -> if (sending) "正在核对" else "已选择"
+                    null -> if (sending) "正在核对" else "还没有发送"
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("${target.name} · $state", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                    if (!session.locked) TextButton(onClick = {
-                        unselect(target)
-                    }) { Text("移除") }
-                }
+                Text("${target.name} · $state", Modifier.padding(horizontal = 8.dp, vertical = 6.dp), style = MaterialTheme.typography.bodyMedium)
             }
             if (session.locked) return@LazyColumn
             if (loadingDialogs) {
@@ -486,66 +478,27 @@ internal fun ExpressiveShareSheetScreen(
                 }
             }
             item("share-search") {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    placeholder = { Text("搜索目标聊天、群组或频道") },
-                    leadingIcon = { Icon(ExpressiveIcons.Search, null, Modifier.size(20.dp)) },
-                    trailingIcon = if (query.isNotEmpty()) ({
-                        IconButton(onClick = { query = "" }) {
-                            Icon(ExpressiveIcons.Close, contentDescription = "清除", modifier = Modifier.size(18.dp))
-                        }
-                    }) else null,
-                    singleLine = true,
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                SearchField(query, { query = it }, Modifier.padding(horizontal = 8.dp, vertical = 8.dp), "搜索会话")
             }
 
             items(filteredTargets, key = { it.dialogId }) { target ->
-                val isPicked = selected.any { it.shareKey == target.shareKey }
+                // Of a forum it is a topic that is chosen, in a window of its own.
                 val forum = target.isForum()
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = if (isPicked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth().clickable(enabled = !sending) {
-                        if (isPicked) {
-                            unselect(target)
-                        } else select(target)
-                    }
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        if (!forum) Checkbox(checked = isPicked, onCheckedChange = null)
-                        ExpressiveAvatar(target.name, target.dialogId, target.kind, target.avatarFile, size = 40.dp)
-                        Text(target.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (target.kind == PeerKind.Group || target.kind == PeerKind.Channel) Text(
-                            if (forum) "选择话题" else if (target.kind == PeerKind.Group) "群组" else "频道",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
+                val isPicked = selected.any { it.shareKey == target.shareKey }
+                PeerRow(
+                    target.name, target.dialogId, target.kind, if (forum) "选择话题" else "", chosen = if (forum) null else isPicked,
+                    enabled = !sending, avatarFile = target.avatarFile, onClick = { if (isPicked) unselect(target) else select(target) }
+                )
             }
         }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            OutlinedButton(
-                onClick = onCancel,
-                enabled = !sending,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.weight(1f).heightIn(min = 46.dp)
-            ) { Text(if (session.locked) "关闭" else Ex.cancel) }
+        if (!session.locked && selected.isNotEmpty()) ChosenNames(selected.map { it.name }, Modifier.padding(top = 6.dp)) { unselect(selected[it]) }
+        Row(Modifier.fillMaxWidth().padding(horizontal = PAGE_EDGE, vertical = 10.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
             val count = session.remaining.size
-            Button(
+            // All of it was handed over, one way or another. What is left to do is to leave.
+            if (session.locked && !sending && count == 0) Button(onClick = onCancel, shape = RoundedCornerShape(16.dp), modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text(Ex.close) }
+            else Button(
                 onClick = {
                     if (!session.canSubmit) return@Button
                     val text = session.caption.trim()
@@ -569,14 +522,13 @@ internal fun ExpressiveShareSheetScreen(
                 },
                 enabled = session.canSubmit,
                 shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.weight(1.5f).heightIn(min = 46.dp)
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
             ) {
                 Text(when {
                     sending -> "正在提交…"
-                    selected.isEmpty() -> "请选择会话"
-                    count == 0 -> "请到会话核对"
-                    session.results.isNotEmpty() -> "重试未提交项（$count）"
-                    else -> "发送（$count）"
+                    session.results.isNotEmpty() -> "重试未提交的（$count）"
+                    count > 1 -> "发送（$count）"
+                    else -> Ex.send
                 })
             }
         }

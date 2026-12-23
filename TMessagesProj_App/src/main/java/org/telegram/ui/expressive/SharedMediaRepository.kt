@@ -5,17 +5,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import org.telegram.messenger.*
-import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 import org.telegram.tgnet.Vector
-import java.io.File
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 internal enum class SharedMediaTab(val label: String) {
     Media("图片与视频"),
@@ -33,11 +27,16 @@ internal data class SharedMediaItem(
     val title: String,
     val subtitle: String = "",
     val date: Int = 0,
-    val cachedFile: File? = null,
-    val thumbFile: File? = null,
     val url: String = "",
     val cachedMessage: CachedMessage? = null
-)
+) {
+    /** The names of the files that hold it or show what it looks like. */
+    val fileNames: List<String> by lazy {
+        val media = cachedMessage?.source?.media
+        val pictures = media?.photo?.sizes ?: media?.document?.thumbs ?: media?.webpage?.let { it.photo?.sizes ?: it.document?.thumbs }
+        (listOfNotNull(media?.document) + pictures.orEmpty().filter { it.location != null }).map { FileLoader.getAttachFileName(it) }
+    }
+}
 
 internal data class SharedMediaPage(
     val items: List<SharedMediaItem> = emptyList(),
@@ -45,10 +44,38 @@ internal data class SharedMediaPage(
     val reachedEnd: Boolean = true
 )
 
+/** The list with what comes after it. */
+internal fun SharedMediaPage.withOlder(older: SharedMediaPage): SharedMediaPage {
+    val known = items.mapTo(HashSet()) { it.messageId }
+    // A server that gives the same answer again is not asked for ever.
+    val end = older.reachedEnd || older.nextOffsetId !in 1 until nextOffsetId
+    return SharedMediaPage(items + older.items.filter { it.messageId !in known }, if (end) 0 else older.nextOffsetId, end)
+}
+
+/**
+ * The kinds that there is something of, as far as [counts] says. Pictures are asked for before that is known. All kinds are offered
+ * where the server did not say.
+ */
+internal fun sharedTabs(counts: Map<SharedMediaTab, Int>?): List<SharedMediaTab> = when {
+    counts == null -> listOf(SharedMediaTab.Media)
+    counts.isEmpty() -> SharedMediaTab.entries
+    else -> SharedMediaTab.entries.filter { (counts[it] ?: 0) > 0 }
+}
+
 internal class SharedMediaRepository(
     val loadCounts: suspend () -> Map<SharedMediaTab, Int> = { emptyMap() },
     val loadPage: suspend (SharedMediaTab, Int, Int) -> SharedMediaPage = { _, _, _ -> SharedMediaPage() }
 )
+
+/** Who plays what, if the file says so. */
+private fun songName(document: TLRPC.Document?): String {
+    val audio = document?.attributes?.firstOrNull { it is TLRPC.TL_documentAttributeAudio }
+    if (audio?.title.isNullOrBlank()) return ""
+    return listOfNotNull(audio?.title, audio?.performer?.takeIf { it.isNotBlank() }).joinToString(" · ")
+}
+
+/** The site of an [address] without its scheme. */
+internal fun linkHost(address: String): String = address.substringBefore('/').substringBefore('?').substringBefore('#').removePrefix("www.")
 
 private fun filterForTab(tab: SharedMediaTab): TLRPC.MessagesFilter = when (tab) {
     SharedMediaTab.Media -> TLRPC.TL_inputMessagesFilterPhotoVideo()
@@ -135,29 +162,29 @@ internal fun nativeSharedMediaRepository(account: DialogAccount, dialogId: Long)
                             else -> null
                         }
                     }.orEmpty()
+                    val url = firstUrl.ifBlank { msg.media?.webpage?.url.orEmpty() }
+                    val address = url.substringAfter("://")
                     val title = when (tab) {
-                        SharedMediaTab.Links -> firstUrl.ifBlank { enriched.text.take(80) }
-                        else -> media?.title?.takeIf { it.isNotBlank() } ?: enriched.text.take(80).ifBlank { tab.label }
-                    }
-                    val subtitle = listOfNotNull(
-                        media?.detail?.takeIf { it.isNotBlank() },
-                        formatDialogTime(msg.date).takeIf { it.isNotBlank() }
-                    ).joinToString(" · ")
+                        SharedMediaTab.Links -> media?.title.orEmpty().ifBlank { address }
+                        SharedMediaTab.Voice -> enriched.sender
+                        SharedMediaTab.Music -> songName(msg.media?.document)
+                        else -> ""
+                    }.ifBlank { media?.title.orEmpty() }.ifBlank { enriched.text.take(80) }.ifBlank { tab.label }
+                    val about = if (tab == SharedMediaTab.Links) linkHost(address).takeIf { title != address } else media?.detail
                     SharedMediaItem(
                         messageId = msg.id,
                         tab = tab,
                         title = title,
-                        subtitle = subtitle,
+                        subtitle = listOfNotNull(about, formatDialogTime(msg.date)).filter { it.isNotBlank() }.joinToString(" · "),
                         date = msg.date,
-                        cachedFile = media?.file,
-                        thumbFile = media?.image,
-                        url = firstUrl,
+                        url = url,
                         cachedMessage = enriched
                     )
-                }
+                }.distinctBy { it.messageId }
             }
+            // A page can have fewer than were asked for, and others after it.
             val lastId = response.messages.lastOrNull()?.id ?: 0
-            val reachedEnd = response.messages.size < limit || response is TLRPC.TL_messages_messages || lastId <= 0
+            val reachedEnd = response is TLRPC.TL_messages_messages || lastId <= 0
             SharedMediaPage(
                 items = items,
                 nextOffsetId = if (reachedEnd) 0 else lastId,

@@ -4,13 +4,12 @@ import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.pullToRefresh
@@ -23,9 +22,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import org.telegram.tgnet.ConnectionsManager
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -33,8 +34,6 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
@@ -108,7 +107,6 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
     activeDialogId: Long? = null,
     onOpenWithAnchor: ((DialogAccount, DialogRow, Int) -> Unit)? = null,
     activeAccountSlot: Int = UserConfig.selectedAccount,
-    onSwitchAccount: ((Int) -> Unit)? = null,
     onOpen: ((DialogAccount, DialogRow) -> Unit)? = null
 ) {
     var generation by remember { mutableIntStateOf(0) }
@@ -160,7 +158,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
         if (accounts.isEmpty()) ExpressiveBitmapCache.evictAll()
     }
     // Keep the holder alive while the demo is visible, including logout invalidation.
-    ReadOnlyDialogAccounts(visible, accounts, activeAccountSlot, onSwitchAccount) { selected ->
+    ReadOnlyDialogAccounts(visible, accounts, activeAccountSlot) { selected ->
         val view = listViews.getOrPut(selected.key) { DialogListView() }
         val latestOnViewChanged by rememberUpdatedState(onViewChanged)
         DisposableEffect(view) {
@@ -369,7 +367,10 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
         }
         UnconfirmedLoginCard(selected)
         LanguageCard(selected.slot)
+        // Whoever is looked for need not have a chat yet.
+        val contacts = if (view.query.isBlank()) null else rememberContacts(selected)
         ReadOnlyDialogRows(
+            contacts = contacts.orEmpty(),
             onPullRefresh = {
                 val folder = if (activeFolderId == ARCHIVE_FOLDER_ID) 1 else 0
                 runCatching { ConnectionsManager.getInstance(selected.slot).resumeNetworkMaybe() }
@@ -413,24 +414,9 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
 @Composable internal fun ReadOnlyDialogAccounts(
     visible: Boolean,
     accounts: List<DialogAccount>,
-    initialSlot: Int,
-    onSwitchAccount: ((Int) -> Unit)? = null,
+    activeSlot: Int,
     content: @Composable (DialogAccount) -> Unit
 ) {
-    var selectedKey by rememberSaveable { mutableStateOf(accounts.firstOrNull { it.slot == initialSlot }?.key) }
-    // P0-10: follow the global active account (switched from settings, notifications or another chip).
-    // Only a real change of the active slot re-selects; list changes alone keep the current / fallback tab.
-    // If the new slot's account is not listed yet, it is applied as soon as it appears.
-    val accountKeys = accounts.map { it.key }
-    var appliedSlot by rememberSaveable { mutableIntStateOf(initialSlot) }
-    LaunchedEffect(initialSlot, accountKeys) {
-        if (initialSlot != appliedSlot) {
-            accounts.firstOrNull { it.slot == initialSlot }?.let {
-                selectedKey = it.key
-                appliedSlot = initialSlot
-            }
-        }
-    }
     val holder = rememberSaveableStateHolder()
     var retainedKeys by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     val keys = accounts.map { it.key }
@@ -438,8 +424,10 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
         (retainedKeys - keys.toSet()).forEach { holder.removeState(it) }
         retainedKeys = ArrayList(keys)
     }
-    val selected = accounts.firstOrNull { it.key == selectedKey } ?: accounts.firstOrNull()
-    SideEffect { selectedKey = selected?.key }
+    // The one that everything is written with. While it is only just logging in, the list of another is still there.
+    var shownKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val selected = accounts.firstOrNull { it.slot == activeSlot } ?: accounts.firstOrNull { it.key == shownKey } ?: accounts.firstOrNull()
+    SideEffect { shownKey = selected?.key }
     if (!visible) return
     if (selected == null) {
         Column(
@@ -455,27 +443,6 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             Text("尚未登录账号，无法显示真实会话", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         return
-    }
-    if (accounts.size > 1) {
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            accounts.forEach { a ->
-                FilterChip(
-                    selected = selected == a,
-                    onClick = {
-                        // P0-10: switching the list must also switch UserConfig.selectedAccount, otherwise every
-                        // write (send, mark read, pin…) is rejected for the non-selected account.
-                        if (a.slot != UserConfig.selectedAccount) onSwitchAccount?.invoke(a.slot)
-                        selectedKey = a.key
-                    },
-                    label = { Text("账号 ${a.slot + 1}") },
-                    leadingIcon = if (selected == a) ({ Icon(ExpressiveIcons.Check, null, Modifier.size(16.dp)) }) else null,
-                    shape = RoundedCornerShape(16.dp)
-                )
-            }
-        }
     }
     holder.SaveableStateProvider(selected.key) { content(selected) }
 }
@@ -504,11 +471,6 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
     }
 }
 
-@Composable
-private fun ListSection(title: String) = Text(
-    title, Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 4.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary
-)
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun ReadOnlyDialogRows(
     rows: List<DialogRow>,
@@ -527,6 +489,8 @@ private fun ListSection(title: String) = Text(
     hasMore: Boolean = false,
     onLoadMore: () -> Unit = {},
     offlineSearch: OfflineDialogSearch? = null,
+    /** A search goes through them as well. */
+    contacts: List<ContactRow> = emptyList(),
     /** P2-B7: pull-to-refresh reloads the first dialog page from the server. */
     onPullRefresh: (suspend () -> Unit)? = null
 ) {
@@ -542,24 +506,8 @@ private fun ListSection(title: String) = Text(
     var deleteRevoke by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    // Global cloud search state
-    var searchTab by view::searchTab
     val trimmedQuery = query.trim()
-    val tab = searchTab
-    val cloud = view.found?.takeIf { it.isFor(trimmedQuery, tab) }
-    val globalPeers = cloud?.peers.orEmpty()
-    val globalMessages = cloud?.messages.orEmpty()
-    val globalNextCursor = cloud?.nextCursor
-    val globalReachedEnd = cloud?.reachedEnd != false
-    val cloudRequest = remember(view, globalSearch, trimmedQuery, tab) { Any() }
-    val cloudScope = key(cloudRequest) { rememberCoroutineScope() }
-    var globalLoading by remember(cloudRequest) {
-        mutableStateOf(globalSearch != null && cloud == null && cloudDialogQueryAllowed(trimmedQuery))
-    }
-    var globalLoadingMore by remember(cloudRequest) { mutableStateOf(false) }
-    var globalError by remember(cloudRequest) { mutableStateOf<String?>(null) }
-    var globalOffline by remember(cloudRequest) { mutableStateOf(false) }
-    var globalSearchEpoch by remember { mutableIntStateOf(0) }
+    val cloud = rememberCloudSearch(view, globalSearch, trimmedQuery)
 
     LaunchedEffect(selectedFolderId) {
         selectedIds = emptySet()
@@ -568,45 +516,6 @@ private fun ListSection(title: String) = Text(
         if (selectedIds.isNotEmpty()) {
             val valid = rows.map { it.id }.toSet()
             selectedIds = selectedIds.intersect(valid)
-        }
-    }
-
-    LaunchedEffect(cloudRequest, globalSearchEpoch) {
-        // Coming back from a chat that was opened out of these results must not search for them again.
-        val known = cloud != null
-        if (globalSearch == null || !cloudDialogQueryAllowed(trimmedQuery) || known) {
-            if (!known) view.found = null
-            globalLoading = false
-            globalError = null
-            globalOffline = false
-            return@LaunchedEffect
-        }
-        view.found = null
-        delay(350)
-        if (!globalSearch.isOnline()) {
-            globalOffline = true
-            view.found = null
-            globalLoading = false
-            globalError = null
-            return@LaunchedEffect
-        }
-        globalOffline = false
-        globalLoading = true
-        globalError = null
-        try {
-            val peers = globalSearch.searchPeers(trimmedQuery)
-            currentCoroutineContext().ensureActive()
-            if (view.query.trim() != trimmedQuery || view.searchTab != tab) return@LaunchedEffect
-            val page = globalSearch.searchMessages(trimmedQuery, tab, null)
-            currentCoroutineContext().ensureActive()
-            if (view.query.trim() != trimmedQuery || view.searchTab != tab) return@LaunchedEffect
-            view.found = CloudSearchResults(trimmedQuery, tab, peers, page.items, page.nextCursor, page.reachedEnd)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            globalError = failure.message ?: "云端搜索失败，请重试。"
-        } finally {
-            globalLoading = false
         }
     }
 
@@ -627,7 +536,7 @@ private fun ListSection(title: String) = Text(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                actionError = failure.message
+                actionError = failureText(failure, "没有改成")
             } finally { busy = false }
         }
     }
@@ -682,74 +591,57 @@ private fun ListSection(title: String) = Text(
         val hasUser = targets.any { it.kind == PeerKind.User }
         val hasGroupOrChannel = targets.any { it.kind == PeerKind.Group || it.kind == PeerKind.Channel }
         val cacheOnly = if (onlyHistory) targets.count { actions?.clearsCacheOnly?.invoke(it.id) == true } else 0
-        AlertDialog(
-            onDismissRequest = { if (!busy) deleteConfirm = null },
-            shape = RoundedCornerShape(28.dp),
-            title = {
-                Text(
-                    if (onlyHistory) "清空聊天记录" else if (hasGroupOrChannel && !hasUser) "退出并删除会话" else "删除会话",
-                    color = MaterialTheme.colorScheme.error
-                )
+        val leaving = !onlyHistory && hasGroupOrChannel && !hasUser
+        val one = targets.singleOrNull()?.name
+        AskDialog(
+            title = when {
+                onlyHistory -> if (one != null) "清空「$one」的聊天记录？" else "清空 ${targets.size} 个会话的聊天记录？"
+                leaving -> if (one != null) "退出「$one」？" else "退出这 ${targets.size} 个群组和频道？"
+                else -> if (one != null) "删除「$one」？" else "删除 ${targets.size} 个会话？"
             },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val names = targets.take(3).joinToString("、") { it.name } + if (targets.size > 3) " 等 ${targets.size} 个会话" else ""
-                    Text(
-                        if (cacheOnly > 0 && cacheOnly == targets.size) "频道和公开群的记录不能清空，这里只清除「$names」存在本机的消息，之后会重新加载。"
-                        else if (cacheOnly > 0) "确认清空「$names」的聊天记录？此操作不可撤销。其中的频道和公开群只清除存在本机的消息，之后会重新加载。"
-                        else if (onlyHistory) "确认清空「$names」的聊天记录？此操作不可撤销。"
-                        else if (hasGroupOrChannel) "确认删除「$names」？其中群组或频道将同步退出。"
-                        else "确认删除「$names」？此操作不可撤销。"
-                    )
-                    if (hasUser) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth().clickable { deleteRevoke = !deleteRevoke }
-                        ) {
-                            Checkbox(checked = deleteRevoke, onCheckedChange = { deleteRevoke = it })
-                            Text("同时为对方删除", style = MaterialTheme.typography.bodyMedium)
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    enabled = !busy,
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError),
-                    onClick = {
-                        busy = true; actionError = null
-                        scope.launch {
+            action = if (onlyHistory) "清空" else if (leaving) "退出" else Ex.delete,
+            enabled = !busy, dangerous = true, onDismiss = { if (!busy) deleteConfirm = null },
+            onAction = {
+                busy = true; actionError = null
+                scope.launch {
+                    try {
+                        // One chat that cannot be removed must not stop the rest.
+                        val failed = ArrayList<Pair<DialogRow, String>>()
+                        targets.forEach { row ->
                             try {
-                                // One chat that cannot be removed must not stop the rest.
-                                val failed = ArrayList<Pair<DialogRow, String>>()
-                                targets.forEach { row ->
-                                    try {
-                                        actions?.delete?.invoke(row.id, onlyHistory, deleteRevoke && row.kind == PeerKind.User)
-                                    } catch (c: CancellationException) { throw c }
-                                    catch (e: Exception) { failed += row to (e.message ?: "操作失败，请重试。") }
-                                }
-                                if (failed.isEmpty()) {
-                                    say(when {
-                                        cacheOnly == targets.size -> "已清除存在本机的消息"
-                                        onlyHistory -> "已清空所选聊天记录"
-                                        else -> "已删除所选会话"
-                                    })
-                                } else if (failed.size < targets.size) {
-                                    say("已处理 ${targets.size - failed.size} 个会话")
-                                }
-                                actionError = dialogFailureText(failed.map { (row, reason) -> row.name to reason })
-                                selectedIds = selectedIds.intersect(failed.map { (row, _) -> row.id }.toSet())
-                                deleteConfirm = null
-                                onRefresh()
-                            } finally { busy = false }
+                                actions?.delete?.invoke(row.id, onlyHistory, deleteRevoke && row.kind == PeerKind.User)
+                            } catch (c: CancellationException) { throw c }
+                            catch (e: Exception) { failed += row to failureText(e, "没有成功") }
                         }
-                    }
-                ) { Text(if (busy) "处理中…" else if (onlyHistory) "确认清空" else "确认删除") }
-            },
-            dismissButton = {
-                TextButton(enabled = !busy, onClick = { deleteConfirm = null }) { Text(Ex.cancel) }
+                        // Whatever else was done can be seen in the list.
+                        if (failed.isEmpty() && cacheOnly == targets.size) say("已清除存在本机的消息")
+                        actionError = dialogFailureText(failed.map { (row, reason) -> row.name to reason })
+                        selectedIds = selectedIds.intersect(failed.map { (row, _) -> row.id }.toSet())
+                        deleteConfirm = null
+                        onRefresh()
+                    } finally { busy = false }
+                }
             }
-        )
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (one == null) Text(targets.take(3).joinToString("、") { it.name } + if (targets.size > 3) " 等" else "")
+                Text(when {
+                    cacheOnly > 0 && cacheOnly == targets.size -> "频道和公开群的记录不能清空，这里只清除存在本机的消息，之后会重新加载。"
+                    cacheOnly > 0 -> "清空后不能恢复。其中的频道和公开群只清除存在本机的消息，之后会重新加载。"
+                    onlyHistory -> "清空后不能恢复。"
+                    leaving -> if (one != null) "它会从会话列表中移除。" else "它们会从会话列表中移除。"
+                    hasGroupOrChannel -> "聊天记录会一起删除，不能恢复。其中的群组和频道会同时退出。"
+                    else -> "聊天记录会一起删除，不能恢复。"
+                })
+                if (hasUser) Row(
+                    Modifier.fillMaxWidth().toggleable(deleteRevoke, enabled = !busy, role = Role.Checkbox) { deleteRevoke = it },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(checked = deleteRevoke, onCheckedChange = null, modifier = Modifier.padding(12.dp))
+                    Text("同时为对方删除", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
     }
 
     actionError?.let { err ->
@@ -772,7 +664,7 @@ private fun ListSection(title: String) = Text(
     val offline = rememberOfflineDialogs(offlineSearch, view, loadedIds)
     val latestOffline by rememberUpdatedState(offline)
     val latestOnOpen by rememberUpdatedState(onOpen)
-    val offlineOpenScope = key(offline, activeDialogId, multiSelectMode, tab) { rememberCoroutineScope() }
+    val offlineOpenScope = key(offline, activeDialogId, multiSelectMode, view.searchTab) { rememberCoroutineScope() }
     fun openRow(row: DialogRow) {
         if (latestOffline !== offline || view.query.trim() != trimmedQuery || onOpen == null) return
         if (trimmedQuery.isEmpty()) view.stopSearch() // Nothing was searched for, so there is nothing to come back to.
@@ -787,10 +679,16 @@ private fun ListSection(title: String) = Text(
     val filtered = remember(rows, unread, trimmedQuery, offline.rows, multiSelectMode) {
         matchingDialogRows(rows, offline.rows, trimmedQuery, unread, multiSelectMode)
     }
-    // The server finds chats that are in the list as well.
-    val others = remember(globalPeers, filtered) {
+    val known = remember(contacts, filtered, trimmedQuery) {
         val listed = filtered.mapTo(HashSet()) { it.id }
-        globalPeers.filter { it.dialogId !in listed }
+        if (trimmedQuery.isEmpty()) emptyList()
+        else sortContacts(findContacts(contacts, trimmedQuery).filter { it.userId !in listed }, ContactSort.LastSeen).map(ContactRow::found)
+    }
+    // The server finds those that stand above as well.
+    val peers = cloud.found?.peers.orEmpty()
+    val others = remember(peers, filtered, known) {
+        val listed = filtered.mapTo(HashSet()) { it.id }.also { ids -> known.mapTo(ids) { it.dialogId } }
+        peers.filter { it.dialogId !in listed }
     }
     var autoPagesUsed by remember(selectedFolderId, unread) { mutableIntStateOf(0) }
     LaunchedEffect(filtered.isEmpty(), hasMore, isLoading, selectedFolderId, unread, trimmedQuery) {
@@ -809,7 +707,9 @@ private fun ListSection(title: String) = Text(
                 }
         }
     }
-    val showGlobalSection = globalSearch != null && cloudDialogQueryAllowed(trimmedQuery)
+    val showGlobalSection = cloud.offered
+    val first = firstFound(LocalConfiguration.current.screenHeightDp)
+    val listed = if (showGlobalSection) filtered.firstOnes(first.chats, view.allChatsFor == trimmedQuery || multiSelectMode) else filtered
     // Only the "pulling or not" edge recomposes this list; the indicator lambda reads the fraction itself.
     val pulling by remember(pullState) { derivedStateOf { pullState.distanceFraction > 0f } }
     @OptIn(ExperimentalMaterial3Api::class)
@@ -836,6 +736,7 @@ private fun ListSection(title: String) = Text(
         if (searched[0] != trimmedQuery && trimmedQuery.isNotEmpty()) position.requestScrollToItem(0)
         searched[0] = trimmedQuery
     }
+    if (view.searching) HideKeyboardWhileMoving(position)
     // A search goes through the archive as well.
     val archive = folders.firstOrNull { it.isArchive && !view.searching }
     val inArchive = selectedFolderId == ARCHIVE_FOLDER_ID
@@ -851,9 +752,12 @@ private fun ListSection(title: String) = Text(
                 // The last chat can be scrolled out from under the button for a new one.
                 contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = 88.dp)
             ) {
-                if (showGlobalSection && filtered.isNotEmpty()) item("section-local") { ListSection("会话") }
+                if ((showGlobalSection || known.isNotEmpty()) && filtered.isNotEmpty()) item("section-local") {
+                    val all = "全部 ${filtered.size}${if (offline.next != null) "+" else ""} 个"
+                    ListSection("会话", all.takeIf { listed.size < filtered.size }) { view.allChatsFor = trimmedQuery }
+                }
                 val waiting = offline.loading || offline.failed || rows.isEmpty() && isLoading
-                if (filtered.isEmpty() && !showGlobalSection && !waiting) item("empty") {
+                if (filtered.isEmpty() && known.isEmpty() && !showGlobalSection && !waiting) item("empty") {
                     Column(
                         Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 32.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -877,7 +781,7 @@ private fun ListSection(title: String) = Text(
                         )
                     }
                 }
-                items(filtered, key = { it.id }, contentType = { "dialog" }) { row ->
+                items(listed, key = { it.id }, contentType = { "dialog" }) { row ->
                     val storedOnly = trimmedQuery.isNotEmpty() && row.id !in loadedIds
                     val chosen = row.id in selectedIds
                     fun choose() { selectedIds = if (chosen) selectedIds - row.id else selectedIds + row.id }
@@ -885,11 +789,11 @@ private fun ListSection(title: String) = Text(
                         if (actions == null || storedOnly) emptyList()
                         else listOf(
                             CustomAccessibilityAction(if (row.pinned) "取消置顶会话" else "置顶会话") {
-                                scope.launch { runCatching { actions.pin(row.id, !row.pinned) }.onSuccess { onRefresh() }.onFailure { actionError = it.message } }
+                                scope.launch { runCatching { actions.pin(row.id, !row.pinned) }.onSuccess { onRefresh() }.onFailure { actionError = failureText(it, "没有改成") } }
                                 true
                             },
                             CustomAccessibilityAction(if (row.hasUnread) "标为已读" else "标为未读") {
-                                scope.launch { runCatching { actions.markRead(listOf(row.id), row.hasUnread) }.onSuccess { onRefresh() }.onFailure { actionError = it.message } }
+                                scope.launch { runCatching { actions.markRead(listOf(row.id), row.hasUnread) }.onSuccess { onRefresh() }.onFailure { actionError = failureText(it, "没有改成") } }
                                 true
                             }
                         )
@@ -906,7 +810,7 @@ private fun ListSection(title: String) = Text(
                     }
                     DialogListRow(row, chosen, open = activeDialogId == row.id && !multiSelectMode, Modifier.semantics { if (offered.isNotEmpty()) customActions = offered }.then(press))
                 }
-                if (!multiSelectMode && (offline.loading || offline.failed || offline.next != null)) {
+                if (listed.size == filtered.size && !multiSelectMode && (offline.loading || offline.failed || offline.next != null)) {
                     item("offline-search-more") {
                         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
@@ -942,119 +846,11 @@ private fun ListSection(title: String) = Text(
                         }
                     }
                 }
-                if (showGlobalSection) {
-                    if (globalOffline) {
-                        item("global-offline") {
-                            Row(Modifier.fillMaxWidth().padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text("离线，只搜索了本机的会话", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                TextButton(onClick = { globalSearchEpoch++ }) { Text(Ex.retry) }
-                            }
-                        }
-                    } else {
-                        if (globalLoading) {
-                            item("global-loading") {
-                                Row(
-                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center
-                                ) {
-                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                                }
-                            }
-                        }
-                        globalError?.let { err ->
-                            item("global-error") {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.errorContainer,
-                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                                    shape = RoundedCornerShape(16.dp),
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                                ) {
-                                    Row(
-                                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                                        TextButton(onClick = { globalSearchEpoch++ }) { Text(Ex.retry) }
-                                    }
-                                }
-                            }
-                        }
-                        if (others.isNotEmpty()) {
-                            item("section-peers") { ListSection("公开频道与其他人") }
-                            items(others, key = { "peer:${it.dialogId}" }) { peer ->
-                                FoundRow(peer.name, "", peer.subtitle, peer.dialogId, peer.kind, peer.avatarFile) {
-                                    if (view.found === cloud && cloud?.isFor(view.query.trim(), view.searchTab) == true) onOpen?.invoke(peer.toDialogRow())
-                                }
-                            }
-                        }
-                        item("section-cloud-messages") {
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                GlobalSearchTab.entries.forEach { tab ->
-                                    FilterChip(
-                                        selected = searchTab == tab,
-                                        onClick = { searchTab = tab },
-                                        label = { Text(tab.label) },
-                                        shape = RoundedCornerShape(14.dp)
-                                    )
-                                }
-                            }
-                        }
-                        if (!globalLoading && globalError == null && globalMessages.isEmpty()) {
-                            item("global-messages-empty") {
-                                Text(
-                                    "没有匹配的${searchTab.label}",
-                                    Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        items(globalMessages, key = { "gmsg:${it.dialogId}:${it.messageId}" }) { hit ->
-                            FoundRow(hit.dialogName, hit.time, hit.snippet, hit.dialogId, hit.kind, hit.avatarFile, lines = 2) {
-                                if (view.found !== cloud || cloud?.isFor(view.query.trim(), view.searchTab) != true) return@FoundRow
-                                val row = hit.toDialogRow()
-                                if (onOpenGlobalMessage != null) onOpenGlobalMessage(row, hit.messageId) else onOpen?.invoke(row)
-                            }
-                        }
-                        if (!globalReachedEnd && globalNextCursor != null) {
-                            item("global-load-more") {
-                                Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
-                                    FilledTonalButton(
-                                        enabled = !globalLoadingMore,
-                                        onClick = {
-                                            val cursor = globalNextCursor ?: return@FilledTonalButton
-                                            if (view.found !== cloud || cloud?.isFor(view.query.trim(), view.searchTab) != true) return@FilledTonalButton
-                                            globalLoadingMore = true
-                                            cloudScope.launch {
-                                                try {
-                                                    val page = globalSearch.searchMessages(trimmedQuery, tab, cursor)
-                                                    currentCoroutineContext().ensureActive()
-                                                    view.found?.takeIf { it === cloud && it.isFor(view.query.trim(), view.searchTab) && it.nextCursor == cursor }?.let {
-                                                        view.found = it.copy(
-                                                            messages = (it.messages + page.items).distinctBy { hit -> hit.dialogId to hit.messageId },
-                                                            nextCursor = page.nextCursor,
-                                                            reachedEnd = page.reachedEnd
-                                                        )
-                                                    }
-                                                } catch (c: CancellationException) { throw c }
-                                                catch (e: Exception) { globalError = e.message }
-                                                finally { globalLoadingMore = false }
-                                            }
-                                        },
-                                        shape = RoundedCornerShape(16.dp)
-                                    ) {
-                                        Text(if (globalLoadingMore) "正在加载…" else "更多结果")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                foundPeers("联系人", known, first.others, view.allContactsFor == trimmedQuery, { view.allContactsFor = trimmedQuery }) { onOpen?.invoke(it.toDialogRow()) }
+                if (showGlobalSection) cloudResults(
+                    cloud, view, trimmedQuery, others, first.others, onPeer = { onOpen?.invoke(it.toDialogRow()) },
+                    onMessage = { hit -> hit.toDialogRow().let { if (onOpenGlobalMessage != null) onOpenGlobalMessage(it, hit.messageId) else onOpen?.invoke(it) } }
+                )
             }
         }
         // Over the list, which does not move for it. Without a track there is nothing but what the pull has come to.

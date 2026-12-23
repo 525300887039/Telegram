@@ -1,25 +1,35 @@
 package org.telegram.ui.expressive
 
-import androidx.compose.foundation.clickable
+import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import org.telegram.PhoneFormat.PhoneFormat
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLObject
@@ -100,19 +110,21 @@ internal suspend fun sendGuardedRpc(
     }
 }
 
-internal fun formatExpressiveRpcError(error: Throwable, fallback: String): String {
-    val raw = (error as? ExpressiveRpcException)?.rpcText ?: error.message.orEmpty()
+/** The server's reason in words. Whoever catches just any error asks [failureText]. */
+internal fun formatExpressiveRpcError(error: ExpressiveRpcException, fallback: String): String {
+    val raw = error.rpcText
     return when {
-        raw.contains("USERNAME_NOT_OCCUPIED") || raw.contains("USERNAME_INVALID") -> "未找到该用户名对应的用户、群组或频道。"
+        raw.contains("USERNAME_NOT_OCCUPIED") -> "未找到该用户名对应的用户、群组或频道。"
+        raw.contains("USERNAME_OCCUPIED") -> "这个用户名已被占用。"
+        raw.contains("USERNAME_PURCHASE_AVAILABLE") -> "这个用户名要购买才能使用。"
+        raw.contains("USERNAME_INVALID") -> "这个用户名无效。"
+        raw.contains("FIRSTNAME_INVALID") -> "这个名字不能使用。"
+        raw.contains("ABOUT_TOO_LONG") -> "简介太长。"
         raw.contains("CHANNELS_TOO_MUCH") -> "你加入或创建的频道/超级群数量已达上限。"
         raw.contains("CHAT_TITLE_EMPTY") -> "名称不能为空。"
-        raw.contains("USERS_TOO_FEW") -> "请至少选择一位联系人，或开启超级群组模式创建。"
         raw.contains("USER_PRIVACY_RESTRICTED") -> "对方隐私设置限制，暂无法邀请或添加。"
         raw.contains("FRESH_RESET_AUTHORISATION_FORBIDDEN") -> "本设备登录不足 24 小时，暂时不能终止其他会话，请用登录更久的设备操作。"
-        raw.startsWith("FLOOD_WAIT_") -> {
-            val sec = raw.removePrefix("FLOOD_WAIT_").toIntOrNull() ?: 60
-            "操作过于频繁，请在 ${sec} 秒后重试。"
-        }
+        waitAskedFor(raw) != null -> tooOftenText(waitAskedFor(raw)!!)
         raw.isNotBlank() -> "$fallback（$raw）"
         else -> fallback
     }
@@ -145,584 +157,299 @@ internal suspend fun resolveUsernameSelection(account: DialogAccount, rawUsernam
     return ChatSelection(account, dialogId, title, kind, avatar)
 }
 
-private fun loadLocalSelectableContacts(account: DialogAccount): List<ContactRow> {
-    if (!account.isCurrent()) return emptyList()
+/** The button that finishes a page, at the end of the bar above it. While that takes its time, this shows it, and nothing can be pressed twice. */
+@Composable
+internal fun FinishButton(busy: Boolean, button: @Composable () -> Unit) = ChatBarTools {
+    if (busy) Box(Modifier.size(48.dp), Alignment.Center) {
+        CircularProgressIndicator(Modifier.size(22.dp).semantics { contentDescription = "正在处理" }, strokeWidth = 2.5.dp)
+    } else button()
+}
+
+/** One thing to fill in on a page. [note] stands under it, in red if what was typed is [wrong]. */
+@Composable
+internal fun FormField(
+    label: String,
+    value: String,
+    onChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    lines: Int = 1,
+    prefix: String? = null,
+    note: String? = null,
+    wrong: Boolean = false,
+    keyboard: KeyboardOptions = KeyboardOptions.Default,
+    onDone: (() -> Unit)? = null
+) = OutlinedTextField(
+    value, onChange, modifier.fillMaxWidth(), enabled = enabled, label = { Text(label) },
+    prefix = prefix?.let { { Text(it) } }, supportingText = note?.let { { Text(it) } }, isError = wrong,
+    keyboardOptions = keyboard, keyboardActions = KeyboardActions(onDone = onDone?.let { run -> { run() } }),
+    singleLine = lines == 1, maxLines = lines, shape = RoundedCornerShape(16.dp)
+)
+
+/** For the field that a page begins with: it can be typed in at once. That is so once, not whenever the field is scrolled back into view. */
+@Composable
+private fun readyToType(): Modifier {
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    var asked by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (asked) return@LaunchedEffect
+        asked = true
+        focus.requestFocus()
+        keyboard?.show()
+    }
+    return Modifier.focusRequester(focus)
+}
+
+/** The way to something new, from the chats and from the contacts. [onPickContact] is there where the contacts are not in view. */
+@Composable
+internal fun NewChatButton(account: DialogAccount, onPickContact: (() -> Unit)?, onNew: (ExpressiveDestination) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    @Composable
+    fun item(label: String, icon: ImageVector, run: () -> Unit) = DropdownMenuItem(
+        text = { Text(label) },
+        leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp)) },
+        onClick = { open = false; run() }
+    )
+    Box {
+        FloatingActionButton(
+            onClick = { open = true },
+            shape = RoundedCornerShape(18.dp),
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+        ) {
+            Icon(ExpressiveIcons.EditSquare, contentDescription = "新建聊天", modifier = Modifier.size(22.dp))
+        }
+        DropdownMenu(open, { open = false }) {
+            if (onPickContact != null) item("选择联系人", ExpressiveIcons.Contacts, onPickContact)
+            item("新建群组", ExpressiveIcons.Chat) { onNew(ExpressiveDestination.CreateGroup(account)) }
+            item("新建频道", ExpressiveIcons.Channel) { onNew(ExpressiveDestination.CreateChannel(account)) }
+            item("添加联系人", ExpressiveIcons.Add) { onNew(ExpressiveDestination.AddContact(account)) }
+        }
+    }
+}
+
+private fun checkSameAccount(account: DialogAccount) = check(account.isCurrent()) { "当前账号状态已变化，请返回重试。" }
+
+private suspend fun createChannel(account: DialogAccount, name: String, about: String, broadcast: Boolean): ChatSelection {
+    checkSameAccount(account)
     val controller = MessagesController.getInstance(account.slot)
-    return ContactsController.getInstance(account.slot).contacts.orEmpty().mapNotNull { c ->
-        val user = controller.getUser(c.user_id) ?: return@mapNotNull null
-        if (user.id == account.userId || UserObject.isDeleted(user)) return@mapNotNull null
-        val name = DialogObject.getDialogTitle(user).ifBlank { "用户 ${user.id}" }
-        val status = runCatching { LocaleController.formatUserStatus(account.slot, user) }.getOrDefault("")
-        ContactRow(
-            userId = user.id,
-            name = name,
-            username = UserObject.getPublicUsername(user).orEmpty(),
-            phone = user.phone.orEmpty(),
-            statusText = status,
-            lastSeenOrder = user.status?.expires ?: 0,
-            avatarFile = localAvatarFile(account.slot, user)
-        )
-    }.sortedBy { it.name.lowercase() }
+    val updates = sendExpressiveRpc(account.slot, TLRPC.TL_channels_createChannel().apply {
+        title = name
+        this.about = about
+        this.broadcast = broadcast
+        megagroup = !broadcast
+    }) as TLRPC.Updates
+    controller.processUpdates(updates, false)
+    controller.putUsers(updates.users, false)
+    controller.putChats(updates.chats, false)
+    val chat = checkNotNull(updates.chats.firstOrNull()) { "没有收到新会话的信息，请先到会话列表里看看。" }
+    return ChatSelection(account, -chat.id, chat.title?.takeIf { it.isNotBlank() } ?: name, if (broadcast) PeerKind.Channel else PeerKind.Group)
+}
+
+/** Always a group that can grow: the other kind has neither a description nor a public link, topics or finer rights. */
+private suspend fun createGroup(account: DialogAccount, name: String, about: String, members: List<Long>): ChatSelection {
+    val group = createChannel(account, name, about, broadcast = false)
+    // The group is there now, whether they could be added or not. The page is left, so this is said over the next one.
+    if (members.isNotEmpty()) inviteMembers(account.slot, -group.dialogId, members)?.let {
+        Toast.makeText(ApplicationLoader.applicationContext, it, Toast.LENGTH_LONG).show()
+    }
+    return group
+}
+
+/** Says who could not be added to a new group, or null if everybody was. */
+private suspend fun inviteMembers(slot: Int, chatId: Long, members: List<Long>): String? = try {
+    val controller = MessagesController.getInstance(slot)
+    val request = TLRPC.TL_channels_inviteToChannel().apply {
+        channel = controller.getInputChannel(chatId)
+        members.forEach { id -> controller.getUser(id)?.let { users.add(controller.getInputUser(it)) } }
+    }
+    val answer = if (request.users.isEmpty()) null else sendExpressiveRpc(slot, request)
+    val updates = (answer as? TLRPC.TL_messages_invitedUsers)?.updates ?: answer as? TLRPC.Updates
+    updates?.let { controller.processUpdates(it, false) }
+    val missing = (answer as? TLRPC.TL_messages_invitedUsers)?.missing_invitees?.size ?: 0
+    if (missing > 0) "群组已创建，另有 ${missing} 位成员因隐私设置无法直接邀请，可稍后发送邀请链接。" else null
+} catch (e: Exception) {
+    "群组已创建，但部分成员未能加入：" + failureText(e, "邀请失败")
 }
 
 @Composable
-internal fun ExpressiveCreateGroupScreen(
-    account: DialogAccount,
+internal fun ExpressiveCreateGroupScreen(account: DialogAccount, onCreated: (ChatSelection) -> Unit) = CreateGroupPage(
+    contacts = rememberContacts(account)?.let { known -> remember(known) { sortContacts(known, ContactSort.Name) } },
+    create = { name, about, members -> createGroup(account, name, about, members) },
+    onCreated = onCreated
+)
+
+@Composable
+internal fun ExpressiveCreateChannelScreen(account: DialogAccount, onCreated: (ChatSelection) -> Unit) =
+    CreateChannelPage({ name, about -> createChannel(account, name, about, broadcast = true) }, onCreated)
+
+/** What a group and a channel have in common. */
+@Composable
+private fun NameAndAbout(name: String, onName: (String) -> Unit, about: String, onAbout: (String) -> Unit, enabled: Boolean) =
+    Column(Modifier.padding(horizontal = PAGE_EDGE), Arrangement.spacedBy(8.dp)) {
+        FormField("名称", name, { onName(it.take(128)) }, readyToType(), enabled, keyboard = KeyboardOptions(imeAction = ImeAction.Next))
+        FormField("简介（可选）", about, { onAbout(it.take(255)) }, enabled = enabled, lines = 3)
+    }
+
+/** Without [contacts] they are still on their way. The group can be made without them. */
+@Composable
+internal fun CreateGroupPage(
+    contacts: List<ContactRow>?,
+    create: suspend (name: String, about: String, members: List<Long>) -> ChatSelection,
     onCreated: (ChatSelection) -> Unit
 ) {
-    val scope = rememberCoroutineScope()
-    // P2-A6: refresh the picker when the contact list finishes loading / syncing.
-    val contactsRevision = rememberNotificationRevision(account.slot, NotificationCenter.contactsDidLoad)
-    LaunchedEffect(account) {
-        if (!ContactsController.getInstance(account.slot).contactsLoaded) {
-            runCatching { ContactsController.getInstance(account.slot).loadContacts(true, 0) }
-        }
+    var name by rememberSaveable { mutableStateOf("") }
+    var about by rememberSaveable { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
+    var chosen by rememberSaveable { mutableStateOf(emptyList<Long>()) }
+    val task = rememberPageTask()
+    val people = remember(contacts, chosen) { contacts.orEmpty().associateBy { it.userId }.let { known -> chosen.mapNotNull(known::get) } }
+    val found = remember(contacts, query) { findContacts(contacts.orEmpty(), query) }
+    FinishButton(task.busy) {
+        TextButton({ task.run("创建群组失败") { onCreated(create(name.trim(), about.trim(), people.map { it.userId })); null } }, enabled = name.isNotBlank()) { Text(Ex.create) }
     }
-    val contacts = remember(account, contactsRevision) { loadLocalSelectableContacts(account) }
-    var inviteWarning by remember { mutableStateOf<String?>(null) }
-    var title by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-    var asSupergroup by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
-    val selectedIds = remember { mutableStateListOf<Long>() }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-
-    val filteredContacts = remember(contacts, searchQuery) {
-        val needle = searchQuery.trim()
-        if (needle.isEmpty()) contacts
-        else contacts.filter {
-            it.name.contains(needle, ignoreCase = true) ||
-                it.username.contains(needle, ignoreCase = true) ||
-                it.phone.contains(needle, ignoreCase = true)
-        }
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        item("group-form") {
-            SettingsCard("群组信息") {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it.take(128); error = null },
-                    label = { Text("群组名称") },
-                    singleLine = true,
-                    enabled = !busy,
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                SettingsSwitchRow(
-                    title = "创建为超级群组",
-                    subtitle = "支持公开链接、话题与更丰富权限（未选成员时自动使用超级群组）",
-                    checked = asSupergroup,
-                    onCheckedChange = { if (!busy) asSupergroup = it }
-                )
-                if (asSupergroup || selectedIds.isEmpty()) {
-                    OutlinedTextField(
-                        value = description,
-                        onValueChange = { description = it.take(255) },
-                        label = { Text("群组简介（可选）") },
-                        maxLines = 3,
-                        enabled = !busy,
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                error?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
-                Button(
-                    onClick = {
-                        val trimmed = title.trim()
-                        if (trimmed.isEmpty()) {
-                            error = "请输入群组名称。"
-                            return@Button
+    PageTaskNote(task)
+    val position = rememberLazyListState()
+    HideKeyboardWhileMoving(position)
+    LazyColumn(Modifier.fillMaxSize(), position, contentPadding = PaddingValues(vertical = 8.dp)) {
+        item("group") { NameAndAbout(name, { name = it }, about, { about = it }, enabled = !task.busy) }
+        when {
+            contacts == null -> item("loading") { PageLoading() }
+            contacts.isEmpty() -> item("none") { PageNote("还没有联系人，建好后可以用链接邀请。") }
+            else -> {
+                item("members") {
+                    Column(Modifier.padding(top = 12.dp, bottom = 6.dp), Arrangement.spacedBy(8.dp)) {
+                        Row(Modifier.padding(horizontal = PAGE_EDGE), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                            Text("成员", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                            if (people.isNotEmpty()) Text("已选 ${people.size} 人", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        if (!account.isCurrent()) {
-                            error = "当前账号状态已变化，请返回重试。"
-                            return@Button
-                        }
-                        busy = true
-                        error = null
-                        val memberIds = selectedIds.toList()
-                        scope.launch {
-                            runCatching {
-                                val controller = MessagesController.getInstance(account.slot)
-                                val useSupergroup = asSupergroup || memberIds.isEmpty()
-                                val createdChat: TLRPC.Chat? = if (!useSupergroup) {
-                                    val req = TLRPC.TL_messages_createChat().apply {
-                                        this.title = trimmed
-                                        memberIds.forEach { uid ->
-                                            controller.getUser(uid)?.let { u ->
-                                                users.add(controller.getInputUser(u))
-                                            }
-                                        }
-                                    }
-                                    val res = sendExpressiveRpc(account.slot, req) as TLRPC.TL_messages_invitedUsers
-                                    controller.processUpdates(res.updates, false)
-                                    controller.putUsers(res.updates.users, false)
-                                    controller.putChats(res.updates.chats, false)
-                                    if (res.missing_invitees.isNotEmpty()) {
-                                        inviteWarning = "群组已创建，另有 ${res.missing_invitees.size} 位成员因隐私设置无法直接邀请，可稍后发送邀请链接。"
-                                    }
-                                    res.updates.chats.firstOrNull()
-                                } else {
-                                    val req = TLRPC.TL_channels_createChannel().apply {
-                                        this.title = trimmed
-                                        this.about = description.trim()
-                                        this.megagroup = true
-                                    }
-                                    val updates = sendExpressiveRpc(account.slot, req) as TLRPC.Updates
-                                    controller.processUpdates(updates, false)
-                                    controller.putUsers(updates.users, false)
-                                    controller.putChats(updates.chats, false)
-                                    val chat = updates.chats.firstOrNull()
-                                    if (chat != null && memberIds.isNotEmpty()) {
-                                        val inviteResult = runCatching {
-                                            val invite = TLRPC.TL_channels_inviteToChannel().apply {
-                                                channel = controller.getInputChannel(chat.id)
-                                                memberIds.forEach { uid ->
-                                                    controller.getUser(uid)?.let { u ->
-                                                        users.add(controller.getInputUser(u))
-                                                    }
-                                                }
-                                            }
-                                            if (invite.users.isNotEmpty()) {
-                                                val inviteRes = sendExpressiveRpc(account.slot, invite)
-                                                if (inviteRes is TLRPC.TL_messages_invitedUsers) {
-                                                    inviteRes.updates?.let { controller.processUpdates(it, false) }
-                                                    if (inviteRes.missing_invitees.isNotEmpty()) {
-                                                        inviteWarning = "群组已创建，另有 ${inviteRes.missing_invitees.size} 位成员因隐私设置无法直接邀请，可稍后发送邀请链接。"
-                                                    }
-                                                } else if (inviteRes is TLRPC.Updates) {
-                                                    controller.processUpdates(inviteRes, false)
-                                                }
-                                            }
-                                        }
-                                        inviteResult.exceptionOrNull()?.let { err ->
-                                            inviteWarning = "群组已创建，但部分成员未能加入：" + formatExpressiveRpcError(err, "邀请失败")
-                                        }
-                                    }
-                                    chat
-                                }
-                                val chat = checkNotNull(createdChat) { "未能获取新建群组信息。" }
-                                ChatSelection(
-                                    account = account,
-                                    dialogId = -chat.id,
-                                    name = chat.title?.takeIf { it.isNotBlank() } ?: trimmed,
-                                    kind = PeerKind.Group,
-                                    avatarFile = localAvatarFile(account.slot, chat)
-                                )
-                            }.onSuccess { sel ->
-                                inviteWarning?.let { warn ->
-                                    android.widget.Toast.makeText(ApplicationLoader.applicationContext, warn, android.widget.Toast.LENGTH_LONG).show()
-                                }
-                                onCreated(sel)
-                            }.onFailure { err ->
-                                error = formatExpressiveRpcError(err, "创建群组失败")
-                            }
-                            busy = false
-                        }
-                    },
-                    enabled = !busy && title.isNotBlank(),
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                ) {
-                    Text(if (busy) "正在创建群组…" else "创建群组（已选 ${selectedIds.size} 人）")
-                }
-            }
-        }
-
-        item("group-members-header") {
-            SettingsCard("邀请成员（可选 · 已选 ${selectedIds.size} 人）") {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("搜索联系人姓名、用户名或手机号") },
-                    leadingIcon = { Icon(ExpressiveIcons.Search, null, Modifier.size(20.dp)) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (contacts.isEmpty()) {
-                    Text(
-                        "还没有联系人，可以先建群再邀请。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-
-        items(filteredContacts, key = { it.userId }) { contact ->
-            val checked = selectedIds.contains(contact.userId)
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = if (checked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth().clickable(enabled = !busy) {
-                    if (checked) selectedIds.remove(contact.userId) else selectedIds.add(contact.userId)
-                }
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Checkbox(
-                        checked = checked,
-                        enabled = !busy,
-                        onCheckedChange = { next ->
-                            if (next) {
-                                if (!selectedIds.contains(contact.userId)) selectedIds.add(contact.userId)
-                            } else {
-                                selectedIds.remove(contact.userId)
-                            }
-                        }
-                    )
-                    ExpressiveAvatar(contact.name, contact.userId, PeerKind.User, contact.avatarFile, size = 40.dp)
-                    Column(Modifier.weight(1f)) {
-                        Text(contact.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        val sub = listOfNotNull(
-                            contact.statusText.takeIf { it.isNotBlank() },
-                            contact.username.takeIf { it.isNotBlank() }?.let { "@$it" }
-                        ).joinToString(" · ")
-                        if (sub.isNotBlank()) {
-                            Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
+                        if (people.isNotEmpty()) ChosenNames(people.map { it.name }, enabled = !task.busy) { chosen = chosen - people[it].userId }
+                        SearchField(query, { query = it }, Modifier.padding(horizontal = PAGE_EDGE))
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun ExpressiveCreateChannelScreen(
-    account: DialogAccount,
-    onCreated: (ChatSelection) -> Unit
-) {
-    val scope = rememberCoroutineScope()
-    var title by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-
-    Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        SettingsCard(null) {
-            OutlinedTextField(
-                value = title,
-                onValueChange = { title = it.take(128); error = null },
-                label = { Text("频道名称") },
-                singleLine = true,
-                enabled = !busy,
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = description,
-                onValueChange = { description = it.take(255) },
-                label = { Text("频道简介（可选）") },
-                minLines = 2,
-                maxLines = 4,
-                enabled = !busy,
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-            error?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-            Button(
-                onClick = {
-                    val trimmed = title.trim()
-                    if (trimmed.isEmpty()) {
-                        error = "请输入频道名称。"
-                        return@Button
-                    }
-                    if (!account.isCurrent()) {
-                        error = "当前账号状态已变化，请返回重试。"
-                        return@Button
-                    }
-                    busy = true
-                    error = null
-                    scope.launch {
-                        runCatching {
-                            val controller = MessagesController.getInstance(account.slot)
-                            val req = TLRPC.TL_channels_createChannel().apply {
-                                this.title = trimmed
-                                this.about = description.trim()
-                                this.broadcast = true
-                            }
-                            val updates = sendExpressiveRpc(account.slot, req) as TLRPC.Updates
-                            controller.processUpdates(updates, false)
-                            controller.putUsers(updates.users, false)
-                            controller.putChats(updates.chats, false)
-                            val chat = checkNotNull(updates.chats.firstOrNull()) { "未能获取新建频道信息。" }
-                            ChatSelection(
-                                account = account,
-                                dialogId = -chat.id,
-                                name = chat.title?.takeIf { it.isNotBlank() } ?: trimmed,
-                                kind = PeerKind.Channel,
-                                avatarFile = localAvatarFile(account.slot, chat)
-                            )
-                        }.onSuccess { sel ->
-                            onCreated(sel)
-                        }.onFailure { err ->
-                            error = formatExpressiveRpcError(err, "创建频道失败")
-                        }
-                        busy = false
-                    }
-                },
-                enabled = !busy && title.isNotBlank(),
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            ) {
-                Text(if (busy) "正在创建频道…" else "创建频道")
-            }
-        }
-    }
-}
-
-private enum class AddContactMode(val label: String) {
-    Phone("按手机号添加"),
-    Username("按用户名查找")
-}
-
-@Composable
-internal fun ExpressiveAddContactScreen(
-    account: DialogAccount,
-    onOpenSelection: (ChatSelection) -> Unit
-) {
-    val scope = rememberCoroutineScope()
-    var mode by remember { mutableStateOf(AddContactMode.Phone) }
-    var dialCode by remember { mutableStateOf("86") }
-    var phone by remember { mutableStateOf("") }
-    var firstName by remember { mutableStateOf("") }
-    var lastName by remember { mutableStateOf("") }
-    var usernameQuery by remember { mutableStateOf("") }
-    var resolved by remember { mutableStateOf<ChatSelection?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val quickCodes = remember { listOf("86", "1", "852", "81", "44", "65") }
-
-    Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AddContactMode.entries.forEach { m ->
-                FilterChip(
-                    selected = mode == m,
-                    onClick = { if (!busy) { mode = m; error = null } },
-                    label = { Text(m.label) },
-                    leadingIcon = if (mode == m) ({ Icon(ExpressiveIcons.Check, null, Modifier.size(16.dp)) }) else null,
-                    shape = RoundedCornerShape(16.dp)
-                )
-            }
-        }
-
-        if (mode == AddContactMode.Phone) {
-            SettingsCard("通过手机号导入联系人") {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    quickCodes.forEach { code ->
-                        FilterChip(
-                            selected = dialCode == code,
-                            onClick = { if (!busy) dialCode = code },
-                            label = { Text("+$code", style = MaterialTheme.typography.labelSmall) },
-                            shape = RoundedCornerShape(14.dp)
+                if (found.isEmpty()) item("nobody") { PageNote("没有匹配的联系人") }
+                items(found, key = { it.userId }) { contact ->
+                    val picked = contact.userId in chosen
+                    Box(Modifier.padding(horizontal = 6.dp)) {
+                        PeerRow(
+                            contact.name, contact.userId, PeerKind.User, contact.about, { chosen = if (picked) chosen - contact.userId else chosen + contact.userId },
+                            chosen = picked, enabled = !task.busy, online = contact.online, avatarFile = contact.avatarFile
                         )
                     }
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = dialCode,
-                        onValueChange = { dialCode = it.filter(Char::isDigit).take(4) },
-                        label = { Text("区号") },
-                        prefix = { Text("+") },
-                        singleLine = true,
-                        enabled = !busy,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.width(104.dp)
-                    )
-                    OutlinedTextField(
-                        value = phone,
-                        onValueChange = { phone = it.filter { ch -> ch.isDigit() || ch == ' ' || ch == '-' }.take(20); error = null },
-                        label = { Text("手机号码") },
-                        singleLine = true,
-                        enabled = !busy,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = firstName,
-                        onValueChange = { firstName = it.take(64); error = null },
-                        label = { Text("名字（必填）") },
-                        singleLine = true,
-                        enabled = !busy,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = lastName,
-                        onValueChange = { lastName = it.take(64) },
-                        label = { Text("姓氏（可选）") },
-                        singleLine = true,
-                        enabled = !busy,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                error?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
-                Button(
-                    onClick = {
-                        val digits = (dialCode + phone).filter(Char::isDigit)
-                        val first = firstName.trim()
-                        if (digits.length < 6) {
-                            error = "请输入完整区号与手机号。"
-                            return@Button
-                        }
-                        if (first.isEmpty()) {
-                            error = "请输入联系人名字。"
-                            return@Button
-                        }
-                        if (!account.isCurrent()) {
-                            error = "当前账号状态已变化，请返回重试。"
-                            return@Button
-                        }
-                        busy = true
-                        error = null
-                        scope.launch {
-                            runCatching {
-                                val req = TLRPC.TL_contacts_importContacts().apply {
-                                    contacts.add(
-                                        TLRPC.TL_inputPhoneContact().apply {
-                                            client_id = System.currentTimeMillis()
-                                            this.phone = "+$digits"
-                                            first_name = first
-                                            last_name = lastName.trim()
-                                        }
-                                    )
-                                }
-                                val res = sendExpressiveRpc(account.slot, req) as TLRPC.TL_contacts_importedContacts
-                                val user = res.users.firstOrNull()
-                                    ?: throw IllegalStateException("NOT_FOUND")
-                                val controller = MessagesController.getInstance(account.slot)
-                                controller.putUsers(res.users, false)
-                                ContactsController.getInstance(account.slot).loadContacts(false, 0)
-                                val displayName = ContactsController.formatName(user.first_name, user.last_name).trim()
-                                    .ifBlank { first }
-                                ChatSelection(
-                                    account = account,
-                                    dialogId = user.id,
-                                    name = displayName,
-                                    kind = if (user.id == account.userId) PeerKind.Self else PeerKind.User,
-                                    avatarFile = localAvatarFile(account.slot, user)
-                                )
-                            }.onSuccess { sel ->
-                                onOpenSelection(sel)
-                            }.onFailure { err ->
-                                error = if (err.message == "NOT_FOUND") {
-                                    "未找到对应的 Telegram 账号（对方可能未注册或限制通过手机号添加）。"
-                                } else {
-                                    formatExpressiveRpcError(err, "添加联系人失败")
-                                }
-                            }
-                            busy = false
-                        }
-                    },
-                    enabled = !busy && phone.any(Char::isDigit) && firstName.isNotBlank(),
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                ) {
-                    Text(if (busy) "导入中…" else "添加联系人并打开对话")
-                }
-            }
-        } else {
-            SettingsCard("按用户名查找用户或公开群组") {
-                OutlinedTextField(
-                    value = usernameQuery,
-                    onValueChange = { usernameQuery = it.trim().take(64); error = null },
-                    label = { Text("用户名（例如 telegram 或 @telegram）") },
-                    singleLine = true,
-                    enabled = !busy,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                error?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
-                Button(
-                    onClick = {
-                        if (usernameQuery.removePrefix("@").isBlank()) {
-                            error = "请输入用户名。"
-                            return@Button
-                        }
-                        busy = true
-                        error = null
-                        resolved = null
-                        scope.launch {
-                            runCatching { resolveUsernameSelection(account, usernameQuery) }
-                                .onSuccess { resolved = it }
-                                .onFailure { error = formatExpressiveRpcError(it, "查找失败") }
-                            busy = false
-                        }
-                    },
-                    enabled = !busy && usernameQuery.removePrefix("@").isNotBlank(),
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                ) {
-                    Text(if (busy) "查找中…" else "查找")
-                }
-                resolved?.let { sel ->
-                    HorizontalDivider()
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        ExpressiveAvatar(sel.name, sel.dialogId, sel.kind, sel.avatarFile, size = 44.dp)
-                        Column(Modifier.weight(1f)) {
-                            Text(sel.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-                            Text(
-                                when (sel.kind) {
-                                    PeerKind.Self -> "个人收藏"
-                                    PeerKind.User -> "Telegram 用户"
-                                    PeerKind.Channel -> "公开频道"
-                                    PeerKind.Group -> "公开群组"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    FilledTonalButton(
-                        onClick = {
-                            if (sel.kind == PeerKind.User && account.isCurrent()) {
-                                val user = MessagesController.getInstance(account.slot).getUser(sel.dialogId)
-                                if (user != null) {
-                                    ContactsController.getInstance(account.slot).addContact(user, false)
-                                }
-                            }
-                            onOpenSelection(sel)
-                        },
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
-                    ) {
-                        Text(if (sel.kind == PeerKind.User) "添加为联系人并聊天" else "打开会话")
-                    }
-                }
             }
         }
+    }
+}
+
+@Composable
+internal fun CreateChannelPage(create: suspend (name: String, about: String) -> ChatSelection, onCreated: (ChatSelection) -> Unit) {
+    var name by rememberSaveable { mutableStateOf("") }
+    var about by rememberSaveable { mutableStateOf("") }
+    val task = rememberPageTask()
+    FinishButton(task.busy) {
+        TextButton({ task.run("创建频道失败") { onCreated(create(name.trim(), about.trim())); null } }, enabled = name.isNotBlank()) { Text(Ex.create) }
+    }
+    PageTaskNote(task)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+        NameAndAbout(name, { name = it }, about, { about = it }, enabled = !task.busy)
+    }
+}
+
+/**
+ * A number the way the server wants it: all of its digits, with the code of the country and without anything before that. A whole
+ * number can have been pasted behind the code that was there already, and one without any code is of the same country as [code].
+ */
+internal fun fullPhoneNumber(typed: String, code: String): String {
+    val digits = typed.substringAfterLast('+').filter(Char::isDigit)
+    return when {
+        '+' in typed -> digits
+        digits.startsWith("00") -> digits.drop(2)
+        else -> code + digits
+    }
+}
+
+/** The code of the country of the own number: most of those one adds are there as well. */
+private fun ownCountryCode(account: DialogAccount): String {
+    val phones = PhoneFormat.getInstance()
+    val own = UserConfig.getInstance(account.slot).currentUser?.phone.orEmpty()
+    return phones.findCallingCodeInfo(own)?.callingCode ?: phones.defaultCallingCode() ?: "86"
+}
+
+private suspend fun addByNumber(account: DialogAccount, number: String, first: String, last: String): ChatSelection {
+    checkSameAccount(account)
+    val answer = sendExpressiveRpc(account.slot, TLRPC.TL_contacts_importContacts().apply {
+        contacts.add(TLRPC.TL_inputPhoneContact().apply { client_id = System.currentTimeMillis(); phone = "+$number"; first_name = first; last_name = last })
+    }) as TLRPC.TL_contacts_importedContacts
+    val user = checkNotNull(answer.users.firstOrNull()) { "这个号码没有注册 Telegram，或者对方不让别人用手机号找到自己。" }
+    MessagesController.getInstance(account.slot).putUsers(answer.users, false)
+    ContactsController.getInstance(account.slot).loadContacts(false, 0)
+    val name = ContactsController.formatName(user.first_name, user.last_name).trim().ifBlank { first }
+    return ChatSelection(account, user.id, name, if (user.id == account.userId) PeerKind.Self else PeerKind.User, localAvatarFile(account.slot, user))
+}
+
+/** Somebody becomes a contact. A group or a channel, which can have a username as well, is only opened. */
+private suspend fun addByUsername(account: DialogAccount, username: String): ChatSelection {
+    val found = resolveUsernameSelection(account, username)
+    if (found.kind == PeerKind.User) MessagesController.getInstance(account.slot).getUser(found.dialogId)?.let {
+        ContactsController.getInstance(account.slot).addContact(it, false)
+    }
+    return found
+}
+
+private enum class AddContactBy(val label: String) {
+    Number("手机号"),
+    Username("用户名")
+}
+
+@Composable
+internal fun ExpressiveAddContactScreen(account: DialogAccount, onOpenSelection: (ChatSelection) -> Unit) = AddContactPage(
+    code = remember(account) { ownCountryCode(account) },
+    byNumber = { number, first, last -> addByNumber(account, number, first, last) },
+    byUsername = { addByUsername(account, it) },
+    onOpen = onOpenSelection
+)
+
+@Composable
+internal fun AddContactPage(
+    code: String,
+    byNumber: suspend (number: String, first: String, last: String) -> ChatSelection,
+    byUsername: suspend (String) -> ChatSelection,
+    onOpen: (ChatSelection) -> Unit
+) {
+    var way by rememberSaveable { mutableStateOf(AddContactBy.Number) }
+    var phone by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf("+$code ".let { TextFieldValue(it, TextRange(it.length)) }) }
+    var first by rememberSaveable { mutableStateOf("") }
+    var last by rememberSaveable { mutableStateOf("") }
+    var username by rememberSaveable { mutableStateOf("") }
+    val task = rememberPageTask()
+    val number = fullPhoneNumber(phone.text, code)
+    val ready = if (way == AddContactBy.Number) number.length >= 6 && first.isNotBlank() else username.isNotEmpty()
+    fun add() {
+        if (ready) task.run("添加联系人失败") { onOpen(if (way == AddContactBy.Number) byNumber(number, first.trim(), last.trim()) else byUsername(username)); null }
+    }
+    FinishButton(task.busy) { TextButton(::add, enabled = ready) { Text(Ex.add) } }
+    PageTaskNote(task)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = PAGE_EDGE, vertical = 8.dp), Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AddContactBy.entries.forEach {
+                FilterChip(way == it, { way = it }, label = { Text(it.label) }, enabled = !task.busy, shape = RoundedCornerShape(16.dp))
+            }
+        }
+        if (way == AddContactBy.Number) {
+            OutlinedTextField(
+                phone, { next -> phone = next.copy(text = next.text.filter { it.isDigit() || it in "+-() " }.take(24)) }, readyToType().fillMaxWidth(),
+                enabled = !task.busy, label = { Text("手机号") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FormField("名字", first, { first = it.take(64) }, Modifier.weight(1f), !task.busy, keyboard = KeyboardOptions(imeAction = ImeAction.Next))
+                FormField("姓氏（可选）", last, { last = it.take(64) }, Modifier.weight(1f), !task.busy, keyboard = KeyboardOptions(imeAction = ImeAction.Done), onDone = ::add)
+            }
+        } else FormField(
+            "用户名", username, { username = it.trim().removePrefix("@").take(32) }, readyToType(), !task.busy, prefix = "@",
+            keyboard = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done), onDone = ::add
+        )
     }
 }

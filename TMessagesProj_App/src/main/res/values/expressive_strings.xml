@@ -6,7 +6,6 @@
     <string name="ex_tab_settings">Settings</string>
     <string name="ex_cancel">Cancel</string>
     <string name="ex_close">Close</string>
-    <string name="ex_confirm">Confirm</string>
     <string name="ex_ok">OK</string>
     <string name="ex_save">Save</string>
     <string name="ex_delete">Delete</string>
@@ -14,7 +13,6 @@
     <string name="ex_got_it">Got it</string>
     <string name="ex_back">Back</string>
     <string name="ex_send">Send</string>
-    <string name="ex_copy">Copy</string>
     <string name="ex_search">Search</string>
     <string name="ex_add">Add</string>
     <string name="ex_done">Done</string>
@@ -22,8 +20,6 @@
     <string name="ex_create">Create</string>
     <string name="ex_download">Download</string>
     <string name="ex_open">Open</string>
-    <string name="ex_locate">Go to</string>
-    <string name="ex_view">View</string>
     <string name="ex_edit">Edit</string>
     <string name="ex_reset">Reset</string>
     <string name="ex_pin">Pin</string>
@@ -35,12 +31,9 @@
     <string name="ex_date_full">M/d/yyyy</string>
     <string name="ex_draft_prefix">Draft: </string>
     <string name="ex_you">You</string>
-    <string name="ex_settings_appearance">Appearance &amp; theme</string>
-    <string name="ex_settings_chat_media">Chats &amp; media</string>
     <string name="ex_font_size">Text size</string>
-    <string name="ex_bubble_color">My bubble colour</string>
+    <string name="ex_bubble_color">Bubble colour</string>
     <string name="ex_chat_background">Chat background</string>
-    <string name="ex_keep_media">Keep media &amp; cache limit</string>
     <string name="ex_privacy_extras">Auto-delete &amp; strangers</string>
     <string name="ex_secret_chat">Secret chat</string>
     <string name="ex_start_secret_chat">Start secret chat</string>

@@ -8,6 +8,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
@@ -52,7 +53,7 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
     val failures = ArrayList<Throwable>()
     /** The repairs have nothing to do with each other, so one failure does not hide the next. */
     fun part(name: String, run: () -> Unit) {
-        if (onlyParts?.let { it !in name } == true) return
+        if (onlyParts?.split('|')?.none { it in name } == true) return
         progress(name)
         try { run() } catch (failure: Throwable) {
             progress("FAILED: ${failure.message}")
@@ -87,8 +88,23 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("links: the preview shows the picture of the page") { checkLinkPreview(activity, folder, ChatDraftStore(prefs)) }
         part("chat pages: filled with messages") { checkChatPages(activity, folder, clip(folder, "said.m4a"), ChatDraftStore(prefs)) }
         part("chat pages: a tap on the words is for the message") { checkTapsOnWords(activity, ChatDraftStore(prefs)) }
+        part("message menu: short, in order, and what was typed is not lost") { checkMessageMenu(activity, folder, ChatDraftStore(prefs)) }
+        part("jumps: to the middle of the page, and back to where the reader was") { checkWayBack(activity, ChatDraftStore(prefs)) }
+        part("forward window: most of it is for the chats") { checkForwardWindow(activity); checkUprightPicture(activity, folder, ChatDraftStore(prefs)) }
         part("chat list: one bar and then chats, the rest when it is asked for") { checkChatListPage(activity) }
+        part("search in the chat list: the messages are in sight at once, with the words that were looked for") { checkFoundChats(activity) }
+        part("panes: the list has the window to itself until something is open, and a page is found as it was left") { checkPanes(activity) }
+        part("calls: above the page and never over it, and every button says what it does") { checkCallWindow(activity) }
+        part("accounts: behind one picture, for those who have more than one") { checkAccountButton(activity) }
+        part("invitation: says what it leads to, and can be closed at any time") { checkInvitation(activity) }
         part("other pages: what they are for comes first") { checkLeanPages(activity) }
+        part("profile: writing to somebody is the first thing to do, and what was shared fills the page") { checkProfile(activity) }
+        part("members: a tap leads to them, and what can be done stands at the end of the line") { checkGroupMembers(activity); checkTopicList(activity); checkInviteLinks(activity) }
+        part("ranking: the first post is below one line, and it stays as it was left") { checkReactionRank(activity) }
+        part("contacts: a list like that of the chats, which stays where it was") { checkContactList(activity) }
+        part("settings: act at once, ask before files go, and keep what was typed") { checkSettingsPages(activity) }
+        part("a new group, channel or contact: one page and one button at the end of its bar") { checkNewPages(activity) }
+        part("own profile: what was changed is saved at once, and asked about before it is lost") { checkOwnProfile(activity) }
         part("viewer: a video plays when it is opened, with little else to see") { checkVideoOpens(activity, folder, clip(folder, "opened.mp4"), ChatDraftStore(prefs)) }
         part("viewer: a file says what it is, and a GIF goes round") { checkOtherPages(activity, folder, clip(folder, "sound.m4a")) }
         part("viewer: what is on top of a white page can be read") { checkWhitePage(activity, folder) }
@@ -103,6 +119,12 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("composer: a message goes out after its chat was left") { checkSendingAfterLeaving(activity, ChatDraftStore(prefs)) }
         part("drafts: another device's goes on here, and does not hold up a message") { checkDraftsElsewhere(activity, ChatDraftStore(prefs)) }
         part("Ctrl+Enter: sends once") { checkCtrlEnter(activity, ChatDraftStore(prefs)) }
+        part("composer: one panel at a time, and what was picked stands above the field") {
+            checkComposerPanels(activity, ChatDraftStore(prefs)); checkAttachmentStrip(activity, folder, ChatDraftStore(prefs))
+        }
+        part("composer: a time is a single tap, and a message that may be lost can go out again") {
+            checkHowItGoesOut(activity, ChatDraftStore(prefs)); checkScheduledMessages(activity)
+        }
         part("comments: only a real reply shows a quote") { checkThreadHeaders(folder) }
         part("cached messages: names after a restart") { checkSenderNames() }
         part("chat list: a chat that moves up is in view at the top") { checkChatListTop(activity) }
@@ -254,13 +276,13 @@ private fun ReadOnlyDialogsCheck.checkBotKeyboard(activity: Activity, store: Cha
     runOnMainSync { confirm = true }
     settle()
     tap("不是")
-    await("asks before sending") { has("确认发送") }
+    await("asks before sending") { has("发送这条消息？") }
     tap("取消")
-    await("question closed") { !has("确认发送") }
+    await("question closed") { !has("发送这条消息？") }
     check(sent.size == 1)
     tap("不是")
-    await("asks again") { has("确认发送") }
-    tap("确认发送")
+    await("asks again") { has("发送这条消息？") }
+    tap("发送")
     await("confirmed answer") { sent.size == 2 }
     settle()
     check(sent[1].first.text == "不是" && draftIntact())
@@ -507,20 +529,26 @@ private fun ReadOnlyDialogsCheck.checkBlockedList(activity: Activity) {
         }
         error("Cannot find $text")
     }
+    /** Everything else on this page is still on its way, since nobody is signed in. The list is at the end of it. */
+    fun reads(): Boolean {
+        fun AccessibilityNodeInfo.top() = Rect().also(::getBoundsInScreen).top
+        val title = nodes().firstOrNull { it.text?.startsWith("黑名单（") == true || it.text?.toString() == "黑名单" }?.top() ?: 0
+        return nodes().any { it.contentDescription?.toString() == "正在加载" && it.top() > title }
+    }
     show(activity) { ExpressivePrivacySettingsScreen(0) {} }
     await("privacy settings") { has("应用密码锁") }
     try {
-        reveal("读取失败，点按重试") // Nobody is signed in, so the list cannot be read.
+        reveal("黑名单读取失败") // Nobody is signed in, so the list cannot be read.
         publish { loadingBlockedPeers = true }
-        await("reading") { has("正在读取…") && !has("读取失败，点按重试") }
+        await("reading") { reads() && !has("黑名单读取失败") }
         publish { loadingBlockedPeers = false; totalBlockedCount = 3; blockePeers.put(9301, 1); blockePeers.put(9302, 1) }
         reveal("加载更多")
         check(nodes().count { it.text?.toString() == "解除屏蔽" } == 2)
         publish { blockePeers.put(9303, 1); blockedEndReached = true }
         await("last page") { !has("加载更多") && nodes().count { it.text?.toString() == "解除屏蔽" } == 3 }
-        check(has("黑名单管理（3）"))
+        check(has("黑名单（3）"))
         publish { blockePeers.clear(); totalBlockedCount = 0 }
-        await("empty list") { has("黑名单为空。") && !has("加载更多") && !has("正在读取…") }
+        await("empty list") { has("黑名单为空。") && !has("加载更多") && !reads() }
     } finally {
         publish { blockePeers.clear(); totalBlockedCount = -1; blockedEndReached = false; loadingBlockedPeers = false }
     }
@@ -532,10 +560,10 @@ private fun ReadOnlyDialogsCheck.checkLoginConnection(activity: Activity) {
     val connection = ConnectionsManager.getInstance(1)
     check(connection.pauseTime != 0L) { "The unused slot is awake already" }
     show(activity) { ExpressiveAuthScreen(accountSlot = 1, canCancel = true) {} }
-    await("login page") { has("输入手机号") }
+    await("login page") { has("添加账号") }
     check(connection.pauseTime == 0L) { "The login page lets its connection go to sleep" }
     show(activity) { Text("离开登录页") }
-    await("login page closed") { has("离开登录页") && !has("输入手机号") }
+    await("login page closed") { has("离开登录页") && !has("添加账号") }
     check(connection.pauseTime != 0L) { "The connection stays awake without the login page" }
 }
 

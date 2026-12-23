@@ -112,10 +112,10 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
             CachedChatBody(secret, Result.success(rows), store, autoOpenSearch = true,
                 messageActions = ChatMessageActions(), onJumpToMessage = { error("Unexpected lookup") }, onRefresh = {})
         }
-        await("local search") { hasDescription("关闭搜索") }
+        await("local search") { hasDescription("返回") }
         search("本机")
-        await("local results") { has("私密聊天仅搜索已加载的本机消息") && nodes().any { it.text?.startsWith("命中") == true } }
-        check(!has("云端搜索"))
+        await("local results") { nodes().any { it.text?.startsWith("1 / ") == true } }
+        check(!hasDescription("正在搜索"))
         progress("same-chat and cross-topic inline replacements require a fresh decision")
         store.write(key, original)
         store.write(other, original)
@@ -170,7 +170,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
         store.write(key, original)
         runOnMainSync {
             val recorder = VoiceRecorderController(activity, key, store)
-            recorder.onVoiceReady = { store.write(key, store.read(key).withAttachments(listOf(it))) }
+            recorder.onVoiceReady = { voice, _ -> store.write(key, store.read(key).withAttachments(listOf(voice))) }
             recorder.enter()
             recorder.attachRecorded()
             check(recorder.replace == original)
@@ -202,7 +202,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
         }
         fillPoll()
         tap(Ex.send)
-        await("poll destination and post") { has("确认发送投票") && nodes().any { it.text?.contains("帖子 #16") == true } }
+        await("poll destination and post") { has("发送这个投票？") && nodes().any { it.text?.contains("帖子 #16") == true } }
         tap(Ex.cancel)
         await("poll restored") { fields().map { it.text.toString() }.containsAll(listOf("周末活动", "跑步", "游泳")) }
         progress("channel poll survives permission failure, loss of posting rights and manual retry")
@@ -218,7 +218,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
         }
         await("comment editor") { hasDescription("发送") }
         tapDescription("发送")
-        await("comment review") { has("确认发布评论") && has(sender.destination()) }
+        await("comment review") { has("发布这条评论？") && has(sender.destination()) }
         tap("取消")
         check(calls.get() == 0 && store.read(thread).text == "新评论")
         val field = nodes().first { it.className == "android.widget.EditText" }
@@ -228,9 +228,9 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
         for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
             sendKeySync(KeyEvent(time, time, action, KeyEvent.KEYCODE_ENTER, 0, KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON))
         }
-        await("keyboard review") { has("确认发布评论") && has("确认发送") }
+        await("keyboard review") { has("发布这条评论？") }
         check(calls.get() == 0)
-        tap("确认发送")
+        tap("发布")
         await("exactly one comment submission") { calls.get() == 1 && store.read(thread).submission.isNotEmpty() }
     } finally {
         show(activity) { Text("核对完成") }
@@ -291,18 +291,18 @@ private fun ReadOnlyDialogsCheck.checkChannelPollPermissions(
             CachedChatBody(key, Result.success(emptyList()), store, business = business, confirmBeforeSend = true,
                 bottomBarMode = mode, onRefresh = {})
         }
-        await("channel composer") { hasDescription("附件与工具") }
-        tapDescription("附件与工具")
-        tap("发起投票")
+        await("channel composer") { hasDescription("添加附件") }
+        tapDescription("添加附件")
+        tap("投票")
         fillPoll()
         tap(Ex.send)
-        await("channel poll review") { has("确认发送投票") && has("周末活动") }
+        await("channel poll review") { has("发送这个投票？") && has("周末活动") }
         connect(ConnectionsManager.ConnectionStateWaitingForNetwork)
-        await("review offline") { has(CHAT_PERMISSION_WAITING) && disabled("确认发送") && !has("重试加载权限") }
+        await("review offline") { has(CHAT_PERMISSION_WAITING) && disabled(Ex.send) && !has("重试加载权限") }
         connect(ConnectionsManager.ConnectionStateConnected)
-        await("retry in review") { has("本次权限核对失败。") && disabled("确认发送") && has("重试加载权限") }
+        await("retry in review") { has("本次权限核对失败。") && disabled(Ex.send) && has("重试加载权限") }
         tap("重试加载权限")
-        await("lost channel post rights") { has(denied) && disabled("确认发送") && has("周末活动") && has("编辑 → 投票示例频道") }
+        await("lost channel post rights") { has(denied) && disabled(Ex.send) && has("周末活动") && has("编辑 → 投票示例频道") }
         tap(Ex.cancel)
         fun intact() = nodes().filter { it.className == "android.widget.EditText" }.map { it.text.toString() }
             .containsAll(listOf("周末活动", "跑步", "游泳"))
@@ -311,7 +311,9 @@ private fun ReadOnlyDialogsCheck.checkChannelPollPermissions(
         await("restored poll requires manual send") { has(Ex.send) && !disabled(Ex.send) && !has(denied) && intact() }
         check(onMain { checks == 3 && reviews == 1 && store.read(key) == LocalChatDraft() })
         tap(Ex.cancel)
-        await("back to channel") { hasDescription("附件与工具") }
+        await("asked before it is lost") { has("放弃修改？") }
+        tap("放弃")
+        await("back to channel") { hasDescription("添加附件") }
     } finally {
         show(activity) { Text("投票权限核对结束") }
         await("channel poll disposed") { has("投票权限核对结束") }
@@ -351,12 +353,12 @@ private fun ReadOnlyDialogsCheck.checkShareTopics(activity: Activity, account: D
     arrive(topic(16, "读书"))
     await("one was closed meanwhile, and one is new") { offered() == setOf("综合", "出行", "读书") }
     tap(Ex.cancel)
-    await("without a topic nothing is chosen") { has("请选择会话") }
+    await("without a topic nothing is chosen") { has(Ex.send) && !has("示例论坛 · 选择话题") && !hasDescription("移除 示例论坛 · 出行") }
     check(onMain { cancelled.targets.isEmpty() })
     val session = share()
     await("those that are known already") { offered() == setOf("综合", "出行", "读书") }
     tap("出行")
-    await("the topic is chosen") { has("发送（1）") && has("示例论坛 · 出行 · 已选择") }
+    await("the topic is chosen") { has(Ex.send) && hasDescription("移除 示例论坛 · 出行") }
     keepShot("share")
     check(onMain { session.canSubmit && session.results.isEmpty() && session.targets.single().let { it.dialogId == -forum.id && it.initialTopicId == 12L } })
 }
@@ -507,9 +509,9 @@ private fun checkSubmissionRows(folder: File, key: ChatKey, store: ChatDraftStor
         check(scheduledFailure == SubmissionFailure.Scheduled && ordinaryFailure == SubmissionFailure.Ordinary)
         val review = SubmissionReview(listOf(scheduled, failedRow))
         val hint = checkNotNull(review.hint(listOf(scheduledFailure)))
-        check("定时提交失败" in hint && "请从原消息重试" !in hint)
+        check("定时发送失败" in hint && "消息上重试" !in hint)
         val mixedHint = checkNotNull(review.hint(listOf(scheduledFailure, ordinaryFailure)))
-        check("1 项定时提交失败" in mixedHint && "1 项发送失败，请从原消息重试" in mixedHint)
+        check("1 项定时发送失败" in mixedHint && "1 项发送失败，请在会话里的那条消息上重试" in mixedHint)
         db.executeFast("UPDATE scheduled_messages_v2 SET send_state = 1 WHERE mid = -2").stepThis().dispose()
         db.executeFast("INSERT INTO randoms_v2 VALUES(-3, 31, ${key.dialogId})").stepThis().dispose()
         check(!failed()) // An error blob can outlive the remapping.
@@ -568,7 +570,7 @@ private fun checkSubmissionRows(folder: File, key: ChatKey, store: ChatDraftStor
         val entry = store.dispatchEntries(secret, "secret").single()
         db.executeFast("UPDATE messages_v2 SET send_state = 2 WHERE mid = -51").stepThis().dispose()
         check(failed(entry, secret, "secret"))
-        check(store.recovery(secret, "secret").hint(listOf(SubmissionFailure.Ordinary))?.contains("请从原消息重试") == true && store.read(secret) == secretDraft)
+        check(store.recovery(secret, "secret").hint(listOf(SubmissionFailure.Ordinary))?.contains("请在会话里的那条消息上重试") == true && store.read(secret) == secretDraft)
         text.send_state = 0
         putSecret()
         check(!failed(entry, secret, "secret"))

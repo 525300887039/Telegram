@@ -20,33 +20,82 @@ class ChatSearchPagingTest {
 
     @Test fun oneCharacterStepsToHit51AfterARetryWithoutMovingPastTheEnd() = runBlocking {
         val state = ChatSearchState()
+        var shown = 0
+        fun found() = findMessages(key, emptyList(), "字", state, shown)
+        fun count() = searchCount(state, found(), secret = false)
+        fun step(older: Boolean): Int? = found().next(older)?.also { shown = it }
         state.request(key, " 字 ")
         val first = checkNotNull(state.pending)
         assertEquals("字", first.query)
         assertEquals(50, first.limit)
         assertEquals(0, first.offsetId)
+        assertNull("nothing to say while it is on its way", count())
         state.request(key, "字")
         assertSame(first, state.pending)
         assertEquals(200, state.answer(ChatSearchPage((200 downTo 151).map(::hit), total = 51)))
-        repeat(49) { assertEquals(199 - it, state.step(older = true)) }
+        assertEquals("51 条", count())
+        repeat(50) { assertEquals(200 - it, step(older = true)) }
+        assertEquals("50 / 51", count())
+        assertNull(found().next(older = true))
+        assertTrue("the server knows more", state.leavesOut(null))
+        state.goesOn = true
         state.request(key, "字")
         val second = checkNotNull(state.pending)
         assertEquals(151, second.offsetId)
         assertNull(state.load(second) { error("连接中断") })
         assertTrue(state.error.orEmpty().contains("连接中断"))
-        assertEquals(49, state.cursor)
+        assertEquals("50 / 51", count())
         assertEquals(50, state.hits.size)
         state.request(key, "字")
         assertEquals(second.offsetId, state.pending?.offsetId)
         assertNull(state.error)
+        assertTrue("a second try still leads there", state.goesOn)
         assertEquals(150, state.answer(ChatSearchPage(listOf(hit(151), hit(150), hit(150)), total = 51)))
         assertEquals((200 downTo 150).toList(), state.hits.map { it.id })
-        assertEquals(50, state.cursor)
         assertFalse(state.hasMore)
-        assertNull(state.step(older = true))
-        assertEquals(151, state.step(older = false))
+        assertFalse(state.leavesOut(null))
+        assertEquals(150, step(older = true))
+        assertEquals("51 / 51", count())
+        assertNull(step(older = true))
+        assertEquals(151, step(older = false))
         state.request(key, "字")
         assertNull(state.pending)
+        state.cancel()
+        assertFalse(state.goesOn)
+    }
+
+    @Test fun whatIsLoadedAndWhatTheServerSaysIsOneList() = runBlocking {
+        fun said(id: Int, text: String = "字") = CachedMessage(id, text, 1_700_000_000 + id, mine = false, replyable = true, senderId = 43, sender = "字先生")
+        // One that did not go out yet, one that only this phone finds, one that does not match, an album and one from before what the server has told of.
+        val album = ChatDisplayItem.Album(5, said(81, ""), listOf(said(80), said(81, "")))
+        val rows = listOf(said(-3), said(90), said(85, "别的")).map { ChatDisplayItem.Single(it) } + album + ChatDisplayItem.Single(said(60))
+        val state = ChatSearchState()
+        fun found(shown: Int) = findMessages(key, rows, "字", state, shown)
+        assertEquals("a name is no match", listOf(90, 81, 60), found(0).ids)
+        assertEquals(90, found(0).next(older = true))
+        assertEquals("3 条", searchCount(state, found(0), secret = false))
+        assertEquals("2 / 3", searchCount(state, found(80), secret = false))
+        state.request(key, "字")
+        state.answer(ChatSearchPage(listOf(hit(100), hit(80), hit(70)), total = 5))
+        assertEquals("the server names the picture with the words", listOf(100, 90, 80, 70, 60), found(0).ids)
+        assertEquals("the reader stays where he is", "3 / 5", searchCount(state, found(81), secret = false))
+        assertEquals(70, found(81).next(older = true))
+        assertFalse(state.leavesOut(70))
+        assertEquals(60, found(70).next(older = true))
+        assertTrue("there can be others before that one", state.leavesOut(60))
+        assertEquals("so nobody knows its place", "5 条", searchCount(state, found(60), secret = false))
+        assertEquals("a quote led to a message that is none of them", 80, found(85).next(older = true))
+        assertEquals(90, found(85).next(older = false))
+    }
+
+    @Test fun aSearchThatFindsNothingSaysSo() = runBlocking {
+        val state = ChatSearchState()
+        fun count(secret: Boolean) = searchCount(state, findMessages(key, emptyList(), "字", state, 0), secret)
+        assertNull("the server was not asked yet", count(secret = false))
+        assertEquals("已加载的消息里没有", count(secret = true))
+        state.request(key, "字")
+        state.answer(ChatSearchPage(emptyList(), total = 0))
+        assertEquals("没有找到", count(secret = false))
     }
 
     @Test fun pin101AppendsWithoutJumpingTheChat() = runBlocking {
@@ -145,25 +194,22 @@ class ChatSearchPagingTest {
         inputs.forEach(old::input)
         assertEquals(inputs, changes)
         assertNotSame(old.generation, state.generation)
-        old.load { fail("旧按钮取消了新定位") }
+        old.load()
         old.filter(ChatSearchFilters(sender = ChatSearchSender(43, "甲")))
         old.perform { fail("旧按钮关闭了新搜索") }
         assertNull(state.pending)
         assertEquals("你好", query)
         assertFalse(state.filters.active)
-        val current = controls()
-        current.load {}
+        controls().load()
         val replacement = checkNotNull(state.pending)
         assertEquals("你好", replacement.query)
-        old.stepLocal(true) { fail("旧按钮移动了本地位置") }
-        old.cancel()
+        old.load()
+        old.perform { fail("旧按钮移动了列表") }
         assertSame(replacement, state.pending)
         state.answer(ChatSearchPage(listOf(hit(99), hit(98))))
-        old.stepCloud(true) { fail("旧按钮移动了云端位置") }
-        assertEquals(0, state.cursor)
-        var jumped = 0
-        controls().stepCloud(true) { jumped = it }
-        assertEquals(98, jumped)
+        var steps = 0
+        controls().perform { steps++ }
+        assertEquals(1, steps)
     }
 
     @Test fun aFilterChangeRetiresRetryAndInputAndFocusLossCanCommitANewerEdit() = runBlocking {
@@ -173,12 +219,12 @@ class ChatSearchPagingTest {
             state.reset(filters)
             query = text
         }, hide)
-        controls().load {}
+        controls().load()
         state.load(checkNotNull(state.pending)) { error("断线") }
         val retry = controls()
         val next = ChatSearchFilters(sender = ChatSearchSender(43, "甲"))
         retry.filter(next)
-        retry.load { fail("旧重试取消了新定位") }
+        retry.load()
         retry.input("过期")
         retry.filter(ChatSearchFilters())
         assertNull(state.pending)
@@ -186,9 +232,9 @@ class ChatSearchPagingTest {
         assertEquals(next, state.filters)
         lateinit var commit: ChatSearchActions
         commit = controls { commit.input("文字") }
-        commit.load { fail("失焦提交后仍发起旧搜索") }
-        assertNull(state.pending)
-        controls().load {}
+        commit.load()
+        assertNull("失焦提交后仍发起旧搜索", state.pending)
+        controls().load()
         assertEquals("文字", state.pending?.query)
         assertEquals(next, state.pending?.filters)
     }
@@ -200,21 +246,19 @@ class ChatSearchPagingTest {
             fun controls(chat: ChatKey) = ChatSearchActions(chat, state, "字", { _, _ -> fail("过期输入") }, {})
             val old = controls(key)
             state.reset() // Close, then reopen even the same text in the same frame.
-            old.load { fail("已关闭的搜索") }
+            old.load()
             old.input("旧")
             assertNull(state.pending)
             val current = controls(target)
             assertNotSame(old.generation, current.generation)
-            old.load { fail("旧账号或话题") }
-            current.load {}
+            current.load()
             assertEquals(target, state.pending?.key)
-            val busy = controls(target)
-            busy.cancel()
-            assertNull(state.pending)
-            controls(target).load {}
+            state.cancel()
+            controls(target).load()
             val replacement = checkNotNull(state.pending)
-            busy.cancel()
-            old.stepLocal(false) { fail("旧账号或话题仍可步进") }
+            old.load()
+            current.load()
+            old.perform { fail("旧账号或话题仍可步进") }
             assertSame(replacement, state.pending)
         }
     }

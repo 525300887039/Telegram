@@ -1,525 +1,76 @@
 package org.telegram.ui.expressive
 
-import android.content.Intent
-import android.net.Uri
 import android.os.Build
-import android.os.PowerManager
-import android.provider.Settings
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
-import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLRPC
 import org.telegram.tgnet.tl.TL_account
 import java.nio.charset.StandardCharsets
-
-@Composable
-internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
-    val context = LocalContext.current
-    val notifRequester = LocalNotificationPermissionRequester.current
-    val scope = rememberCoroutineScope()
-    var revision by remember { mutableIntStateOf(0) }
-    var resetting by remember { mutableStateOf(false) }
-    var confirmResetOpen by remember { mutableStateOf(false) }
-    var statusMessage by remember(accountSlot) { mutableStateOf<String?>(null) }
-    var backgroundError by remember(accountSlot) { mutableStateOf<String?>(null) }
-    var contactJoinedError by remember(accountSlot) { mutableStateOf<String?>(null) }
-
-    val nc = remember(accountSlot, revision) { NotificationsController.getInstance(accountSlot) }
-    val prefs = remember(accountSlot, revision) { MessagesController.getNotificationsSettings(accountSlot) }
-    val globalNotifyPrefs = remember(revision) { MessagesController.getGlobalNotificationsSettings() }
-
-    // P1-9: re-read system permission / battery state whenever the user returns from system settings.
-    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, accountSlot) {
-        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) revision++
-        }
-        val center = NotificationCenter.getInstance(accountSlot)
-        val delegate = NotificationCenter.NotificationCenterDelegate { _, _, _ -> revision++ }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        center.addObserver(delegate, NotificationCenter.notificationsSettingsUpdated)
-        center.addObserver(delegate, NotificationCenter.didUpdateConnectionState)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            center.removeObserver(delegate, NotificationCenter.notificationsSettingsUpdated)
-            center.removeObserver(delegate, NotificationCenter.didUpdateConnectionState)
-        }
-    }
-    val notificationsAllowed = remember(revision) { hasPostNotificationsPermission(context) }
-    val fullScreenIntentAllowed = remember(revision) {
-        if (Build.VERSION.SDK_INT < 34) true
-        else runCatching {
-            context.getSystemService(android.app.NotificationManager::class.java)?.canUseFullScreenIntent() ?: true
-        }.getOrDefault(true)
-    }
-    val pushProvider = remember(revision) {
-        runCatching { ApplicationLoader.getPushProvider() }.getOrNull()
-    }
-    val pushProviderAvailable = remember(revision) {
-        pushProvider?.let { runCatching { it.hasServices() }.getOrDefault(false) } ?: false
-    }
-    val pushProviderName = remember(revision) {
-        pushProvider?.let { runCatching { it.getLogTitle() }.getOrDefault("系统推送") } ?: "系统推送"
-    }
-    val pushTokenPresent = remember(revision) {
-        !SharedConfig.pushString.isNullOrBlank() && pushProvider?.getPushType() == SharedConfig.pushType
-    }
-    val pushRegistered = remember(accountSlot, revision) { UserConfig.getInstance(accountSlot).isRegisteredForPush }
-    val registeringForPush = remember(accountSlot, revision) { MessagesController.getInstance(accountSlot).registeringForPush }
-    val pushConnectionEnabled = remember(accountSlot, revision) {
-        runCatching { ConnectionsManager.getInstance(accountSlot).isPushConnectionEnabled() }.getOrDefault(false)
-    }
-    val backgroundRestricted = remember(revision) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) false
-        else runCatching {
-            context.getSystemService(android.app.ActivityManager::class.java)?.isBackgroundRestricted ?: false
-        }.getOrDefault(false)
-    }
-    val keepAliveOn = remember(accountSlot, revision) { ApplicationLoader.isPushServiceEnabled() }
-    fun changeBackgroundSetting(key: String, enabled: Boolean) {
-        val before = globalNotifyPrefs.all[key] as? Boolean
-        val saved = globalNotifyPrefs.edit().putBoolean(key, enabled).commit()
-        if (!saved) {
-            val restore = globalNotifyPrefs.edit()
-            if (before == null) restore.remove(key) else restore.putBoolean(key, before)
-            restore.apply()
-        }
-        backgroundError = when {
-            !saved -> "后台设置保存失败，请重试。"
-            runCatching {
-                if (key == "pushService") ApplicationLoader.startPushService() else ConnectionsManager.refreshPushConnections()
-            }.isFailure -> "配置已保存，当前未能应用。请重启应用后核对。"
-            else -> null
-        }
-        revision++
-    }
-    val ignoringBatteryOptimizations = remember(revision) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) true
-        else runCatching {
-            val pm = context.getSystemService(PowerManager::class.java)
-            pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
-        }.getOrDefault(true)
-    }
-
-    val privateOn = remember(accountSlot, revision) { nc.isGlobalNotificationsEnabled(NotificationsController.TYPE_PRIVATE) }
-    val groupOn = remember(accountSlot, revision) { nc.isGlobalNotificationsEnabled(NotificationsController.TYPE_GROUP) }
-    val channelOn = remember(accountSlot, revision) { nc.isGlobalNotificationsEnabled(NotificationsController.TYPE_CHANNEL) }
-    val reactionsOn = remember(accountSlot, revision) {
-        prefs.getBoolean("EnableReactionsMessages", true) || prefs.getBoolean("EnableReactionsStories", true)
-    }
-
-    val inAppSound = remember(accountSlot, revision) { prefs.getBoolean("EnableInAppSounds", true) }
-    val inAppVibrate = remember(accountSlot, revision) { prefs.getBoolean("EnableInAppVibrate", true) }
-    val inAppPopup = remember(accountSlot, revision) { prefs.getBoolean("EnableInAppPopup", true) }
-    val inChatSound = remember(accountSlot, revision) { prefs.getBoolean("EnableInChatSound", true) }
-    val badgeNumber = remember(accountSlot, revision) { nc.showBadgeNumber }
-    val contactJoined = remember(accountSlot, revision) { prefs.getBoolean("EnableContactJoined", true) }
-    val pinnedMessages = remember(accountSlot, revision) { prefs.getBoolean("PinnedMessages", true) }
-
-    fun toggleGlobalType(type: Int, currentlyOn: Boolean) {
-        nc.setGlobalNotificationsEnabled(type, if (!currentlyOn) 0 else Int.MAX_VALUE)
-        revision++
-    }
-
-    fun toggleBooleanPref(key: String, newValue: Boolean, after: (() -> Unit)? = null) {
-        prefs.edit().putBoolean(key, newValue).apply()
-        after?.invoke()
-        revision++
-    }
-
-    /** The server sends these messages, or does not. The switch goes back if it did not take the change. */
-    fun setContactJoined(want: Boolean) {
-        fun show(on: Boolean) = toggleBooleanPref("EnableContactJoined", on) { MessagesController.getInstance(accountSlot).enableJoined = on }
-        show(want)
-        contactJoinedError = null
-        ConnectionsManager.getInstance(accountSlot).sendRequest(TL_account.setContactSignUpNotification().apply { silent = !want }) { _, error ->
-            if (error != null) AndroidUtilities.runOnUIThread {
-                if (prefs.getBoolean("EnableContactJoined", true) == want) show(!want)
-                contactJoinedError = formatExpressiveRpcError(ExpressiveRpcException(error.code, error.text.orEmpty()), "设置失败，请重试")
-            }
-        }
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        item("notify-system-channel") {
-            SettingsCard("后台与推送") {
-                if (!notificationsAllowed) Text(
-                    "系统没有允许本应用发通知，新消息和来电不会提醒。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
-                if (!notificationsAllowed) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && notifRequester != null) {
-                            Button(
-                                onClick = {
-                                    scope.launch {
-                                        notifRequester()
-                                        revision++
-                                    }
-                                },
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier.weight(1f).heightIn(min = 42.dp)
-                            ) { Text("立即授权") }
-                        }
-                        FilledTonalButton(
-                            onClick = {
-                                val intent = Intent().apply {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                        action = Settings.ACTION_APP_NOTIFICATION_SETTINGS
-                                        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                                    } else {
-                                        action = Settings.ACTION_APPLICATION_DETAILS_SETTINGS
-                                        data = Uri.fromParts("package", context.packageName, null)
-                                    }
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                                runCatching { context.startActivity(intent) }
-                            },
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier.weight(1f).heightIn(min = 42.dp)
-                        ) { Text("系统通知设置") }
-                    }
-                }
-                val troubles = listOfNotNull(
-                    "$pushProviderName 不可用".takeIf { !pushProviderAvailable },
-                    when {
-                        SharedConfig.pushStringStatus.contains("FAILED", ignoreCase = true) -> "设备令牌获取失败"
-                        !pushTokenPresent -> "设备令牌未获取"
-                        else -> null
-                    },
-                    when {
-                        registeringForPush -> "当前账号正在注册"
-                        pushTokenPresent && pushRegistered -> null
-                        else -> "当前账号尚未确认注册"
-                    }
-                )
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 40.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text("推送通道状态", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                    Text(
-                        troubles.joinToString("，").ifEmpty { "正常" },
-                        Modifier.weight(1f),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.End
-                    )
-                }
-                SettingsSwitchRow(
-                    title = "后台保活服务",
-                    subtitle = "对所有账号生效，系统可能限制运行时间",
-                    checked = keepAliveOn,
-                    onCheckedChange = { changeBackgroundSetting("pushService", it) }
-                )
-                SettingsSwitchRow(
-                    title = "后台网络连接",
-                    subtitle = "对所有账号生效，可能增加耗电",
-                    checked = pushConnectionEnabled,
-                    onCheckedChange = { changeBackgroundSetting("pushConnection", it) }
-                )
-                backgroundError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-                if (!fullScreenIntentAllowed) {
-                    Text(
-                        "系统没有允许全屏来电，锁屏时来电只显示普通通知。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                    FilledTonalButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT").apply {
-                                    data = Uri.parse("package:${context.packageName}")
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                })
-                            }
-                            revision++
-                        },
-                        shape = RoundedCornerShape(14.dp)
-                    ) { Text("允许全屏来电通知") }
-                }
-                if (backgroundRestricted) {
-                    Text(
-                        "系统限制了本应用在后台运行，通知可能不及时。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                    FilledTonalButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                    data = Uri.fromParts("package", context.packageName, null)
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                })
-                            }
-                            revision++
-                        },
-                        shape = RoundedCornerShape(14.dp)
-                    ) { Text("打开应用后台设置") }
-                }
-                if (!ignoringBatteryOptimizations) Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("电池优化", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                        Text(
-                            "未加入白名单，省电模式下通知可能延迟",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    FilledTonalButton(
-                        onClick = {
-                            val opened = runCatching {
-                                val reqPerm = "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
-                                if (context.packageManager.checkPermission(reqPerm, context.packageName) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                                    context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                        data = Uri.parse("package:${context.packageName}")
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    })
-                                    true
-                                } else false
-                            }.getOrDefault(false)
-                            if (!opened) {
-                                runCatching {
-                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    })
-                                }.onFailure {
-                                    runCatching {
-                                        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                            data = Uri.fromParts("package", context.packageName, null)
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        })
-                                    }
-                                }
-                            }
-                            revision++
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                    ) { Text("去设置") }
-                }
-            }
-        }
-
-        item("notify-global") {
-            SettingsCard("消息通知") {
-                SettingsSwitchRow(
-                    title = "私聊",
-                    checked = privateOn,
-                    onCheckedChange = { toggleGlobalType(NotificationsController.TYPE_PRIVATE, privateOn) }
-                )
-                SettingsSwitchRow(
-                    title = "群组",
-                    checked = groupOn,
-                    onCheckedChange = { toggleGlobalType(NotificationsController.TYPE_GROUP, groupOn) }
-                )
-                SettingsSwitchRow(
-                    title = "频道",
-                    checked = channelOn,
-                    onCheckedChange = { toggleGlobalType(NotificationsController.TYPE_CHANNEL, channelOn) }
-                )
-                SettingsSwitchRow(
-                    title = "对我的消息的回应",
-                    checked = reactionsOn,
-                    onCheckedChange = { want ->
-                        prefs.edit()
-                            .putBoolean("EnableReactionsMessages", want)
-                            .putBoolean("EnableReactionsStories", want)
-                            .apply()
-                        nc.updateServerNotificationsSettings(NotificationsController.TYPE_REACTIONS_MESSAGES)
-                        nc.deleteNotificationChannelGlobal(NotificationsController.TYPE_REACTIONS_MESSAGES)
-                        revision++
-                    }
-                )
-                SettingsSwitchRow(
-                    title = "置顶消息",
-                    checked = pinnedMessages,
-                    onCheckedChange = { toggleBooleanPref("PinnedMessages", it) }
-                )
-                SettingsSwitchRow(
-                    title = "联系人加入 Telegram",
-                    subtitle = contactJoinedError.orEmpty(),
-                    checked = contactJoined,
-                    onCheckedChange = ::setContactJoined
-                )
-            }
-        }
-
-        item("notify-inapp") {
-            SettingsCard("使用应用时") {
-                SettingsSwitchRow(
-                    title = "提示音",
-                    checked = inAppSound,
-                    onCheckedChange = { toggleBooleanPref("EnableInAppSounds", it) }
-                )
-                SettingsSwitchRow(
-                    title = "振动",
-                    checked = inAppVibrate,
-                    onCheckedChange = { toggleBooleanPref("EnableInAppVibrate", it) }
-                )
-                SettingsSwitchRow(
-                    title = "其他聊天的新消息从上方弹出",
-                    checked = inAppPopup,
-                    onCheckedChange = { toggleBooleanPref("EnableInAppPopup", it) }
-                )
-                SettingsSwitchRow(
-                    title = "正在看的聊天的提示音",
-                    checked = inChatSound,
-                    onCheckedChange = { want ->
-                        toggleBooleanPref("EnableInChatSound", want) {
-                            nc.setInChatSoundEnabled(want)
-                        }
-                    }
-                )
-                SettingsSwitchRow(
-                    title = "桌面图标未读角标",
-                    checked = badgeNumber,
-                    onCheckedChange = { want ->
-                        nc.showBadgeNumber = want
-                        prefs.edit().putBoolean("badgeNumber", want).apply()
-                        nc.updateBadge()
-                        revision++
-                    }
-                )
-            }
-        }
-
-        item("notify-reset") {
-            Column {
-                statusMessage?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                }
-                TextButton(onClick = { confirmResetOpen = true }, enabled = !resetting) {
-                    Text(
-                        if (resetting) "正在重置通知设置…" else "重置所有通知设置",
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-            }
-        }
-    }
-
-    if (confirmResetOpen) {
-        AlertDialog(
-            onDismissRequest = { confirmResetOpen = false },
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("重置所有通知设置") },
-            text = { Text("将重置当前账号的通知设置和静音例外，保留本机后台服务与网络连接配置。是否继续？") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmResetOpen = false
-                    resetting = true
-                    statusMessage = null
-                    scope.launch {
-                        runCatching {
-                            sendExpressiveRpc(accountSlot, TL_account.resetNotifySettings())
-                        }.onSuccess {
-                            MessagesController.getInstance(accountSlot).enableJoined = true
-                            MessagesController.resetNotificationSettings(accountSlot, prefs).apply()
-                            MessagesStorage.getInstance(accountSlot).updateMutedDialogsFiltersCounters()
-                            revision++
-                            statusMessage = "已重置全部通知设置"
-                        }.onFailure { err ->
-                            statusMessage = formatExpressiveRpcError(err, "重置失败")
-                        }
-                        resetting = false
-                    }
-                }) { Text("重置", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmResetOpen = false }) { Text(Ex.cancel) }
-            }
-        )
-    }
-}
 
 @Composable
 internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
     val scope = rememberCoroutineScope()
     var sessions by remember(accountSlot) { mutableStateOf<List<TLRPC.TL_authorization>>(emptyList()) }
     var loading by remember(accountSlot) { mutableStateOf(true) }
+    var loadFailure by remember(accountSlot) { mutableStateOf<String?>(null) }
     var busyHash by remember(accountSlot) { mutableStateOf<Long?>(null) }
-    var resettingAll by remember(accountSlot) { mutableStateOf(false) }
-    var error by remember(accountSlot) { mutableStateOf<String?>(null) }
+    var endingAll by remember(accountSlot) { mutableStateOf(false) }
+    val note = remember(accountSlot) { mutableStateOf<ActionNote?>(null) }
     var confirmSingle by remember { mutableStateOf<TLRPC.TL_authorization?>(null) }
-    var confirmTerminateAll by remember { mutableStateOf(false) }
+    var confirmAll by remember { mutableStateOf(false) }
     var scannerOpen by remember { mutableStateOf(false) }
     var scannedToken by remember { mutableStateOf<ByteArray?>(null) }
     val pendingLogins = MessagesController.getInstance(accountSlot).unconfirmedAuthController
 
     fun loadSessions() {
         loading = true
-        error = null
+        loadFailure = null
         scope.launch {
             runCatching {
-                val res = sendExpressiveRpc(accountSlot, TL_account.getAuthorizations()) as TL_account.authorizations
-                res.authorizations.toList()
-            }.onSuccess { list ->
-                sessions = list
-            }.onFailure { err ->
-                error = formatExpressiveRpcError(err, "加载设备会话失败")
+                (sendExpressiveRpc(accountSlot, TL_account.getAuthorizations()) as TL_account.authorizations).authorizations.toList()
+            }.onSuccess { sessions = it }.onFailure { error ->
+                val text = failureText(error, "读取已登录的设备失败")
+                if (sessions.isEmpty()) loadFailure = text else note.value = ActionNote(text, failed = true)
             }
             loading = false
         }
     }
 
-    fun confirmMine(auth: TLRPC.TL_authorization) {
-        busyHash = auth.hash
-        error = null
+    /** Does something about the login [hash], or about all but this one. */
+    fun act(hash: Long?, failure: String, request: suspend () -> Unit, onDone: () -> Unit) {
+        if (hash != null) busyHash = hash else endingAll = true
+        note.value = null
         scope.launch {
-            runCatching {
-                confirmLogin(accountSlot, auth.hash)
-            }.onSuccess {
-                loadSessions()
-            }.onFailure { err ->
-                error = formatExpressiveRpcError(err, "确认登录失败")
-            }
+            runCatching { request() }.onSuccess { onDone() }
+                .onFailure { note.value = ActionNote(failureText(it, failure), failed = true) }
             busyHash = null
+            endingAll = false
         }
     }
 
-    LaunchedEffect(accountSlot) {
-        loadSessions()
-    }
+    LaunchedEffect(accountSlot) { loadSessions() }
 
     // P2-B1: scan a desktop / web login QR and authorize it (auth.acceptLoginToken).
-    if (scannerOpen) {
-        QrScannerDialog(
-            onResult = { text ->
-                scannerOpen = false
-                val token = parseLoginTokenFromQr(text)
-                if (token != null) scannedToken = token else error = "这不是 Telegram 登录二维码。"
-            },
-            onDismiss = { scannerOpen = false }
-        )
-    }
+    if (scannerOpen) QrScannerDialog(
+        onResult = { text ->
+            scannerOpen = false
+            val token = parseLoginTokenFromQr(text)
+            if (token != null) scannedToken = token else note.value = ActionNote("这不是 Telegram 登录二维码。", failed = true)
+        },
+        onDismiss = { scannerOpen = false }
+    )
     scannedToken?.let { token ->
         LoginTokenConfirmDialog(accountSlot, token) {
             scannedToken = null
@@ -527,216 +78,75 @@ internal fun ExpressiveSessionsSettingsScreen(accountSlot: Int) {
         }
     }
 
-    val currentSession = remember(sessions) {
-        sessions.firstOrNull { (it.flags and 1) != 0 || it.hash == 0L }
-    }
-    val otherSessions = remember(sessions, currentSession) {
-        sessions.filter { it !== currentSession }
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        item("sessions-header") {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Button(onClick = { scannerOpen = true }, shape = RoundedCornerShape(16.dp), modifier = Modifier.weight(1f)) { Text("扫码登录电脑版或网页版") }
-                    IconButton(onClick = { if (!loading) loadSessions() }) {
-                        if (loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        else Icon(ExpressiveIcons.Refresh, contentDescription = "刷新", modifier = Modifier.size(20.dp))
-                    }
-                }
-                error?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    val current = remember(sessions) { sessions.firstOrNull { (it.flags and 1) != 0 || it.hash == 0L } }
+    val others = remember(sessions, current) { sessions.filter { it !== current } }
+    SettingsPage({
+        ChatBarTools { BarButton(ExpressiveIcons.Refresh, "刷新", enabled = !loading, onClick = ::loadSessions) }
+        ActionNoteLine(note)
+    }) {
+        SettingsLine("扫码登录电脑版或网页版", tint = MaterialTheme.colorScheme.primary) { scannerOpen = true }
+        if (sessions.isEmpty()) loadFailure?.let { PageNote(it, onRetry = ::loadSessions) } ?: PageLoading()
+        current?.let { SessionRow(it) }
+        if (others.isNotEmpty()) {
+            SettingsHeading("其他设备（${others.size}）")
+            others.forEach { auth ->
+                key(auth.hash) {
+                    SessionRow(auth, busy = busyHash == auth.hash,
+                        onConfirm = { act(auth.hash, "确认登录失败", { confirmLogin(accountSlot, auth.hash) }, ::loadSessions) },
+                        onEnd = { confirmSingle = auth })
                 }
             }
-        }
-
-        currentSession?.let { cur ->
-            item("session-current") {
-                SessionCard(
-                    title = "当前设备",
-                    auth = cur,
-                    isCurrent = true,
-                    busy = false,
-                    onTerminate = {}
-                )
-            }
-        }
-
-        if (otherSessions.isNotEmpty()) {
-            item("session-others") {
-                SettingsCard("其他设备（${otherSessions.size}）") {
-                    otherSessions.forEachIndexed { idx, auth ->
-                        if (idx > 0) HorizontalDivider()
-                        SessionRow(
-                            auth = auth,
-                            isCurrent = false,
-                            busy = busyHash == auth.hash,
-                            onConfirm = { confirmMine(auth) },
-                            onTerminate = { confirmSingle = auth }
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = { confirmTerminateAll = true },
-                        enabled = !resettingAll && busyHash == null,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            if (resettingAll) "正在断开其他设备…" else "终止所有其他设备",
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-            }
-        } else if (!loading && error == null) {
-            item("session-only-this") {
-                Text(
-                    "没有其他设备登录",
-                    Modifier.padding(horizontal = 16.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            SettingsLine(
+                if (endingAll) "正在终止…" else "终止所有其他设备", tint = MaterialTheme.colorScheme.error, enabled = !endingAll && busyHash == null
+            ) { confirmAll = true }
         }
     }
 
     confirmSingle?.let { target ->
-        AlertDialog(
-            onDismissRequest = { confirmSingle = null },
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("终止设备会话") },
-            text = { Text("确认退出设备「${target.device_model.orEmpty().ifBlank { target.app_name.orEmpty() }}」的登录状态？") },
-            confirmButton = {
-                TextButton(onClick = {
-                    val victim = target
-                    confirmSingle = null
-                    busyHash = victim.hash
-                    error = null
-                    scope.launch {
-                        runCatching {
-                            val req = TL_account.resetAuthorization().apply { hash = victim.hash }
-                            sendExpressiveRpc(accountSlot, req)
-                        }.onSuccess {
-                            sessions = sessions.filter { it.hash != victim.hash }
-                            pendingLogins.forget(victim.hash)
-                        }.onFailure { err ->
-                            error = formatExpressiveRpcError(err, "终止会话失败")
-                        }
-                        busyHash = null
-                    }
-                }) { Text("终止", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmSingle = null }) { Text(Ex.cancel) }
+        AskDialog("终止「${target.device_model.orEmpty().ifBlank { target.app_name.orEmpty() }}」？", "终止", onAction = {
+            confirmSingle = null
+            act(target.hash, "终止失败", { sendExpressiveRpc(accountSlot, TL_account.resetAuthorization().apply { hash = target.hash }) }) {
+                sessions = sessions.filter { it.hash != target.hash }
+                pendingLogins.forget(target.hash)
             }
-        )
+        }, onDismiss = { confirmSingle = null }, dangerous = true) { Text("这台设备会马上退出登录。") }
     }
-
-    if (confirmTerminateAll) {
-        AlertDialog(
-            onDismissRequest = { confirmTerminateAll = false },
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("终止所有其他设备") },
-            text = { Text("除当前设备外的所有电脑、网页与其他手机客户端都将被立即退出登录。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmTerminateAll = false
-                    resettingAll = true
-                    error = null
-                    scope.launch {
-                        runCatching {
-                            sendExpressiveRpc(accountSlot, TLRPC.TL_auth_resetAuthorizations())
-                        }.onSuccess {
-                            pendingLogins.auths.filter { !it.bot }.forEach { pendingLogins.forget(it.hash) }
-                            loadSessions()
-                        }.onFailure { err ->
-                            error = formatExpressiveRpcError(err, "批量终止会话失败")
-                        }
-                        resettingAll = false
-                    }
-                }) { Text("全部终止", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmTerminateAll = false }) { Text(Ex.cancel) }
-            }
-        )
-    }
+    if (confirmAll) AskDialog("终止所有其他设备？", "全部终止", onAction = {
+        confirmAll = false
+        act(null, "终止失败", { sendExpressiveRpc(accountSlot, TLRPC.TL_auth_resetAuthorizations()) }) {
+            pendingLogins.auths.filter { !it.bot }.forEach { pendingLogins.forget(it.hash) }
+            loadSessions()
+        }
+    }, onDismiss = { confirmAll = false }, dangerous = true) { Text("除这台以外，所有手机、电脑和网页版都会马上退出登录。") }
 }
 
+/** One device. Without [onEnd] it is this one. */
 @Composable
-private fun SessionCard(
-    title: String,
-    auth: TLRPC.TL_authorization,
-    isCurrent: Boolean,
-    busy: Boolean,
-    onTerminate: () -> Unit
-) {
-    SettingsCard(title) {
-        SessionRow(auth = auth, isCurrent = isCurrent, busy = busy, onTerminate = onTerminate)
-    }
-}
-
-@Composable
-private fun SessionRow(
-    auth: TLRPC.TL_authorization,
-    isCurrent: Boolean,
-    busy: Boolean,
-    onConfirm: (() -> Unit)? = null,
-    onTerminate: () -> Unit
-) {
-    val activeStr = remember(auth.date_active) {
-        runCatching { LocaleController.formatDateTime(auth.date_active.toLong(), true) }.getOrDefault("")
-    }
-    Row(
-        Modifier.fillMaxWidth().padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
+private fun SessionRow(auth: TLRPC.TL_authorization, busy: Boolean = false, onConfirm: () -> Unit = {}, onEnd: (() -> Unit)? = null) {
+    val active = remember(auth.date_active) { runCatching { LocaleController.formatDateTime(auth.date_active.toLong(), true) }.getOrDefault("") }
+    Row(Modifier.fillMaxWidth().padding(horizontal = LINE_EDGE, vertical = 8.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            val device = listOfNotNull(
-                auth.device_model?.takeIf { it.isNotBlank() },
-                auth.app_name?.takeIf { it.isNotBlank() }?.let { app ->
-                    val ver = auth.app_version?.takeIf { it.isNotBlank() }.orEmpty()
-                    if (ver.isNotEmpty()) "$app $ver" else app
-                }
-            ).joinToString(" · ").ifBlank { "未知设备" }
-            Text(device, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val app = listOf(auth.app_name, auth.app_version).filterNot { it.isNullOrBlank() }.joinToString(" ")
             val where = listOf(
                 listOf(auth.platform, auth.system_version).filterNot { it.isNullOrBlank() }.joinToString(" "),
                 auth.country.orEmpty(), auth.region.orEmpty(), auth.ip.orEmpty()
-            ).filter { it.isNotBlank() }.joinToString(" · ")
-            if (where.isNotEmpty()) {
-                Text(where, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            if (activeStr.isNotBlank()) {
-                Text(
-                    if (isCurrent) "在线 · $activeStr" else "最近活跃 · $activeStr",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            if (auth.unconfirmed && onConfirm != null) {
-                Text(
-                    "新登录，等待你确认。如果不是你本人操作，请立即终止。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
-                TextButton(enabled = !busy, onClick = onConfirm, contentPadding = PaddingValues(0.dp)) { Text("是我本人") }
+            )
+            Text(
+                listOf(auth.device_model.orEmpty(), app).filter { it.isNotBlank() }.joinToString(" · ").ifEmpty { "未知设备" },
+                style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis
+            )
+            Text(where.filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                if (onEnd == null) "这台设备" else "最近活跃 · $active", style = MaterialTheme.typography.labelSmall,
+                color = if (onEnd == null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (auth.unconfirmed && onEnd != null) {
+                Text("新登录，等待你确认。如果不是你本人操作，请立即终止。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                TextButton(onConfirm, enabled = !busy, contentPadding = PaddingValues(0.dp)) { Text("是我本人") }
             }
         }
-        if (!isCurrent) {
-            if (busy) {
-                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            } else {
-                TextButton(onClick = onTerminate) {
-                    Text("终止", color = MaterialTheme.colorScheme.error)
-                }
-            }
-        }
+        if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+        else if (onEnd != null) TextButton(onEnd) { Text("终止", color = MaterialTheme.colorScheme.error) }
     }
 }
 
@@ -862,7 +272,7 @@ private fun buildPrivacyInputRules(
     return out
 }
 
-private fun saveNewPasscode(accountSlot: Int, passcodeType: Int, rawSecret: String) {
+internal fun saveNewPasscode(accountSlot: Int, passcodeType: Int, rawSecret: String) {
     val salt = ByteArray(16)
     Utilities.random.nextBytes(salt)
     val passcodeBytes = rawSecret.toByteArray(StandardCharsets.UTF_8)
@@ -904,23 +314,20 @@ internal fun blockedListFooter(shown: Int, total: Int, endReached: Boolean, load
 @Composable
 internal fun ExpressivePrivacySettingsScreen(
     accountSlot: Int,
+    onOpenPeer: (ChatSelection) -> Unit = {},
     onPasscodeChanged: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var revision by remember { mutableIntStateOf(0) }
-    var savingRuleType by remember { mutableStateOf<Int?>(null) }
-    val blockOwner = remember(accountSlot) {
-        DialogAccount.of(accountSlot)
-    }
-    val blockGeneration = remember(accountSlot) { MessagesController.getInstance(accountSlot).permissionLoginGeneration }
+    val note = remember(accountSlot) { mutableStateOf<ActionNote?>(null) }
+    val blockOwner = remember(accountSlot) { DialogAccount.of(accountSlot) }
+    val controller = remember(accountSlot) { MessagesController.getInstance(accountSlot) }
+    val blockGeneration = remember(accountSlot) { controller.permissionLoginGeneration }
     var unblockingId by remember(accountSlot) { mutableStateOf<Long?>(null) }
-    var unblockError by remember(accountSlot) { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var passcodeModal by remember { mutableStateOf<PasscodeModal?>(null) }
 
     DisposableEffect(accountSlot) {
         ContactsController.getInstance(accountSlot).loadPrivacySettings(false)
-        MessagesController.getInstance(accountSlot).getBlockedPeers(true)
+        controller.getBlockedPeers(true)
         revision++
         val accCenter = NotificationCenter.getInstance(accountSlot)
         val global = NotificationCenter.getGlobalInstance()
@@ -935,414 +342,237 @@ internal fun ExpressivePrivacySettingsScreen(
         }
     }
 
-    val hasPasscode = remember(revision) { SharedConfig.passcodeHash.isNotEmpty() }
-    val useBiometric = remember(revision) { SharedConfig.useFingerprintLock }
-    val allowScreenCapture = remember(revision) { SharedConfig.allowScreenCapture }
-    val autoLockIn = remember(revision) { SharedConfig.autoLockIn }
-    val contactsController = remember(accountSlot, revision) { ContactsController.getInstance(accountSlot) }
-    val messagesController = remember(accountSlot, revision) { MessagesController.getInstance(accountSlot) }
-
-    val blockedIds = remember(accountSlot, revision) {
-        val arr = messagesController.blockePeers
-        val out = ArrayList<Long>(arr.size())
-        for (i in 0 until arr.size()) {
-            out.add(arr.keyAt(i))
-        }
-        out
-    }
-    val blockedTotal = messagesController.totalBlockedCount
-    val blockedFooter = blockedListFooter(blockedIds.size, blockedTotal, messagesController.blockedEndReached, messagesController.loadingBlockedPeers)
+    val blockedIds = remember(accountSlot, revision) { controller.blockePeers.let { peers -> (0 until peers.size()).map(peers::keyAt) } }
+    val blockedTotal = controller.totalBlockedCount
+    val blockedFooter = blockedListFooter(blockedIds.size, blockedTotal, controller.blockedEndReached, controller.loadingBlockedPeers)
     var blockedAskedAt by remember(accountSlot) { mutableIntStateOf(-1) }
     fun loadBlocked() {
-        messagesController.getBlockedPeers(messagesController.totalBlockedCount < 0)
+        controller.getBlockedPeers(controller.totalBlockedCount < 0)
         revision++
     }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        item("privacy-passcode") {
-            SettingsCard("应用密码锁") {
-                if (hasPasscode) Text(
-                    "已开启（${if (SharedConfig.passcodeType == SharedConfig.PASSCODE_TYPE_PIN) "4 位 PIN 码" else "自定义密码"}）",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (!hasPasscode) {
-                    Button(
-                        onClick = { passcodeModal = PasscodeModal.Enable },
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
-                    ) { Text("开启密码锁") }
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(
-                            onClick = { passcodeModal = PasscodeModal.VerifyChange },
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier.weight(1f).heightIn(min = 42.dp)
-                        ) { Text("修改密码") }
-                        OutlinedButton(
-                            onClick = { passcodeModal = PasscodeModal.VerifyDisable },
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier.weight(1f).heightIn(min = 42.dp)
-                        ) { Text("关闭密码锁", color = MaterialTheme.colorScheme.error) }
-                    }
-                    FilledTonalButton(
-                        onClick = {
-                            SharedConfig.appLocked = true
-                            SharedConfig.saveConfig()
-                            onPasscodeChanged()
-                        },
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp)
-                    ) { Text("立即锁定应用") }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        SettingsSwitchRow(
-                            title = "使用生物识别解锁",
-                            checked = useBiometric,
-                            onCheckedChange = { want ->
-                                SharedConfig.useFingerprintLock = want
-                                SharedConfig.saveConfig()
-                                revision++
-                            }
-                        )
-                    }
-                    SettingsSwitchRow(
-                        title = "允许截屏与最近任务预览",
-                        checked = allowScreenCapture,
-                        onCheckedChange = { want ->
-                            SharedConfig.allowScreenCapture = want
-                            SharedConfig.saveConfig()
-                            ExpressiveSecureState.bump()
-                            revision++
-                        }
-                    )
-                    SettingsChoices("自动锁定") {
-                        listOf(
-                            0 to "关闭",
-                            60 to "1 分钟",
-                            300 to "5 分钟",
-                            3600 to "1 小时",
-                            18000 to "5 小时"
-                        ).forEach { (sec, label) ->
-                            FilterChip(
-                                selected = autoLockIn == sec,
-                                onClick = {
-                                    SharedConfig.autoLockIn = sec
-                                    SharedConfig.saveConfig()
-                                    revision++
-                                },
-                                label = { Text(label) },
-                                shape = RoundedCornerShape(14.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        item("privacy-two-step") {
-            TwoStepPasswordCard(accountSlot)
-        }
-
-        item("privacy-extras") {
-            PrivacyExtrasCard(accountSlot)
-        }
-
-        item("privacy-rules") {
-            SettingsCard("隐私可见性") {
-                error?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
-                CORE_PRIVACY_ITEMS.forEach { item ->
-                    val existingRules = contactsController.getPrivacyRules(item.rulesType)
-                    val level = parsePrivacyLevel(existingRules)
-                    val savingThis = savingRuleType == item.rulesType || level == null
-                    // On a narrow screen the choices go below the title.
-                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Row(
-                            Modifier.align(Alignment.CenterVertically),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(item.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            if (savingThis) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PrivacyLevel.entries.forEach { option ->
-                                FilterChip(
-                                    selected = level == option,
-                                    enabled = savingRuleType == null && level != null,
-                                    onClick = {
-                                        if (level == option) return@FilterChip
-                                        savingRuleType = item.rulesType
-                                        error = null
-                                        scope.launch {
-                                            runCatching {
-                                                val req = TL_account.setPrivacy().apply {
-                                                    key = item.keyFactory()
-                                                    rules = buildPrivacyInputRulesSafely(accountSlot, existingRules, option, messagesController)
-                                                }
-                                                val res = sendExpressiveRpc(accountSlot, req) as TL_account.privacyRules
-                                                messagesController.putUsers(res.users, false)
-                                                messagesController.putChats(res.chats, false)
-                                                contactsController.setPrivacyRules(res.rules, item.rulesType)
-                                            }.onSuccess {
-                                                revision++
-                                            }.onFailure { err ->
-                                                error = formatExpressiveRpcError(err, "更新「${item.title}」失败")
-                                            }
-                                            savingRuleType = null
-                                        }
-                                    },
-                                    label = { Text(option.label, style = MaterialTheme.typography.labelMedium) },
-                                    shape = RoundedCornerShape(14.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        item("privacy-blocked") {
-            SettingsCard(if (blockedTotal < 0 && blockedIds.isEmpty()) "黑名单管理" else "黑名单管理（${maxOf(blockedTotal, blockedIds.size)}）") {
-                if (blockedFooter == BlockedListFooter.Empty) Text(
-                    "黑名单为空。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                unblockError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-            }
-        }
-        items(blockedIds, key = { "blocked-$it" }) { peerId ->
-            val user = if (peerId > 0) messagesController.getUser(peerId) else null
-            val chat = if (peerId < 0) messagesController.getChat(-peerId) else null
-            val peerObj = user ?: chat
-            val name = DialogObject.getDialogTitle(peerObj).ifBlank { "用户 $peerId" }
-            val kind = when {
-                peerId > 0 -> PeerKind.User
-                chat != null && ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
-                else -> PeerKind.Group
-            }
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    ExpressiveAvatar(name, peerId, kind, localAvatarFile(accountSlot, peerObj), size = 38.dp)
-                    Text(name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    TextButton(
-                        enabled = unblockingId == null,
-                        onClick = {
-                            val target = PermissionTarget(ChatKey(blockOwner, peerId), blockGeneration)
-                            unblockingId = peerId
-                            unblockError = null
-                            scope.launch {
-                                try {
-                                    unblockAndVerifyPeer(target)
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (failure: Exception) {
-                                    unblockError = failure.message ?: "解除屏蔽结果尚未确认，请刷新后重试。"
-                                    if (target.isCurrent()) messagesController.getBlockedPeers(true)
-                                } finally {
-                                    unblockingId = null
-                                    revision++
-                                }
-                            }
-                        }
-                    ) {
-                        Text(if (unblockingId == peerId) "处理中…" else "解除屏蔽")
-                    }
-                }
-            }
-        }
-        if (blockedFooter != BlockedListFooter.None && blockedFooter != BlockedListFooter.Empty) item("privacy-blocked-footer") {
-            if (blockedFooter == BlockedListFooter.LoadMore) LaunchedEffect(blockedIds.size) {
-                // Scrolling here loads the next page, once per list size: after a failure the button is the way on.
-                if (blockedAskedAt != blockedIds.size) {
-                    blockedAskedAt = blockedIds.size
-                    loadBlocked()
-                }
-            }
-            FilledTonalButton(
-                onClick = { loadBlocked() },
-                enabled = blockedFooter != BlockedListFooter.Loading,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
-            ) {
-                Text(when (blockedFooter) {
-                    BlockedListFooter.Loading -> "正在读取…"
-                    BlockedListFooter.Retry -> "读取失败，点按重试"
-                    else -> "加载更多"
-                })
+    fun unblock(peerId: Long) {
+        val target = PermissionTarget(ChatKey(blockOwner, peerId), blockGeneration)
+        unblockingId = peerId
+        note.value = null
+        scope.launch {
+            try {
+                unblockAndVerifyPeer(target)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                note.value = ActionNote(failureText(failure, "没有解除屏蔽"), failed = true)
+                if (target.isCurrent()) controller.getBlockedPeers(true)
+            } finally {
+                unblockingId = null
+                revision++
             }
         }
     }
 
-    passcodeModal?.let { modal ->
-        PasscodeConfigDialog(
-            modal = modal,
-            onDismiss = { passcodeModal = null },
-            onNext = { next ->
-                if (next != null) {
-                    passcodeModal = next
-                } else {
-                    passcodeModal = null
-                    revision++
-                    onPasscodeChanged()
+    Column(Modifier.fillMaxSize()) {
+        ActionNoteLine(note)
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = SETTINGS_PADDING) {
+            item("passcode") { PasscodeLines(accountSlot, revision) { revision++; onPasscodeChanged() } }
+            item("two-step") { TwoStepPasswordLines(accountSlot, note) }
+            item("rules") { PrivacyRuleLines(accountSlot, revision, note) { revision++ } }
+            item("extras") { PrivacyExtrasLines(accountSlot, note) }
+            item("blocked") {
+                SettingsHeading(if (blockedTotal < 0 && blockedIds.isEmpty()) "黑名单" else "黑名单（${maxOf(blockedTotal, blockedIds.size)}）")
+            }
+            items(blockedIds, key = { "blocked-$it" }) { peerId ->
+                val peer = remember(peerId, revision) { peerSelection(blockOwner, peerId) }
+                PeerRow(peer.name, peerId, peer.kind, "", onClick = { onOpenPeer(peer) }, end = {
+                    TextButton({ unblock(peerId) }, enabled = unblockingId == null) { Text(if (unblockingId == peerId) "处理中…" else "解除屏蔽") }
+                })
+            }
+            item("blocked-end") {
+                when (blockedFooter) {
+                    BlockedListFooter.None -> Unit
+                    BlockedListFooter.Empty -> PageNote("黑名单为空。")
+                    BlockedListFooter.Loading -> PageLoading()
+                    BlockedListFooter.Retry -> PageNote("黑名单读取失败", onRetry = ::loadBlocked)
+                    BlockedListFooter.LoadMore -> {
+                        LaunchedEffect(blockedIds.size) {
+                            // Scrolling here loads the next page, once per list size: after a failure the button is the way on.
+                            if (blockedAskedAt != blockedIds.size) {
+                                blockedAskedAt = blockedIds.size
+                                loadBlocked()
+                            }
+                        }
+                        Box(Modifier.fillMaxWidth(), Alignment.Center) { TextButton(::loadBlocked) { Text(Ex.loadMore) } }
+                    }
                 }
-            },
-            accountSlot = accountSlot
-        )
+            }
+        }
+    }
+}
+
+private fun autoLockLabel(seconds: Int) = when {
+    seconds == 0 -> "关闭"
+    seconds < 3600 -> "${seconds / 60} 分钟"
+    else -> "${seconds / 3600} 小时"
+}
+
+/** The lock of the app itself. */
+@Composable
+private fun PasscodeLines(accountSlot: Int, changes: Int, onChanged: () -> Unit) {
+    var modal by remember { mutableStateOf<PasscodeModal?>(null) }
+    val locked = remember(changes) { SharedConfig.passcodeHash.isNotEmpty() }
+    SwitchLine("应用密码锁", locked) { modal = if (it) PasscodeModal.Enable else PasscodeModal.VerifyDisable }
+    if (locked) {
+        SettingsLine("修改应用密码") { modal = PasscodeModal.VerifyChange }
+        SettingsLine("立即锁定应用") {
+            SharedConfig.appLocked = true
+            SharedConfig.saveConfig()
+            onChanged()
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            var biometric by remember { mutableStateOf(SharedConfig.useFingerprintLock) }
+            SwitchLine("使用生物识别解锁", biometric) { SharedConfig.useFingerprintLock = it; SharedConfig.saveConfig(); biometric = it }
+        }
+        // A new passcode turns this off again.
+        var capture by remember(changes) { mutableStateOf(SharedConfig.allowScreenCapture) }
+        SwitchLine("允许截屏与最近任务预览", capture) { SharedConfig.allowScreenCapture = it; SharedConfig.saveConfig(); ExpressiveSecureState.bump(); capture = it }
+        var after by remember { mutableIntStateOf(SharedConfig.autoLockIn) }
+        MenuLine("自动锁定", listOf(0, 60, 300, 3600, 18000), after, ::autoLockLabel) { SharedConfig.autoLockIn = it; SharedConfig.saveConfig(); after = it }
+    }
+    modal?.let { asked ->
+        PasscodeConfigDialog(asked, accountSlot, onDismiss = { modal = null }) { next ->
+            modal = next
+            if (next == null) onChanged()
+        }
+    }
+}
+
+/** Who can see what of this account, or reach it. */
+@Composable
+private fun PrivacyRuleLines(accountSlot: Int, changes: Int, note: MutableState<ActionNote?>, onSaved: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val contacts = remember(accountSlot) { ContactsController.getInstance(accountSlot) }
+    val controller = remember(accountSlot) { MessagesController.getInstance(accountSlot) }
+    var saving by remember(accountSlot) { mutableStateOf(emptySet<Int>()) }
+    SettingsHeading("隐私可见性")
+    CORE_PRIVACY_ITEMS.forEach { item ->
+        val known = remember(accountSlot, changes) { contacts.getPrivacyRules(item.rulesType) }
+        val level = parsePrivacyLevel(known)
+        MenuLine(item.title, PrivacyLevel.entries, level, PrivacyLevel::label, busy = item.rulesType in saving || level == null) { wanted ->
+            saving = saving + item.rulesType
+            note.value = null
+            scope.launch {
+                runCatching {
+                    val answer = sendExpressiveRpc(accountSlot, TL_account.setPrivacy().apply {
+                        key = item.keyFactory()
+                        rules = buildPrivacyInputRulesSafely(accountSlot, known, wanted, controller)
+                    }) as TL_account.privacyRules
+                    controller.putUsers(answer.users, false)
+                    controller.putChats(answer.chats, false)
+                    contacts.setPrivacyRules(answer.rules, item.rulesType)
+                }.onSuccess { onSaved() }.onFailure { note.value = ActionNote(failureText(it, "更新「${item.title}」失败"), failed = true) }
+                saving = saving - item.rulesType
+            }
+        }
     }
 }
 
 @Composable
-private fun PasscodeConfigDialog(
-    modal: PasscodeModal,
-    accountSlot: Int,
-    onDismiss: () -> Unit,
-    onNext: (PasscodeModal?) -> Unit
-) {
-    val isVerify = modal == PasscodeModal.VerifyChange || modal == PasscodeModal.VerifyDisable
-    var selectedType by remember(modal) { mutableIntStateOf(SharedConfig.PASSCODE_TYPE_PIN) }
-    var firstInput by remember(modal) { mutableStateOf("") }
-    var confirmInput by remember(modal) { mutableStateOf("") }
+private fun PasscodeConfigDialog(modal: PasscodeModal, accountSlot: Int, onDismiss: () -> Unit, onNext: (PasscodeModal?) -> Unit) {
+    val verify = modal == PasscodeModal.VerifyChange || modal == PasscodeModal.VerifyDisable
+    var type by remember(modal) { mutableIntStateOf(if (verify) SharedConfig.passcodeType else SharedConfig.PASSCODE_TYPE_PIN) }
+    var secret by remember(modal) { mutableStateOf("") }
+    var repeated by remember(modal) { mutableStateOf("") }
     var error by remember(modal) { mutableStateOf<String?>(null) }
+    val pin = type == SharedConfig.PASSCODE_TYPE_PIN
+    fun typed(raw: String) = if (pin) raw.filter(Char::isDigit).take(PIN_LENGTH) else raw.take(64)
 
-    val effectiveType = if (isVerify) SharedConfig.passcodeType else selectedType
-    val isPin = effectiveType == SharedConfig.PASSCODE_TYPE_PIN
+    fun verifyTyped() {
+        // P2-A6: verification shares the lock screen's brute-force limiter.
+        val wait = currentPasscodeRetrySeconds()
+        if (wait > 0) {
+            error = "尝试次数过多，请 ${waitText(wait)}后再试。"
+            return
+        }
+        if (!SharedConfig.checkPasscode(secret)) {
+            SharedConfig.increaseBadPasscodeTries()
+            secret = ""
+            error = "当前密码错误，请重试。"
+            return
+        }
+        SharedConfig.badPasscodeTries = 0
+        if (modal == PasscodeModal.VerifyDisable) {
+            SharedConfig.passcodeHash = ""
+            SharedConfig.passcodeSalt = byteArrayOf()
+            SharedConfig.appLocked = false
+            SharedConfig.isWaitingForPasscodeEnter = false
+            SharedConfig.passcodeRetryInMs = 0
+        }
+        SharedConfig.saveConfig()
+        if (modal == PasscodeModal.VerifyDisable) {
+            MediaDataController.getInstance(accountSlot).buildShortcuts()
+            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.didSetPasscode)
+            onNext(null)
+        } else onNext(PasscodeModal.SetNewAfterVerify)
+    }
 
+    fun save() {
+        error = when {
+            pin && secret.length != PIN_LENGTH -> "请输入 $PIN_LENGTH 位数字 PIN 码。"
+            secret.isEmpty() -> "密码不能为空。"
+            secret != repeated -> "两次输入的密码不一致。"
+            else -> null
+        }
+        if (pin && secret != repeated) repeated = "" // The digits cannot be seen, so they are typed anew.
+        if (error == null) {
+            saveNewPasscode(accountSlot, type, secret)
+            onNext(null)
+        }
+    }
+
+    val leave = askingToLeave(!verify && secret.isNotEmpty(), onDismiss)
     AlertDialog(
-        onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(24.dp),
+        onDismissRequest = leave,
         title = {
-            Text(
-                when (modal) {
-                    PasscodeModal.Enable -> "开启应用密码锁"
-                    PasscodeModal.VerifyChange -> "验证当前密码"
-                    PasscodeModal.SetNewAfterVerify -> "设置新密码"
-                    PasscodeModal.VerifyDisable -> "关闭应用密码锁"
-                }
-            )
+            Text(when (modal) {
+                PasscodeModal.Enable -> "开启应用密码锁"
+                PasscodeModal.VerifyChange -> "验证当前密码"
+                PasscodeModal.SetNewAfterVerify -> "设置新密码"
+                PasscodeModal.VerifyDisable -> "关闭应用密码锁"
+            })
         },
         text = {
+            val first = rememberTypingFocus(modal, type)
+            val second = remember { FocusRequester() }
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (!isVerify) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = selectedType == SharedConfig.PASSCODE_TYPE_PIN,
-                            onClick = { selectedType = SharedConfig.PASSCODE_TYPE_PIN; firstInput = ""; confirmInput = ""; error = null },
-                            label = { Text("4 位 PIN 码") },
-                            shape = RoundedCornerShape(14.dp)
-                        )
-                        FilterChip(
-                            selected = selectedType == SharedConfig.PASSCODE_TYPE_PASSWORD,
-                            onClick = { selectedType = SharedConfig.PASSCODE_TYPE_PASSWORD; firstInput = ""; confirmInput = ""; error = null },
-                            label = { Text("自定义密码") },
-                            shape = RoundedCornerShape(14.dp)
-                        )
-                    }
+                if (!verify) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    fun choose(next: Int) { type = next; secret = ""; repeated = ""; error = null }
+                    ChoiceChip("$PIN_LENGTH 位 PIN 码", pin) { choose(SharedConfig.PASSCODE_TYPE_PIN) }
+                    ChoiceChip("自定义密码", !pin) { choose(SharedConfig.PASSCODE_TYPE_PASSWORD) }
                 }
-                OutlinedTextField(
-                    value = firstInput,
-                    onValueChange = { raw ->
-                        firstInput = if (isPin) raw.filter(Char::isDigit).take(4) else raw.take(64)
+                SecretField(
+                    secret, { raw ->
+                        secret = typed(raw)
                         error = null
+                        if (pin && secret.length == PIN_LENGTH) { if (verify) verifyTyped() else second.requestFocus() }
                     },
-                    label = { Text(if (isVerify) "当前${if (isPin) " PIN 码" else "密码"}" else "输入${if (isPin) " 4 位 PIN 码" else "新密码"}") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = if (isPin) KeyboardType.NumberPassword else KeyboardType.Password),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    if (verify) "当前密码" else "新密码", Modifier.focusRequester(first), digits = pin, onDone = if (verify) ::verifyTyped else null
                 )
-                if (!isVerify) {
-                    OutlinedTextField(
-                        value = confirmInput,
-                        onValueChange = { raw ->
-                            confirmInput = if (isPin) raw.filter(Char::isDigit).take(4) else raw.take(64)
-                            error = null
-                        },
-                        label = { Text("再次输入确认") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = if (isPin) KeyboardType.NumberPassword else KeyboardType.Password),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                error?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
+                if (!verify) SecretField(
+                    repeated, { raw ->
+                        repeated = typed(raw)
+                        error = null
+                        if (pin && repeated.length == PIN_LENGTH) save()
+                    },
+                    "再输一次", Modifier.focusRequester(second), digits = pin, onDone = ::save
+                )
+                error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                // P2-A6: verification shares the lock screen's brute-force limiter.
-                val retrySec = currentPasscodeRetrySeconds()
-                if ((modal == PasscodeModal.VerifyChange || modal == PasscodeModal.VerifyDisable) && retrySec > 0) {
-                    error = "尝试次数过多，请在 $retrySec 秒后重试。"
-                    return@TextButton
-                }
-                when (modal) {
-                    PasscodeModal.VerifyChange -> {
-                        if (SharedConfig.checkPasscode(firstInput)) {
-                            SharedConfig.badPasscodeTries = 0
-                            SharedConfig.saveConfig()
-                            onNext(PasscodeModal.SetNewAfterVerify)
-                        } else {
-                            SharedConfig.increaseBadPasscodeTries()
-                            error = "当前密码错误，请重试。"
-                        }
-                    }
-                    PasscodeModal.VerifyDisable -> {
-                        if (SharedConfig.checkPasscode(firstInput)) {
-                            SharedConfig.passcodeHash = ""
-                            SharedConfig.passcodeSalt = byteArrayOf()
-                            SharedConfig.appLocked = false
-                            SharedConfig.isWaitingForPasscodeEnter = false
-                            SharedConfig.badPasscodeTries = 0
-                            SharedConfig.passcodeRetryInMs = 0
-                            SharedConfig.saveConfig()
-                            MediaDataController.getInstance(accountSlot).buildShortcuts()
-                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.didSetPasscode)
-                            onNext(null)
-                        } else {
-                            SharedConfig.increaseBadPasscodeTries()
-                            error = "当前密码错误，请重试。"
-                        }
-                    }
-                    PasscodeModal.Enable, PasscodeModal.SetNewAfterVerify -> {
-                        if (isPin && firstInput.length != 4) {
-                            error = "请输入 4 位数字 PIN 码。"
-                            return@TextButton
-                        }
-                        if (!isPin && firstInput.isEmpty()) {
-                            error = "密码不能为空。"
-                            return@TextButton
-                        }
-                        if (firstInput != confirmInput) {
-                            error = "两次输入的密码不一致。"
-                            return@TextButton
-                        }
-                        saveNewPasscode(accountSlot, selectedType, firstInput)
-                        onNext(null)
-                    }
-                }
-            }) { Text(if (modal == PasscodeModal.VerifyDisable) "关闭密码锁" else if (isVerify) "下一步" else "保存") }
+            val off = modal == PasscodeModal.VerifyDisable
+            TextButton(
+                if (verify) ::verifyTyped else ::save,
+                colors = if (off) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors()
+            ) { Text(if (off) "关闭密码锁" else if (verify) "下一步" else Ex.save) }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(Ex.cancel) }
-        }
+        dismissButton = { TextButton(leave) { Text(Ex.cancel) } }
     )
 }

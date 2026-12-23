@@ -3,7 +3,9 @@ package org.telegram.debug
 import org.telegram.ui.expressive.*
 
 import android.app.Activity
+import android.app.Instrumentation
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
@@ -80,13 +82,9 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
     }
     try {
         progress("content URI import, type validation, private scope, durable attachment, photo/video/document parameters")
-        for ((kind, mime) in listOf(MediaKind.Photo to "*/*", MediaKind.Video to "video/*", MediaKind.Document to "*/*")) {
-            val intent = attachmentIntent(kind)
-            check(intent.action == android.content.Intent.ACTION_OPEN_DOCUMENT && intent.type == mime && intent.hasCategory(android.content.Intent.CATEGORY_OPENABLE))
-            if (kind == MediaKind.Photo) {
-                check(intent.getStringArrayExtra(android.content.Intent.EXTRA_MIME_TYPES)?.contentEquals(arrayOf("image/*", "video/*")) == true)
-                check(intent.getBooleanExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, false))
-            }
+        filePickerIntent().let { intent ->
+            check(intent.action == android.content.Intent.ACTION_OPEN_DOCUMENT && intent.type == "*/*" && intent.hasCategory(android.content.Intent.CATEGORY_OPENABLE))
+            check(intent.getBooleanExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, false))
         }
         runBlocking {
             check(runCatching { importAttachment(fixtureContext, key, Uri.fromFile(file), MediaKind.Document) }.isFailure)
@@ -420,7 +418,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         runOnMainSync {
             checkNotNull(composeView(activity.window.decorView)).setContent {
                 CompositionLocalProvider(androidx.compose.ui.platform.LocalContext provides fixtureContext,
-                    LocalAttachmentPicker provides { result.await() }) {
+                    LocalMultiAttachmentPicker provides { listOfNotNull(result.await()) }) {
                     val picker = rememberAttachmentPickerController(target, picked) { writes++; picked = it }
                     Column(Modifier.fillMaxSize().systemBarsPadding()) {
                         TextButton(onClick = { picker.pick(MediaKind.Document) }) { Text("选择测试附件") }
@@ -444,43 +442,56 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         var cancelPick = false
         runOnMainSync {
             checkNotNull(composeView(activity.window.decorView)).setContent {
-                CompositionLocalProvider(androidx.compose.ui.platform.LocalContext provides fixtureContext, LocalAttachmentPicker provides { kind -> if (cancelPick) null else uri(if (kind == MediaKind.Photo) image else if (kind == MediaKind.Video) video else file) }) {
+                CompositionLocalProvider(androidx.compose.ui.platform.LocalContext provides fixtureContext, LocalMultiAttachmentPicker provides { kind -> if (cancelPick) emptyList() else listOf(uri(if (kind == MediaKind.Photo) image else file)) }) {
                     MaterialExpressiveTheme { Column(Modifier.fillMaxSize().systemBarsPadding()) {
                         CachedChatBody(key, Result.success(rows), store, business = business, confirmBeforeSend = true, onRefresh = {})
                     } }
                 }
             }
         }
-        await("tools button") { hasDescription("附件与工具") }
-        tapDescription("附件与工具")
-        await("picker actions") { has("选择照片/视频") }
-        tap("选择照片/视频"); await("selected image preview") { viewerOpen() && nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
+        await("attach button") { hasDescription("添加附件") }
+        tapDescription("添加附件")
+        await("picker actions") { has("照片和视频") }
+        tap("照片和视频"); await("the picked image waits above the field") { hasDescription("发送附件") }
+        val original = store.read(key)
+        check(original.attachment?.kind == MediaKind.Photo && !viewerOpen()) { "A preview opened by itself" }
+        val imageName = checkNotNull(original.attachment).name
+        tapDescription("预览 $imageName"); await("selected image preview") { viewerOpen() && nodes().any { it.contentDescription?.toString() == "全屏本机图片" } }
         capture("preview"); check(sends == 0)
         closeViewer(); await("selected attachment") { hasDescription("发送附件") }
-        val original = store.read(key)
-        check(original.attachment?.kind == MediaKind.Photo)
-        tapDescription("附件与工具"); tap("选择文件")
-        await("replace decision") { has("保留原附件") }
-        tap("保留原附件")
+        tapDescription("添加附件"); tap("文件")
+        await("replace decision") { has("替换已选的附件？") }
+        tap("取消")
         check(store.read(key).sameContent(original))
         cancelPick = true
-        tapDescription("附件与工具"); tap("选择文件")
-        await("confirm before selecting") { has("替换附件") }
-        tap("替换附件")
-        await("cancelled without replacing the photo") { hasDescription("发送附件") && !has("正在读取所选文件…") }
+        tapDescription("添加附件"); tap("文件")
+        await("confirm before selecting") { has("替换") }
+        tap("替换")
+        await("cancelled without replacing the photo") { hasDescription("发送附件") && !hasDescription("正在读取所选文件") }
         check(store.read(key).sameContent(original))
-        tap("移除附件"); await("removed attachment") { store.read(key).attachment == null }
+        tapDescription("移除 $imageName"); await("removed attachment") { store.read(key).attachment == null }
         cancelPick = true
-        tapDescription("附件与工具"); await("file option") { has("选择文件") }
-        tap("选择文件"); await("picker cancel finished") { !has("正在读取所选文件…") }; check(store.read(key).attachment == null && sends == 0)
+        tapDescription("添加附件"); await("file option") { has("文件") }
+        tap("文件"); await("picker cancel finished") { !hasDescription("正在读取所选文件") }; check(store.read(key).attachment == null && sends == 0)
         cancelPick = false
-        tapDescription("附件与工具"); await("file option 2") { has("选择文件") }
-        tap("选择文件"); await("file preview") { viewerOpen() && has("此文件暂不支持内置预览。") }
-        closeViewer(); await("file send action") { hasDescription("发送附件") }
-        tapDescription("发送附件"); await("file review") { has("确认发送") }; capture("confirm")
-        tap("取消"); await("confirmation canceled") { !has("确认发送") }; check(sends == 0)
-        tapDescription("发送附件"); await("confirm again") { has("确认发送") }; tap("确认发送")
-        await("media submission recorded") { sends == 1 && !has("确认发送") && store.read(key).submission.isNotEmpty() }
+        tapDescription("添加附件"); await("file option 2") { has("文件") }
+        tap("文件"); await("the file waits above the field") { hasDescription("预览 sample.txt") }
+        check(!viewerOpen()) { "A preview opened by itself" }
+        // Nothing here can show a text. An app that can gets it, and the composer stays as it is.
+        val left = java.util.Collections.synchronizedList(ArrayList<Intent>())
+        val monitor = object : Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: Intent) = Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null).also { left += Intent(intent) }
+        }
+        addMonitor(monitor)
+        try {
+            tapDescription("预览 sample.txt")
+            await("the file goes to another app") { left.size == 1 }
+        } finally { removeMonitor(monitor) }
+        check(left.single().run { action == Intent.ACTION_VIEW && type == "text/plain" } && !viewerOpen() && hasDescription("发送附件")) { "$left" }
+        tapDescription("发送附件"); await("file review") { has("发送这条消息？") }; capture("confirm")
+        tap("取消"); await("confirmation canceled") { !has("发送这条消息？") }; check(sends == 0)
+        tapDescription("发送附件"); await("confirm again") { has("发送这条消息？") }; tap("发送")
+        await("media submission recorded") { sends == 1 && !has("发送这条消息？") && store.read(key).submission.isNotEmpty() }
         check(store.read(key).attachment?.name == "sample.txt")
         runOnMainSync {
             rows = listOf(CachedMessage(-31, "失败附件", 1, true, true,
@@ -524,10 +535,10 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         tapDescription("下载失败，点按重试"); await("retry same media") { has("25%") }; check(starts == 3)
         runOnMainSync { upload = true; state = TransferState(true, .6f) }
         await("upload progress") { hasDescription("上传中 60% · 点按取消") }; capture("upload")
-        tapDescription("上传中 60% · 点按取消"); await("upload cancel review") { has("确认取消发送") }
-        tap("继续发送"); await("keep upload") { !has("确认取消发送") }; check(cancels == 1)
-        tapDescription("上传中 60% · 点按取消"); await("upload cancel again") { has("确认取消发送") }; tap("确认取消发送")
-        await("upload canceled") { cancels == 2 && !has("确认取消发送") }
+        tapDescription("上传中 60% · 点按取消"); await("upload cancel review") { has("停止发送？") }
+        tap("取消"); await("keep upload") { !has("停止发送？") }; check(cancels == 1)
+        tapDescription("上传中 60% · 点按取消"); await("upload cancel again") { has("停止发送？") }; tap("停止发送")
+        await("upload canceled") { cancels == 2 && !has("停止发送？") }
         progress("unsent albums resume once after their predecessor fails")
         checkUnsentAlbumRecovery(key.account.slot)
         progress("native upload attempt: late thumbnail progress, remount and cancellation during a storage read")
@@ -750,7 +761,7 @@ private fun ReadOnlyDialogsCheck.checkNativeUploadAttempt(activity: Activity, ke
         runOnMainSync { progress(10, 10) }
         await("last bytes without upload completion") { hasDescription("等待上传确认 · 点按取消") }
         tapDescription("等待上传确认 · 点按取消")
-        await("cancel pending at completion") { has("确认取消发送") }
+        await("cancel pending at completion") { has("停止发送？") }
         runBlocking(Dispatchers.Main) {
             val original = checkNotNull(sender.current())
             check(sender.getUploadAttempt(source.id, key.dialogId, 807L) == null)
@@ -769,7 +780,7 @@ private fun ReadOnlyDialogsCheck.checkNativeUploadAttempt(activity: Activity, ke
             check(sender.current() === original)
         }
         await("uploaded file closes cancellation while the message waits") {
-            hasDescription("等待确认") && !has("确认取消发送") && !canCancel() && !hasDescription("已发送")
+            hasDescription("等待确认") && !has("停止发送？") && !canCancel() && !hasDescription("已发送")
         }
         show(activity) { Text("滚出列表") }
         await("upload row disposed") { has("滚出列表") }
@@ -881,5 +892,6 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransferRestore() {
 }
 
 private fun transferFixtureContext(context: Context) = object : android.content.ContextWrapper(context) {
-    override fun getFilesDir(): File = File(context.filesDir, "expressive-transfer-fixtures").apply { mkdirs() }
+    // Where the app may lend files to others, like the real one.
+    override fun getFilesDir(): File = File(context.filesDir, "cache/expressive-transfer-fixtures").apply { mkdirs() }
 }

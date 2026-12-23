@@ -198,8 +198,8 @@ internal fun NewestSeenEffect(items: List<ChatDisplayItem>, position: LazyListSt
 }
 
 /** Scrolls to row [index], gliding there if [animate]. */
-internal suspend fun LazyListState.scrollToRow(index: Int, animate: Boolean) {
-    if (animate) animateScrollToItem(index) else scrollToItem(index)
+internal suspend fun LazyListState.scrollToRow(index: Int, animate: Boolean, offset: Int = 0) {
+    if (animate) animateScrollToItem(index, offset) else scrollToItem(index, offset)
 }
 
 /**
@@ -209,12 +209,52 @@ internal suspend fun LazyListState.scrollToRow(index: Int, animate: Boolean) {
 internal fun LazyListState.readingPlace(): Pair<Any?, Int> =
     layoutInfo.visibleItemsInfo.firstOrNull { it.index == firstVisibleItemIndex }?.key to firstVisibleItemScrollOffset
 
+/** Shows row [index] in the middle of the page, or from its top if it is longer than that. What is in view as a whole stays where it is. */
+internal suspend fun LazyListState.showInMiddle(index: Int, animate: Boolean = false) {
+    val room = layoutInfo.viewportEndOffset - layoutInfo.afterContentPadding
+    fun row() = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+    row()?.let { if (it.offset >= 0 && it.offset + it.size <= room) return }
+    // How high it is shows once it is there.
+    if (row() == null) scrollToRow(index, animate, if (animate) -room / 3 else 0)
+    val size = row()?.size ?: return
+    scrollToRow(index, animate, if (size < room) -(room - size) / 2 else size - room)
+}
+
 /** Shows row [index] from its top with the newer ones below it, or the end of the chat if those leave room. */
 internal suspend fun LazyListState.showFromTop(index: Int, animate: Boolean = false) {
     scrollToRow(index, animate)
     val row = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index } ?: return
-    val offset = row.size - (layoutInfo.viewportEndOffset - layoutInfo.afterContentPadding)
-    if (animate) animateScrollToItem(index, offset) else scrollToItem(index, offset)
+    scrollToRow(index, animate, row.size - (layoutInfo.viewportEndOffset - layoutInfo.afterContentPadding))
+}
+
+/** Where the reader was before something led to the message [target]: the row at the lower edge and how far it was scrolled, or 0 for the end. */
+internal data class ChatPlace(val messageId: Int, val offset: Int, val target: Int)
+
+private fun LazyListState.inView(items: List<ChatDisplayItem>): List<ChatDisplayItem> =
+    layoutInfo.visibleItemsInfo.mapNotNull { row -> items.getOrNull(row.index)?.takeIf { it.key == row.key } }
+
+/** Takes down where the reader is, to come back from the message [target]. One that is in view leads nowhere. */
+internal fun ChatScreenState.leaveFor(target: Int, position: LazyListState, items: List<ChatDisplayItem>, atEnd: Boolean) {
+    if (position.inView(items).any { it.containsMessage(target) }) return
+    val (row, offset) = position.readingPlace()
+    if (atEnd) cameFrom += ChatPlace(0, 0, target) else if (row is Int) cameFrom += ChatPlace(row, offset, target)
+}
+
+/**
+ * The place to go back to, which is forgotten with that. The arrow at the end of the page only leads to newer messages, and the
+ * back key only away from where the last jump led: whoever went on from there wants to leave the chat with it.
+ */
+internal fun ChatScreenState.takePlace(position: LazyListState, items: List<ChatDisplayItem>, secret: Boolean, byArrow: Boolean): ChatPlace? {
+    val here = position.inView(items)
+    val target = cameFrom.lastOrNull()?.target
+    if (!byArrow && here.none { it.containsMessage(target) }) cameFrom = emptyList()
+    while (cameFrom.isNotEmpty()) {
+        val place = cameFrom.last()
+        cameFrom = cameFrom.dropLast(1)
+        val newer = place.messageId == 0 || here.isEmpty() || isNewerMessage(place.messageId, here.first().lead.id, secret)
+        if (here.none { it.containsMessage(place.messageId) } && (newer || !byArrow)) return place
+    }
+    return null
 }
 
 @Composable

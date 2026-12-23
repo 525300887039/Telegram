@@ -212,12 +212,12 @@ internal fun ReadOnlyDialogsCheck.checkPicturesGoOut() {
 /** The list starts with what is in memory, goes on where it ends, and a search has the rest. */
 internal fun ReadOnlyDialogsCheck.checkForwardList(activity: Activity) {
     val far = ForwardTarget(900, "很久没聊的人")
-    var listed = 20
+    var listed = 40
     val asked = AtomicInteger()
     val gone = Collections.synchronizedList(ArrayList<Long>())
     val actions = ChatMessageActions(
         forwardTargets = { (1..listed).map { ForwardTarget(it.toLong(), "会话 $it") } },
-        moreForwardTargets = { asked.incrementAndGet(); delay(100); (listed < 60).also { more -> if (more) listed += 20 } },
+        moreForwardTargets = { asked.incrementAndGet(); delay(100); (listed < 80).also { more -> if (more) listed += 20 } },
         findForwardTargets = { query -> listOf(far, ForwardTarget(3, "会话 3")).filter { query in it.name } },
         forwardWithOptions = { _, target, _ -> gone += target.dialogId }
     )
@@ -227,20 +227,21 @@ internal fun ReadOnlyDialogsCheck.checkForwardList(activity: Activity) {
     check(asked.get() == 0) { "It reads on although the end is not in view" }
     fun list() = generateSequence(nodes().first { it.text?.startsWith("会话 ") == true }) { it.parent }.first { it.isScrollable }
     var pages = 0
-    while (!has("会话 60") && pages++ < 40) { list().performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD); settle(); SystemClock.sleep(150) }
-    check(has("会话 60")) { "The list ends early" }
+    while (!has("会话 80") && pages++ < 40) { list().performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD); settle(); SystemClock.sleep(150) }
+    check(has("会话 80")) { "The list ends early" }
     SystemClock.sleep(1500)
     check(asked.get() in 3..6) { "Asked ${asked.get()} times for more" }
 
     search("很久")
-    await("somebody who is not in the list") { has("很久没聊的人") && !has("会话 60") }
+    await("somebody who is not in the list") { has("很久没聊的人") && !has("会话 80") }
     tap("很久没聊的人")
-    await("picked") { has("转发（1）") }
-    search("")
-    await("who was picked stays in sight") { has("很久没聊的人") && has("会话 1") }
+    await("picked") { hasDescription("移除 很久没聊的人") }
     search("会话 3")
-    await("found twice, shown once") { !has("很久没聊的人") && nodes().count { it.text?.toString() == "会话 3" && it.className != "android.widget.EditText" } == 1 }
-    tap("转发（1）")
+    await("found twice, shown once") { nodes().count { it.text?.toString() == "会话 3" && it.className != "android.widget.EditText" } == 1 }
+    check(hasDescription("移除 很久没聊的人")) { "Who was picked is out of sight" }
+    search("")
+    await("all of them, from the first one") { has("会话 1") }
+    tap("转发")
     await("it goes there") { gone.toList() == listOf(900L) }
 }
 

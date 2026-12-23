@@ -67,7 +67,7 @@ internal fun ReadOnlyDialogsCheck.checkLauncherNavigation() {
     ).use { it.readBytes() }
 
     await("signed-out MAIN/LAUNCHER opens ExpressiveActivity directly with ExpressiveAuth") {
-        has("Telegram Expressive")
+        has("登录 Telegram")
     }
     settle()
     runOnMainSync {

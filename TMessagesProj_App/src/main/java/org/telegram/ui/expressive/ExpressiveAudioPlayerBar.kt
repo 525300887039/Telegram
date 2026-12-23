@@ -6,6 +6,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.telegram.messenger.DialogObject
@@ -201,41 +202,32 @@ internal fun NativeMessageAudioPlayer(accountSlot: Int, source: TLRPC.Message, m
     )
 }
 
-/** P2-B2: mini player shown at the top of the app while any voice / audio message plays. */
+/** A line above the open page, for what goes on whichever page that is. The first one takes the room of the status bar with [modifier]. */
 @Composable
-internal fun ExpressiveAudioPlayerBar(
-    modifier: Modifier = Modifier,
-    onOpenMessage: (Int, Long, Int) -> Unit
-) {
+internal fun OngoingBar(color: Color, openLabel: String, onOpen: () -> Unit, modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) =
+    Surface(color = color, contentColor = contentColorFor(color), modifier = Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.clickable(onClickLabel = openLabel, onClick = onOpen).then(modifier).padding(horizontal = 4.dp).heightIn(min = 48.dp),
+            Arrangement.spacedBy(6.dp), Alignment.CenterVertically, content
+        )
+    }
+
+/** Shown while a voice message or music plays. */
+@Composable
+internal fun ExpressiveAudioPlayerBar(modifier: Modifier = Modifier, onOpenMessage: (Int, Long, Int) -> Unit) {
     val state by rememberGlobalAudioState()
     if (!state.active) return
     val mc = MediaController.getInstance()
-    Surface(
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        modifier = modifier.fillMaxWidth()
-    ) {
-        Column {
-            Row(
-                Modifier.fillMaxWidth().clickable { onOpenMessage(state.accountSlot, state.dialogId, state.messageId) }
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                TextButton(onClick = {
-                    val obj = mc.playingMessageObject ?: return@TextButton
-                    if (state.playing) mc.pauseMessage(obj) else mc.playMessage(obj)
-                }) { Text(if (state.playing) "暂停" else "播放") }
-                Text(state.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
-                if (state.hasNext) IconButton(onClick = { mc.playNextMessage() }) {
-                    Icon(ExpressiveIcons.SkipNext, contentDescription = "下一首", modifier = Modifier.size(20.dp))
-                }
-                TextButton(onClick = { mc.setPlaybackSpeed(!state.isVoice, nextPlaybackSpeed(state.speed)) }) {
-                    Text(formatPlaybackSpeed(state.speed))
-                }
-                TextButton(onClick = { mc.cleanupPlayer(true, true) }) { Text(Ex.close) }
+    Column {
+        OngoingBar(MaterialTheme.colorScheme.secondaryContainer, "回到这条消息", { onOpenMessage(state.accountSlot, state.dialogId, state.messageId) }, modifier) {
+            BarButton(if (state.playing) ExpressiveIcons.Pause else ExpressiveIcons.Play, if (state.playing) "暂停" else "播放") {
+                mc.playingMessageObject?.let { if (state.playing) mc.pauseMessage(it) else mc.playMessage(it) }
             }
-            LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth().height(2.dp))
+            Text(state.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+            if (state.hasNext) BarButton(ExpressiveIcons.SkipNext, "下一首") { mc.playNextMessage() }
+            TextButton(onClick = { mc.setPlaybackSpeed(!state.isVoice, nextPlaybackSpeed(state.speed)) }) { Text(formatPlaybackSpeed(state.speed), color = LocalContentColor.current) }
+            BarButton(ExpressiveIcons.Close, "停止播放") { mc.cleanupPlayer(true, true) }
         }
+        LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth().height(2.dp))
     }
 }

@@ -27,7 +27,7 @@ import java.io.File
 
 private val AVATAR = 48.dp
 
-/** One line of the chat list and of what a search finds. [behind] is its colour if it has one of its own. */
+/** One line of any list of people or chats. [behind] is its colour if it has one of its own. */
 @Composable
 internal fun ChatRow(
     name: String,
@@ -37,7 +37,8 @@ internal fun ChatRow(
     avatar: @Composable BoxScope.() -> Unit,
     afterName: @Composable () -> Unit = {},
     beforeTime: @Composable () -> Unit = {},
-    second: @Composable RowScope.() -> Unit
+    end: (@Composable () -> Unit)? = null,
+    second: (@Composable RowScope.() -> Unit)?
 ) {
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(behind.takeOrElse { Color.Transparent }).then(modifier).padding(8.dp),
@@ -54,9 +55,25 @@ internal fun ChatRow(
                 beforeTime()
                 if (time.isNotEmpty()) Text(time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             }
-            Row(Modifier.heightIn(min = 20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), content = second)
+            if (second != null) Row(Modifier.heightIn(min = 20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), content = second)
         }
+        end?.invoke()
     }
+}
+
+/** The picture of somebody in a list, with a mark on it if they are [chosen] or [online]. */
+@Composable
+internal fun BoxScope.RowAvatar(
+    name: String, dialogId: Long, kind: PeerKind, file: File?, chosen: Boolean = false, online: Boolean = false, behind: Color = Color.Unspecified
+) {
+    val colors = MaterialTheme.colorScheme
+    ExpressiveAvatar(name, dialogId, kind, file, size = AVATAR)
+    val edge = BorderStroke(2.dp, behind.takeOrElse { colors.background })
+    if (chosen) Surface(Modifier.size(20.dp).align(Alignment.BottomEnd), CircleShape, colors.primary, border = edge) {
+        Icon(ExpressiveIcons.Check, contentDescription = "已选中", Modifier.padding(4.dp), tint = colors.onPrimary)
+    } else if (online) Surface(
+        Modifier.size(13.dp).align(Alignment.BottomEnd).semantics { contentDescription = "在线" }, CircleShape, Color(0xFF34C759), border = edge
+    ) {}
 }
 
 /** A chat in the list. What waits to be read stands at the end of its second line, so that the times are in one column. */
@@ -70,15 +87,7 @@ internal fun DialogListRow(row: DialogRow, selected: Boolean, open: Boolean, mod
         time = row.time,
         modifier = modifier,
         behind = behind,
-        avatar = {
-            ExpressiveAvatar(row.name, row.id, row.kind, row.avatarFile, size = AVATAR)
-            val edge = BorderStroke(2.dp, behind.takeOrElse { colors.background })
-            if (selected) Surface(Modifier.size(20.dp).align(Alignment.BottomEnd), CircleShape, colors.primary, border = edge) {
-                Icon(ExpressiveIcons.Check, contentDescription = "已选中", Modifier.padding(4.dp), tint = colors.onPrimary)
-            } else if (row.online) Surface(
-                Modifier.size(13.dp).align(Alignment.BottomEnd).semantics { contentDescription = "在线" }, CircleShape, Color(0xFF34C759), border = edge
-            ) {}
-        },
+        avatar = { RowAvatar(row.name, row.id, row.kind, row.avatarFile, selected, row.online, behind) },
         afterName = { if (row.muted) RowMark(ExpressiveIcons.Mute, "已静音") },
         beforeTime = {
             when (row.outState) {
@@ -115,13 +124,18 @@ internal fun DialogListRow(row: DialogRow, selected: Boolean, open: Boolean, mod
     }
 }
 
-/** A chat or a message that the server found. */
+/** A chat or a message that the server found. What was searched for stands out in the [snippet]. */
 @Composable
-internal fun FoundRow(name: String, time: String, text: String, dialogId: Long, kind: PeerKind, avatar: File?, lines: Int = 1, onOpen: () -> Unit) = ChatRow(
-    name, time, Modifier.clickable(onClick = onOpen), avatar = { ExpressiveAvatar(name, dialogId, kind, avatar, size = AVATAR) }
+internal fun FoundRow(name: String, time: String, snippet: Snippet, dialogId: Long, kind: PeerKind, avatar: File?, lines: Int = 1, onOpen: () -> Unit) = ChatRow(
+    name, time, Modifier.clickable(onClick = onOpen), avatar = { RowAvatar(name, dialogId, kind, avatar) }
 ) {
+    val mark = SpanStyle(color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
     Text(
-        text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        buildAnnotatedString {
+            append(snippet.text)
+            snippet.marks.forEach { addStyle(mark, it.first, it.last + 1) }
+        },
+        Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
         maxLines = lines, overflow = TextOverflow.Ellipsis
     )
 }

@@ -14,6 +14,7 @@ import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,16 +23,12 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.ViewCompositionStrategy
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -134,6 +131,13 @@ class ExpressiveActivity : FragmentActivity() {
         if (cont?.isActive == true) cont.resumeWith(Result.success(uris))
     }
 
+
+    private val galleryLauncher = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_DRAFT_ATTACHMENTS)) { uris ->
+        val cont = attachmentContinuation
+        attachmentContinuation = null
+        if (cont?.isActive == true) cont.resumeWith(Result.success(uris))
+    }
+
     private val takePictureLauncher = registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
         onCameraResult(success)
     }
@@ -185,7 +189,8 @@ class ExpressiveActivity : FragmentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        (pendingIncomingAction as? ExpressiveIncomingAction.AccountTarget)?.let {
+        // The system may close the app in the background. The chat that was open is what the reader comes back for.
+        (pendingIncomingAction as? ExpressiveIncomingAction.AccountTarget ?: nav.wayToOpenChat())?.let {
             outState.putBundle(STATE_PENDING_ROUTE, it.savedRoute())
         }
         pendingCameraPath?.let {
@@ -340,7 +345,6 @@ class ExpressiveActivity : FragmentActivity() {
                 CompositionLocalProvider(
                     LocalChatMediaActive provides mediaActive,
                     LocalChatInView provides !callWindowFlagsActive,
-                    LocalAttachmentPicker provides ::pickAttachment,
                     LocalMultiAttachmentPicker provides ::pickAttachments,
                     LocalAudioPermissionRequester provides ::requestAudioPermission,
                     LocalNotificationPermissionRequester provides ::requestNotificationPermission,
@@ -353,23 +357,21 @@ class ExpressiveActivity : FragmentActivity() {
                     val audioState = rememberGlobalAudioState()
                     val audioActive by remember(audioState) { derivedStateOf { audioState.value.active } }
                     val showAudioBar = !locked && !passcodeLocked && audioActive
+                    val callWindow = remember { CallWindow() }
                     Box(Modifier.fillMaxSize()) {
                         Column(Modifier.fillMaxSize()) {
-                            if (showAudioBar) {
-                                // Docked top bar with statusBarsPadding so it never obscures the bottom composer.
-                                ExpressiveAudioPlayerBar(
-                                    modifier = Modifier.statusBarsPadding(),
-                                    onOpenMessage = { slot, dialogId, msgId ->
-                                        pendingIncomingAction = ExpressiveIncomingAction.OpenChatById(slot, dialogId, msgId)
-                                    }
-                                )
+                            // The first of these lines takes the room of the status bar. The page begins below them.
+                            val call = callWindow.aside
+                            if (call != null) CallBar(call, { callWindow.open() }, Modifier.statusBarsPadding())
+                            if (showAudioBar) ExpressiveAudioPlayerBar(if (call == null) Modifier.statusBarsPadding() else Modifier) { slot, dialogId, msgId ->
+                                pendingIncomingAction = ExpressiveIncomingAction.OpenChatById(slot, dialogId, msgId)
                             }
                             @OptIn(ExperimentalLayoutApi::class)
                             Box(
                                 Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
-                                    .then(if (showAudioBar) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier)
+                                    .then(if (showAudioBar || call != null) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier)
                             ) {
                                 ExpressiveRootScreen(
                                     nav = nav,
@@ -395,7 +397,7 @@ class ExpressiveActivity : FragmentActivity() {
                                 )
                             }
                         }
-                        ExpressiveCallOverlay(passcodeLocked = locked, onCallPresenceChanged = ::setCallWindowFlags)
+                        ExpressiveCallOverlay(callWindow, passcodeLocked = locked, onCallPresenceChanged = ::setCallWindowFlags)
                     }
                     }
                 }
@@ -660,7 +662,8 @@ class ExpressiveActivity : FragmentActivity() {
             check(attachmentContinuation == null) { "文件选择器已打开。" }
             attachmentContinuation = cont
             try {
-                attachmentLauncher.launch(attachmentIntent(kind).apply { if (share != null) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true) })
+                if (kind == MediaKind.Photo) galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                else attachmentLauncher.launch(filePickerIntent())
             } catch (err: Exception) {
                 attachmentContinuation = null
                 cont.resumeWith(Result.failure(err))
@@ -671,8 +674,6 @@ class ExpressiveActivity : FragmentActivity() {
         }
         return uris
     }
-
-    private suspend fun pickAttachment(kind: MediaKind): Uri? = pickAttachments(kind).firstOrNull()
 
     private suspend fun pickStandaloneImage(): Uri? {
         val currentSlot = UserConfig.selectedAccount

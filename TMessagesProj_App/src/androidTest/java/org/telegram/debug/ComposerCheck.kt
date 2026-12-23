@@ -118,10 +118,10 @@ internal fun ReadOnlyDialogsCheck.checkComposerWhileSending(activity: Activity, 
     chat.refusal = null
     send()
     await("second message sent") { chat.sent.size == 2 }
-    check(!has("没有发出，放回输入框")) { "Asks at once about a message that has only just been sent" }
-    await("asks about a message that does not show up") { has("没有发出，放回输入框") && has("第二条\n第三条") }
-    tap("没有发出，放回输入框")
-    await("back in the composer") { typingInto("第二条\n第三条") && !has("没有发出，放回输入框") }
+    check(!has("放回输入框")) { "Asks at once about a message that has only just been sent" }
+    await("asks about a message that does not show up") { has("放回输入框") && has("第二条\n第三条") }
+    tap("放回输入框")
+    await("back in the composer") { typingInto("第二条\n第三条") && !has("放回输入框") }
     check(chat.sent.size == 2 && chat.draft.submission.isEmpty())
 
     chat.refusal = "交接结果未知"
@@ -129,9 +129,9 @@ internal fun ReadOnlyDialogsCheck.checkComposerWhileSending(activity: Activity, 
     send()
     await("refused after checkpoint") { has("交接结果未知") && chat.draft.submission.isNotEmpty() }
     search("下一条")
-    await("only manual review is offered for an attempted row") { has("已有 1 项尝试提交，请核对原消息，避免重复发送。") }
-    check(!has("没有发出，放回输入框") && chat.draft.text == "第二条\n第三条" && chat.draft.nextText == "下一条")
-    tap("保留提交副本，写新草稿")
+    await("only manual review is offered for an attempted row") { has("先看看会话里有没有这条，避免重复发送。") }
+    check(!has("放回输入框") && !has("再发一次") && chat.draft.text == "第二条\n第三条" && chat.draft.nextText == "下一条")
+    tap("已经发出")
     await("review keeps the next text without another send") { chat.draft.submission.isEmpty() && searchText() == "下一条" }
     check(chat.sent.size == 2 && store.submittedCopies(chat.key).contains("第二条\n第三条"))
 }
@@ -149,14 +149,14 @@ internal fun ReadOnlyDialogsCheck.checkSendingAfterLeaving(activity: Activity, s
     sendAndLeave("发完就走")
     open(activity, chat)
     android.os.SystemClock.sleep(3300)
-    check(!has("没有发出，放回输入框") && runCatching { store.restoreUnsubmitted(chat.key, chat.draft.submission) }.isFailure)
+    check(!has("放回输入框") && runCatching { store.restoreUnsubmitted(chat.key, chat.draft.submission) }.isFailure)
     leave(activity)
     runOnMainSync { chat.gate.complete(Unit) }
     await("the message goes out") { chat.sent.size == 1 }
     open(activity, chat)
-    await("review before handoff") { has("没有发出，放回输入框") }
+    await("review before handoff") { has("放回输入框") }
     runOnMainSync { store.noteHandoff(chat.key, chat.draft.submission) }
-    await("late handoff updates the open card") { has("已记录交接，请核对原消息，避免重复发送。") && !has("没有发出，放回输入框") }
+    await("late handoff updates the open card") { has("先看看会话里有没有这条，避免重复发送。") && !has("放回输入框") }
     check(chat.draft.submission.isNotEmpty() && chat.sent.size == 1)
     runOnMainSync { chat.accept() }
     await("nothing is left to send") { chat.draft.let { it.submission.isEmpty() && it.text.isEmpty() } && searchText().isEmpty() }

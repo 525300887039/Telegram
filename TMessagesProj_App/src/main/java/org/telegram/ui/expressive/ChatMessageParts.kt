@@ -10,7 +10,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,6 +85,14 @@ internal fun PeerName(text: String, onOpen: (() -> Unit)?, onLongPress: (() -> U
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
     )
+}
+
+/** A line that says that something is on its way. What comes at once does without it. */
+@Composable
+internal fun BusyLine(busy: Boolean, modifier: Modifier = Modifier) {
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(busy) { if (busy) delay(300); shown = busy }
+    if (shown) LinearProgressIndicator(modifier.fillMaxWidth())
 }
 
 /** Stands where messages are missing that the server has. */

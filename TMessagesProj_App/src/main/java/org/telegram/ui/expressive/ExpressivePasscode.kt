@@ -5,20 +5,22 @@ import android.os.Build
 import android.os.CancellationSignal
 import android.os.SystemClock
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.SharedConfig
+
+/** So many digits has a passcode of digits. */
+internal const val PIN_LENGTH = 4
 
 /**
  * P0-4: read-only by default. AndroidUtilities.needShowPasscode(true) consumes ForegroundDetector's
@@ -55,6 +57,15 @@ internal fun currentPasscodeRetrySeconds(): Int {
     return computePasscodeRetrySeconds(SharedConfig.passcodeRetryInMs, SharedConfig.lastUptimeMillis, now)
 }
 
+/** Whether a face or a finger can open the app: it was allowed to, and the device knows one. */
+private fun opensByBiometrics(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !SharedConfig.useFingerprintLock) return false
+    // Before there was a way to ask, trying is the only way to know.
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+    @Suppress("DEPRECATION")
+    return context.getSystemService(android.hardware.biometrics.BiometricManager::class.java)?.canAuthenticate() == android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS
+}
+
 @Composable
 internal fun ExpressivePasscodeGate(
     onUnlocked: () -> Unit
@@ -62,13 +73,15 @@ internal fun ExpressivePasscodeGate(
     val context = LocalContext.current
     var input by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
-    var retryRemainSec by remember { mutableIntStateOf(0) }
-    val isPin = SharedConfig.passcodeType == SharedConfig.PASSCODE_TYPE_PIN
+    /** For so many seconds nothing can be tried. */
+    var wait by remember { mutableIntStateOf(currentPasscodeRetrySeconds()) }
+    val pin = SharedConfig.passcodeType == SharedConfig.PASSCODE_TYPE_PIN
+    val biometrics = remember { opensByBiometrics(context) }
 
-    LaunchedEffect(retryRemainSec) {
-        if (retryRemainSec > 0) {
+    LaunchedEffect(wait > 0) {
+        while (wait > 0) {
             delay(1000)
-            retryRemainSec = currentPasscodeRetrySeconds()
+            wait = currentPasscodeRetrySeconds()
         }
     }
 
@@ -82,7 +95,7 @@ internal fun ExpressivePasscodeGate(
     }
 
     fun triggerBiometric(ctx: Context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !SharedConfig.useFingerprintLock) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !biometrics) return
         runCatching {
             val prompt = android.hardware.biometrics.BiometricPrompt.Builder(ctx)
                 .setTitle("解锁 Telegram Expressive")
@@ -108,86 +121,39 @@ internal fun ExpressivePasscodeGate(
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (SharedConfig.passcodeRetryInMs > 0) {
-            retryRemainSec = currentPasscodeRetrySeconds()
-        }
-        if (retryRemainSec == 0) {
-            triggerBiometric(context)
-        }
+    LaunchedEffect(Unit) { if (wait == 0) triggerBiometric(context) }
+
+    fun submit() {
+        if (wait > 0 || input.length < if (pin) PIN_LENGTH else 1) return
+        if (SharedConfig.checkPasscode(input)) return unlockNow()
+        input = ""
+        SharedConfig.increaseBadPasscodeTries()
+        wait = currentPasscodeRetrySeconds()
+        error = "密码错误，请重试"
     }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        Box(
-            Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(24.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Surface(
-                shape = RoundedCornerShape(28.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                tonalElevation = 2.dp,
-                modifier = Modifier.widthIn(max = 400.dp).fillMaxWidth()
+        Box(Modifier.fillMaxSize().systemBarsPadding().imePadding(), Alignment.Center) {
+            Column(
+                Modifier.widthIn(max = 360.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
+                Arrangement.spacedBy(14.dp), Alignment.CenterHorizontally
             ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                        Box(Modifier.size(52.dp), contentAlignment = Alignment.Center) {
-                            Icon(ExpressiveIcons.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(26.dp))
-                        }
-                    }
-                    Text("应用已锁定", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        if (isPin) "请输入 4 位 PIN 锁屏密码" else "请输入应用锁屏密码",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    OutlinedTextField(
-                        value = input,
-                        onValueChange = { next ->
-                            input = if (isPin) next.filter(Char::isDigit).take(4) else next.take(64)
-                            error = null
-                        },
-                        label = { Text(if (isPin) "PIN 码" else "密码") },
-                        singleLine = true,
-                        enabled = retryRemainSec == 0,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = if (isPin) KeyboardType.NumberPassword else KeyboardType.Password),
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    error?.let {
-                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    }
-                    if (retryRemainSec > 0) {
-                        Text("尝试次数过多，请等待 ${retryRemainSec} 秒后重试", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    }
-                    Button(
-                        onClick = {
-                            if (retryRemainSec > 0 || input.isEmpty()) return@Button
-                            if (SharedConfig.checkPasscode(input)) {
-                                unlockNow()
-                            } else {
-                                input = ""
-                                SharedConfig.increaseBadPasscodeTries()
-                                if (SharedConfig.passcodeRetryInMs > 0) {
-                                    retryRemainSec = currentPasscodeRetrySeconds().coerceAtLeast(1)
-                                }
-                                error = "密码错误，请重试"
-                            }
-                        },
-                        enabled = retryRemainSec == 0 && input.isNotEmpty(),
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    ) { Text("解锁") }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && SharedConfig.useFingerprintLock && retryRemainSec == 0) {
-                        TextButton(onClick = { triggerBiometric(context) }) {
-                            Text("使用生物识别解锁")
-                        }
-                    }
+                Icon(ExpressiveIcons.Shield, contentDescription = null, Modifier.size(36.dp), tint = MaterialTheme.colorScheme.primary)
+                Text("应用已锁定", style = MaterialTheme.typography.titleLarge)
+                SecretField(
+                    input, { next ->
+                        input = if (pin) next.filter(Char::isDigit).take(PIN_LENGTH) else next.take(64)
+                        error = null
+                        if (pin && input.length == PIN_LENGTH) submit()
+                    },
+                    if (pin) "PIN 码" else "密码", Modifier.focusRequester(rememberTypingFocus(wait == 0)), digits = pin, enabled = wait == 0, onDone = ::submit
+                )
+                (if (wait > 0) "密码错误次数过多，请 ${waitText(wait)}后再试。" else error)?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
+                // Digits are tried as soon as there are enough of them.
+                if (!pin) Button(::submit, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = wait == 0 && input.isNotEmpty(), shape = RoundedCornerShape(16.dp)) { Text("解锁") }
+                if (biometrics && wait == 0) TextButton({ triggerBiometric(context) }) { Text("使用生物识别解锁") }
             }
         }
     }

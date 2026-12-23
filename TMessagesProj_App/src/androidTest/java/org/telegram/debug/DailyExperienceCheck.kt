@@ -195,39 +195,31 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
     tapDescription("置顶消息")
     settle()
 
-    // A tap on a message opens its menu, and the menu starts the selection.
-    tap("最新一条消息 #release")
-    await("action menu with multi-select") { has("多选消息") }
-    tap("多选消息")
+    actOn("最新一条消息 #release", "选中消息")
     await("multi-select batch bar") { has("已选 1 条消息") && hasDescription("复制") && hasDescription("转发") && hasDescription("删除") }
     capture("multi-select")
 
     tapDescription("复制")
-    await("batch copy feedback") { has("已复制 1 条消息") }
+    await("copied, and the selection is over") { !has("已选 1 条消息") }
     val clip = (targetContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
         .primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
     check(clip.contains("最新一条消息") || clip.contains("第二条普通消息") || clip.contains("置顶公告内容"))
 
     // Re-enter multi-select and verify batch forward & delete confirmations
-    tap("最新一条消息 #release")
-    await("action menu again") { has("多选消息") }
-    tap("多选消息")
+    actOn("最新一条消息 #release", "选中消息")
     await("batch bar again") { hasDescription("转发") }
     tapDescription("转发")
     await("batch forward picker") { has("收藏消息") }
     tap("收藏消息")
-    // P2-B5: the advanced forward dialog selects targets with checkboxes and sends with one button.
-    await("batch forward confirm") { has("转发（1）") }
-    tap("转发（1）")
+    await("the one that was chosen") { hasDescription("移除 收藏消息") }
+    tap("转发")
     await("batch forward done") { forwardedCount == 1 }
 
-    tap("最新一条消息 #release")
-    await("action menu for delete") { has("多选消息") }
-    tap("多选消息")
+    actOn("最新一条消息 #release", "选中消息")
     await("batch bar for delete") { hasDescription("删除") }
     tapDescription("删除")
-    await("batch delete confirm") { has("确认批量删除") }
-    tap("确认批量删除")
+    await("batch delete confirm") { has("删除这条消息？") && has("同时为对方删除") }
+    tap("删除")
     await("batch delete done") { deletedIds.size == 1 }
 
     chatPrefs.edit().clear().commit()

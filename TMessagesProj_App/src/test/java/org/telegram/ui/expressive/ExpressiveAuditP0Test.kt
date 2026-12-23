@@ -206,13 +206,6 @@ class ExpressiveAuditP0Test {
 
     // ---- P0-11 profile / privacy ----
     @Test
-    fun profileBio_onlySentWhenLoadedOrEdited() {
-        assertFalse(shouldIncludeBioInProfileUpdate(bioLoaded = false, bioModified = false))
-        assertTrue(shouldIncludeBioInProfileUpdate(bioLoaded = true, bioModified = false))
-        assertTrue(shouldIncludeBioInProfileUpdate(bioLoaded = false, bioModified = true))
-    }
-
-    @Test
     fun findUnresolvedPrivacyUserIds_reportsMissingExceptionUsers() {
         val rules = listOf(
             TLRPC.TL_privacyValueAllowUsers().apply { users.addAll(listOf(1L, 2L)) },

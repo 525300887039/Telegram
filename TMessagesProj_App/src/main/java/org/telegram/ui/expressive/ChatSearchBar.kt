@@ -1,6 +1,5 @@
 package org.telegram.ui.expressive
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -16,23 +15,36 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import java.util.Calendar
 
 internal val LocalChatSearchLoader = staticCompositionLocalOf<ChatSearchLoader> { ::nativeChatSearchPage }
 
+/** The server is asked, and the list moves, once somebody has stopped typing for so long. */
+internal const val SEARCH_PAUSE_MS = 350L
+
 /** Leaving the screen cancels the RPC. A response delivered before recomposition must still own the request. */
 @Composable
-internal fun ChatSearchLoadEffect(state: ChatSearchState, onJump: ((Int) -> Unit)? = null) {
+internal fun ChatSearchLoadEffect(state: ChatSearchState, onFound: (() -> Unit)? = null) {
     val request = state.pending ?: return
     val generation = state.generation
     val loader = LocalChatSearchLoader.current
-    val jump by rememberUpdatedState(onJump)
+    val found by rememberUpdatedState(onFound)
     LaunchedEffect(request) {
         val id = state.load(request, loader)
-        if (id != null && isActive && generation === state.generation) jump?.invoke(id)
+        if (!isActive || generation !== state.generation) return@LaunchedEffect
+        if (id != null) found?.invoke()
+        // A page can have nothing in it that is shown. Whoever waits for a message does not want to hear of that.
+        else if (!request.pinnedOnly && state.pending == null && state.error == null && (state.goesOn || state.hits.isEmpty())) {
+            val waiting = state.goesOn
+            state.request(request.key, request.query)
+            state.goesOn = waiting
+        }
     }
 }
 
@@ -49,7 +61,6 @@ internal class ChatSearchActions(
     private val pending = state.pending
     private val error = state.error
     private val current get() = generation === state.generation
-    private val sameRequest get() = pending === state.pending && error == state.error
 
     fun input(text: String) {
         if (inputGeneration !== state.generation) return
@@ -69,164 +80,104 @@ internal class ChatSearchActions(
         if (current) action()
     }
 
-    fun stepLocal(older: Boolean, onStep: (Boolean) -> Unit) = perform {
-        state.cancel()
-        onStep(older)
-    }
+    /** Asks the server, again after it did not answer. */
+    fun load() = perform { if (pending == state.pending && error == state.error) state.request(key, query) }
+}
 
-    fun load(onCancelJump: () -> Unit) = perform {
-        if (sameRequest && pending == null && state.hasMore) {
-            onCancelJump()
-            if (current) state.request(key, query)
+/** What to look for in the open chat, in the bar that otherwise has its name. */
+@Composable
+internal fun ChatSearchField(key: ChatKey, state: ChatSearchState, query: String, onChange: (String, ChatSearchFilters) -> Unit, onClose: () -> Unit) {
+    DisposableEffect(key, state) { onDispose { state.reset() } }
+    val hide = rememberKeyboardHider()
+    TakeBar(onBack = { hide(); onClose() }) {
+        val focus = remember(key) { FocusRequester() }
+        val actions = ChatSearchActions(key, state, query, onChange, hide)
+        LaunchedEffect(key) { if (query.isEmpty()) focus.requestFocus() else hide() } // A tapped hashtag is complete.
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BareSearchField(query, actions::input, Modifier.weight(1f).padding(start = 6.dp).focusRequester(focus), "搜索聊天内容")
+            if (query.isNotEmpty()) BarButton(ExpressiveIcons.Close, "清除搜索") { actions.input("") }
         }
-    }
-
-    fun stepCloud(older: Boolean, jump: (Int) -> Unit) = perform {
-        if (sameRequest) state.step(older)?.let(jump)
-    }
-
-    fun cancel() {
-        if (current && sameRequest) state.cancel()
     }
 }
 
 @Composable
-internal fun ChatSearchBar(
+private fun rememberKeyboardHider(): () -> Unit {
+    val keyboard = LocalSoftwareKeyboardController.current
+    val manager = LocalFocusManager.current
+    return remember(keyboard, manager) { { manager.clearFocus(); keyboard?.hide() } }
+}
+
+/**
+ * What was found, in place of the composer: which of how many is shown and the way to the others, and what narrows it down.
+ * With [onFound] the server is asked as well, as soon as nobody types any more.
+ */
+@Composable
+internal fun ChatSearchRow(
     key: ChatKey,
     state: ChatSearchState,
     query: String,
     messages: List<CachedMessage>,
-    matches: Int,
-    focused: Int,
+    found: FoundMessages,
     onChange: (String, ChatSearchFilters) -> Unit,
-    onClose: () -> Unit,
-    onStep: (Boolean) -> Unit,
-    onCancelJump: () -> Unit,
-    onCloudJump: ((Int) -> Unit)?
+    onStep: (older: Boolean) -> Unit,
+    onFound: (() -> Unit)?
 ) {
-    val focus = remember(key) { FocusRequester() }
-    val keyboard = LocalSoftwareKeyboardController.current
-    val manager = LocalFocusManager.current
-    var filtering by remember(key) { mutableStateOf(false) }
-    val filters = state.filters
-    fun hideKeyboard() { manager.clearFocus(); keyboard?.hide() }
-    val actions = ChatSearchActions(key, state, query, onChange, ::hideKeyboard)
-    val currentCloudJump by rememberUpdatedState(onCloudJump)
-    LaunchedEffect(key) {
-        if (query.isEmpty()) focus.requestFocus() else hideKeyboard() // A tapped hashtag is complete.
-    }
-    DisposableEffect(key, state) { onDispose { state.reset() } }
-    if (onCloudJump != null) {
+    val actions = ChatSearchActions(key, state, query, onChange, rememberKeyboardHider())
+    val asking = query.isNotBlank() || state.filters.active
+    if (onFound != null) {
         DisposableEffect(state) { onDispose { state.cancel() } }
-        ChatSearchLoadEffect(state, onCloudJump)
+        val unasked = asking && !state.started
+        LaunchedEffect(state.generation, unasked) {
+            if (!unasked) return@LaunchedEffect
+            delay(SEARCH_PAUSE_MS)
+            state.request(key, query)
+        }
+        ChatSearchLoadEffect(state, onFound)
     }
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = actions::input,
-                modifier = Modifier.fillMaxWidth().focusRequester(focus),
-                singleLine = true,
-                shape = RoundedCornerShape(24.dp),
-                leadingIcon = {
-                    TextButton(onClick = { actions.perform { filtering = !filtering } }) {
-                        Text(if (filters.active) "已筛选" else "筛选")
-                    }
-                },
-                trailingIcon = {
-                    IconButton(onClick = { actions.perform(onClose) }) {
-                        Icon(ExpressiveIcons.Close, contentDescription = "关闭搜索", modifier = Modifier.size(18.dp))
-                    }
-                },
-                placeholder = { Text("搜索本会话", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-            )
-            if (filtering) {
-                androidx.compose.runtime.key(actions.generation) {
-                    ChatSearchFilterRow(key, filters, messages, state.hits, actions::filter)
+        Column {
+            state.error?.let { error ->
+                Row(Modifier.fillMaxWidth().padding(start = PAGE_EDGE, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(error, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = actions::load) { Text("重试") }
                 }
             }
-            if (query.isNotBlank() || filters.active) {
-                val canStep = matches > if (focused < 0) 0 else 1
-                val cloud = onCloudJump != null && !isSecretDialog(key.dialogId)
-                // Until somebody asks the server, its button is all there is to that.
-                val unasked = state.pending == null && state.error == null && !state.started && state.hits.isEmpty()
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        when {
-                            matches == 0 -> "无匹配消息"
-                            focused < 0 -> "命中 $matches 条"
-                            else -> "命中 ${focused + 1} / $matches"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    TextButton(enabled = canStep, onClick = { actions.stepLocal(true, onStep) }) { Text("更早一条") }
-                    TextButton(enabled = canStep, onClick = { actions.stepLocal(false, onStep) }) { Text("较新一条") }
-                    if (cloud && unasked) TextButton(enabled = state.hasMore, onClick = { if (currentCloudJump != null) actions.load(onCancelJump) }) { Text("云端搜索") }
+            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 10.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), Arrangement.spacedBy(6.dp)) {
+                    androidx.compose.runtime.key(actions.generation) { ChatSearchFilterChips(key, state.filters, messages, state.hits, actions::filter) }
                 }
-                if (isSecretDialog(key.dialogId)) {
-                    Text("私密聊天仅搜索已加载的本机消息", style = MaterialTheme.typography.labelMedium)
-                } else if (cloud && !unasked) {
-                    ChatCloudMatches(
-                        state,
-                        onLoad = { if (currentCloudJump != null) actions.load(onCancelJump) },
-                        onStep = { older -> currentCloudJump?.let { actions.stepCloud(older, it) } },
-                        onCancel = actions::cancel
+                if (asking) {
+                    if (state.pending != null) CircularProgressIndicator(
+                        Modifier.padding(horizontal = 8.dp).size(18.dp).semantics { contentDescription = "正在搜索" }, strokeWidth = 2.dp
                     )
+                    val label = searchCount(state, found, isSecretDialog(key.dialogId))
+                    if (label != null) Text(label, Modifier.padding(horizontal = 6.dp), style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                    val further = found.next(older = true) != null || state.leavesOut(null)
+                    BarButton(ExpressiveIcons.ArrowUp, "更早的结果", enabled = further && !state.goesOn) { actions.perform { onStep(true) } }
+                    BarButton(ExpressiveIcons.ArrowDown, "较新的结果", enabled = found.next(older = false) != null) { actions.perform { onStep(false) } }
                 }
             }
         }
     }
 }
 
-@Composable
-private fun ChatCloudMatches(
-    state: ChatSearchState,
-    onLoad: () -> Unit,
-    onStep: (Boolean) -> Unit,
-    onCancel: () -> Unit
-) {
-    val current = state.hits.getOrNull(state.cursor)
-    val busy = state.pending != null
-    val error = state.error
-    val status = when {
-        busy -> "正在搜索云端历史…"
-        error != null -> error
-        current != null -> {
-            val title = listOf(current.sender, formatDialogTime(current.date), current.preview).filter { it.isNotBlank() }
-            "云端 ${state.cursor + 1} / ${state.hits.size} · ${title.joinToString(" · ")}"
-        }
-        !state.hasMore -> "云端无匹配"
-        else -> "本页没有可显示的消息"
-    }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            status, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
-            color = if (error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = if (error == null) 2 else 3, overflow = TextOverflow.Ellipsis
-        )
-        when {
-            busy -> TextButton(onClick = onCancel) { Text(Ex.cancel) }
-            error != null -> {
-                TextButton(onClick = onLoad) { Text("重试") }
-                if (current != null) TextButton(onClick = onCancel) { Text("返回结果") }
-            }
-            current == null -> if (state.hasMore) TextButton(onClick = onLoad) { Text("加载更多") }
-            else -> Row(Modifier.widthIn(max = 210.dp).horizontalScroll(rememberScrollState())) {
-                TextButton(
-                    enabled = state.cursor < state.hits.lastIndex || state.hasMore,
-                    onClick = { if (state.cursor == state.hits.lastIndex) onLoad() else onStep(true) }
-                ) { Text("上一条") }
-                TextButton(enabled = state.cursor > 0, onClick = { onStep(false) }) { Text("下一条") }
-                if (state.hasMore) TextButton(onClick = onLoad) { Text("加载更多") }
-            }
-        }
+/** "3 / 28", or only how many there are where nobody knows the place among them. Null while that is still to come. */
+internal fun searchCount(state: ChatSearchState, found: FoundMessages, secret: Boolean): String? {
+    val count = if (state.hasMore) maxOf(found.ids.size, state.total ?: 0) else found.ids.size
+    val shown = found.ids.getOrNull(found.focused)
+    return when {
+        count > 0 && shown != null && !state.leavesOut(shown) -> "${found.focused + 1} / $count"
+        count > 0 -> "$count 条"
+        state.pending != null || state.error != null -> null
+        secret -> "已加载的消息里没有"
+        !state.hasMore -> "没有找到"
+        else -> null
     }
 }
 
+/** Whose messages, and of which day. A tap on what is set takes it back. */
 @Composable
-private fun ChatSearchFilterRow(
+private fun ChatSearchFilterChips(
     key: ChatKey,
     filters: ChatSearchFilters,
     messages: List<CachedMessage>,
@@ -235,14 +186,14 @@ private fun ChatSearchFilterRow(
 ) {
     var calendar by remember(key) { mutableStateOf(false) }
     var senders by remember(key) { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-        TextButton(onClick = { calendar = true }) { Text(filters.day?.let { formatChatDatePill(it.start) } ?: "选择日期") }
-        TextButton(onClick = { senders = true }) { Text(filters.sender?.let { "发送人 · ${it.name}" } ?: "发送人") }
-        if (filters.day != null && filters.sender != null) {
-            TextButton(onClick = { onChange(filters.copy(day = null)) }) { Text("不限日期") }
-        }
-        if (filters.active) TextButton(onClick = { onChange(ChatSearchFilters()) }) { Text("清除筛选") }
-    }
+    @Composable
+    fun chip(label: String, chosen: String?, onClear: () -> Unit, onPick: () -> Unit) = FilterChip(
+        selected = chosen != null, onClick = if (chosen != null) onClear else onPick, shape = RoundedCornerShape(12.dp),
+        label = { Text(chosen ?: label, Modifier.widthIn(max = 140.dp), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        trailingIcon = if (chosen == null) null else ({ Icon(ExpressiveIcons.Close, contentDescription = "不限$label", modifier = Modifier.size(16.dp)) })
+    )
+    chip("发送人", filters.sender?.name, { onChange(filters.copy(sender = null)) }) { senders = true }
+    chip("日期", filters.day?.let { formatChatDatePill(it.start) }, { onChange(filters.copy(day = null)) }) { calendar = true }
     if (calendar) {
         val context = LocalContext.current
         val change by rememberUpdatedState(onChange)
@@ -260,40 +211,37 @@ private fun ChatSearchFilterRow(
         }
     }
     if (senders) {
-        val choices = remember(key, messages, hits, filters.sender) {
+        val choices = remember(key, messages, hits) {
             val names = linkedMapOf(key.account.userId to "我")
             fun include(id: Long, label: String) {
                 if (id != 0L && id !in names) names[id] = label.ifBlank { "发送人 $id" }
             }
-            filters.sender?.let { include(it.id, it.name) }
             hits.forEach { include(it.senderId, it.sender) }
             messages.forEach { include(it.searchSenderId(key), it.sender) }
             if (key.dialogId > 0L && !isSecretDialog(key.dialogId)) include(key.dialogId, "对方")
             names.map { ChatSearchSender(it.key, it.value) }
         }
-        var term by remember(key) { mutableStateOf("") }
-        val matching = remember(choices, term) {
-            choices.filter { it.name.contains(term.trim(), true) || it.id.toString().contains(term.trim()) }
+        SenderPicker(choices, onPick = { senders = false; onChange(filters.copy(sender = it)) }, onClose = { senders = false })
+    }
+}
+
+/** Everybody who wrote something that is known here. */
+@Composable
+private fun SenderPicker(choices: List<ChatSearchSender>, onPick: (ChatSearchSender) -> Unit, onClose: () -> Unit) {
+    var term by remember { mutableStateOf("") }
+    val matching = remember(choices, term) { choices.filter { it.name.contains(term.trim(), true) } }
+    val twice = remember(choices) { choices.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys }
+    PickWindow("发送人", onClose) {
+        SearchField(term, { term = it }, Modifier.padding(horizontal = PAGE_EDGE))
+        if (matching.isEmpty()) PageNote("没有找到")
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), rememberFoundPosition(term), PaddingValues(horizontal = 6.dp, vertical = 6.dp)) {
+            items(matching, key = { it.id }) { sender ->
+                PeerRow(
+                    sender.name, sender.id, if (sender.id < 0) PeerKind.Channel else PeerKind.User,
+                    // Two people can have the same name.
+                    about = if (sender.name in twice) "编号 ${sender.id}" else "", onClick = { onPick(sender) }
+                )
+            }
         }
-        AlertDialog(
-            onDismissRequest = { senders = false },
-            title = { Text("选择发送人") },
-            text = {
-                Column(Modifier.heightIn(max = 400.dp)) {
-                    OutlinedTextField(term, { term = it }, singleLine = true, placeholder = { Text("查找已加载的发送人") })
-                    if (matching.isEmpty()) Text("没有匹配的发送人。", Modifier.padding(vertical = 8.dp))
-                    LazyColumn {
-                        items(matching, key = { it.id }) { sender ->
-                            Text("${sender.name} · ${sender.id}", Modifier.fillMaxWidth().clickable {
-                                senders = false
-                                onChange(filters.copy(sender = sender))
-                            }.padding(vertical = 14.dp))
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { senders = false; onChange(filters.copy(sender = null)) }) { Text("所有发送人") } },
-            dismissButton = { TextButton(onClick = { senders = false }) { Text(Ex.cancel) } }
-        )
     }
 }

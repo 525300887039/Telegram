@@ -62,8 +62,7 @@ internal fun CachedMediaContent(
     onLongPress: (() -> Unit)? = null,
     /** How the file is coming along, and the button for it. */
     transfer: (@Composable () -> Unit)? = null,
-    /** A picture that is narrower than this is cut, so that there is room for words below it. */
-    leastRatio: Float = 0.5f,
+    room: PictureRoom = PictureRoom.Alone,
     /** Learns where the last line ends, so that something can stand beside it. */
     words: WordsLayout? = null
 ) {
@@ -71,11 +70,11 @@ internal fun CachedMediaContent(
     when {
         media.secretTtlSeconds > 0 && media.kind != MediaKind.Expired ->
             MediaRow(media, if (media.file == null) "请先下载" else "点按查看", onOpen.takeIf { media.file != null }, onLongPress, transfer, words)
-        media.spoiler && !revealed && (media.drawnAsPicture || media.isSticker) -> SpoilerCover(media, leastRatio) { revealed = true }
+        media.spoiler && !revealed && (media.drawnAsPicture || media.isSticker) -> SpoilerCover(media, room) { revealed = true }
         media.isSticker -> StickerBubbleView(media, accountSlot, onOpen)
         media.isRound -> RoundVideoBubble(media, onOpen, onLongPress, transfer)
-        media.isGif -> GifBubbleView(media, accountSlot, onOpen, onLongPress, transfer)
-        media.isPicture -> MessagePicture(media, onOpen, onLongPress, transfer = transfer, leastRatio = leastRatio)
+        media.isGif -> GifBubbleView(media, accountSlot, onOpen, onLongPress, transfer, room)
+        media.isPicture -> MessagePicture(media, onOpen, onLongPress, transfer = transfer, room = room)
         media.poll != null -> PollContent(media, media.poll, onVotePoll)
         audioEnabled && media.file != null && (media.kind == MediaKind.Voice || media.kind == MediaKind.Audio) -> {
             val activated = runCatching { UserConfig.getInstance(accountSlot).isClientActivated }.getOrDefault(false)
@@ -145,10 +144,9 @@ private fun MediaRow(
 
 /** Takes the place of a picture that its sender covered up. */
 @Composable
-private fun SpoilerCover(media: CachedMedia, leastRatio: Float, onReveal: () -> Unit) {
-    val ratio = (pictureRatio(media.width, media.height) ?: (4f / 3f)).coerceAtLeast(leastRatio)
+private fun SpoilerCover(media: CachedMedia, room: PictureRoom, onReveal: () -> Unit) {
     Box(
-        Modifier.pictureBounds(ratio).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.secondaryContainer).clickable(onClick = onReveal),
+        Modifier.pictureBounds(pictureRatio(media.width, media.height) ?: (4f / 3f), room = room).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.secondaryContainer).clickable(onClick = onReveal),
         contentAlignment = Alignment.Center
     ) {
         Text("剧透内容 · 点按显示", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSecondaryContainer)

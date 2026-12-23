@@ -8,6 +8,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,9 +17,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -35,7 +33,6 @@ import org.telegram.messenger.NativeLoader
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -309,7 +306,10 @@ internal class VoiceRecorderController(
     /** Something else is attached to the draft. A recording would take its place. */
     var occupied by mutableStateOf(false)
     var voiceRestriction by mutableStateOf<String?>(null)
-    var onVoiceReady: (DraftAttachment) -> Unit = {}
+    /** Takes over a recording, to be sent right away if the second value is true. */
+    var onVoiceReady: (DraftAttachment, Boolean) -> Unit = { _, _ -> }
+    /** Whether letting go of the button sends as well, and does not only put the recording into the draft. */
+    var sendOnRelease = true
 
     var recording by mutableStateOf(false)
         private set
@@ -324,18 +324,22 @@ internal class VoiceRecorderController(
         private set
     var error by mutableStateOf<String?>(null)
         private set
+    /** Something to know that is no failure. */
+    var hint by mutableStateOf<String?>(null)
+        private set
     private var starting = false
-    /** P2-B2: hold-to-talk: release attaches directly; slide up locks; slide left cancels. */
+    /** The gesture was called off while the recorder was still starting. */
+    private var dropped = false
+    /** When the recorder began to listen. */
+    private var startedAt = 0L
+    /** P2-B2: hold-to-talk: release sends; slide up locks; slide left cancels. */
     var holdActive by mutableStateOf(false)
         private set
     var holdLocked by mutableStateOf(false)
         private set
-    private var attachWhenReady = false
     private var recordingBase: LocalChatDraft? = null
     var replace by mutableStateOf<LocalChatDraft?>(null)
         private set
-    /** Gesture ended while the recorder was still starting: 1 = stop + attach, 2 = cancel. */
-    private var pendingAfterStart = 0
 
     /** The chat is not on the screen any more. */
     private var left = false
@@ -366,14 +370,15 @@ internal class VoiceRecorderController(
 
     fun resume() { away = false }
 
-    /** [attach]: it goes into the draft without being listened to first. */
-    fun finishStop(keepFile: Boolean, attach: Boolean = false) {
+    fun closeNote() { error = null; hint = null }
+
+    /** [attach]: it goes into the draft without being listened to first, and with [send] on to the chat. */
+    fun finishStop(keepFile: Boolean, attach: Boolean = false, send: Boolean = false) {
         val current = engine ?: return
         engine = null
         recording = false
         holdActive = false
         holdLocked = false
-        attachWhenReady = attach
         ExpressiveOpusCoordinator.abandonFocus(context)
         if (!keepFile) {
             current.cancelQuick()
@@ -387,28 +392,28 @@ internal class VoiceRecorderController(
             stopping = false
             if (!current.file.isFile || current.file.length() <= 0L) {
                 current.file.delete()
-                error = "录音时长过短，请重试。"
+                hint = VOICE_TOO_SHORT
                 return@launch
             }
             recorded = VoiceRecording(current.file, current.mime, waveform, elapsedSeconds)
             store?.keepRecording(key, recorded)
             if (left) finishedAway++
-            if (attachWhenReady && !left && !away && wanted) {
+            if (attach && !left && !away && wanted) {
                 val before = recordingBase
-                if (before == null || runCatching { store?.read(key)?.sameContent(before) }.getOrNull() == true) attachRecorded()
-                else error = "录音期间草稿已变化，录音已保留，请核对后再加入。"
+                if (before == null || runCatching { store?.read(key)?.sameContent(before) }.getOrNull() == true) attachRecorded(send)
+                else error = "录音时输入框里的内容变了，录音没有发送，请看过后再发。"
             }
         }
     }
 
-    fun attachRecorded() {
+    fun attachRecorded(send: Boolean = false) {
         val voice = recorded ?: return
         if (!wanted) return
         runCatching {
             val current = store?.read(key)
-            check(current == null || current.submission.isEmpty()) { "提交尚未完成，录音已保留。" }
-            if (current?.hasAttachments == true) replace = current else addVoice(voice)
-        }.onFailure { error = it.message }
+            check(current == null || current.submission.isEmpty()) { "上一条还没有发完，录音已保留。" }
+            if (current?.hasAttachments == true) replace = current else addVoice(voice, send)
+        }.onFailure { error = failureText(it, "录音没有加入") }
     }
 
     fun confirmReplacement(confirmed: Boolean) {
@@ -417,13 +422,13 @@ internal class VoiceRecorderController(
         if (!confirmed || !wanted) return
         runCatching {
             check(store?.read(key)?.sameContent(before) == true) { "草稿已变化，录音已保留。" }
-            addVoice(checkNotNull(recorded))
-        }.onFailure { error = it.message }
+            addVoice(checkNotNull(recorded), send = false)
+        }.onFailure { error = failureText(it, "录音没有加入") }
     }
 
-    private fun addVoice(voice: VoiceRecording) {
+    private fun addVoice(voice: VoiceRecording, send: Boolean) {
         check(voice.file.isFile && voice.file.length() > 0L) { "录音文件已不可用，未替换附件。" }
-        onVoiceReady(voice.attachment())
+        onVoiceReady(voice.attachment(), send)
         release()
     }
 
@@ -455,7 +460,7 @@ internal class VoiceRecorderController(
             AacFallbackRecorderEngine(m4aOutput, mr)
         } catch (failure: Exception) {
             m4aOutput.delete()
-            error = "无法启动录音：${failure.message ?: "请检查麦克风占用或系统权限"}"
+            error = ownWords(failure) ?: "没有开始录音，请检查麦克风是否正被占用，或有没有给这个应用录音的权限。"
             null
         }
     }
@@ -471,7 +476,7 @@ internal class VoiceRecorderController(
         }
         recordingBase = runCatching { store?.read(key) }.getOrNull()
         starting = true
-        pendingAfterStart = 0
+        dropped = false
         submissionScope.launch {
             val dir = attachmentDirectory(context, key)
             val oggOutput = File(dir, "voice_${UUID.randomUUID()}.ogg")
@@ -479,26 +484,22 @@ internal class VoiceRecorderController(
             val started = withContext(Dispatchers.IO) { if (dir.mkdirs() || dir.isDirectory) startEngine(oggOutput) else null }
                 ?: run { oggOutput.delete(); startAacFallback(dir) }
             starting = false
-            if (started == null || left || away) {
+            if (started == null || left || away || dropped) {
                 started?.cancelQuick()
                 ExpressiveOpusCoordinator.abandonFocus(context)
                 holdActive = false
-                pendingAfterStart = 0
                 return@launch
             }
             engine = started
+            startedAt = SystemClock.elapsedRealtime()
             elapsedSeconds = 0
             recording = true
-            // Consume the gesture inside this start attempt. A recomposition cannot cancel the stop.
-            val action = pendingAfterStart
-            pendingAfterStart = 0
-            if (action == 1) delay(400)
-            if (action != 0 && engine === started) finishStop(keepFile = action == 1, attach = action == 1)
         }
     }
 
     fun requestAndStartRecording() {
-        error = null
+        closeNote()
+        if (occupied) hint = "上一条还没有发完，稍后再录。"
         if (!enabled || occupied || starting || !free) return
         val restr = voiceRestriction
         if (restr != null) {
@@ -522,8 +523,7 @@ internal class VoiceRecorderController(
     fun beginHold() {
         if (!enabled || occupied || starting || !free) return
         holdLocked = false
-        pendingAfterStart = 0
-        error = null
+        closeNote()
         val restr = voiceRestriction
         if (restr != null) {
             error = restr
@@ -548,18 +548,25 @@ internal class VoiceRecorderController(
         if (!holdActive) return
         holdActive = false
         holdLocked = false
-        if (engine == null) pendingAfterStart = 2 else finishStop(keepFile = false)
+        stopWithout()
+    }
+
+    /** Stops without a trace, also a recorder that is still starting. */
+    private fun stopWithout() {
+        if (engine == null) dropped = true else finishStop(keepFile = false)
     }
 
     fun finishHold(elapsedMs: Long) {
         if (!holdActive) return
         holdActive = false
-        if (holdLocked) return
-        if (elapsedMs < 250L) {
-            // Quick tap enters normal recording / trial mode rather than aborting or auto-attaching.
-            return
+        // After a tap the recording goes on without the finger.
+        if (holdLocked || elapsedMs < 250L) return
+        if (engine != null && SystemClock.elapsedRealtime() - startedAt >= SHORTEST_VOICE_MS) {
+            finishStop(keepFile = true, attach = true, send = sendOnRelease)
+        } else {
+            hint = VOICE_TOO_SHORT
+            stopWithout()
         }
-        if (engine == null) pendingAfterStart = 1 else finishStop(keepFile = true, attach = true)
     }
 
     companion object {
@@ -569,13 +576,18 @@ internal class VoiceRecorderController(
     }
 }
 
+/** What ends sooner after the button is let go was only a slip of the finger. */
+internal const val SHORTEST_VOICE_MS = 1_000L
+internal const val VOICE_TOO_SHORT = "录音太短，没有发送。"
+
 @Composable
 internal fun rememberVoiceRecorderController(
     key: ChatKey,
     draft: LocalChatDraft,
     voiceRestriction: String?,
     store: ChatDraftStore,
-    onVoiceReady: (DraftAttachment) -> Unit
+    sendOnRelease: Boolean,
+    onVoiceReady: (DraftAttachment, Boolean) -> Unit
 ): VoiceRecorderController {
     val context = LocalContext.current
     val controller = remember(key, store) { VoiceRecorderController(context.applicationContext, key, store) }
@@ -584,6 +596,7 @@ internal fun rememberVoiceRecorderController(
     // A finished recording may replace existing attachments only through the review dialog.
     controller.occupied = draft.submission.isNotEmpty()
     controller.voiceRestriction = voiceRestriction
+    controller.sendOnRelease = sendOnRelease
     controller.onVoiceReady = onVoiceReady
     VoiceRecorderEffects(controller)
     return controller
@@ -624,11 +637,7 @@ internal fun VoiceRecorderEffects(controller: VoiceRecorderController) {
 }
 
 @Composable
-internal fun ChatVoiceRecorderBar(controller: VoiceRecorderController, triggerRecordNonce: Int = 0) {
-    LaunchedEffect(triggerRecordNonce) {
-        if (triggerRecordNonce > 0 && controller.free) controller.requestAndStartRecording()
-    }
-
+internal fun ChatVoiceRecorderBar(controller: VoiceRecorderController) {
     controller.replace?.let { original ->
         ConfirmAttachmentReplacement(original, onReplace = { controller.confirmReplacement(true) },
             onCancel = { controller.confirmReplacement(false) })
@@ -648,7 +657,7 @@ internal fun ChatVoiceRecorderBar(controller: VoiceRecorderController, triggerRe
             ) {
                 Icon(ExpressiveIcons.Mic, contentDescription = "正在录音", modifier = Modifier.size(18.dp))
                 Text(
-                    if (controller.stopping) "正在封装语音…" else "录音中 ${formatVoiceSeconds(controller.elapsedSeconds)}",
+                    if (controller.stopping) "正在处理录音…" else formatVoiceSeconds(controller.elapsedSeconds),
                     style = MaterialTheme.typography.labelLarge
                 )
                 Box(
@@ -667,23 +676,16 @@ internal fun ChatVoiceRecorderBar(controller: VoiceRecorderController, triggerRe
                     )
                 }
                 if (controller.holdActive && !controller.holdLocked) {
-                    Text("↑ 上滑锁定 · ← 左滑取消", style = MaterialTheme.typography.labelSmall)
-                }
-                TextButton(enabled = !controller.stopping, onClick = { controller.finishStop(keepFile = false) }) { Text(Ex.cancel) }
-                if (controller.holdLocked) {
+                    Text("↑ 上滑锁定 · ← 左滑取消", Modifier.padding(vertical = 14.dp), style = MaterialTheme.typography.labelSmall)
+                } else if (!controller.stopping) {
+                    TextButton(onClick = { controller.finishStop(keepFile = false) }) { Text(Ex.cancel) }
+                    TextButton(onClick = { controller.finishStop(keepFile = true) }) { Text("试听") }
                     Button(
-                        enabled = !controller.stopping,
-                        onClick = { controller.finishStop(keepFile = true, attach = true) },
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) { Text(Ex.done) }
+                        onClick = { controller.finishStop(keepFile = true, attach = true, send = true) },
+                        shape = RoundedCornerShape(16.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp)
+                    ) { Text("发送") }
                 }
-                FilledTonalButton(
-                    enabled = !controller.stopping,
-                    onClick = { controller.finishStop(keepFile = true) },
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) { Text("停止试听") }
             }
         }
     } else if (recorded != null) {
@@ -692,29 +694,20 @@ internal fun ChatVoiceRecorderBar(controller: VoiceRecorderController, triggerRe
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
         ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    "语音试听 · ${formatVoiceSeconds(recorded.seconds)}" +
-                        if (recorded.mime == "audio/ogg") " · Opus" else " · AAC（设备不支持 Opus，将作为音频文件发送）",
-                    style = MaterialTheme.typography.titleSmall
-                )
-                LocalPlayback(recorded.file, waveform = recorded.waveform, isVoice = true)
-                if (controller.occupied) Text("草稿里已有其他附件，发送或移除它们后才能加入语音。", style = MaterialTheme.typography.bodySmall)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                LocalPlayback(recorded.file, waveform = recorded.waveform, isVoice = true, seconds = recorded.seconds)
+                if (controller.occupied) Text("上一条还没有发完，稍后再发这条录音。", style = MaterialTheme.typography.bodySmall)
+                else if (recorded.mime != "audio/ogg") Text("会作为音频文件发送。", style = MaterialTheme.typography.bodySmall)
+                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp, Alignment.End), Alignment.CenterVertically) {
                     TextButton(onClick = controller::discardRecorded) { Text("丢弃") }
-                    Spacer(Modifier.width(6.dp))
-                    Button(
-                        enabled = controller.wanted,
-                        shape = RoundedCornerShape(14.dp),
-                        onClick = controller::attachRecorded
-                    ) { Text("加入语音草稿") }
+                    TextButton(enabled = controller.wanted, onClick = { controller.attachRecorded() }) { Text("先不发") }
+                    Button(enabled = controller.wanted, shape = RoundedCornerShape(16.dp), onClick = { controller.attachRecorded(send = true) }) { Text("发送") }
                 }
             }
         }
     }
-    controller.error?.let {
-        Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-    }
+    controller.error?.let { ChatNote(it, failed = true, onClose = controller::closeNote) }
+    controller.hint?.let { ChatNote(it, failed = false, onClose = controller::closeNote) }
 }
 
 private fun formatVoiceSeconds(seconds: Int): String = formatVideoTime(seconds * 1000L)

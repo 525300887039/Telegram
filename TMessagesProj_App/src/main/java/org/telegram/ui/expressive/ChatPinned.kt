@@ -6,6 +6,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -155,7 +156,7 @@ internal fun PinnedMessageBar(text: String?, onJump: () -> Unit, onShowAll: (() 
         modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "跳转到置顶消息", onClick = onJump)
     ) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 7.dp),
+            Modifier.fillMaxWidth().height(IntrinsicSize.Min).heightIn(min = 40.dp).padding(start = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -167,7 +168,10 @@ internal fun PinnedMessageBar(text: String?, onJump: () -> Unit, onShowAll: (() 
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            if (onShowAll != null) TextButton(onClick = onShowAll, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("全部") }
+            // As high as the bar, so that a finger finds it although the bar is low.
+            if (onShowAll != null) Box(Modifier.fillMaxHeight().clickable(role = Role.Button, onClick = onShowAll).padding(horizontal = 14.dp), Alignment.Center) {
+                Text("全部", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            }
         }
     }
 }

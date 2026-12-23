@@ -56,15 +56,12 @@ class ExpressivePhase8And9Test {
     fun expressivePreferences_defaultsAndRoundTrip() {
         val prefs = InMemorySharedPreferences()
         assertFalse(readExpressiveConfirmBeforeSend(prefs))
-        assertTrue(readExpressiveAutoDownload(prefs))
         assertTrue(readExpressiveAutoMarkRead(prefs))
 
         writeExpressiveConfirmBeforeSend(prefs, true)
-        writeExpressiveAutoDownload(prefs, false)
         writeExpressiveAutoMarkRead(prefs, false)
 
         assertTrue(readExpressiveConfirmBeforeSend(prefs))
-        assertFalse(readExpressiveAutoDownload(prefs))
         assertFalse(readExpressiveAutoMarkRead(prefs))
     }
 

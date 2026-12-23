@@ -1,18 +1,103 @@
 package org.telegram.ui.expressive
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import org.telegram.messenger.MediaDataController
-import org.telegram.messenger.MessagesController
 import org.telegram.messenger.NotificationCenter
 import org.telegram.tgnet.TLRPC
+
+/** How long anybody waits for a link. What comes later would open when they are somewhere else already. */
+private const val LINK_PATIENCE_MS = 12_000L
+
+/** What [ask] brings, or an error that says in words why it does not. */
+internal suspend fun <T> inTime(failed: String, ask: suspend () -> T): T = try {
+    withTimeout(LINK_PATIENCE_MS) { ask() }
+} catch (_: TimeoutCancellationException) {
+    error("$failed。网络不好，请稍后重试。")
+} catch (gone: CancellationException) {
+    throw gone
+} catch (failure: Exception) {
+    error(failureText(failure, failed))
+}
+
+/** Finds out where a link leads, while the page stays as it is. The next one takes the place of one that is still on its way. */
+@Stable
+internal class LinkLookup(private val scope: CoroutineScope, private val say: (String) -> Unit) {
+    private var job by mutableStateOf<Job?>(null)
+    val busy: Boolean get() = job != null
+
+    fun cancel() {
+        job?.cancel()
+        job = null
+    }
+
+    fun <T> start(failed: String, find: suspend () -> T, open: (T) -> Unit) {
+        cancel()
+        val next = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                open(inTime(failed, find))
+            } catch (failure: IllegalStateException) {
+                if (failure is CancellationException) throw failure
+                say(failure.message ?: failed)
+            }
+        }
+        job = next
+        next.invokeOnCompletion { if (job === next) job = null }
+        next.start()
+    }
+}
+
+/** Where an invitation leads. Whoever closes the window gives up on what was asked for. */
+@Composable
+internal fun InviteDialog(account: DialogAccount, invite: ExpressiveInvitePreview, onJoined: (ChatSelection?) -> Unit, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var busy by remember(invite) { mutableStateOf(false) }
+    var failure by remember(invite) { mutableStateOf<String?>(null) }
+    AskDialog(
+        invite.title, if (invite.requestNeeded) "申请加入" else "加入", enabled = !busy, onDismiss = onDismiss,
+        onAction = {
+            busy = true
+            failure = null
+            scope.launch {
+                try {
+                    onJoined(inTime("没有加入成功") { joinOrAsk(account, invite.hash) })
+                } catch (failed: IllegalStateException) {
+                    if (failed is CancellationException) throw failed
+                    failure = failed.message
+                } finally { busy = false }
+            }
+        }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("${if (invite.isChannel && invite.isBroadcast) "频道" else "群组"} · ${invite.participantsCount} 位成员")
+            if (invite.about.isNotBlank()) Text(invite.about)
+            if (invite.requestNeeded) Text("管理员同意后才能加入。")
+            failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            BusyLine(busy)
+        }
+    }
+}
+
+/** Null if somebody has to agree first. */
+private suspend fun joinOrAsk(account: DialogAccount, hash: String): ChatSelection? = try {
+    importExpressiveInvite(account, hash)
+} catch (failure: ExpressiveRpcException) {
+    if ("INVITE_REQUEST_SENT" in failure.message.orEmpty()) null else throw failure
+}
 
 /**
  * P2-B5: t.me/addstickers/<name> and t.me/addemoji/<name> preview with one-tap install / remove.
@@ -44,10 +129,10 @@ internal fun StickerSetLinkDialog(
         }.onSuccess {
             set = it
             installed = MediaDataController.getInstance(accountSlot).isStickerPackInstalled(it.set.id)
-        }.onFailure { error = formatExpressiveRpcError(it, "无法加载贴纸包") }
+        }.onFailure { error = failureText(it, "无法加载贴纸包") }
     }
     AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
+        onDismissRequest = onDismiss,
         shape = RoundedCornerShape(24.dp),
         title = { Text(set?.set?.title ?: if (emoji) "表情包" else "贴纸包", fontWeight = FontWeight.SemiBold) },
         text = {
@@ -88,7 +173,7 @@ internal fun StickerSetLinkDialog(
                         } catch (c: CancellationException) {
                             throw c
                         } catch (e: Exception) {
-                            error = formatExpressiveRpcError(e, if (installed) "移除失败" else "添加失败")
+                            error = failureText(e, if (installed) "移除失败" else "添加失败")
                         } finally {
                             busy = false
                         }
@@ -96,9 +181,11 @@ internal fun StickerSetLinkDialog(
                 }
             ) { Text(if (busy) "处理中…" else if (installed) "移除" else "添加") }
         },
-        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(Ex.close) } }
+        dismissButton = { TextButton(onClick = onDismiss) { Text(Ex.close) } }
     )
 }
+
+private const val UNSURE_LOGIN = "没有等到结果，新设备可能已经登录。请到「已登录的设备」里核对。"
 
 /**
  * P2-B1: confirm and accept a desktop / web login whose QR code was just scanned (auth.acceptLoginToken).
@@ -106,14 +193,20 @@ internal fun StickerSetLinkDialog(
  */
 @Composable
 internal fun LoginTokenConfirmDialog(accountSlot: Int, token: ByteArray, onDismiss: () -> Unit) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var busy by remember(token) { mutableStateOf(false) }
     var result by remember(token) { mutableStateOf<TLRPC.TL_authorization?>(null) }
     var error by remember(token) { mutableStateOf<String?>(null) }
+    /** The device may be logged in even if nobody waited for the answer. */
+    fun leave() {
+        if (busy) Toast.makeText(context, UNSURE_LOGIN, Toast.LENGTH_LONG).show()
+        onDismiss()
+    }
     AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
+        onDismissRequest = ::leave,
         shape = RoundedCornerShape(24.dp),
-        title = { Text(if (result != null) "已授权新设备" else "授权桌面端 / 网页端登录？", fontWeight = FontWeight.SemiBold) },
+        title = { Text(if (result != null) "已登录新设备" else "登录电脑版或网页版？", fontWeight = FontWeight.SemiBold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 val auth = result
@@ -138,21 +231,23 @@ internal fun LoginTokenConfirmDialog(accountSlot: Int, token: ByteArray, onDismi
                         error = null
                         scope.launch {
                             try {
-                                result = sendExpressiveRpc(accountSlot, TLRPC.TL_auth_acceptLoginToken().apply { this.token = token }) as? TLRPC.TL_authorization
+                                result = withTimeout(LINK_PATIENCE_MS) { sendExpressiveRpc(accountSlot, TLRPC.TL_auth_acceptLoginToken().apply { this.token = token }) } as? TLRPC.TL_authorization
                                     ?: error("服务器返回格式异常。")
                                 NotificationCenter.getInstance(accountSlot).postNotificationName(NotificationCenter.newSessionReceived)
+                            } catch (_: TimeoutCancellationException) {
+                                error = UNSURE_LOGIN
                             } catch (c: CancellationException) {
                                 throw c
                             } catch (e: Exception) {
-                                error = formatExpressiveRpcError(e, "授权失败（二维码可能已过期，请刷新后重新扫描）")
+                                error = if (e is ExpressiveRpcException) formatExpressiveRpcError(e, "没有登录成功，二维码可能已过期，请刷新后重新扫描") else failureText(e, "没有登录成功")
                             } finally {
                                 busy = false
                             }
                         }
                     }
-                ) { Text(if (busy) "授权中…" else "确认登录") }
+                ) { Text(if (busy) "正在登录…" else "登录") }
             }
         },
-        dismissButton = { if (result == null) TextButton(enabled = !busy, onClick = onDismiss) { Text(Ex.cancel) } }
+        dismissButton = { if (result == null) TextButton(onClick = ::leave) { Text(Ex.cancel) } }
     )
 }

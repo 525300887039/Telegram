@@ -2,27 +2,21 @@ package org.telegram.ui.expressive
 
 import android.net.Uri
 import android.os.SystemClock
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
@@ -50,8 +44,9 @@ internal fun applyActiveProxyPrefs(info: SharedConfig.ProxyInfo?, enabled: Boole
 @Composable
 internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
     var revision by remember { mutableIntStateOf(0) }
-    var editingTarget by remember { mutableStateOf<Pair<Boolean, SharedConfig.ProxyInfo?>?>(null) }
-    var deleteCandidate by remember { mutableStateOf<SharedConfig.ProxyInfo?>(null) }
+    var adding by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<SharedConfig.ProxyInfo?>(null) }
+    var deleting by remember { mutableStateOf<SharedConfig.ProxyInfo?>(null) }
 
     // P2-A6: ignore late ping callbacks and reset local checking state when leaving the proxy page.
     val disposed = remember(accountSlot) { java.util.concurrent.atomic.AtomicBoolean(false) }
@@ -66,7 +61,6 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
             }
         }
     }
-
     fun pingOne(info: SharedConfig.ProxyInfo) {
         if (info.address.isNullOrBlank()) return
         info.checking = true
@@ -114,202 +108,99 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
         }
     }
 
+    // The proxies change in place, so that each change is counted.
     val proxies = remember(revision) { SharedConfig.proxyList.toList() }
     val current = remember(revision) { SharedConfig.currentProxy }
     val proxyEnabled = remember(revision) { SharedConfig.isProxyEnabled() }
-    val callsEnabled = remember(revision) {
-        MessagesController.getGlobalMainSettings().getBoolean("proxy_enabled_calls", false)
-    }
-    val connState = remember(revision) { ConnectionsManager.getInstance(accountSlot).connectionState }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        item("proxy-master") {
-            SettingsCard(null) {
-                SettingsSwitchRow(
-                    title = "启用代理",
-                    subtitle = current?.let { "${it.address}:${it.port}" }.orEmpty(),
-                    checked = proxyEnabled,
-                    onCheckedChange = { want ->
-                        if (want) {
-                            val target = current ?: proxies.firstOrNull()
-                            if (target != null) {
-                                applyActiveProxyPrefs(target, true, callsEnabled)
-                                revision++
-                            } else {
-                                editingTarget = true to null
-                            }
-                        } else {
-                            applyActiveProxyPrefs(current, false, false)
-                            revision++
-                        }
-                    }
-                )
-                if (current == null || current.secret.isNullOrEmpty()) {
-                    SettingsSwitchRow(
-                        title = "通话使用代理",
-                        subtitle = "只对 SOCKS5 有效，对方看不到你的 IP",
-                        checked = callsEnabled && proxyEnabled,
-                        onCheckedChange = { on ->
-                            if (proxyEnabled && current != null) {
-                                applyActiveProxyPrefs(current, true, on)
-                                revision++
-                            }
-                        }
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { editingTarget = true to null },
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 44.dp)
-                    ) {
-                        Icon(ExpressiveIcons.Add, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("添加代理")
-                    }
-                    FilledTonalButton(
-                        onClick = { pingAll(force = true) },
-                        enabled = proxies.isNotEmpty(),
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 44.dp)
-                    ) {
-                        Icon(ExpressiveIcons.Refresh, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("全部测速")
-                    }
-                }
-            }
-        }
-
-        if (proxies.isNotEmpty()) {
-            items(proxies, key = { "${System.identityHashCode(it)}:${it.address}:${it.port}" }) { info ->
-                val isCurrent = current === info
-                val isMtproto = !info.secret.isNullOrEmpty()
-                val statusLabel = when {
-                    isCurrent && proxyEnabled -> when (connState) {
-                        ConnectionsManager.ConnectionStateConnected,
-                        ConnectionsManager.ConnectionStateUpdating -> if (info.ping > 0) "已连接 · ${info.ping} ms" else "已连接"
-                        else -> "连接中…"
-                    }
-                    info.checking -> "检测中…"
-                    info.available -> if (info.ping > 0) "可用 · ${info.ping} ms" else "可用"
-                    else -> "不可用 / 未测试"
-                }
-                val statusColor = when {
-                    isCurrent && proxyEnabled && (connState == ConnectionsManager.ConnectionStateConnected || connState == ConnectionsManager.ConnectionStateUpdating) -> MaterialTheme.colorScheme.primary
-                    info.available -> MaterialTheme.colorScheme.tertiary
-                    info.checking -> MaterialTheme.colorScheme.onSurfaceVariant
-                    else -> MaterialTheme.colorScheme.error
-                }
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = if (isCurrent && proxyEnabled) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f) else MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth().clickable {
-                        applyActiveProxyPrefs(info, true, callsEnabled)
-                        revision++
-                    }
-                ) {
-                    Column(Modifier.fillMaxWidth().padding(start = 14.dp, top = 8.dp, end = 14.dp)) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                                    Text(
-                                        if (isMtproto) "MTProto" else "SOCKS5",
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                }
-                                Text(
-                                    "${info.address}:${info.port}",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            if (isCurrent && proxyEnabled) {
-                                Icon(ExpressiveIcons.Check, contentDescription = "当前使用", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                            }
-                        }
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(statusLabel, style = MaterialTheme.typography.bodySmall, color = statusColor)
-                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                TextButton(onClick = { pingOne(info) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                                    Text("测速", style = MaterialTheme.typography.labelMedium)
-                                }
-                                TextButton(onClick = { editingTarget = false to info }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                                    Text("编辑", style = MaterialTheme.typography.labelMedium)
-                                }
-                                TextButton(onClick = { deleteCandidate = info }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                                    Text("删除", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    val callsEnabled = remember(revision) { MessagesController.getGlobalMainSettings().getBoolean("proxy_enabled_calls", false) }
+    val connection = remember(revision) { ConnectionsManager.getInstance(accountSlot).connectionState }
+    fun use(info: SharedConfig.ProxyInfo) {
+        applyActiveProxyPrefs(info, true, callsEnabled)
+        revision++
     }
 
-    editingTarget?.let { (isNew, existing) ->
-        ExpressiveProxyEditorDialog(
-            existing = if (isNew) null else existing,
-            onDismiss = { editingTarget = null },
-            onSave = { host, port, username, password, secret, activate ->
-                if (existing != null && !isNew) {
-                    existing.settings = buildProxySettings(host, port, username, password, secret)
-                    existing.availableCheckTime = 0L
-                    SharedConfig.saveProxyList()
-                    if (activate || (SharedConfig.currentProxy === existing && SharedConfig.isProxyEnabled())) {
-                        applyActiveProxyPrefs(existing, true, callsEnabled)
-                    }
-                    pingOne(existing)
-                } else {
-                    val created = SharedConfig.addProxy(newProxyInfo(host, port, username, password, secret))
-                    if (activate) {
-                        applyActiveProxyPrefs(created, true, callsEnabled)
-                    }
-                    pingOne(created)
-                }
+    SettingsPage({ ChatBarTools { if (proxies.isNotEmpty()) BarButton(ExpressiveIcons.Refresh, "全部测速") { pingAll(force = true) } } }) {
+        SwitchLine("启用代理", proxyEnabled) { want ->
+            when {
+                !want -> { applyActiveProxyPrefs(current, false, false); revision++ }
+                current == null && proxies.isEmpty() -> adding = true
+                else -> use(current ?: proxies.first())
+            }
+        }
+        if (proxies.isNotEmpty() && current?.secret.isNullOrEmpty()) {
+            SwitchLine("通话使用代理", callsEnabled && proxyEnabled, about = "对方看不到你的 IP", enabled = proxyEnabled && current != null) { on ->
+                applyActiveProxyPrefs(current, true, on)
                 revision++
-                editingTarget = null
             }
-        )
+        }
+        proxies.forEach { info ->
+            key(System.identityHashCode(info)) {
+                val used = proxyEnabled && current === info
+                ProxyLine(
+                    "${info.address}:${info.port}", "${if (info.secret.isNullOrEmpty()) "SOCKS5" else "MTProto"} · ${proxyState(info, used, connection)}", used,
+                    onUse = { use(info) }, onCheck = { pingOne(info) }, onEdit = { editing = info }, onDelete = { deleting = info }
+                )
+            }
+        }
+        SettingsLine("添加代理", tint = MaterialTheme.colorScheme.primary) { adding = true }
     }
 
-    deleteCandidate?.let { victim ->
-        AlertDialog(
-            onDismissRequest = { deleteCandidate = null },
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("删除代理") },
-            text = { Text("确认删除代理 ${victim.address}:${victim.port}？") },
-            confirmButton = {
-                TextButton(onClick = {
-                    SharedConfig.deleteProxy(victim)
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
-                    revision++
-                    deleteCandidate = null
-                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleteCandidate = null }) { Text(Ex.cancel) }
-            }
-        )
+    if (adding || editing != null) ExpressiveProxyEditorDialog(editing, onDismiss = { adding = false; editing = null }) { host, port, username, password, secret, activate ->
+        val existing = editing
+        if (existing != null) {
+            existing.settings = buildProxySettings(host, port, username, password, secret)
+            existing.availableCheckTime = 0L
+            SharedConfig.saveProxyList()
+            if (activate || (SharedConfig.currentProxy === existing && SharedConfig.isProxyEnabled())) applyActiveProxyPrefs(existing, true, callsEnabled)
+            pingOne(existing)
+        } else {
+            val created = SharedConfig.addProxy(newProxyInfo(host, port, username, password, secret))
+            if (activate) applyActiveProxyPrefs(created, true, callsEnabled)
+            pingOne(created)
+        }
+        revision++
+        adding = false
+        editing = null
+    }
+    deleting?.let { victim ->
+        AskDialog("删除代理 ${victim.address}:${victim.port}？", Ex.delete, onAction = {
+            deleting = null
+            SharedConfig.deleteProxy(victim)
+            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
+            revision++
+        }, onDismiss = { deleting = null }, dangerous = true)
     }
 }
+
+private fun proxyState(info: SharedConfig.ProxyInfo, used: Boolean, connection: Int): String {
+    val ping = if (info.ping > 0) " · ${info.ping} ms" else ""
+    return when {
+        used && (connection == ConnectionsManager.ConnectionStateConnected || connection == ConnectionsManager.ConnectionStateUpdating) -> "已连接$ping"
+        used -> "连接中…"
+        info.checking -> "检测中…"
+        info.available -> "可用$ping"
+        info.availableCheckTime > 0L -> "不可用"
+        else -> "未检测"
+    }
+}
+
+/** A proxy. A tap uses it, and the rest is in its menu. */
+@Composable
+private fun ProxyLine(address: String, about: String, used: Boolean, onUse: () -> Unit, onCheck: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) = SettingsLine(
+    address, about = about, onClick = onUse,
+    end = {
+        if (used) Icon(ExpressiveIcons.Check, contentDescription = "当前使用", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+        Box {
+            var open by remember { mutableStateOf(false) }
+            BarButton(ExpressiveIcons.MoreVert, "$address 的操作") { open = true }
+            DropdownMenu(open, { open = false }) {
+                DropdownMenuItem({ Text("测速") }, { open = false; onCheck() })
+                DropdownMenuItem({ Text(Ex.edit) }, { open = false; onEdit() })
+                DropdownMenuItem({ Text(Ex.delete, color = MaterialTheme.colorScheme.error) }, { open = false; onDelete() })
+            }
+        }
+    }
+)
 
 @Composable
 private fun ExpressiveProxyEditorDialog(
@@ -317,153 +208,80 @@ private fun ExpressiveProxyEditorDialog(
     onDismiss: () -> Unit,
     onSave: (host: String, port: Int, username: String, password: String, secret: String, activate: Boolean) -> Unit
 ) {
-    var isMtproto by remember { mutableStateOf(existing?.secret?.isNotEmpty() == true) }
-    var host by remember { mutableStateOf(existing?.address.orEmpty()) }
-    var portText by remember { mutableStateOf((existing?.port ?: 1080).toString()) }
-    var username by remember { mutableStateOf(existing?.username.orEmpty()) }
-    var password by remember { mutableStateOf(existing?.password.orEmpty()) }
-    var secret by remember { mutableStateOf(existing?.secret.orEmpty()) }
-    var linkPaste by remember { mutableStateOf("") }
-    var activateOnSave by remember { mutableStateOf(existing == null || SharedConfig.currentProxy === existing) }
+    var isMtproto by rememberSaveable { mutableStateOf(existing?.secret?.isNotEmpty() == true) }
+    var host by rememberSaveable { mutableStateOf(existing?.address.orEmpty()) }
+    var portText by rememberSaveable { mutableStateOf((existing?.port ?: 1080).toString()) }
+    var username by rememberSaveable { mutableStateOf(existing?.username.orEmpty()) }
+    var password by rememberSaveable { mutableStateOf(existing?.password.orEmpty()) }
+    var secret by rememberSaveable { mutableStateOf(existing?.secret.orEmpty()) }
+    var linkPaste by rememberSaveable { mutableStateOf("") }
+    var activateOnSave by rememberSaveable { mutableStateOf(existing == null || SharedConfig.currentProxy === existing) }
     var error by remember { mutableStateOf<String?>(null) }
+    val changed = linkPaste.isNotEmpty() || host != existing?.address.orEmpty() || portText != (existing?.port ?: 1080).toString() ||
+        username != existing?.username.orEmpty() || password != existing?.password.orEmpty() || secret != existing?.secret.orEmpty()
+    val leave = askingToLeave(changed, onDismiss)
+
+    @Composable
+    fun Field(value: String, label: String, keyboard: KeyboardType = KeyboardType.Text, hidden: Boolean = false, onChange: (String) -> Unit) = OutlinedTextField(
+        value, { onChange(it); error = null }, Modifier.fillMaxWidth(), label = { Text(label) }, singleLine = true, shape = RoundedCornerShape(16.dp),
+        keyboardOptions = KeyboardOptions(keyboardType = keyboard), visualTransformation = if (hidden) PasswordVisualTransformation() else VisualTransformation.None
+    )
+
+    /** Fills in the fields from a proxy link as they are shared. */
+    fun readLink(raw: String) {
+        linkPaste = raw
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("tg://") && !trimmed.startsWith("https://t.me/") && !trimmed.startsWith("http://t.me/")) return
+        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return
+        val server = parsed.getQueryParameter("server")?.trim()
+        if (server.isNullOrEmpty()) return
+        host = server
+        parsed.getQueryParameter("port")?.filter(Char::isDigit)?.take(5)?.takeIf { it.isNotEmpty() }?.let { portText = it }
+        val linkSecret = parsed.getQueryParameter("secret")?.trim().orEmpty()
+        isMtproto = linkSecret.isNotEmpty()
+        if (isMtproto) secret = linkSecret
+        else {
+            username = parsed.getQueryParameter("user").orEmpty()
+            password = parsed.getQueryParameter("pass").orEmpty()
+        }
+    }
+
+    fun save() {
+        val port = portText.toIntOrNull()
+        error = when {
+            host.isBlank() -> "请输入服务器地址。"
+            port == null || port !in 1..65535 -> "端口须在 1 至 65535 之间。"
+            isMtproto && secret.isBlank() -> "MTProto 代理必须填写 Secret 密钥。"
+            else -> null
+        }
+        if (error == null && port != null) onSave(
+            host.trim(), port, if (isMtproto) "" else username.trim(), if (isMtproto) "" else password, if (isMtproto) secret.trim() else "", activateOnSave
+        )
+    }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(24.dp),
+        onDismissRequest = leave,
         title = { Text(if (existing == null) "添加代理" else "编辑代理") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (existing == null) Field(linkPaste, "粘贴代理链接快速填充（可选）", onChange = ::readLink)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = !isMtproto,
-                        onClick = { isMtproto = false },
-                        label = { Text("SOCKS5") },
-                        shape = RoundedCornerShape(14.dp)
-                    )
-                    FilterChip(
-                        selected = isMtproto,
-                        onClick = { isMtproto = true },
-                        label = { Text("MTProto") },
-                        shape = RoundedCornerShape(14.dp)
-                    )
+                    ChoiceChip("SOCKS5", !isMtproto) { isMtproto = false }
+                    ChoiceChip("MTProto", isMtproto) { isMtproto = true }
                 }
-                if (existing == null) {
-                    OutlinedTextField(
-                        value = linkPaste,
-                        onValueChange = { raw ->
-                            linkPaste = raw
-                            val trimmed = raw.trim()
-                            if (trimmed.startsWith("tg://") || trimmed.startsWith("https://t.me/") || trimmed.startsWith("http://t.me/")) {
-                                val parsed = runCatching { Uri.parse(trimmed) }.getOrNull()
-                                val srv = parsed?.getQueryParameter("server")
-                                val prt = parsed?.getQueryParameter("port")
-                                if (!srv.isNullOrBlank()) {
-                                    host = srv.trim()
-                                    if (!prt.isNullOrBlank()) portText = prt.filter(Char::isDigit).take(5)
-                                    val sec = parsed.getQueryParameter("secret")
-                                    if (!sec.isNullOrBlank()) {
-                                        isMtproto = true
-                                        secret = sec.trim()
-                                    } else {
-                                        isMtproto = false
-                                        username = parsed.getQueryParameter("user").orEmpty()
-                                        password = parsed.getQueryParameter("pass").orEmpty()
-                                    }
-                                    error = null
-                                }
-                            }
-                        },
-                        label = { Text("粘贴代理链接快速填充（可选）") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                Field(host, "服务器地址") { host = it.trim() }
+                Field(portText, "端口", KeyboardType.Number) { portText = it.filter(Char::isDigit).take(5) }
+                if (isMtproto) Field(secret, "Secret 密钥") { secret = it.trim() }
+                else {
+                    Field(username, "用户名（可选）") { username = it }
+                    Field(password, "密码（可选）", KeyboardType.Password, hidden = true) { password = it }
                 }
-                OutlinedTextField(
-                    value = host,
-                    onValueChange = { host = it.trim(); error = null },
-                    label = { Text("服务器地址") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = portText,
-                    onValueChange = { portText = it.filter(Char::isDigit).take(5); error = null },
-                    label = { Text("端口") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (isMtproto) {
-                    OutlinedTextField(
-                        value = secret,
-                        onValueChange = { secret = it.trim(); error = null },
-                        label = { Text("Secret 密钥") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                } else {
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = { Text("用户名（可选）") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("密码（可选）") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                SettingsSwitchRow(
-                    title = "保存后立即启用",
-                    subtitle = "",
-                    checked = activateOnSave,
-                    onCheckedChange = { activateOnSave = it }
-                )
-                error?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
+                SettingsSwitchRow("保存后立即启用", checked = activateOnSave, onCheckedChange = { activateOnSave = it })
+                error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             }
         },
-        confirmButton = {
-            TextButton(onClick = {
-                val cleanHost = host.trim()
-                val port = portText.toIntOrNull()
-                if (cleanHost.isEmpty()) {
-                    error = "请输入服务器地址。"
-                    return@TextButton
-                }
-                if (port == null || port !in 1..65535) {
-                    error = "端口须在 1 至 65535 之间。"
-                    return@TextButton
-                }
-                if (isMtproto && secret.trim().isEmpty()) {
-                    error = "MTProto 代理必须填写 Secret 密钥。"
-                    return@TextButton
-                }
-                onSave(
-                    cleanHost,
-                    port,
-                    if (isMtproto) "" else username.trim(),
-                    if (isMtproto) "" else password,
-                    if (isMtproto) secret.trim() else "",
-                    activateOnSave
-                )
-            }) { Text(Ex.save) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(Ex.cancel) }
-        }
+        confirmButton = { TextButton(::save) { Text(Ex.save) } },
+        dismissButton = { TextButton(leave) { Text(Ex.cancel) } }
     )
 }
 
@@ -531,7 +349,7 @@ internal class MediaCacheFiles(
 }
 
 private fun mediaCacheFiles() = MediaCacheFiles(cacheDirectories(), privateCacheRoots(), publicMediaRoots())
-private fun scanCacheBuckets() = mediaCacheFiles().sizes()
+internal fun scanCacheBuckets() = mediaCacheFiles().sizes()
 
 /** Called from the settings screen on the main thread. Revalidate the original owner across storage and IO waits. */
 internal suspend fun clearCache(selected: Set<CacheBucket>, owner: DialogAccount = DialogAccount.of(UserConfig.selectedAccount)) {
@@ -579,385 +397,3 @@ internal suspend fun clearCache(selected: Set<CacheBucket>, owner: DialogAccount
     check(missed == 0) { "有 $missed 个缓存文件未能清理，请稍后重试。" }
 }
 
-
-@Composable
-internal fun ExpressiveDataStorageScreen(accountSlot: Int) {
-    val scope = rememberCoroutineScope()
-    var sizes by remember { mutableStateOf<Map<CacheBucket, Long>>(emptyMap()) }
-    var scanning by remember { mutableStateOf(true) }
-    var clearing by remember { mutableStateOf(false) }
-    val owner = remember(accountSlot) { DialogAccount.of(accountSlot) }
-    var confirmClearOpen by remember(owner) { mutableStateOf(false) }
-    var confirmResetDownloadOpen by remember { mutableStateOf(false) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
-    val selectedBuckets = remember { mutableStateListOf(*CacheBucket.entries.toTypedArray()) }
-    var settingsGen by remember { mutableIntStateOf(0) }
-
-    fun rescan() {
-        scanning = true
-        scope.launch {
-            try {
-                sizes = withContext(Dispatchers.IO) { scanCacheBuckets() }
-            } catch (_: java.io.IOException) {
-                statusMessage = "无法统计媒体缓存，请稍后重试。"
-            } finally { scanning = false }
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        rescan()
-    }
-
-    val sharedWithOthers = remember(accountSlot) {
-        (0 until UserConfig.MAX_ACCOUNT_COUNT).any { it != accountSlot && UserConfig.getInstance(it).isClientActivated }
-    }
-    val totalBytes = sizes.values.sum()
-    val selectedBytes = selectedBuckets.sumOf { sizes[it] ?: 0L }
-
-    val downloadController = remember(accountSlot, settingsGen) { DownloadController.getInstance(accountSlot) }
-    val mobileEnabled = remember(accountSlot, settingsGen) { downloadController.mobilePreset.enabled }
-    val wifiEnabled = remember(accountSlot, settingsGen) { downloadController.wifiPreset.enabled }
-    val roamingEnabled = remember(accountSlot, settingsGen) { downloadController.roamingPreset.enabled }
-    val streamMedia = remember(settingsGen) { SharedConfig.streamMedia }
-    val streamAllVideo = remember(settingsGen) { SharedConfig.streamAllVideo }
-
-    fun toggleDownloadPreset(num: Int) {
-        val dc = DownloadController.getInstance(accountSlot)
-        val p: DownloadController.Preset
-        val defP: DownloadController.Preset
-        val key: String
-        val key2: String
-        when (num) {
-            0 -> { p = dc.mobilePreset; defP = dc.mediumPreset; key = "mobilePreset"; key2 = "currentMobilePreset" }
-            1 -> { p = dc.wifiPreset; defP = dc.highPreset; key = "wifiPreset"; key2 = "currentWifiPreset" }
-            else -> { p = dc.roamingPreset; defP = dc.lowPreset; key = "roamingPreset"; key2 = "currentRoamingPreset" }
-        }
-        val currentlyChecked = p.enabled
-        if (!currentlyChecked && !p.isEnabled()) {
-            p.set(defP)
-            p.enabled = true
-        } else {
-            p.enabled = !currentlyChecked
-        }
-        MessagesController.getMainSettings(accountSlot).edit()
-            .putString(key, p.toString())
-            .putInt(key2, 3)
-            .apply()
-        dc.checkAutodownloadSettings()
-        dc.savePresetToServer(num)
-        settingsGen++
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        item("storage-cache") {
-            SettingsCard("媒体缓存") {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        if (scanning) "正在统计…" else "约 ${AndroidUtilities.formatFileSize(totalBytes)}",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    IconButton(onClick = { if (!scanning && !clearing) rescan() }) {
-                        Icon(ExpressiveIcons.Refresh, contentDescription = "重新扫描", modifier = Modifier.size(20.dp))
-                    }
-                }
-                if (sharedWithOthers) Text(
-                    "登录了多个账号时不能清理，以免删掉其他账号的文件。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (scanning || clearing) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                }
-                CacheBucket.entries.forEach { bucket ->
-                    val bytes = sizes[bucket] ?: 0L
-                    val checked = selectedBuckets.contains(bucket)
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable(enabled = !clearing) {
-                                if (checked) selectedBuckets.remove(bucket) else selectedBuckets.add(bucket)
-                            }
-                            .padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Checkbox(
-                            checked = checked,
-                            enabled = !clearing,
-                            onCheckedChange = { next ->
-                                if (next) {
-                                    if (!selectedBuckets.contains(bucket)) selectedBuckets.add(bucket)
-                                } else {
-                                    selectedBuckets.remove(bucket)
-                                }
-                            }
-                        )
-                        Text(bucket.title, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                        Text(
-                            AndroidUtilities.formatFileSize(bytes),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                statusMessage?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                }
-                Button(
-                    onClick = { confirmClearOpen = true },
-                    enabled = !scanning && !clearing && selectedBuckets.isNotEmpty() && selectedBytes > 0L,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
-                ) {
-                    Text(
-                        if (clearing) "正在清理…"
-                        else "清理所选缓存（${AndroidUtilities.formatFileSize(selectedBytes)}）"
-                    )
-                }
-            }
-        }
-
-        item("storage-keep-media") {
-            KeepMediaSettingsCard(accountSlot)
-        }
-
-        item("storage-autodownload") {
-            SettingsCard("自动下载") {
-                SettingsSwitchRow(
-                    title = "移动数据",
-                    subtitle = "图片和短视频",
-                    checked = mobileEnabled,
-                    onCheckedChange = { toggleDownloadPreset(0) }
-                )
-                SettingsSwitchRow(
-                    title = "Wi-Fi",
-                    subtitle = "图片、视频和常见文件",
-                    checked = wifiEnabled,
-                    onCheckedChange = { toggleDownloadPreset(1) }
-                )
-                SettingsSwitchRow(
-                    title = "漫游",
-                    subtitle = "按低流量预设",
-                    checked = roamingEnabled,
-                    onCheckedChange = { toggleDownloadPreset(2) }
-                )
-                TextButton(
-                    onClick = { confirmResetDownloadOpen = true },
-                    modifier = Modifier.align(Alignment.End)
-                ) { Text("恢复默认") }
-            }
-        }
-
-        item("storage-streaming") {
-            SettingsCard(null) {
-                SettingsSwitchRow(
-                    title = "边下边播",
-                    checked = streamMedia,
-                    onCheckedChange = {
-                        SharedConfig.toggleStreamMedia()
-                        settingsGen++
-                    }
-                )
-                SettingsSwitchRow(
-                    title = "所有视频都尝试边下边播",
-                    checked = streamAllVideo,
-                    onCheckedChange = {
-                        SharedConfig.toggleStreamAllVideo()
-                        settingsGen++
-                    }
-                )
-            }
-        }
-    }
-
-    if (confirmClearOpen) {
-        AlertDialog(
-            onDismissRequest = { confirmClearOpen = false },
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("确认清理缓存") },
-            text = { Text("将清理所选分类下的本地媒体，跳过待发文件和进行中的下载。部分文件清理后可能无法重新下载。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    val targets = selectedBuckets.toSet()
-                    confirmClearOpen = false
-                    clearing = true
-                    statusMessage = null
-                    scope.launch {
-                        try {
-                            clearCache(targets, owner)
-                            sizes = withContext(Dispatchers.IO) { scanCacheBuckets() }
-                            statusMessage = "缓存清理完成"
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Exception) {
-                            statusMessage = failure.message ?: "缓存未清理，请稍后重试。"
-                        } finally {
-                            clearing = false
-                        }
-                    }
-                }) { Text("清理") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmClearOpen = false }) { Text(Ex.cancel) }
-            }
-        )
-    }
-
-    if (confirmResetDownloadOpen) {
-        AlertDialog(
-            onDismissRequest = { confirmResetDownloadOpen = false },
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("重置自动下载设置") },
-            text = { Text("是否将移动网络、Wi-Fi 与漫游自动下载策略恢复为默认预设？") },
-            confirmButton = {
-                TextButton(onClick = {
-                    val dc = DownloadController.getInstance(accountSlot)
-                    val editor = MessagesController.getMainSettings(accountSlot).edit()
-                    listOf(
-                        Triple(dc.mobilePreset, dc.mediumPreset, "mobilePreset" to "currentMobilePreset"),
-                        Triple(dc.wifiPreset, dc.highPreset, "wifiPreset" to "currentWifiPreset"),
-                        Triple(dc.roamingPreset, dc.lowPreset, "roamingPreset" to "currentRoamingPreset")
-                    ).forEach { (preset, defPreset, keys) ->
-                        preset.set(defPreset)
-                        preset.enabled = defPreset.isEnabled()
-                        editor.putInt(keys.second, 3)
-                        editor.putString(keys.first, preset.toString())
-                    }
-                    dc.currentMobilePreset = 3
-                    dc.currentWifiPreset = 3
-                    dc.currentRoamingPreset = 3
-                    editor.apply()
-                    dc.checkAutodownloadSettings()
-                    for (i in 0..2) dc.savePresetToServer(i)
-                    settingsGen++
-                    confirmResetDownloadOpen = false
-                }) { Text(Ex.reset) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmResetDownloadOpen = false }) { Text(Ex.cancel) }
-            }
-        )
-    }
-}
-
-@Composable
-internal fun ExpressiveLanguageSettingsScreen(
-    accountSlot: Int,
-    onLanguageApplied: () -> Unit
-) {
-    var revision by remember { mutableIntStateOf(0) }
-    var search by remember { mutableStateOf("") }
-    var applyingKey by remember { mutableStateOf<String?>(null) }
-
-    DisposableEffect(accountSlot) {
-        LocaleController.getInstance().loadRemoteLanguages(accountSlot, false)
-        val global = NotificationCenter.getGlobalInstance()
-        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> revision++ }
-        global.addObserver(obs, NotificationCenter.suggestedLangpack)
-        global.addObserver(obs, NotificationCenter.reloadInterface)
-        onDispose {
-            global.removeObserver(obs, NotificationCenter.suggestedLangpack)
-            global.removeObserver(obs, NotificationCenter.reloadInterface)
-        }
-    }
-
-    val currentKey = remember(revision) { LocaleController.getInstance().currentLocaleInfo?.getKey().orEmpty() }
-    val allLanguages = remember(revision) {
-        val lc = LocaleController.getInstance()
-        val seen = HashSet<String>()
-        val merged = ArrayList<LocaleController.LocaleInfo>()
-        (lc.languages.orEmpty() + lc.remoteLanguages.orEmpty()).forEach { info ->
-            val key = info.getKey().orEmpty().ifBlank { info.shortName.orEmpty() }
-            if (key.isNotBlank() && seen.add(key)) {
-                merged.add(info)
-            }
-        }
-        merged
-    }
-    val filtered = remember(allLanguages, search) {
-        val needle = search.trim()
-        if (needle.isEmpty()) allLanguages
-        else allLanguages.filter { info ->
-            info.name.orEmpty().contains(needle, ignoreCase = true) ||
-                info.nameEnglish.orEmpty().contains(needle, ignoreCase = true) ||
-                info.shortName.orEmpty().contains(needle, ignoreCase = true)
-        }
-    }
-
-    Column(Modifier.fillMaxSize()) {
-        OutlinedTextField(
-            value = search,
-            onValueChange = { search = it },
-            placeholder = { Text("搜索语言名称或代码") },
-            leadingIcon = { Icon(ExpressiveIcons.Search, null, Modifier.size(20.dp)) },
-            trailingIcon = if (search.isNotEmpty()) ({
-                IconButton(onClick = { search = "" }) {
-                    Icon(ExpressiveIcons.Close, contentDescription = "清除", modifier = Modifier.size(18.dp))
-                }
-            }) else null,
-            singleLine = true,
-            shape = RoundedCornerShape(24.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)
-        )
-        LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            items(filtered, key = { it.getKey().orEmpty().ifBlank { it.shortName.orEmpty() } }) { info ->
-                val itemKey = info.getKey().orEmpty()
-                val selected = itemKey == currentKey
-                val loadingThis = applyingKey == itemKey
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth().clickable(enabled = applyingKey == null) {
-                        applyingKey = itemKey
-                        val reqId = chooseLanguage(accountSlot, info) {
-                            applyingKey = null
-                            revision++
-                            onLanguageApplied()
-                        }
-                        if (reqId == 0) {
-                            applyingKey = null
-                            ExpressiveLocaleState.bump()
-                            revision++
-                            onLanguageApplied()
-                        }
-                    }
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(info.name.orEmpty().ifBlank { info.shortName.orEmpty() }, style = MaterialTheme.typography.titleMedium)
-                            val sub = listOfNotNull(
-                                info.nameEnglish?.takeIf { it.isNotBlank() && it != info.name },
-                                info.shortName?.takeIf { it.isNotBlank() }
-                            ).joinToString(" · ")
-                            if (sub.isNotBlank()) {
-                                Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                        if (loadingThis) {
-                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        } else if (selected) {
-                            Icon(ExpressiveIcons.Check, contentDescription = "当前语言", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                        }
-                    }
-                }
-            }
-        }
-    }
-}

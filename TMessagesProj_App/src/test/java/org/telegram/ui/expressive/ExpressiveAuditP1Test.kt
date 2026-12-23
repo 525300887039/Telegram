@@ -266,8 +266,8 @@ class ExpressiveAuditP1Test {
         assertEquals(ReactionOption(documentId = 5_000_123L), ranked(TLRPC.TL_reactionCustomEmoji().apply { document_id = 5_000_123L }))
         assertEquals(ReactionOption("🔥"), ranked(TLRPC.TL_reactionEmoji().apply { emoticon = "🔥" }))
         assertEquals(ReactionOption("⭐"), ranked(TLRPC.TL_reactionPaid()))
-        assertTrue(initialReactionRankUsesCloudScan(0))
-        assertFalse(initialReactionRankUsesCloudScan(3))
+        // Whatever is chosen, all of the channel is counted, and not only the messages that happen to be here.
+        assertTrue(RankRange.entries.none { it.spec(14).isLoadedOnly })
     }
 
     @Test

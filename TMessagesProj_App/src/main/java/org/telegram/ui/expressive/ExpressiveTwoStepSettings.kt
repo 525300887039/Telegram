@@ -1,14 +1,17 @@
 package org.telegram.ui.expressive
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -20,7 +23,7 @@ import org.telegram.tgnet.TLRPC
 import org.telegram.tgnet.tl.TL_account
 import java.nio.charset.StandardCharsets
 
-private enum class TwoStepDialogMode {
+internal enum class TwoStepDialogMode {
     Enable,
     Change,
     Disable,
@@ -70,370 +73,225 @@ private suspend fun computeCurrentPasswordCheck(
     }
 }
 
+private const val TWO_STEP = "两步验证密码"
+
+/** The password that a login on a new device asks for. */
 @Composable
-internal fun TwoStepPasswordCard(accountSlot: Int) {
+internal fun TwoStepPasswordLines(accountSlot: Int, note: MutableState<ActionNote?>) {
     val scope = rememberCoroutineScope()
-    var loading by remember(accountSlot) { mutableStateOf(true) }
-    var pwdInfo by remember(accountSlot) { mutableStateOf<TL_account.Password?>(null) }
-    var feedback by remember { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var modalMode by remember { mutableStateOf<TwoStepDialogMode?>(null) }
-    var busy by remember { mutableStateOf(false) }
-
-    var oldPwdInput by remember { mutableStateOf("") }
-    var newPwdInput by remember { mutableStateOf("") }
-    var confirmPwdInput by remember { mutableStateOf("") }
-    var hintInput by remember { mutableStateOf("") }
-    var emailInput by remember { mutableStateOf("") }
-    var emailCodeInput by remember { mutableStateOf("") }
-    var dialogError by remember { mutableStateOf<String?>(null) }
-    var recoveryOpen by remember { mutableStateOf(false) }
-
-    fun resetDialogInputs() {
-        oldPwdInput = ""
-        newPwdInput = ""
-        confirmPwdInput = ""
-        hintInput = ""
-        emailInput = ""
-        emailCodeInput = ""
-        dialogError = null
-    }
-
-    fun reloadInfo() {
-        loading = true
-        error = null
+    var info by remember(accountSlot) { mutableStateOf<TL_account.Password?>(null) }
+    var failure by remember(accountSlot) { mutableStateOf<String?>(null) }
+    var mode by remember(accountSlot) { mutableStateOf<TwoStepDialogMode?>(null) }
+    var recovering by remember(accountSlot) { mutableStateOf(false) }
+    fun load() {
+        failure = null
         scope.launch {
-            runCatching {
-                sendExpressiveRpc(accountSlot, TL_account.getPassword()) as TL_account.Password
-            }.onSuccess { info ->
-                pwdInfo = info
-            }.onFailure { err ->
-                error = formatExpressiveRpcError(err, "加载云端二步验证状态失败")
-            }
-            loading = false
+            runCatching { sendExpressiveRpc(accountSlot, TL_account.getPassword()) as TL_account.Password }
+                .onSuccess { info = it }.onFailure { failure = failureText(it, "读取两步验证状态失败") }
         }
     }
-
-    LaunchedEffect(accountSlot) {
-        reloadInfo()
+    LaunchedEffect(accountSlot) { load() }
+    fun changed(news: String?) {
+        mode = null
+        recovering = false
+        info = null
+        note.value = news?.let { ActionNote(it) }
+        load()
     }
 
-    SettingsCard("两步验证密码") {
-        val info = pwdInfo
-        when {
-            loading -> {
-                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+    val known = info
+    val problem = failure
+    when {
+        problem != null -> SettingsLine(TWO_STEP, about = problem, end = { TextButton(::load) { Text(Ex.retry) } })
+        known == null -> SettingsLine(TWO_STEP, end = { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) })
+        else -> {
+            SwitchLine(TWO_STEP, known.has_password, about = known.hint?.takeIf { known.has_password && it.isNotBlank() }?.let { "提示：$it" }.orEmpty()) {
+                mode = if (it) TwoStepDialogMode.Enable else TwoStepDialogMode.Disable
             }
-            info == null -> {
-                error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-                FilledTonalButton(onClick = { reloadInfo() }, shape = RoundedCornerShape(14.dp)) { Text(Ex.retry) }
+            if (!known.email_unconfirmed_pattern.isNullOrBlank()) SettingsLine("输入邮箱验证码完成绑定", about = known.email_unconfirmed_pattern) { mode = TwoStepDialogMode.ConfirmEmail }
+            if (known.has_password) {
+                SettingsLine("修改两步验证密码") { mode = TwoStepDialogMode.Change }
+                SettingsLine(if (known.has_recovery) "修改恢复邮箱" else "绑定恢复邮箱") { mode = TwoStepDialogMode.Email }
+                if (known.has_recovery) SettingsLine("忘记两步验证密码", about = "通过恢复邮箱重置") { recovering = true }
+            }
+        }
+    }
+    val asked = mode
+    if (asked != null && known != null) TwoStepDialog(
+        accountSlot, asked, known,
+        // The rest of it goes on with the code from the letter. How the address looks comes with the new state.
+        onUnconfirmed = { mode = TwoStepDialogMode.ConfirmEmail; load() },
+        onDone = ::changed, onDismiss = { mode = null }
+    )
+    if (recovering) PasswordRecoveryDialog(
+        rpc = { req -> sendExpressiveRpc(accountSlot, req) },
+        rpcErrorText = { (it as? ExpressiveRpcException)?.rpcText },
+        onRecovered = { changed(null) },
+        onDismiss = { recovering = false }
+    )
+}
+
+/** What was typed about the password of an account. */
+internal class TwoStepInput(val old: String = "", val new: String = "", val again: String = "", val hint: String = "", val email: String = "", val code: String = "")
+
+/** What is still missing or wrong before the server can be asked. */
+internal fun twoStepProblem(mode: TwoStepDialogMode, typed: TwoStepInput): String? = when {
+    mode == TwoStepDialogMode.ConfirmEmail -> if (typed.code.isEmpty()) "请输入邮箱验证码。" else null
+    mode != TwoStepDialogMode.Enable && typed.old.isEmpty() -> "请输入当前两步验证密码。"
+    mode == TwoStepDialogMode.Enable || mode == TwoStepDialogMode.Change -> validateTwoStepPasswordInput(typed.new, typed.again, typed.hint)
+    mode == TwoStepDialogMode.Email && !EMAIL.matches(typed.email) -> "请输入有效的邮箱地址。"
+    else -> null
+}
+
+private val EMAIL = Regex("[^@\\s]+@[^@\\s]+\\.[^@\\s]+")
+
+private suspend fun changeTwoStep(accountSlot: Int, mode: TwoStepDialogMode, info: TL_account.Password, typed: TwoStepInput) {
+    check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
+    val settings = TL_account.passwordInputSettings().apply {
+        when (mode) {
+            TwoStepDialogMode.Email -> {
+                flags = 2
+                email = typed.email
+            }
+            TwoStepDialogMode.Disable -> {
+                flags = 1
+                new_algo = TLRPC.TL_passwordKdfAlgoUnknown()
+                new_password_hash = ByteArray(0)
+                hint = ""
             }
             else -> {
-                Text(
-                    if (info.has_password) {
-                        buildString {
-                            append("已开启")
-                            if (!info.hint.isNullOrBlank()) append("（提示：${info.hint}）")
-                            if (!info.email_unconfirmed_pattern.isNullOrBlank()) {
-                                append("\n待确认恢复邮箱：${info.email_unconfirmed_pattern}")
-                            }
-                        }
-                    } else {
-                        "开启后，在新设备登录要多输一次这个密码。"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                val algo = buildSaltedKdfAlgo(
+                    info.new_algo as? TLRPC.TL_passwordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow ?: error("当前不支持服务器密码算法。"),
+                    ByteArray(32).also { Utilities.random.nextBytes(it) }
                 )
-                feedback?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                flags = 1
+                new_algo = algo
+                new_password_hash = withContext(Dispatchers.Default) { SRPHelper.getVBytes(typed.new.toByteArray(StandardCharsets.UTF_8), algo) } ?: error("生成密码哈希失败。")
+                hint = typed.hint.trim()
+                if (typed.email.isNotEmpty()) {
+                    flags = flags or 2
+                    email = typed.email
                 }
-                error?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+    val proof = computeCurrentPasswordCheck(info, typed.old)
+    sendExpressiveRpc(accountSlot, TL_account.updatePasswordSettings().apply {
+        password = proof
+        new_settings = settings
+    })
+}
+
+@Composable
+private fun TwoStepDialog(
+    accountSlot: Int, mode: TwoStepDialogMode, info: TL_account.Password,
+    onUnconfirmed: () -> Unit, onDone: (String?) -> Unit, onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var busy by remember(mode) { mutableStateOf(false) }
+    var error by remember(mode) { mutableStateOf<String?>(null) }
+    var old by remember(mode) { mutableStateOf("") }
+    var new by remember(mode) { mutableStateOf("") }
+    var again by remember(mode) { mutableStateOf("") }
+    var hint by remember(mode) { mutableStateOf("") }
+    var email by remember(mode) { mutableStateOf("") }
+    var code by remember(mode) { mutableStateOf("") }
+
+    fun submit() {
+        if (busy) return
+        val typed = TwoStepInput(old, new, again, hint, email, code)
+        error = twoStepProblem(mode, typed)
+        if (error != null) return
+        busy = true
+        scope.launch {
+            val result = runCatching {
+                if (mode == TwoStepDialogMode.ConfirmEmail) sendExpressiveRpc(accountSlot, TL_account.confirmPasswordEmail().apply { this.code = typed.code })
+                else try {
+                    changeTwoStep(accountSlot, mode, info, typed)
+                } catch (outdated: ExpressiveRpcException) {
+                    if (!outdated.rpcText.contains("SRP_ID_INVALID")) throw outdated
+                    changeTwoStep(accountSlot, mode, sendExpressiveRpc(accountSlot, TL_account.getPassword()) as TL_account.Password, typed)
                 }
-                if (!info.email_unconfirmed_pattern.isNullOrBlank()) {
-                    FilledTonalButton(
-                        onClick = { resetDialogInputs(); modalMode = TwoStepDialogMode.ConfirmEmail },
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp)
-                    ) { Text("输入邮箱验证码完成绑定") }
-                }
-                if (!info.has_password) {
-                    Button(
-                        onClick = { resetDialogInputs(); modalMode = TwoStepDialogMode.Enable },
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
-                    ) { Text("开启两步验证密码") }
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(
-                            onClick = { resetDialogInputs(); modalMode = TwoStepDialogMode.Change },
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier.weight(1f).heightIn(min = 42.dp)
-                        ) { Text("修改密码") }
-                        OutlinedButton(
-                            onClick = { resetDialogInputs(); modalMode = TwoStepDialogMode.Disable },
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier.weight(1f).heightIn(min = 42.dp)
-                        ) { Text("关闭密码", color = MaterialTheme.colorScheme.error) }
-                    }
-                    FilledTonalButton(
-                        onClick = { resetDialogInputs(); modalMode = TwoStepDialogMode.Email },
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp)
-                    ) { Text(if (info.has_recovery) "修改恢复邮箱" else "绑定恢复邮箱") }
-                    if (info.has_recovery) {
-                        TextButton(onClick = { recoveryOpen = true }) { Text("忘记密码？通过恢复邮箱重置") }
-                    }
+            }
+            busy = false
+            result.onSuccess {
+                onDone(when (mode) {
+                    TwoStepDialogMode.Change -> "两步验证密码已修改。"
+                    TwoStepDialogMode.ConfirmEmail -> "恢复邮箱已确认。"
+                    TwoStepDialogMode.Email -> "恢复邮箱已更新。"
+                    TwoStepDialogMode.Enable, TwoStepDialogMode.Disable -> null
+                })
+            }.onFailure { failure ->
+                val raw = (failure as? ExpressiveRpcException)?.rpcText.orEmpty()
+                when {
+                    raw.contains("EMAIL_UNCONFIRMED") -> onUnconfirmed()
+                    raw.contains("PASSWORD_HASH_INVALID") -> error = "当前两步验证密码不正确。"
+                    raw.contains("EMAIL_INVALID") -> error = "恢复邮箱格式不正确。"
+                    else -> error = failureText(failure, if (mode == TwoStepDialogMode.ConfirmEmail) "邮箱验证失败" else "保存两步验证失败")
                 }
             }
         }
     }
 
-    val activeMode = modalMode
-    if (activeMode != null) {
-        AlertDialog(
-            onDismissRequest = { if (!busy) modalMode = null },
-            shape = RoundedCornerShape(24.dp),
-            title = {
-                Text(
-                    when (activeMode) {
-                        TwoStepDialogMode.Enable -> "开启两步验证密码"
-                        TwoStepDialogMode.Change -> "修改两步验证密码"
-                        TwoStepDialogMode.Disable -> "关闭两步验证密码"
-                        TwoStepDialogMode.ConfirmEmail -> "确认恢复邮箱"
-                        TwoStepDialogMode.Email -> "设置恢复邮箱"
-                    },
-                    fontWeight = FontWeight.SemiBold
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (activeMode == TwoStepDialogMode.ConfirmEmail) {
-                        Text(
-                            "请输入发送至 ${pwdInfo?.email_unconfirmed_pattern.orEmpty()} 的验证码。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedTextField(
-                            value = emailCodeInput,
-                            onValueChange = { emailCodeInput = it.filter(Char::isDigit).take(8) },
-                            label = { Text("邮箱验证码") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    } else {
-                        if (activeMode == TwoStepDialogMode.Change || activeMode == TwoStepDialogMode.Disable || activeMode == TwoStepDialogMode.Email) {
-                            OutlinedTextField(
-                                value = oldPwdInput,
-                                onValueChange = { oldPwdInput = it },
-                                label = { Text("当前两步验证密码") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                        if (activeMode == TwoStepDialogMode.Enable || activeMode == TwoStepDialogMode.Change) {
-                            OutlinedTextField(
-                                value = newPwdInput,
-                                onValueChange = { newPwdInput = it },
-                                label = { Text("新密码") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = confirmPwdInput,
-                                onValueChange = { confirmPwdInput = it },
-                                label = { Text("再次确认新密码") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = hintInput,
-                                onValueChange = { hintInput = it.take(64) },
-                                label = { Text("密码提示词（可选）") },
-                                singleLine = true,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            if (activeMode == TwoStepDialogMode.Enable) {
-                                OutlinedTextField(
-                                    value = emailInput,
-                                    onValueChange = { emailInput = it.trim() },
-                                    label = { Text("恢复邮箱（可选，留空跳过）") },
-                                    singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                        } else if (activeMode == TwoStepDialogMode.Email) {
-                            OutlinedTextField(
-                                value = emailInput,
-                                onValueChange = { emailInput = it.trim() },
-                                label = { Text("恢复邮箱") },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        } else {
-                            Text(
-                                "关闭后，新设备仅通过验证码即可登录当前账号，请确认安全性。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        }
+    val leave = askingToLeave(old.isNotEmpty() || new.isNotEmpty() || hint.isNotEmpty() || email.isNotEmpty() || code.isNotEmpty(), onDismiss)
+    AlertDialog(
+        onDismissRequest = { if (!busy) leave() },
+        title = {
+            Text(when (mode) {
+                TwoStepDialogMode.Enable -> "开启两步验证"
+                TwoStepDialogMode.Change -> "修改两步验证密码"
+                TwoStepDialogMode.Disable -> "关闭两步验证"
+                TwoStepDialogMode.ConfirmEmail -> "确认恢复邮箱"
+                TwoStepDialogMode.Email -> "设置恢复邮箱"
+            })
+        },
+        text = {
+            val first = Modifier.focusRequester(rememberTypingFocus(mode))
+            @Composable
+            fun plain(
+                value: String, label: String, modifier: Modifier = Modifier, type: KeyboardType = KeyboardType.Text, last: Boolean = false, onChange: (String) -> Unit
+            ) = OutlinedTextField(
+                value, onChange, modifier.fillMaxWidth(), label = { Text(label) }, singleLine = true, shape = RoundedCornerShape(16.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = type, imeAction = if (last) ImeAction.Done else ImeAction.Next),
+                keyboardActions = KeyboardActions(onDone = { submit() })
+            )
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                when (mode) {
+                    TwoStepDialogMode.ConfirmEmail ->
+                        plain(code, "发到 ${info.email_unconfirmed_pattern.orEmpty()} 的验证码", first, KeyboardType.Number, last = true) { code = it.filter(Char::isDigit).take(8) }
+                    TwoStepDialogMode.Enable -> Unit
+                    TwoStepDialogMode.Disable -> {
+                        Text("关闭后，新设备只凭验证码就能登录当前账号。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                        SecretField(old, { old = it }, "当前两步验证密码", first, onDone = ::submit)
                     }
-                    dialogError?.let {
-                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    }
+                    else -> SecretField(old, { old = it }, "当前两步验证密码", first)
                 }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = !busy,
-                    onClick = {
-                        dialogError = null
-                        val info = pwdInfo ?: return@TextButton
-                        if (activeMode == TwoStepDialogMode.ConfirmEmail) {
-                            if (emailCodeInput.isBlank()) {
-                                dialogError = "请输入邮箱验证码。"
-                                return@TextButton
-                            }
-                            busy = true
-                            scope.launch {
-                                runCatching {
-                                    sendExpressiveRpc(accountSlot, TL_account.confirmPasswordEmail().apply { code = emailCodeInput.trim() })
-                                }.onSuccess {
-                                    feedback = "恢复邮箱已确认，两步验证已生效。"
-                                    modalMode = null
-                                    reloadInfo()
-                                }.onFailure { err ->
-                                    dialogError = formatExpressiveRpcError(err, "邮箱验证失败")
-                                }
-                                busy = false
-                            }
-                            return@TextButton
-                        }
-
-                        if (activeMode == TwoStepDialogMode.Email && !android.util.Patterns.EMAIL_ADDRESS.matcher(emailInput).matches()) {
-                            dialogError = "请输入有效的邮箱地址。"
-                            return@TextButton
-                        }
-                        if ((activeMode == TwoStepDialogMode.Change || activeMode == TwoStepDialogMode.Disable || activeMode == TwoStepDialogMode.Email) && oldPwdInput.isEmpty()) {
-                            dialogError = "请输入当前两步验证密码。"
-                            return@TextButton
-                        }
-                        if (activeMode == TwoStepDialogMode.Enable || activeMode == TwoStepDialogMode.Change) {
-                            validateTwoStepPasswordInput(newPwdInput, confirmPwdInput, hintInput)?.let { msg ->
-                                dialogError = msg
-                                return@TextButton
-                            }
-                        }
-
-                        busy = true
-                        scope.launch {
-                            suspend fun submit(currentInfo: TL_account.Password): TL_account.Password? {
-                                check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
-                                val checkPwd = computeCurrentPasswordCheck(currentInfo, oldPwdInput)
-                                val settings = TL_account.passwordInputSettings().apply {
-                                    if (activeMode == TwoStepDialogMode.Email) {
-                                        flags = 2
-                                        email = emailInput.trim()
-                                    } else if (activeMode == TwoStepDialogMode.Disable) {
-                                        flags = 1
-                                        new_algo = TLRPC.TL_passwordKdfAlgoUnknown()
-                                        new_password_hash = ByteArray(0)
-                                        hint = ""
-                                    } else {
-                                        val baseAlgo = currentInfo.new_algo
-                                            as? TLRPC.TL_passwordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow
-                                            ?: error("当前不支持服务器密码算法。")
-                                        val saltedAlgo = buildSaltedKdfAlgo(
-                                            baseAlgo,
-                                            ByteArray(32).also { Utilities.random.nextBytes(it) }
-                                        )
-                                        val vBytes = withContext(Dispatchers.Default) {
-                                            SRPHelper.getVBytes(newPwdInput.toByteArray(StandardCharsets.UTF_8), saltedAlgo)
-                                        } ?: error("生成密码哈希失败。")
-                                        flags = 1
-                                        new_algo = saltedAlgo
-                                        new_password_hash = vBytes
-                                        hint = hintInput.trim()
-                                        if (emailInput.isNotBlank()) {
-                                            flags = flags or 2
-                                            email = emailInput.trim()
-                                        }
-                                    }
-                                }
-                                val req = TL_account.updatePasswordSettings().apply {
-                                    password = checkPwd
-                                    new_settings = settings
-                                }
-                                sendExpressiveRpc(accountSlot, req)
-                                return null
-                            }
-
-                            var result = runCatching { submit(info) }
-                            val firstErr = (result.exceptionOrNull() as? ExpressiveRpcException)?.rpcText.orEmpty()
-                            if (firstErr.contains("SRP_ID_INVALID")) {
-                                result = runCatching {
-                                    val fresh = sendExpressiveRpc(accountSlot, TL_account.getPassword()) as TL_account.Password
-                                    pwdInfo = fresh
-                                    submit(fresh)
-                                }
-                            }
-                            result.onSuccess {
-                                feedback = when (activeMode) {
-                                    TwoStepDialogMode.Enable -> "两步验证密码已设置。"
-                                    TwoStepDialogMode.Change -> "两步验证密码已修改。"
-                                    TwoStepDialogMode.Disable -> "两步验证密码已关闭。"
-                                    TwoStepDialogMode.ConfirmEmail -> "恢复邮箱已确认。"
-                                    TwoStepDialogMode.Email -> "恢复邮箱已更新。"
-                                }
-                                modalMode = null
-                                reloadInfo()
-                            }.onFailure { err ->
-                                val raw = (err as? ExpressiveRpcException)?.rpcText.orEmpty()
-                                when {
-                                    raw.contains("EMAIL_UNCONFIRMED") -> {
-                                        modalMode = TwoStepDialogMode.ConfirmEmail
-                                        emailCodeInput = ""
-                                        dialogError = null
-                                        reloadInfo()
-                                    }
-                                    raw.contains("PASSWORD_HASH_INVALID") -> dialogError = "当前两步验证密码不正确。"
-                                    raw.contains("EMAIL_INVALID") -> dialogError = "恢复邮箱格式不正确。"
-                                    else -> dialogError = formatExpressiveRpcError(err, "保存两步验证失败")
-                                }
-                            }
-                            busy = false
-                        }
-                    }
-                ) { Text(if (busy) "提交中…" else "确认") }
-            },
-            dismissButton = {
-                TextButton(enabled = !busy, onClick = { modalMode = null }) { Text(Ex.cancel) }
+                if (mode == TwoStepDialogMode.Enable || mode == TwoStepDialogMode.Change) {
+                    SecretField(new, { new = it }, "新密码", if (mode == TwoStepDialogMode.Enable) first else Modifier)
+                    SecretField(again, { again = it }, "再输一次新密码")
+                    plain(hint, "密码提示（可选）", last = mode == TwoStepDialogMode.Change) { hint = it.take(64) }
+                }
+                if (mode == TwoStepDialogMode.Enable || mode == TwoStepDialogMode.Email) {
+                    plain(email, if (mode == TwoStepDialogMode.Enable) "恢复邮箱（可选）" else "恢复邮箱", type = KeyboardType.Email, last = true) { email = it.trim() }
+                }
+                error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             }
-        )
-    }
-    if (recoveryOpen) {
-        PasswordRecoveryDialog(
-            rpc = { req -> sendExpressiveRpc(accountSlot, req) },
-            rpcErrorText = { (it as? ExpressiveRpcException)?.rpcText ?: it.message.orEmpty() },
-            onRecovered = {
-                recoveryOpen = false
-                feedback = "已通过恢复邮箱重置，两步验证密码已移除。"
-                reloadInfo()
-            },
-            onDismiss = { recoveryOpen = false }
-        )
-    }
+        },
+        confirmButton = {
+            val off = mode == TwoStepDialogMode.Disable
+            TextButton(
+                ::submit, enabled = !busy,
+                colors = if (off) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors()
+            ) {
+                Text(when {
+                    busy -> "提交中…"
+                    mode == TwoStepDialogMode.Enable -> "开启"
+                    off -> "关闭两步验证"
+                    mode == TwoStepDialogMode.ConfirmEmail -> "确认邮箱"
+                    else -> Ex.save
+                })
+            }
+        },
+        dismissButton = { TextButton(leave, enabled = !busy) { Text(Ex.cancel) } }
+    )
 }

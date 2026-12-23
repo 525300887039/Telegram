@@ -7,11 +7,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -527,23 +529,17 @@ internal fun ChatInputAssistStrip(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                onError(failure.message ?: "发送行内结果失败")
+                onError(failureText(failure, "这个结果没有发送"))
             } finally {
                 inlineSending = false
             }
         }
     }
     review?.let { (item, destination) ->
-        AlertDialog(
-            onDismissRequest = { review = null },
-            title = { Text("确认发送行内结果") },
-            text = { Text("$destination\n${item.title}") },
-            confirmButton = { TextButton(onClick = {
-                review = null
-                if (destination == confirmTarget?.invoke()) submitInline(item) else onError("发言身份已变化，请重新核对。")
-            }) { Text("确认发送") } },
-            dismissButton = { TextButton(onClick = { review = null }) { Text(Ex.cancel) } }
-        )
+        AskDialog("发送这个结果？", Ex.send, onAction = {
+            review = null
+            if (destination == confirmTarget?.invoke()) submitInline(item) else onError("发言身份已变化，请重新核对。")
+        }, onDismiss = { review = null }) { Text("$destination\n${item.title}") }
     }
 
     LaunchedEffect(trigger, key) {
@@ -655,28 +651,22 @@ internal fun ChatInputAssistStrip(
     }
 }
 
+/** What can be done with the look of the words that are selected, as long as some are. */
 @Composable
 internal fun ComposerFormatBar(
-    selectionStart: Int,
-    selectionEnd: Int,
+    selection: TextRange,
     spans: List<ComposerEntitySpan>,
-    onToggleStyle: (ComposerFormatStyle, String) -> Unit,
-    onClearAll: () -> Unit,
-    onHint: (String) -> Unit
+    onToggleStyle: (TextRange, ComposerFormatStyle, String) -> Unit,
+    onClearAll: () -> Unit
 ) {
-    var linkDialogOpen by remember { mutableStateOf(false) }
-    var linkUrl by remember { mutableStateOf("https://") }
-
-    val hasSelection = minOf(selectionStart, selectionEnd) < maxOf(selectionStart, selectionEnd)
-    val s = minOf(selectionStart, selectionEnd)
-    val e = maxOf(selectionStart, selectionEnd)
-
-    Row(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 2.dp),
+    // Where the link goes. The words can lose their selection while its address is typed.
+    var linked by rememberSaveable { mutableStateOf<Pair<Int, Int>?>(null) }
+    if (!selection.collapsed) Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        val styles = listOf(
+        listOf(
             ComposerFormatStyle.Bold,
             ComposerFormatStyle.Italic,
             ComposerFormatStyle.Underline,
@@ -684,63 +674,31 @@ internal fun ComposerFormatBar(
             ComposerFormatStyle.Code,
             ComposerFormatStyle.Spoiler,
             ComposerFormatStyle.Quote
-        )
-        styles.forEach { style ->
-            val selected = hasSelection && spans.any { it.style == style && it.start <= s && it.end >= e }
+        ).forEach { style ->
             FilterChip(
-                selected = selected,
-                onClick = {
-                    if (!hasSelection) onHint("请先在输入框中长按选中需要设置格式的文字")
-                    else onToggleStyle(style, "")
-                },
-                label = { Text(style.label, style = MaterialTheme.typography.labelSmall) },
-                shape = RoundedCornerShape(12.dp)
+                selected = spans.any { it.style == style && it.start <= selection.min && it.end >= selection.max },
+                onClick = { onToggleStyle(selection, style, "") },
+                label = { Text(style.label) }
             )
         }
-        AssistChip(
-            onClick = {
-                if (!hasSelection) onHint("请先在输入框中选中要添加链接的文字")
-                else {
-                    linkUrl = "https://"
-                    linkDialogOpen = true
-                }
-            },
-            label = { Text("链接", style = MaterialTheme.typography.labelSmall) },
-            shape = RoundedCornerShape(12.dp)
-        )
-        if (spans.isNotEmpty()) {
-            TextButton(onClick = onClearAll, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
-                Text("清除格式", style = MaterialTheme.typography.labelSmall)
-            }
-        }
+        AssistChip(onClick = { linked = selection.min to selection.max }, label = { Text("链接") })
+        if (spans.isNotEmpty()) TextButton(onClick = onClearAll) { Text("清除格式") }
     }
+    linked?.let { (from, to) ->
+        LinkDialog(onLink = { linked = null; onToggleStyle(TextRange(from, to), ComposerFormatStyle.Link, it) }, onDismiss = { linked = null })
+    }
+}
 
-    if (linkDialogOpen) {
-        AlertDialog(
-            onDismissRequest = { linkDialogOpen = false },
-            title = { Text("添加超链接") },
-            text = {
-                OutlinedTextField(
-                    value = linkUrl,
-                    onValueChange = { linkUrl = it.trim() },
-                    label = { Text("链接 URL") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = linkUrl.startsWith("http://") || linkUrl.startsWith("https://") || linkUrl.startsWith("tg://"),
-                    onClick = {
-                        onToggleStyle(ComposerFormatStyle.Link, linkUrl)
-                        linkDialogOpen = false
-                    }
-                ) { Text(Ex.ok) }
-            },
-            dismissButton = {
-                TextButton(onClick = { linkDialogOpen = false }) { Text(Ex.cancel) }
-            }
+@Composable
+private fun LinkDialog(onLink: (String) -> Unit, onDismiss: () -> Unit) {
+    var address by rememberSaveable { mutableStateOf("https://") }
+    AskDialog(
+        "添加链接", "添加", onAction = { onLink(address) }, onDismiss = askingToLeave(address != "https://", onDismiss),
+        enabled = listOf("http://", "https://", "tg://").any { address.startsWith(it) && address.length > it.length }
+    ) {
+        OutlinedTextField(
+            value = address, onValueChange = { address = it.trim() }, label = { Text("网址") }, singleLine = true,
+            shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()
         )
     }
 }

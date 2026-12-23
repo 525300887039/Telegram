@@ -146,7 +146,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         runOnMainSync { probeRows = listOf(CachedMessage(31, "另一台设备发出", 20, true, true)) }
         settle()
         check(store.read(key).submission == pending.submission) { "Unrelated outgoing row unlocked the composer" }
-        check(has("保留提交副本，写新草稿"))
+        check(has("已经发出"))
         runOnMainSync {
             val source = TLRPC.TL_message().apply { params = hashMapOf("expressive_submission" to directToken) }
             probeRows = listOf(CachedMessage(-33, pending.text, 21, true, true, source = source, sendState = 2))
@@ -168,14 +168,14 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         val album = LocalChatDraft("相册", submission = "scheduled-album").withAttachments(listOf(photo, photo.copy(name = "2.png")))
         store.write(key, album)
         showComposer()
-        await("legacy album lock") { has("核对附件，写新草稿") }
-        check(!has("没有发出，放回输入框"))
-        tap("核对附件，写新草稿")
+        await("legacy album lock") { has("已经发出") }
+        check(!has("放回输入框"))
+        tap("已经发出")
         await("review the actual files before giving up the draft") {
-            has("放弃这 2 个待核对附件？") && has("2. 2.png") && has("放弃附件，写新草稿")
+            has("移除这 2 个附件？") && has("2. 2.png") && has("移除附件")
         }
-        tap("保留原稿")
-        await("dismissal keeps the pending album") { !has("放弃附件，写新草稿") && has("核对附件，写新草稿") }
+        tap("取消")
+        await("dismissal keeps the pending album") { !has("移除附件") && has("已经发出") }
         check(store.read(key).sameContent(album) && store.submittedCopies(key).isEmpty())
         fun queued(id: Int, dialog: Long = key.dialogId, slot: Int = key.account.slot, index: Int = if (id == -55) 0 else 1) = runOnMainSync {
             val message = TLRPC.TL_message().apply {
@@ -228,7 +228,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         check(store.checkpoint(key, "partial", listOf(attempted)))
         check(prefs.edit().putString(marker, "previous-token").commit())
         showComposer()
-        await("stale handoff survives reopen") { has("核对附件，写新草稿") }
+        await("stale handoff survives reopen") { has("已经发出") }
         check(prefs.getString(marker, null) == "previous-token" && store.read(key).sameContent(conflicted))
         closeComposer(); settle()
         val damaged = conflicted.copy(submission = "truncated").withAttachments(List(10) {
@@ -238,11 +238,11 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         val truncated = checkNotNull(prefs.getString(journal, null)).dropLast(2)
         check(prefs.edit().putString(journal, truncated).commit())
         showComposer()
-        await("truncated journal still permits review") { has("核对附件，写新草稿") }
+        await("truncated journal still permits review") { has("已经发出") }
         check(nodes().none { it.text?.contains("truncated") == true })
-        tap("核对附件，写新草稿")
-        await("all pending files require confirmation") { has("放弃这 10 个待核对附件？") && has("放弃附件，写新草稿") }
-        tap("放弃附件，写新草稿")
+        tap("已经发出")
+        await("all pending files require confirmation") { has("移除这 10 个附件？") && has("移除附件") }
+        tap("移除附件")
         await("explicit discard retains later input") { store.read(key).submission.isEmpty() && searchText() == "下一条" }
         check(store.read(key).allAttachments.isEmpty() && !prefs.contains(journal) && directToken == pending.submission)
         closeComposer(); settle()
@@ -317,12 +317,12 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
                 }
             }
         }
-        await("tools button") { hasDescription("附件与工具") }
-        tapDescription("附件与工具")
-        await("native draft entry") { has("原生草稿") }
+        await("chat menu") { hasDescription("更多会话操作") }
+        tapDescription("更多会话操作")
+        await("native draft entry") { has("没有发出的内容") }
         progress("open native draft")
-        tap("原生草稿"); await("native text preview") { has("原生草稿 👋") }
-        tap("复制到本机"); await("native copied locally") { searchText() == "原生草稿 👋" }
+        tap("没有发出的内容"); await("native text preview") { has("原生草稿 👋") }
+        tap("放进输入框"); await("native copied locally") { searchText() == "原生草稿 👋" }
         check(native.token == "v1")
         uiAutomation.serviceInfo = uiAutomation.serviceInfo.apply { flags = flags or android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS }
         check(nodes().first { it.className == "android.widget.EditText" }.performAction(AccessibilityNodeInfo.ACTION_CLICK))
@@ -343,25 +343,22 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         }
         check(store.read(key).text == native.text)
         progress("cancel send review")
-        tapDescription("发送"); await("send review") { has("确认发送") }
+        tapDescription("发送"); await("send review") { has("发送这条消息？") }
         tap("取消"); check(sends == 0)
         progress("reject stale native draft")
-        tapDescription("发送"); await("second review") { has("确认发送") }
+        tapDescription("发送"); await("second review") { has("发送这条消息？") }
         native = native.copy(token = "v2")
-        tap("确认发送"); await("stale native draft rejected") { has("原生草稿已变化，请重新核对。") }
+        tap("发送"); await("stale native draft rejected") { has("云端草稿已变化，请重新核对。") }
         check(sends == 0 && store.read(key).submission.isEmpty())
         progress("submit once")
-        tapDescription("发送"); await("final review") { has("确认发送") }
+        tapDescription("发送"); await("final review") { has("发送这条消息？") }
         capture("send-review")
-        tap("确认发送"); await("submission recorded and review closed") { store.read(key).submission.isNotEmpty() && !has("确认发送") && has("保留提交副本，写新草稿") }
+        tap("发送"); await("submission recorded and review closed") { store.read(key).submission.isNotEmpty() && !has("发送这条消息？") && has("已经发出") }
         check(sends == 1 && store.read(key).text == native.text)
         capture("submitted")
-        tap("保留提交副本，写新草稿"); await("new draft blank") { searchText().isEmpty() }
-        if (!has("提交副本")) {
-            tapDescription("附件与工具")
-            await("submitted copies tool") { has("提交副本") }
-        }
-        tap("提交副本"); await("archived copy visible") { has("原生草稿 👋") }
+        tap("已经发出"); await("new draft blank") { searchText().isEmpty() }
+        tapDescription("更多会话操作"); await("submitted copies entry") { has("没有发出的内容") }
+        tap("没有发出的内容"); await("archived copy visible") { has("没有确认发出的消息，保留 7 天") && has("原生草稿 👋") }
         tap("关闭"); await("archive dialog closed") { !has("关闭") }
         tap("重试"); await("same original retry callback") { retries == 1 }
         check(sends == 1)

@@ -7,14 +7,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -36,17 +36,6 @@ import java.util.TimeZone
 internal data class CloudSearchHit(
     val id: Int, val date: Int, val preview: String, val sender: String = "", val senderId: Long = 0L
 )
-
-/** The match that a step from row [from] leads to, around the end if need be. [matches] are rows, newest first. */
-internal fun nextSearchMatch(matches: List<Int>, from: Int, older: Boolean): Int =
-    if (older) matches.firstOrNull { it > from } ?: matches.first() else matches.lastOrNull { it < from } ?: matches.last()
-
-/** Steps a search cursor; results are newest-first, so "older" moves forward. Clamps instead of wrapping. */
-internal fun stepCloudCursor(cursor: Int, size: Int, older: Boolean): Int {
-    if (size <= 0) return 0
-    val next = if (older) cursor + 1 else cursor - 1
-    return next.coerceIn(0, size - 1)
-}
 
 /** Normalises a text selection into a quote range inside [text]; null when nothing usable is selected. */
 internal fun normalizeQuoteRange(text: String, start: Int, end: Int): IntRange? {
@@ -289,14 +278,14 @@ internal fun nativeExtraForwardTargets(key: ChatKey, existing: Set<Long>): List<
             else -> PeerKind.User
         }
         seen += d.id
-        out += ForwardTarget(d.id, "${DialogObject.getDialogTitle(user ?: chat).ifBlank { "会话 ${d.id}" }} · 已归档", kind, localAvatarFile(slot, user ?: chat))
+        out += ForwardTarget(d.id, DialogObject.getDialogTitle(user ?: chat).ifBlank { "会话 ${d.id}" }, kind, localAvatarFile(slot, user ?: chat), about = "已归档")
     }
     ContactsController.getInstance(slot).contacts.orEmpty().forEach { c ->
         if (c.user_id in seen) return@forEach
         val user = controller.getUser(c.user_id) ?: return@forEach
         if (user.self || user.deleted) return@forEach
         seen += c.user_id
-        out += ForwardTarget(c.user_id, "${DialogObject.getDialogTitle(user)} · 联系人", PeerKind.User, localAvatarFile(slot, user))
+        out += ForwardTarget(c.user_id, DialogObject.getDialogTitle(user), PeerKind.User, localAvatarFile(slot, user), about = "联系人")
     }
     return out
 }
@@ -304,43 +293,6 @@ internal fun nativeExtraForwardTargets(key: ChatKey, existing: Set<Long>): List<
 // ---------------------------------------------------------------------------------------------
 // Dialogs
 // ---------------------------------------------------------------------------------------------
-
-/** P2-B5: quote-reply — select a fragment of the message text. Returns (start, end) in the source text. */
-@Composable
-internal fun QuoteSelectDialog(text: String, onConfirm: (Int, Int) -> Unit, onDismiss: () -> Unit) {
-    var value by remember(text) { mutableStateOf(TextFieldValue(text, TextRange(0, text.length))) }
-    val range = normalizeQuoteRange(text, value.selection.start, value.selection.end)
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(24.dp),
-        title = { Text("选择要引用的文字") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("长按并拖动选择片段，回复时将引用所选文字。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
-                    BasicTextField(
-                        value = value,
-                        onValueChange = { next -> value = value.copy(selection = next.selection) },
-                        readOnly = true,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp).verticalScroll(rememberScrollState()).padding(12.dp)
-                    )
-                }
-                Text(
-                    range?.let { "引用：「${text.substring(it.first, it.last + 1).take(80)}」" } ?: "尚未选择文字",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(enabled = range != null, onClick = { range?.let { onConfirm(it.first, it.last + 1) } }) { Text("引用回复") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(Ex.cancel) } }
-    )
-}
 
 /** P2-B5: silent pin / pin for both sides. */
 @Composable
@@ -474,7 +426,7 @@ internal fun FullReactionPickerDialog(
     )
 }
 
-/** P2-B5: forward with search (incl. archived/contacts), multi-target, hide sender/captions, silent and a comment. */
+/** Where to forward messages to: the open chats, archived ones and contacts, several at once if need be. */
 @Composable
 internal fun AdvancedForwardDialog(
     messages: List<CachedMessage>,
@@ -498,86 +450,100 @@ internal fun AdvancedForwardDialog(
     // What was picked stays in sight, also when the list has not got to it yet.
     val filtered = (if (query.isBlank()) picked.filter { it !in targets } + targets
         else targets.filter { it.name.contains(query.trim(), ignoreCase = true) } + found).distinctBy { it.dialogId to it.topicId }
-    val position = rememberLazyListState()
+    val position = rememberFoundPosition(query)
     LoadAtEnd(position, enabled = query.isBlank()) { actions.moreForwardTargets().also { more -> if (more) loaded++ } }
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        shape = RoundedCornerShape(28.dp),
-        title = { Text(if (messages.size > 1) "转发 ${messages.size} 条消息" else "转发消息") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedTextField(
-                    query, { query = it }, singleLine = true, shape = RoundedCornerShape(24.dp),
-                    leadingIcon = { Icon(ExpressiveIcons.Search, null, Modifier.size(18.dp)) },
-                    placeholder = { Text("搜索会话、归档或联系人") }, modifier = Modifier.fillMaxWidth()
-                )
-                LazyColumn(Modifier.heightIn(max = 240.dp), position, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    items(filtered, key = { "${it.dialogId}:${it.topicId}" }) { target ->
-                        val selected = picked.any { it.dialogId == target.dialogId && it.topicId == target.topicId }
-                        Row(
-                            Modifier.fillMaxWidth().clickable(enabled = !busy) {
-                                if (selected) picked.removeAll { it.dialogId == target.dialogId && it.topicId == target.topicId } else picked.add(target)
-                            }.padding(vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Checkbox(selected, null)
-                            ExpressiveAvatar(target.name, target.dialogId, target.kind, target.avatarFile, size = 30.dp)
-                            Text(target.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-                        }
-                    }
-                }
-                HorizontalDivider()
-                if (!asCopy) {
-                    Row(Modifier.fillMaxWidth().clickable { options = options.copy(hideSender = !options.hideSender) }, verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(options.hideSender, null); Text("隐藏发送者姓名")
-                    }
-                    Row(Modifier.fillMaxWidth().clickable { options = options.copy(hideCaptions = !options.hideCaptions, hideSender = options.hideSender || !options.hideCaptions) }, verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(options.hideCaptions, null); Text("隐藏媒体说明")
-                    }
-                } else {
-                    Text("受保护会话：将以无来源副本发送。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Row(Modifier.fillMaxWidth().clickable { options = options.copy(silent = !options.silent) }, verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(options.silent, null); Text("静音发送")
-                }
-                OutlinedTextField(
-                    options.comment, { options = options.copy(comment = it.take(4096)) },
-                    placeholder = { Text("附加留言（可选）") }, maxLines = 3, modifier = Modifier.fillMaxWidth()
-                )
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+    fun send() {
+        busy = true; error = null
+        val chosen = picked.toList()
+        // Goes on to the last chat also when the app is left meanwhile, which closes this window.
+        submissionScope.launch {
+            val failed = ArrayList<String>()
+            for (target in chosen) {
+                try {
+                    actions.forwardWithOptions(messages, target, options)
+                    // Trying again is for the others only.
+                    picked.remove(target)
+                } catch (c: CancellationException) { throw c }
+                catch (e: Exception) { failed += "${target.name}：${failureText(e, "没有转发成功")}" }
             }
-        },
-        confirmButton = {
-            Button(enabled = !busy && picked.isNotEmpty(), onClick = {
-                busy = true; error = null
-                val chosen = picked.toList()
-                // Goes on to the last chat also when the app is left meanwhile, which closes this dialog.
-                submissionScope.launch {
-                    val failed = ArrayList<String>()
-                    for (target in chosen) {
-                        try {
-                            actions.forwardWithOptions(messages, target, options)
-                            // Trying again is for the others only.
-                            picked.remove(target)
-                        } catch (c: CancellationException) { throw c }
-                        catch (e: Exception) { failed += "${target.name}：${e.message ?: "失败"}" }
-                    }
-                    busy = false
-                    val done = chosen.size - failed.size
-                    if (failed.isEmpty()) {
-                        onFeedback(if (done == 1) "已转发到 ${chosen[0].name}" else "已转发到 $done 个会话")
-                        onDone()
-                    } else {
-                        val result = (if (done > 0) "已转发到 $done 个会话，下面的没有成功：\n" else "转发没有成功：\n") + failed.joinToString("\n")
-                        error = result
-                        if (!scope.isActive) onFeedback(result)
+            busy = false
+            val done = chosen.size - failed.size
+            if (failed.isEmpty()) {
+                onFeedback(if (done == 1) "已转发到 ${chosen[0].name}" else "已转发到 $done 个会话")
+                onDone()
+            } else {
+                val result = (if (done > 0) "已转发到 $done 个会话，下面的没有成功：\n" else "转发没有成功：\n") + failed.joinToString("\n")
+                error = result
+                if (!scope.isActive) onFeedback(result)
+            }
+        }
+    }
+    PickWindow(
+        title = if (messages.size > 1) "转发 ${messages.size} 条消息" else "转发到",
+        onClose = onDismiss,
+        busy = busy,
+        tools = { ForwardOptionsMenu(options, asCopy) { options = it } },
+        bottom = {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (picked.isNotEmpty()) ChosenNames(picked.map { it.name }, enabled = !busy) { picked.removeAt(it) }
+                val notes = listOfNotNull(
+                    "受保护的会话，转发后不显示来源".takeIf { asCopy },
+                    "不显示发送人".takeIf { !asCopy && options.hideSender },
+                    "不带说明文字".takeIf { !asCopy && options.hideCaptions },
+                    "静音发送".takeIf { options.silent }
+                )
+                if (notes.isNotEmpty()) Text(
+                    notes.joinToString(" · "), Modifier.padding(horizontal = PAGE_EDGE),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                error?.let { Text(it, Modifier.padding(horizontal = PAGE_EDGE), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                Row(Modifier.padding(horizontal = PAGE_EDGE), Arrangement.spacedBy(8.dp), Alignment.Bottom) {
+                    OutlinedTextField(
+                        options.comment, { options = options.copy(comment = it.take(4096)) }, Modifier.weight(1f),
+                        placeholder = { Text("留言（可选）") }, maxLines = 3, shape = RoundedCornerShape(16.dp)
+                    )
+                    Button(::send, Modifier.heightIn(min = 56.dp), enabled = !busy && picked.isNotEmpty(), shape = RoundedCornerShape(16.dp)) {
+                        Text(if (busy) "转发中…" else if (picked.size > 1) "转发（${picked.size}）" else "转发")
                     }
                 }
-            }) { Text(if (busy) "转发中…" else "转发（${picked.size}）") }
-        },
-        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(Ex.cancel) } }
+            }
+        }
+    ) {
+        SearchField(query, { query = it }, Modifier.padding(horizontal = PAGE_EDGE))
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), position, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)) {
+            items(filtered, key = { "${it.dialogId}:${it.topicId}" }) { target ->
+                val index = picked.indexOfFirst { it.dialogId == target.dialogId && it.topicId == target.topicId }
+                PeerRow(
+                    target.name, target.dialogId, target.kind, target.topicTitle.ifEmpty { target.about }, chosen = index >= 0, enabled = !busy, avatarFile = target.avatarFile,
+                    onClick = { if (index >= 0) picked.removeAt(index) else picked.add(target) }
+                )
+            }
+        }
+    }
+}
+
+/** What is asked for now and then: how the messages arrive. */
+@Composable
+private fun ForwardOptionsMenu(options: ForwardOptions, asCopy: Boolean, onChange: (ForwardOptions) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    @Composable
+    fun choice(label: String, on: Boolean, next: ForwardOptions) = DropdownMenuItem(
+        text = { Text(label) }, onClick = { onChange(next) },
+        modifier = Modifier.semantics { toggleableState = ToggleableState(on) },
+        leadingIcon = { if (on) Icon(ExpressiveIcons.Check, null, Modifier.size(20.dp)) }
     )
+    Box {
+        BarButton(ExpressiveIcons.MoreVert, "转发选项") { open = true }
+        // Stays open: more than one of them can be wanted.
+        DropdownMenu(open, { open = false }) {
+            if (!asCopy) {
+                choice("不显示发送人", options.hideSender, options.copy(hideSender = !options.hideSender, hideCaptions = false))
+                choice("不带说明文字", options.hideCaptions, options.copy(hideCaptions = !options.hideCaptions, hideSender = options.hideSender || !options.hideCaptions))
+            }
+            choice("静音发送", options.silent, options.copy(silent = !options.silent))
+        }
+    }
 }
 
 /** P2-B5: custom date + time for scheduled sends (system pickers). */

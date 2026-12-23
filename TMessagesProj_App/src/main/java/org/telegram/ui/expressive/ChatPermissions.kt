@@ -27,8 +27,10 @@ internal fun accountConnected(slot: Int): Boolean = permissionConnectionReady(Co
 internal fun MessagesController.inputPeerOrNull(dialogId: Long): TLRPC.InputPeer? =
     getInputPeer(dialogId)?.takeUnless { it is TLRPC.TL_inputPeerEmpty }
 
-internal const val CHAT_PERMISSION_WAITING = "等待连接，可继续输入。恢复后请手动发送。"
+internal const val CHAT_PERMISSION_WAITING = "没有网络，暂时不能发送。"
 internal const val CHAT_PERMISSION_CHECKING = "正在核对发送权限…"
+/** The answer to the send button. Nothing went out, and nothing goes out by itself later. */
+internal const val NOT_SENT_OFFLINE = "没有网络，没有发出。内容还在输入框里。"
 
 /** The generation also separates logins to the same slot and user within a single second. */
 internal data class PermissionTarget(val key: ChatKey, val loginGeneration: Long) {
@@ -222,7 +224,7 @@ internal class ChatPermissions(
             currentCoroutineContext().ensureActive()
             if (attempt == generation && current()) {
                 if (!connectedNow()) onConnection(active != false, connected = false)
-                else error = failure.message ?: "权限资料加载失败，请重试。"
+                else error = failureText(failure, "权限没有加载出来")
             }
         } finally {
             if (attempt == generation) {
@@ -597,17 +599,14 @@ internal suspend fun loadPermissionMetadata(
 
 @Composable internal fun PermissionStatus(permissions: ChatPermissions) {
     val scope = rememberCoroutineScope()
-    // The answer is usually here before anyone could read this, and the messages would only jump.
+    // The answer is usually here before anyone could read this, and the messages would only jump. That there is no connection stands in the title.
     var slow by remember(permissions) { mutableStateOf(false) }
     LaunchedEffect(permissions, permissions.loading) { if (permissions.loading) { delay(1_500); slow = true } else slow = false }
-    if (permissions.waitingForConnection || permissions.loading && slow) {
+    if (permissions.loading && slow && !permissions.waitingForConnection) {
         Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
             Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!permissions.waitingForConnection) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-                Text(
-                    if (permissions.waitingForConnection) CHAT_PERMISSION_WAITING else CHAT_PERMISSION_CHECKING,
-                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                Text(CHAT_PERMISSION_CHECKING, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

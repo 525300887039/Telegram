@@ -256,7 +256,7 @@ internal suspend fun nativeJoinPublicChannel(target: ChatKey): String {
                 runCatching { controller.loadFullChat(channelId, 0, true) }
                 return "你已加入该会话"
             }
-            else -> throw IllegalStateException(formatExpressiveRpcError(err, "加入失败"))
+            else -> throw IllegalStateException(failureText(err, "加入失败"))
         }
     }
     when (res) {
@@ -407,50 +407,21 @@ internal fun InlineKeyboardGrid(
     }
 }
 
+/** The keyboard of a bot, in the place of the one of the system. The button beside the field puts it away. */
 @Composable
-internal fun ReplyKeyboardPanel(
-    keyboard: ActiveReplyKeyboard,
-    enabled: Boolean,
-    onButtonTap: (ReplyKeyboardButtonItem) -> Unit,
-    onDismiss: () -> Unit
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        tonalElevation = 1.dp,
-        modifier = Modifier.fillMaxWidth()
-    ) {
+internal fun ReplyKeyboardPanel(keyboard: ActiveReplyKeyboard, enabled: Boolean, onButtonTap: (ReplyKeyboardButtonItem) -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth().panelHeight()) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    if (keyboard.singleUse) "快捷指令（点击即发送）" else "机器人快捷键盘",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                TextButton(onClick = onDismiss, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                    Text("收起", style = MaterialTheme.typography.labelMedium)
-                }
-            }
-            Column(
-                Modifier.fillMaxWidth().heightIn(max = 280.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
             keyboard.rows.forEach { row ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
+                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
                     row.forEach { button ->
                         FilledTonalButton(
                             onClick = { onButtonTap(button) },
                             enabled = enabled,
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(16.dp),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier.weight(1f).heightIn(min = if (keyboard.resize) 38.dp else 44.dp)
                         ) {
@@ -463,7 +434,6 @@ internal fun ReplyKeyboardPanel(
                         }
                     }
                 }
-            }
             }
         }
     }

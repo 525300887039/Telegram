@@ -7,16 +7,19 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -356,8 +359,62 @@ internal fun audioRouteLabel(route: Int): String = when (route) {
     else -> "听筒"
 }
 
+/** Whether the call that is going on was put aside, for the page to make room for its line. */
+@Stable
+internal class CallWindow {
+    var aside by mutableStateOf<ExpressiveCallUiState?>(null)
+    /** Brings the call back. */
+    var open: () -> Unit = {}
+}
+
+/** A call that was put aside. */
 @Composable
-internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, passcodeLocked: Boolean = false, onCallPresenceChanged: (Boolean) -> Unit = {}) {
+internal fun CallBar(call: ExpressiveCallUiState, onOpen: () -> Unit, modifier: Modifier = Modifier) =
+    OngoingBar(MaterialTheme.colorScheme.primaryContainer, "回到通话", onOpen, modifier) {
+        Icon(if (call.isVideo) ExpressiveIcons.Video else ExpressiveIcons.Phone, contentDescription = null, modifier = Modifier.padding(horizontal = 12.dp).size(20.dp))
+        Text(call.peerName, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(call.statusLabel, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+        IconButton(onClick = { (call.owner as? VoIPService)?.takeIf { it === currentCall() }?.hangUp() }) {
+            Icon(ExpressiveIcons.HangUp, contentDescription = "挂断", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(22.dp))
+        }
+    }
+
+/** A round button of a call, with a word below it. [on] is null for what is not switched on and off. */
+@Composable
+private fun RowScope.CallButton(
+    icon: ImageVector, label: String, on: Boolean? = null,
+    color: Color = if (on == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest, onClick: () -> Unit
+) = Column(
+    Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
+        .then(if (on == null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier.toggleable(on, role = Role.Switch) { onClick() })
+        .padding(vertical = 4.dp),
+    Arrangement.spacedBy(6.dp), Alignment.CenterHorizontally
+) {
+    Surface(Modifier.size(52.dp), CircleShape, color) {
+        Box(contentAlignment = Alignment.Center) { Icon(icon, contentDescription = null) }
+    }
+    Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+}
+
+/** What can be done in a call that goes on. [sound] says where it is heard. Without [onCamera] there is nobody yet to show anything to. */
+@Composable
+internal fun RowScope.CallControls(
+    call: ExpressiveCallUiState, sound: String, loud: Boolean,
+    onMute: () -> Unit, onSound: () -> Unit, onCamera: (() -> Unit)?, onSwitchCamera: () -> Unit, onHangUp: () -> Unit
+) {
+    CallButton(if (call.muted) ExpressiveIcons.MicOff else ExpressiveIcons.Mic, "静音", call.muted, onClick = onMute)
+    CallButton(ExpressiveIcons.Unmute, sound, loud, onClick = onSound)
+    if (onCamera != null) {
+        CallButton(if (call.localVideoActive) ExpressiveIcons.Video else ExpressiveIcons.VideoOff, "摄像头", call.localVideoActive, onClick = onCamera)
+        if (call.localVideoActive) CallButton(ExpressiveIcons.SwitchCamera, "翻转镜头", onClick = onSwitchCamera)
+    }
+    CallButton(ExpressiveIcons.HangUp, "挂断", color = MaterialTheme.colorScheme.error, onClick = onHangUp)
+}
+
+@Composable
+internal fun ExpressiveCallOverlay(
+    window: CallWindow, modifier: Modifier = Modifier, passcodeLocked: Boolean = false, onCallPresenceChanged: (Boolean) -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val permissionsRequester = LocalPermissionsRequester.current
@@ -371,7 +428,11 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, passcodeLocked
     var cameraPausedHere by remember(owner) { mutableStateOf(false) }
     val callPresent = visible != null && visible.phase != ExpressiveCallPhase.Ended
     LaunchedEffect(callPresent, expanded) { onCallPresenceChanged(callPresent && expanded) }
-    DisposableEffect(Unit) { onDispose { onCallPresenceChanged(false) } }
+    SideEffect {
+        window.aside = visible.takeUnless { expanded }
+        window.open = { expanded = true }
+    }
+    DisposableEffect(window) { onDispose { window.aside = null; onCallPresenceChanged(false) } }
 
     LaunchedEffect(revision, callUi != null) {
         while (true) {
@@ -488,56 +549,7 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, passcodeLocked
             confirmButton = { TextButton(onClick = { routeDialogOpen = false }) { Text(Ex.close) } }
         )
     }
-    if (!expanded) {
-        Surface(
-            color = MaterialTheme.colorScheme.primaryContainer,
-            tonalElevation = 4.dp,
-            shape = RoundedCornerShape(18.dp),
-            modifier = modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-                .zIndex(20f)
-                .clickable { expanded = true }
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Icon(
-                    if (state.isVideo) ExpressiveIcons.Video else ExpressiveIcons.Phone,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(18.dp)
-                )
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        state.peerName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        state.statusLabel,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-                    )
-                }
-                TextButton(
-                    onClick = {
-                        if (liveService != null && liveService === currentCall()) liveService.hangUp()
-                        revision++
-                    }
-                ) {
-                    Text("挂断", color = MaterialTheme.colorScheme.error)
-                }
-            }
-        }
-        return
-    }
+    if (!expanded) return
 
     val showVideoCanvas = state.phase != ExpressiveCallPhase.Incoming &&
         (state.isVideo || state.localVideoActive || state.remoteVideoActive)
@@ -668,14 +680,8 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, passcodeLocked
                             }
                         }
                     }
-                    Text(
-                        when {
-                            owner?.isConference == true -> if (state.isVideo) "群组视频通话" else "群组语音通话"
-                            state.isVideo -> "Telegram Expressive 视频通话"
-                            else -> "Telegram Expressive 语音通话"
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
+                    if (owner is VoIPGroupNotification.State) Text(
+                        if (state.isVideo) "群组视频通话" else "群组语音通话", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary
                     )
                     Text(
                         state.peerName,
@@ -715,62 +721,39 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, passcodeLocked
                             )
                         }
                     }
-                    if (state.phase == ExpressiveCallPhase.Incoming && owner != null) {
-                        val target = ExpressiveIncomingAction.VoipCall(owner.account, state.callId, owner as? VoIPGroupNotification.State)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    val live = currentCall()
-                                    if (owner is VoIPGroupNotification.State) {
-                                        if (live === owner) owner.declineIncomingCall()
-                                    } else if (live?.matchesIncomingCall(owner.account, state.callId) == true) {
-                                        live.declineIncomingCall()
-                                    }
+                    Row(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                        val scheme = MaterialTheme.colorScheme
+                        if (state.phase == ExpressiveCallPhase.Incoming && owner != null) {
+                            val target = ExpressiveIncomingAction.VoipCall(owner.account, state.callId, owner as? VoIPGroupNotification.State)
+                            CallButton(ExpressiveIcons.HangUp, "拒接", color = scheme.error) {
+                                val live = currentCall()
+                                if (owner is VoIPGroupNotification.State) {
+                                    if (live === owner) owner.declineIncomingCall()
+                                } else if (live?.matchesIncomingCall(owner.account, state.callId) == true) {
+                                    live.declineIncomingCall()
+                                }
+                                revision++
+                            }
+                            CallButton(if (state.isVideo) ExpressiveIcons.Video else ExpressiveIcons.Phone, "接听", color = scheme.primary) {
+                                val activity = context as? FragmentActivity ?: return@CallButton
+                                scope.launch {
+                                    acceptExpressiveIncomingCall(activity, target, permissionsRequester)
                                     revision++
-                                },
-                                shape = RoundedCornerShape(18.dp),
-                                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                            ) {
-                                Text("拒接", color = MaterialTheme.colorScheme.error)
+                                }
                             }
-                            Button(
-                                onClick = {
-                                    val activity = context as? FragmentActivity ?: return@Button
-                                    scope.launch {
-                                        acceptExpressiveIncomingCall(activity, target, permissionsRequester)
-                                        revision++
-                                    }
-                                },
-                                shape = RoundedCornerShape(18.dp),
-                                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                            ) {
-                                Text("接听")
-                            }
-                        }
-                    } else {
-                        val svc = liveService
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            FilterChip(
-                                selected = state.muted,
-                                onClick = {
+                        } else {
+                            val svc = liveService
+                            // Where the sound goes has a name only if there is more than the speaker to choose.
+                            val route = svc?.getCurrentAudioRoute()
+                            val headset = svc?.isBluetoothHeadsetConnected() == true
+                            CallControls(
+                                state, if (headset && route != null) audioRouteLabel(route) else "扬声器", state.speakerOn || route == VoIPService.AUDIO_ROUTE_BLUETOOTH,
+                                onMute = {
                                     if (svc != null && svc === currentCall()) svc.setMicMute(!state.muted, false, true)
                                     revision++
                                 },
-                                label = { Text(if (state.muted) "已静音" else "静音") },
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier.weight(1f)
-                            )
-                            val routeLabel = svc?.let { audioRouteLabel(it.getCurrentAudioRoute()) }
-                            FilterChip(
-                                selected = state.speakerOn || svc?.getCurrentAudioRoute() == VoIPService.AUDIO_ROUTE_BLUETOOTH,
-                                onClick = {
-                                    val service = svc ?: return@FilterChip
+                                onSound = sound@{
+                                    val service = svc ?: return@sound
                                     scope.launch {
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                                             !context.isPermissionGranted(Manifest.permission.BLUETOOTH_CONNECT)) {
@@ -789,85 +772,44 @@ internal fun ExpressiveCallOverlay(modifier: Modifier = Modifier, passcodeLocked
                                         revision++
                                     }
                                 },
-                                label = { Text(routeLabel ?: (if (state.speakerOn) "扬声器开" else "扬声器")) },
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        if (svc != null && state.phase == ExpressiveCallPhase.Active) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                FilterChip(
-                                    selected = state.localVideoActive,
-                                    onClick = {
-                                        if (!state.localVideoActive) {
-                                            scope.launch {
-                                                val granted = context.isPermissionGranted(Manifest.permission.CAMERA) ||
-                                                    (permissionsRequester?.invoke(arrayOf(Manifest.permission.CAMERA)) ?: false)
-                                                if (svc !== currentCall() || svc.callState != VoIPService.STATE_ESTABLISHED ||
-                                                    (svc.isConference && isExpressivePasscodeLocked())) return@launch
-                                                if (!granted) {
-                                                    Toast.makeText(context, "未获得相机权限，无法开启视频画面。", Toast.LENGTH_SHORT).show()
-                                                } else {
-                                                    if (!svc.hasVideoCapturer()) {
-                                                        svc.requestVideoCall(false)
-                                                    }
-                                                    svc.setVideoState(false, Instance.VIDEO_STATE_ACTIVE)
-                                                    svc.updateCurrentForegroundType()
+                                onCamera = if (svc == null || state.phase != ExpressiveCallPhase.Active) null else ({
+                                    if (!state.localVideoActive) {
+                                        scope.launch {
+                                            val granted = context.isPermissionGranted(Manifest.permission.CAMERA) ||
+                                                (permissionsRequester?.invoke(arrayOf(Manifest.permission.CAMERA)) ?: false)
+                                            if (svc !== currentCall() || svc.callState != VoIPService.STATE_ESTABLISHED ||
+                                                (svc.isConference && isExpressivePasscodeLocked())) return@launch
+                                            if (!granted) {
+                                                Toast.makeText(context, "未获得相机权限，无法开启视频画面。", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                if (!svc.hasVideoCapturer()) {
+                                                    svc.requestVideoCall(false)
                                                 }
-                                                revision++
+                                                svc.setVideoState(false, Instance.VIDEO_STATE_ACTIVE)
+                                                svc.updateCurrentForegroundType()
                                             }
-                                        } else {
-                                            svc.setVideoState(false, Instance.VIDEO_STATE_INACTIVE)
-                                        }
-                                        revision++
-                                    },
-                                    label = { Text(if (state.localVideoActive) "关闭摄像头" else "开启摄像头") },
-                                    shape = RoundedCornerShape(16.dp),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                if (state.localVideoActive) {
-                                    FilledTonalButton(
-                                        onClick = {
-                                            svc.switchCamera()
                                             revision++
-                                        },
-                                        shape = RoundedCornerShape(16.dp),
-                                        modifier = Modifier.weight(1f)
-                                    ) { Text("翻转镜头") }
-                                }
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = { expanded = false },
-                                shape = RoundedCornerShape(18.dp),
-                                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                            ) {
-                                Text("收起")
-                            }
-                            Button(
-                                onClick = {
-                                    if (svc != null && svc === currentCall()) svc.hangUp()
+                                        }
+                                    } else {
+                                        svc.setVideoState(false, Instance.VIDEO_STATE_INACTIVE)
+                                    }
+                                    revision++
+                                }),
+                                onSwitchCamera = {
+                                    svc?.switchCamera()
                                     revision++
                                 },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.error,
-                                    contentColor = MaterialTheme.colorScheme.onError
-                                ),
-                                shape = RoundedCornerShape(18.dp),
-                                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                            ) {
-                                Text("挂断")
-                            }
+                                onHangUp = {
+                                    if (svc != null && svc === currentCall()) svc.hangUp()
+                                    revision++
+                                }
+                            )
                         }
                     }
                 }
+            }
+            if (state.phase != ExpressiveCallPhase.Incoming) IconButton(onClick = { expanded = false }, modifier = Modifier.align(Alignment.TopStart).padding(8.dp)) {
+                Icon(ExpressiveIcons.ArrowDown, contentDescription = "收起通话", tint = if (showVideoCanvas) Color.White else MaterialTheme.colorScheme.onSurface)
             }
         }
     }

@@ -28,6 +28,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.BuildConfig
@@ -98,7 +99,7 @@ internal fun ExpressiveRootScreen(
     }
 
     var settingsRevision by remember { mutableIntStateOf(0) }
-    // Lives above the tab/sub-page branches: returning from e.g. 设备与登录会话 keeps the settings scroll position.
+    // Lives above the tab/sub-page branches: returning from a page of settings keeps the scroll position.
     val settingsListState = rememberLazyListState()
     var draft by rememberSaveable { mutableStateOf(prefs.getString("draft", "") ?: "") }
     var reply by rememberSaveable { mutableStateOf(prefs.getBoolean("reply", false)) }
@@ -110,6 +111,7 @@ internal fun ExpressiveRootScreen(
     val listState = rememberLazyListState()
     val dialogListPositions = rememberDialogListPositions()
     val dialogListViews = rememberDialogListViews()
+    val contactListViews = rememberContactListViews()
     val chatState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val destination = nav.current
@@ -129,11 +131,28 @@ internal fun ExpressiveRootScreen(
     }
 
     var pendingInvitePreview by remember { mutableStateOf<ExpressiveInvitePreview?>(null) }
-    var joiningInvite by remember { mutableStateOf(false) }
     var pendingProxyPreview by remember { mutableStateOf<SharedConfig.ProxyInfo?>(null) }
     var pendingStickerSet by remember { mutableStateOf<ExpressiveIncomingAction.OpenStickerSet?>(null) }
     var loginLinkNotice by remember { mutableStateOf(false) }
     var lastHandledActionToken by remember { mutableLongStateOf(0L) }
+    val links = remember { LinkLookup(scope) { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() } }
+    // Whoever goes to another page meanwhile is not taken away from there.
+    LaunchedEffect(nav, activeAccount) {
+        links.cancel()
+        snapshotFlow { nav.current }.drop(1).collect { links.cancel() }
+    }
+
+    fun showChat(open: () -> Unit) {
+        hideKeyboardNow()
+        onInChatChanged(false)
+        realDialogs = true
+        nav.homeTab = HomeTab.Chats
+        open()
+    }
+    fun openById(account: DialogAccount, dialogId: Long) = links.start("没有打开这个会话", { resolveDialogSelectionById(account, dialogId) ?: error("暂时打不开这个会话") }) {
+        hideKeyboardNow()
+        nav.openChat(it)
+    }
 
     val foreground = LocalChatMediaActive.current
     LaunchedEffect(pendingIncomingAction, passcodeLocked, activeAccount, foreground) {
@@ -153,17 +172,8 @@ internal fun ExpressiveRootScreen(
             lastHandledActionToken = action.token
             onConsumeIncomingAction(action.token)
             val parsed = parseExpressiveProxyUri(action.proxyUri)
-            if (parsed != null) {
-                pendingProxyPreview = parsed
-                if (activeAccount != null) {
-                    hideKeyboardNow()
-                    onInChatChanged(false)
-                    nav.resetToHome(HomeTab.Settings)
-                    nav.push(ExpressiveDestination.SettingsSub(SettingsSubSection.Proxy))
-                }
-            } else {
-                Toast.makeText(context, "代理链接格式无效", Toast.LENGTH_SHORT).show()
-            }
+            if (parsed != null) pendingProxyPreview = parsed
+            else Toast.makeText(context, "代理链接格式无效", Toast.LENGTH_SHORT).show()
             return@LaunchedEffect
         }
 
@@ -244,69 +254,34 @@ internal fun ExpressiveRootScreen(
                 nav.resetToHome(HomeTab.Contacts)
             }
             is ExpressiveIncomingAction.AccountTarget -> Unit
-            is ExpressiveIncomingAction.OpenUsername -> scope.launch {
-                runCatching { resolveUsernameSelection(acc, action.username) }
-                    .onSuccess { sel ->
-                        hideKeyboardNow()
-                        onInChatChanged(false)
-                        realDialogs = true
-                        nav.homeTab = HomeTab.Chats
-                        if (action.commentId > 0 && action.anchorMessageId > 0 && sel.kind == PeerKind.Channel) {
-                            nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
-                            nav.push(ExpressiveDestination.ChannelComments(sel, action.anchorMessageId, 0L, commentId = action.commentId))
-                        } else {
-                            nav.popToChatOrOpen(
-                                sel.copy(botStartParam = action.botStartParam, initialTopicId = action.topicId),
-                                initialAnchorId = action.anchorMessageId
-                            )
-                        }
+            is ExpressiveIncomingAction.OpenUsername -> links.start("没有打开这个链接", { resolveUsernameSelection(acc, action.username) }) { sel ->
+                showChat {
+                    if (action.commentId > 0 && action.anchorMessageId > 0 && sel.kind == PeerKind.Channel) {
+                        nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
+                        nav.push(ExpressiveDestination.ChannelComments(sel, action.anchorMessageId, 0L, commentId = action.commentId))
+                    } else {
+                        nav.popToChatOrOpen(
+                            sel.copy(botStartParam = action.botStartParam, initialTopicId = action.topicId),
+                            initialAnchorId = action.anchorMessageId
+                        )
                     }
-                    .onFailure { err ->
-                        Toast.makeText(context, formatExpressiveRpcError(err, "无法打开该用户名"), Toast.LENGTH_SHORT).show()
-                    }
+                }
             }
-            is ExpressiveIncomingAction.OpenPrivateChannelPost -> scope.launch {
-                val sel = resolveDialogSelectionById(acc, -action.channelId, action.anchorMessageId, action.topicId)
-                if (sel != null) {
-                    hideKeyboardNow()
-                    onInChatChanged(false)
-                    realDialogs = true
-                    nav.homeTab = HomeTab.Chats
+            is ExpressiveIncomingAction.OpenPrivateChannelPost -> links.start("没有打开这个链接", {
+                resolveDialogSelectionById(acc, -action.channelId, action.anchorMessageId, action.topicId) ?: error("你还没有加入这个私有频道或群组")
+            }) { sel ->
+                showChat {
                     nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
                     if (action.commentId > 0 && action.anchorMessageId > 0 && sel.kind == PeerKind.Channel) {
                         nav.push(ExpressiveDestination.ChannelComments(sel, action.anchorMessageId, 0L, commentId = action.commentId))
                     }
-                } else {
-                    Toast.makeText(context, "尚未加入该私有频道或群组", Toast.LENGTH_SHORT).show()
                 }
             }
-            is ExpressiveIncomingAction.JoinInviteHash -> scope.launch {
-                runCatching { checkExpressiveInvite(acc, action.hash) }
-                    .onSuccess { (alreadySel, preview) ->
-                        if (alreadySel != null) {
-                            hideKeyboardNow()
-                            onInChatChanged(false)
-                            realDialogs = true
-                            nav.homeTab = HomeTab.Chats
-                            nav.popToChatOrOpen(alreadySel)
-                        } else if (preview != null) {
-                            pendingInvitePreview = preview
-                        }
-                    }
-                    .onFailure { err ->
-                        Toast.makeText(context, formatExpressiveRpcError(err, "邀请链接无效或已过期"), Toast.LENGTH_SHORT).show()
-                    }
+            is ExpressiveIncomingAction.JoinInviteHash -> links.start("邀请链接无效或已过期", { checkExpressiveInvite(acc, action.hash) }) { (known, preview) ->
+                if (known != null) showChat { nav.popToChatOrOpen(known) } else pendingInvitePreview = preview
             }
-            is ExpressiveIncomingAction.ResolvePhone -> scope.launch {
-                runCatching { resolvePhoneSelection(acc, action.phone) }
-                    .onSuccess { sel ->
-                        hideKeyboardNow()
-                        onInChatChanged(false)
-                        realDialogs = true
-                        nav.homeTab = HomeTab.Chats
-                        nav.popToChatOrOpen(sel)
-                    }
-                    .onFailure { err -> Toast.makeText(context, formatExpressiveRpcError(err, "无法解析该手机号链接"), Toast.LENGTH_SHORT).show() }
+            is ExpressiveIncomingAction.ResolvePhone -> links.start("没有打开这个手机号的链接", { resolvePhoneSelection(acc, action.phone) }) { sel ->
+                showChat { nav.popToChatOrOpen(sel) }
             }
             is ExpressiveIncomingAction.OpenStickerSet -> pendingStickerSet = action
             is ExpressiveIncomingAction.LoginLink -> loginLinkNotice = true
@@ -330,11 +305,10 @@ internal fun ExpressiveRootScreen(
         }
         var failure: String? = null
         val next = try {
-            kotlinx.coroutines.withTimeoutOrNull(12_000L) { request.resolve() }
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            failure = formatExpressiveRpcError(error, "无法打开该链接")
+            inTime("没有打开这个链接") { request.resolve() }
+        } catch (error: IllegalStateException) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            failure = error.message
             null
         }
         ensureActive()
@@ -354,11 +328,20 @@ internal fun ExpressiveRootScreen(
         }
     }
 
+    val accounts = remember(settingsRevision, accountRevision) { readNativeSettingsAccounts() }
+    fun switchAccount(slot: Int) = nav.leaving {
+        hideKeyboardNow()
+        callbacks.onSwitchAccount(slot)
+        nav.clearForAccountChange()
+        settingsRevision++
+    }
     val savedMessagesSelected = (destination as? ExpressiveDestination.Chat)?.selection?.kind == PeerKind.Self
     val openSavedMessages: (() -> Unit)? = if (activeAccount != null && realDialogs) ({
-        hideKeyboardNow()
-        onInChatChanged(false)
-        nav.openChat(ChatSelection(activeAccount, activeAccount.userId, "收藏消息", PeerKind.Self, null))
+        nav.leaving {
+            hideKeyboardNow()
+            onInChatChanged(false)
+            nav.openFromList(ChatSelection(activeAccount, activeAccount.userId, "收藏消息", PeerKind.Self, null))
+        }
     }) else null
     // The same one that the list is shown with. The rail asks it for a search while another page is open.
     val listView = activeAccount?.let { account -> dialogListViews.getOrPut(account.key) { DialogListView() } }
@@ -369,105 +352,28 @@ internal fun ExpressiveRootScreen(
             return@ExpressiveTheme
         }
 
-        pendingProxyPreview?.let { proxyInfo ->
-            val kindLabel = if (proxyInfo.secret.isNullOrEmpty()) "SOCKS5" else "MTProto"
-            AlertDialog(
-                onDismissRequest = { pendingProxyPreview = null },
-                title = { Text("添加并启用代理？") },
-                text = {
-                    Text("类型：$kindLabel\n服务器：${proxyInfo.address}:${proxyInfo.port}")
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            val added = SharedConfig.addProxy(proxyInfo)
-                            val callsEnabled = MessagesController.getGlobalMainSettings()
-                                .getBoolean("proxy_enabled_calls", false)
-                            applyActiveProxyPrefs(added, enabled = true, callsEnabled = callsEnabled)
-                            pendingProxyPreview = null
-                            settingsRevision++
-                            Toast.makeText(context, "代理已添加并启用", Toast.LENGTH_SHORT).show()
-                        }
-                    ) { Text("添加并连接") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { pendingProxyPreview = null }) { Text(Ex.cancel) }
+        pendingProxyPreview?.let { proxy ->
+            AskDialog(
+                "使用这个代理？", "使用", onDismiss = { pendingProxyPreview = null },
+                onAction = {
+                    val added = SharedConfig.addProxy(proxy)
+                    val callsEnabled = MessagesController.getGlobalMainSettings().getBoolean("proxy_enabled_calls", false)
+                    applyActiveProxyPrefs(added, enabled = true, callsEnabled = callsEnabled)
+                    pendingProxyPreview = null
+                    settingsRevision++
+                    Toast.makeText(context, "代理已添加并启用", Toast.LENGTH_SHORT).show()
                 }
-            )
+            ) { Text("${if (proxy.secret.isNullOrEmpty()) "SOCKS5" else "MTProto"} · ${proxy.address}:${proxy.port}") }
         }
 
         pendingInvitePreview?.let { invite ->
-            val kindText = when {
-                invite.isChannel && invite.isBroadcast -> "频道"
-                else -> "群组"
+            activeAccount?.let { account ->
+                InviteDialog(account, invite, onDismiss = { pendingInvitePreview = null }, onJoined = { joined ->
+                    pendingInvitePreview = null
+                    if (joined != null) showChat { nav.popToChatOrOpen(joined) }
+                    else Toast.makeText(context, "已提交加入申请，等待管理员同意", Toast.LENGTH_SHORT).show()
+                })
             }
-            AlertDialog(
-                onDismissRequest = { if (!joiningInvite) pendingInvitePreview = null },
-                title = { Text(invite.title) },
-                text = {
-                    val info = buildString {
-                        append("$kindText · ${invite.participantsCount} 位成员")
-                        if (invite.about.isNotBlank()) {
-                            append("\n\n").append(invite.about)
-                        }
-                        if (invite.requestNeeded) {
-                            append("\n\n加入此${kindText}需要管理员审批。")
-                        }
-                    }
-                    Text(info)
-                },
-                confirmButton = {
-                    TextButton(
-                        enabled = !joiningInvite,
-                        onClick = {
-                            val acc = activeAccount ?: run {
-                                pendingInvitePreview = null
-                                return@TextButton
-                            }
-                            joiningInvite = true
-                            scope.launch {
-                                runCatching { importExpressiveInvite(acc, invite.hash) }
-                                    .onSuccess { sel ->
-                                        pendingInvitePreview = null
-                                        if (sel != null) {
-                                            hideKeyboardNow()
-                                            onInChatChanged(false)
-                                            realDialogs = true
-                                            nav.homeTab = HomeTab.Chats
-                                            nav.popToChatOrOpen(sel)
-                                        } else {
-                                            Toast.makeText(context, "已提交加入申请", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                    .onFailure { err ->
-                                        val msg = err.message.orEmpty()
-                                        if (msg.contains("INVITE_REQUEST_SENT")) {
-                                            pendingInvitePreview = null
-                                            Toast.makeText(context, "已提交加入申请，等待管理员审批", Toast.LENGTH_SHORT).show()
-                                        } else {
-                                            Toast.makeText(context, formatExpressiveRpcError(err, "加入失败"), Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                joiningInvite = false
-                            }
-                        }
-                    ) {
-                        Text(
-                            when {
-                                joiningInvite -> "处理中…"
-                                invite.requestNeeded -> "申请加入"
-                                else -> "加入"
-                            }
-                        )
-                    }
-                },
-                dismissButton = {
-                    TextButton(
-                        enabled = !joiningInvite,
-                        onClick = { pendingInvitePreview = null }
-                    ) { Text(Ex.cancel) }
-                }
-            )
         }
         pendingStickerSet?.let { req ->
             activeAccount?.let { acc -> StickerSetLinkDialog(acc.slot, req.shortName, req.emoji, onDismiss = { pendingStickerSet = null }) }
@@ -480,7 +386,7 @@ internal fun ExpressiveRootScreen(
                 text = {
                     Text(
                         "这个链接会让另一台设备登录你的 Telegram 账号，不能点开就确认。\n\n" +
-                            "如果是你本人在电脑或网页上登录，请到「设置 › 设备与登录会话」扫描二维码。别人发来的这类链接请忽略。"
+                            "如果是你本人在电脑或网页上登录，请到「设置 › ${SettingsSubSection.Sessions.title}」扫描二维码。别人发来的这类链接请忽略。"
                     )
                 },
                 confirmButton = { TextButton(onClick = { loginLinkNotice = false }) { Text(Ex.gotIt) } }
@@ -505,10 +411,12 @@ internal fun ExpressiveRootScreen(
             val windowClass = expressiveWindowClass(maxWidth)
             val isExpanded = windowClass == ExpressiveWindowClass.Expanded
             val isCompact = windowClass == ExpressiveWindowClass.Compact
-            val chatBar = remember { ChatBarSlot() }
+            val chatBar = remember(destination) { ChatBarSlot() }
             val listBar = remember { ListBarSlot() }
-            val chatTools: @Composable () -> Unit = {
-                if (destination is ExpressiveDestination.Chat || destination is ExpressiveDestination.ChannelComments) chatBar.tools?.invoke()
+            fun goBack() {
+                hideKeyboardNow()
+                val within = chatBar.back.lastOrNull()
+                if (within != null) within() else if (inChat) onInChatChanged(false) else nav.pop()
             }
             CompositionLocalProvider(
                 LocalExpressiveWindowClass provides windowClass,
@@ -517,7 +425,8 @@ internal fun ExpressiveRootScreen(
                 LocalListBar provides listBar
             ) {
                 val detailTitleContent: @Composable () -> Unit = {
-                    when (destination) {
+                    val instead = chatBar.title
+                    if (instead != null) instead() else when (destination) {
                         is ExpressiveDestination.Chat -> {
                             val sel = destination.selection
                             Row(
@@ -549,7 +458,7 @@ internal fun ExpressiveRootScreen(
                         }
                         is ExpressiveDestination.GroupManagement -> {
                             Column {
-                                Text("群管理", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(manageTitle(destination.selection), style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
@@ -602,13 +511,12 @@ internal fun ExpressiveRootScreen(
 
                 // It belongs to the list, and makes way for a search and for what can be done with the chosen chats.
                 val newChat: @Composable () -> Unit = {
-                    if (nav.homeTab == HomeTab.Chats && realDialogs && launcherHome && listBar.taken == null) FloatingActionButton(
-                        onClick = { nav.homeTab = HomeTab.Contacts },
-                        shape = RoundedCornerShape(18.dp),
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    val overChats = nav.homeTab == HomeTab.Chats && realDialogs && launcherHome && listBar.taken == null
+                    if (activeAccount != null && (overChats || nav.homeTab == HomeTab.Contacts)) NewChatButton(
+                        activeAccount, onPickContact = if (overChats) ({ nav.homeTab = HomeTab.Contacts }) else null
                     ) {
-                        Icon(ExpressiveIcons.EditSquare, contentDescription = "新建聊天", modifier = Modifier.size(22.dp))
+                        hideKeyboardNow()
+                        nav.push(it)
                     }
                 }
                 val themeButton: @Composable () -> Unit = {
@@ -632,17 +540,20 @@ internal fun ExpressiveRootScreen(
                             listBar,
                             title = { detailTitleContent() },
                             leading = {
-                                if (inSubScreen) BarButton(ExpressiveIcons.Back, "返回") {
-                                    hideKeyboardNow()
-                                    if (inChat) onInChatChanged(false) else nav.pop()
-                                } else if (!launcherHome) TextButton(onClick = callbacks.onFinishHost) { Text("关闭") }
+                                if (inSubScreen) BarButton(ExpressiveIcons.Back, "返回", onClick = ::goBack)
+                                else if (!launcherHome) TextButton(onClick = callbacks.onFinishHost) { Text("关闭") }
+                                else AccountButton(accounts, ::switchAccount)
                             },
                             tools = {
-                                chatTools()
+                                chatBar.shownTools?.invoke()
                                 if (!inSubScreen && nav.homeTab == HomeTab.Chats && openSavedMessages != null) {
                                     IconButton(onClick = openSavedMessages) {
                                         Icon(ExpressiveIcons.Bookmark, contentDescription = "收藏消息", modifier = Modifier.size(22.dp))
                                     }
+                                }
+                                // The search of the chats has the contacts as well.
+                                if (!inSubScreen && nav.homeTab == HomeTab.Contacts && listView != null) {
+                                    BarButton(ExpressiveIcons.Search, "搜索") { nav.searchChats(listView, beside = false) }
                                 }
                                 themeButton()
                             }
@@ -691,142 +602,49 @@ internal fun ExpressiveRootScreen(
                                     ?: (destination as? ExpressiveDestination.ChannelComments)?.selection?.dialogId,
                                 onOpenWithAnchor = { account, row, anchorId ->
                                     hideKeyboardNow()
-                                    nav.openChat(ChatSelection(account, row.id, row.name, row.kind, row.avatarFile), initialAnchorId = anchorId)
+                                    nav.openFromList(ChatSelection(account, row.id, row.name, row.kind, row.avatarFile), initialAnchorId = anchorId)
                                 },
-                                activeAccountSlot = activeAccount?.slot ?: UserConfig.selectedAccount,
-                                onSwitchAccount = { slot ->
-                                    hideKeyboardNow()
-                                    callbacks.onSwitchAccount(slot)
-                                    nav.clearForAccountChange()
-                                }
-                            ) { account, row ->
+                                activeAccountSlot = activeAccount?.slot ?: UserConfig.selectedAccount
+                                ) { account, row ->
                                 hideKeyboardNow()
-                                nav.openChat(ChatSelection(account, row.id, row.name, row.kind, row.avatarFile))
+                                nav.openFromList(ChatSelection(account, row.id, row.name, row.kind, row.avatarFile))
                             }
                             if (!inChat && nav.homeTab == HomeTab.Contacts) {
                                 ExpressiveContactsTab(
                                     account = activeAccount,
-                                    quickActions = ContactsQuickActions(
-                                        onNewGroup = {
-                                            activeAccount?.let {
-                                                hideKeyboardNow()
-                                                nav.push(ExpressiveDestination.CreateGroup(it))
-                                            }
-                                        },
-                                        onNewChannel = {
-                                            activeAccount?.let {
-                                                hideKeyboardNow()
-                                                nav.push(ExpressiveDestination.CreateChannel(it))
-                                            }
-                                        },
-                                        onAddContact = {
-                                            activeAccount?.let {
-                                                hideKeyboardNow()
-                                                nav.push(ExpressiveDestination.AddContact(it))
-                                            }
+                                    views = contactListViews,
+                                    onAddContact = {
+                                        activeAccount?.let {
+                                            hideKeyboardNow()
+                                            nav.push(ExpressiveDestination.AddContact(it))
                                         }
-                                    ),
-                                    onOpenContact = { account, contact ->
-                                        hideKeyboardNow()
-                                        nav.openChat(ChatSelection(account, contact.userId, contact.name, PeerKind.User, contact.avatarFile))
                                     },
-                                    onOpenDialog = { account, dialogId, title, avatar ->
+                                    onOpen = {
                                         hideKeyboardNow()
                                         realDialogs = true
-                                        nav.openChat(ChatSelection(account, dialogId, title, PeerKind.User, avatar))
+                                        nav.openFromList(it)
                                     }
                                 )
                             } else if (!inChat && nav.homeTab == HomeTab.Settings) {
-                                val settingsState = remember(settingsRevision, themeMode, dynamicColor) {
-                                    readNativeSettingsState(themeMode, dynamicColor)
-                                }
                                 ExpressiveSettingsScreen(
-                                    state = settingsState,
-                                    listState = settingsListState,
-                                    callbacks = ExpressiveSettingsCallbacks(
-                                        onSwitchAccount = { slot ->
-                                            callbacks.onSwitchAccount(slot)
+                                    accounts = accounts,
+                                    onOpen = { section ->
+                                        nav.leaving {
+                                            hideKeyboardNow()
+                                            nav.openFromList(ExpressiveDestination.SettingsSub(section))
+                                        }
+                                    },
+                                    onSwitchAccount = ::switchAccount,
+                                    onAddAccount = remember(settingsRevision, accountRevision) { findAvailableAuthSlot() }?.let { slot -> { onAddAccountSlotChanged(slot) } },
+                                    onLogout = { slot ->
+                                        hideKeyboardNow()
+                                        performExpressiveLogout(slot, chatDrafts) {
+                                            onInChatChanged(false)
                                             nav.clearForAccountChange()
                                             settingsRevision++
-                                        },
-                                        onAddAccount = { findAvailableAuthSlot()?.let { onAddAccountSlotChanged(it) } },
-                                        onSetThemeMode = { mode ->
-                                            themeMode = mode
-                                            prefs.edit().putString("theme_mode", mode.name).apply()
-                                        },
-                                        onSetDynamicColor = { enabled ->
-                                            dynamicColor = enabled
-                                            prefs.edit().putBoolean("dynamic_color", enabled).apply()
-                                        },
-                                        onSetAdFree = { enabled ->
-                                            org.telegram.messenger.AdFreeController.setEnabled(enabled)
-                                            settingsRevision++
-                                        },
-                                        onSetDownloadBoost = { mode ->
-                                            org.telegram.messenger.SharedConfig.setDownloadSpeedBoostMode(mode)
-                                            settingsRevision++
-                                        },
-                                        onSetAntiDelete = { enabled ->
-                                            org.telegram.messenger.SharedConfig.setAntiDeleteEnabled(enabled)
-                                            settingsRevision++
-                                        },
-                                        onSetKeepDeletedMedia = { enabled ->
-                                            org.telegram.messenger.SharedConfig.setKeepDeletedMediaEnabled(enabled)
-                                            settingsRevision++
-                                        },
-                                        onSetRepeatViewOnce = { enabled ->
-                                            org.telegram.messenger.SharedConfig.setRepeatViewOnceEnabled(enabled)
-                                            settingsRevision++
-                                        },
-                                        onSetProtectedCopySave = { enabled ->
-                                            org.telegram.messenger.SharedConfig.setProtectedContentCopySaveEnabled(enabled)
-                                            settingsRevision++
-                                        },
-                                        onSetProtectedSendCopy = { enabled ->
-                                            org.telegram.messenger.SharedConfig.setProtectedContentSendCopyEnabled(enabled)
-                                            settingsRevision++
-                                        },
-                                        onSetDisableFlagSecure = { enabled ->
-                                            org.telegram.messenger.SharedConfig.setDisableFlagSecureEnabled(enabled)
-                                            ExpressiveSecureState.bump()
-                                            settingsRevision++
-                                        },
-                                        onSetArchiveRetentionDays = { days ->
-                                            org.telegram.messenger.SharedConfig.setLocalArchiveRetentionDays(days)
-                                            settingsRevision++
-                                        },
-                                        onSetConfirmBeforeSend = { enabled ->
-                                            writeExpressiveConfirmBeforeSend(enabled)
-                                            settingsRevision++
-                                        },
-                                        onSetAutoDownloadMedia = { enabled ->
-                                            writeExpressiveAutoDownload(enabled)
-                                            settingsRevision++
-                                        },
-                                        onSetAutoMarkRead = { enabled ->
-                                            writeExpressiveAutoMarkRead(enabled)
-                                            settingsRevision++
-                                        },
-                                        onOpenNativeSetting = { targetKey ->
-                                            SettingsSubSection.fromKey(targetKey)?.let { section ->
-                                                hideKeyboardNow()
-                                                nav.push(ExpressiveDestination.SettingsSub(section))
-                                            }
-                                        },
-                                        onEditProfile = {
-                                            hideKeyboardNow()
-                                            nav.push(ExpressiveDestination.SettingsSub(SettingsSubSection.EditProfile))
-                                        },
-                                        onLogoutAccount = { targetSlot ->
-                                            hideKeyboardNow()
-                                            performExpressiveLogout(targetSlot, chatDrafts) {
-                                                onInChatChanged(false)
-                                                nav.clearForAccountChange()
-                                                settingsRevision++
-                                                Toast.makeText(context, "已退出当前账号", Toast.LENGTH_SHORT).show()
-                                            }
                                         }
-                                    )
+                                    },
+                                    listState = settingsListState
                                 )
                             } else if (!inChat && debugDemoAllowed && !realDialogs) {
                                 OutlinedTextField(
@@ -899,20 +717,17 @@ internal fun ExpressiveRootScreen(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         // Beside the list a page is closed. Where it covers the list, that is what is behind it.
-                                        val deeper = !isExpanded || nav.backStack.size > 2
-                                        BarButton(if (deeper) ExpressiveIcons.Back else ExpressiveIcons.Close, if (deeper) "返回" else "关闭") {
-                                            hideKeyboardNow()
-                                            if (inChat) onInChatChanged(false) else nav.pop()
-                                        }
+                                        val deeper = !isExpanded || nav.backStack.size > 2 || chatBar.back.isNotEmpty()
+                                        BarButton(if (deeper) ExpressiveIcons.Back else ExpressiveIcons.Close, if (deeper) "返回" else "关闭", onClick = ::goBack)
                                         Box(Modifier.weight(1f)) {
                                             detailTitleContent()
                                         }
-                                        chatTools()
+                                        chatBar.shownTools?.invoke()
                                     }
                                 }
                                 HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                             }
-                            Column(Modifier.weight(1f).then(readable).fillMaxWidth()) { when (destination) {
+                            Column(Modifier.weight(1f).then(readable).fillMaxWidth()) { OpenPage(nav, destination) { when (destination) {
                                 is ExpressiveDestination.Chat -> {
                                     val reading = destination.selection
                                     var draftReloadNonce by remember(destination) { mutableIntStateOf(0) }
@@ -966,11 +781,12 @@ internal fun ExpressiveRootScreen(
                                     var profileGen by remember(sel) { mutableIntStateOf(0) }
                                     ProfileLiveEffect(sel) { profileGen++ }
                                     val snapshot = remember(sel, profileGen) { readNativeProfileSnapshot(sel) }
-                                    val sharedRepo = remember(sel) { nativeSharedMediaRepository(sel.account, sel.dialogId) }
+                                    val sharedRepo = rememberInPage("shared media") { nativeSharedMediaRepository(sel.account, sel.dialogId) }
                                     val profileActions = remember(sel) {
                                         nativeProfileActions(
                                             selection = sel,
-                                            context = context,
+                                            // A group that was opened from its chat has the arrow for the way there. A person is there to be written to.
+                                            onOpenThisChat = if (sel.dialogId < 0 && nav.cameFrom(sel)) null else ({ hideKeyboardNow(); nav.popToChatOrOpen(sel) }),
                                             onStartCall = { video -> callbacks.onStartCall(sel, video) },
                                             onSearch = { nav.popToChatOrOpen(sel, autoOpenSearch = true) },
                                             onManageGroup = { nav.push(ExpressiveDestination.GroupManagement(sel)) },
@@ -980,25 +796,9 @@ internal fun ExpressiveRootScreen(
                                                     nav.push(ExpressiveDestination.ReactionRank(sel, emptyList()))
                                                 }
                                             },
-                                            onOpenLinked = { linkedId, linkedTitle ->
-                                                nav.openChat(ChatSelection(sel.account, linkedId, linkedTitle, PeerKind.Group))
-                                            },
-                                            onJumpToMessage = { msgId ->
-                                                nav.popToChatOrOpen(sel, initialAnchorId = msgId)
-                                            },
+                                            onJumpToMessage = { msgId -> nav.openMessage(sel, msgId) },
                                             onOpenUrl = callbacks.onOpenUrl,
-                                            onOpenChat = { chatDialogId, _ ->
-                                                scope.launch {
-                                                    val target = resolveDialogSelectionById(sel.account, chatDialogId)
-                                                    if (target != null) {
-                                                        hideKeyboardNow()
-                                                        nav.openChat(target)
-                                                    } else {
-                                                        Toast.makeText(context, "该会话暂不可用", Toast.LENGTH_SHORT).show()
-                                                    }
-                                                }
-                                            },
-                                            onOpenMembers = { nav.push(ExpressiveDestination.GroupManagement(sel)) }
+                                            onOpenChat = { chatDialogId, _ -> openById(sel.account, chatDialogId) }
                                         )
                                     }
                                     ExpressiveProfileScreen(
@@ -1016,6 +816,16 @@ internal fun ExpressiveRootScreen(
                                         selection = sel,
                                         provider = provider,
                                         initialSection = destination.initialSection,
+                                        onOpenMember = { userId ->
+                                            // Oneself is not the chat with the own notes.
+                                            if (userId == sel.account.userId) nav.push(ExpressiveDestination.SettingsSub(SettingsSubSection.EditProfile)) else scope.launch {
+                                                val member = resolveDialogSelectionById(sel.account, userId)
+                                                if (member == null || nav.current !== destination) return@launch
+                                                hideKeyboardNow()
+                                                nav.push(ExpressiveDestination.Profile(member))
+                                            }
+                                        },
+                                        onOpenTopic = { topicId -> hideKeyboardNow(); nav.openChat(sel.copy(initialTopicId = topicId)) },
                                         onChatDeleted = { nav.resetToHome(HomeTab.Chats) }
                                     )
                                 }
@@ -1068,19 +878,27 @@ internal fun ExpressiveRootScreen(
                                         SettingsSubSection.Notifications -> ExpressiveNotificationsSettingsScreen(slot)
                                         SettingsSubSection.Privacy -> ExpressivePrivacySettingsScreen(
                                             accountSlot = slot,
+                                            onOpenPeer = { nav.push(ExpressiveDestination.Profile(it)) },
                                             onPasscodeChanged = {
                                                 onPasscodeLockedChanged(isExpressivePasscodeLocked())
                                                 ExpressiveSecureState.bump()
                                                 settingsRevision++
                                             }
                                         )
-                                        SettingsSubSection.DataStorage -> ExpressiveDataStorageScreen(slot)
+                                        SettingsSubSection.Chat -> ExpressiveChatSettingsScreen(
+                                            themeMode = themeMode,
+                                            onThemeMode = { themeMode = it; prefs.edit().putString("theme_mode", it.name).apply() },
+                                            dynamicColor = dynamicColor,
+                                            onDynamicColor = { dynamicColor = it; prefs.edit().putBoolean("dynamic_color", it).apply() }
+                                        )
+                                        SettingsSubSection.DataStorage -> ExpressiveDataStorageScreen(slot, onOpenProxy = { nav.push(ExpressiveDestination.SettingsSub(SettingsSubSection.Proxy)) })
                                         SettingsSubSection.Sessions -> ExpressiveSessionsSettingsScreen(slot)
                                         SettingsSubSection.Proxy -> ExpressiveProxySettingsScreen(slot)
                                         SettingsSubSection.Folders -> ExpressiveFoldersSettingsScreen(slot)
                                         SettingsSubSection.EditProfile -> ExpressiveEditProfileScreen(
                                             accountSlot = slot,
-                                            onProfileUpdated = { settingsRevision++ }
+                                            onProfileUpdated = { settingsRevision++ },
+                                            onLeave = { nav.pop() }
                                         )
                                         SettingsSubSection.Language -> ExpressiveLanguageSettingsScreen(
                                             accountSlot = slot,
@@ -1092,9 +910,7 @@ internal fun ExpressiveRootScreen(
                                     ExpressiveReactionRankScreen(
                                         selection = destination.selection,
                                         seedMessages = destination.seedMessages,
-                                        onJumpToMessage = { msgId ->
-                                            nav.popToChatOrOpen(destination.selection, initialAnchorId = msgId)
-                                        }
+                                        onJumpToMessage = { msgId -> nav.openMessage(destination.selection, msgId) }
                                     )
                                 }
                                 is ExpressiveDestination.ShareSheet -> {
@@ -1182,7 +998,7 @@ internal fun ExpressiveRootScreen(
                                         }
                                     }
                                 }
-                            } }
+                            } } }
                         }
                     }
 
@@ -1203,13 +1019,17 @@ internal fun ExpressiveRootScreen(
                                 ExpressiveNavRail(
                                     selected = nav.homeTab.takeIf { !savedMessagesSelected && !searching },
                                     onSelectTab = { tab ->
-                                        nav.selectTab(tab, listView, beside = isExpanded)
-                                        if (!isExpanded) onInChatChanged(false)
+                                        nav.leaving {
+                                            nav.selectTab(tab, listView, beside = isExpanded)
+                                            if (!isExpanded) onInChatChanged(false)
+                                        }
                                     },
                                     tabsEnabled = launcherHome || realDialogs,
                                     onSearch = if (listView != null && realDialogs) ({
-                                        nav.searchChats(listView, beside = isExpanded)
-                                        if (!isExpanded) onInChatChanged(false)
+                                        nav.leaving {
+                                            nav.searchChats(listView, beside = isExpanded)
+                                            if (!isExpanded) onInChatChanged(false)
+                                        }
                                     }) else null,
                                     searching = searching,
                                     onOpenSavedMessages = openSavedMessages,
@@ -1217,14 +1037,12 @@ internal fun ExpressiveRootScreen(
                                     // The bar of a chat says it as well.
                                     note = if (activeAccount != null && realDialogs && !inOpenChat) rememberConnectionNote(activeAccount.slot) else null,
                                     top = top,
-                                    header = if (!launcherHome) ({
-                                        TextButton(
-                                            onClick = callbacks.onFinishHost,
-                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
-                                        ) {
+                                    header = {
+                                        if (launcherHome) AccountButton(accounts, ::switchAccount)
+                                        else TextButton(onClick = callbacks.onFinishHost, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) {
                                             Text("关闭", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                                         }
-                                    }) else null
+                                    }
                                 )
                             },
                             listPane = {
@@ -1242,6 +1060,7 @@ internal fun ExpressiveRootScreen(
                         )
                     }
                 }
+                BusyLine(links.busy || origins.pending != null, Modifier.align(Alignment.TopCenter).statusBarsPadding())
             }
         }
     }

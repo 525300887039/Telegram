@@ -173,7 +173,8 @@ internal fun attachmentNote(attachments: List<DraftAttachment>, review: PhotoRev
 internal fun attachmentNote(attachments: List<DraftAttachment>, qualities: Map<String, PhotoQuality>): String? {
     val parts = albumParts(attachments) { it.standsAlone(qualities[it.path]) }
     return when {
-        parts.size > 1 -> "动图和很长的图片不能放进相册，会分成 ${parts.size} 条消息发送。"
+        // Nobody expects files in an album.
+        parts.size > 1 && attachments.any { it.kind != MediaKind.Document } -> "动图和很长的图片不能放进相册，会分成 ${parts.size} 条消息发送。"
         attachments.any { qualities[it.path] == PhotoQuality.Original } -> "图片很长，缩小后看不清文字，会作为原图文件发送。"
         attachments.any { qualities[it.path] == PhotoQuality.Sharp } -> "长图会以高清发送，文字可以看清。"
         else -> null

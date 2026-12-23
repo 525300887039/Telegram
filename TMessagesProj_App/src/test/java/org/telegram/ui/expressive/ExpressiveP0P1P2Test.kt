@@ -256,11 +256,9 @@ class ExpressiveP0P1P2Test {
         resetExpressivePreferencesStoreForTest()
         val prefs = InMemorySharedPreferences()
         writeExpressiveConfirmBeforeSend(prefs, true)
-        writeExpressiveAutoDownload(prefs, false)
         writeExpressiveAutoMarkRead(prefs, false)
         val snap = currentExpressivePreferencesSnapshot()
         assertTrue(snap.confirmBeforeSend)
-        assertFalse(snap.autoDownloadMedia)
         assertFalse(snap.autoMarkRead)
 
         prefs.edit().putBoolean(EXPRESSIVE_PREF_CONFIRM_BEFORE_SEND, false).apply()

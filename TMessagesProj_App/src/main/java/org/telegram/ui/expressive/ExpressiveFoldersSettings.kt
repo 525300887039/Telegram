@@ -1,21 +1,17 @@
 package org.telegram.ui.expressive
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -145,16 +141,19 @@ private data class FolderEditDraft(
     val id: Int,
     val title: String,
     val flags: Int,
-    val includeDialogIds: Set<Long>,
-    val excludeDialogIds: Set<Long>
+    val includes: Set<Long>,
+    val excludes: Set<Long>
 )
 
-private fun describeFilterFlags(flags: Int): String {
-    val inc = FOLDER_INCLUDE_OPTIONS.filter { (flags and it.flag) != 0 }.map { it.label }
-    val exc = FOLDER_EXCLUDE_OPTIONS.filter { (flags and it.flag) != 0 }.map { "排除${it.label}" }
-    val combined = inc + exc
-    return if (combined.isEmpty()) "自定义会话筛选" else combined.joinToString(" · ")
-}
+/** What a folder takes in and what it leaves out, in short. */
+private fun describeFolder(filter: MessagesController.DialogFilter): String = (
+    FOLDER_INCLUDE_OPTIONS.filter { (filter.flags and it.flag) != 0 }.map { it.label } +
+        FOLDER_EXCLUDE_OPTIONS.filter { (filter.flags and it.flag) != 0 }.map { "排除${it.label}" } +
+        listOfNotNull(
+            "${filter.alwaysShow.size} 个会话".takeIf { filter.alwaysShow.isNotEmpty() },
+            "排除 ${filter.neverShow.size} 个会话".takeIf { filter.neverShow.isNotEmpty() }
+        )
+).joinToString(" · ")
 
 internal fun buildInputPeersFromIds(
     controller: MessagesController,
@@ -170,17 +169,31 @@ internal fun buildInputPeersFromIds(
     return out
 }
 
+/** Somebody or a chat by its number, as far as this account knows it. */
+internal fun peerSelection(account: DialogAccount, dialogId: Long): ChatSelection {
+    val controller = MessagesController.getInstance(account.slot)
+    val chat = if (dialogId < 0) controller.getChat(-dialogId) else null
+    val kind = when {
+        dialogId == account.userId -> PeerKind.Self
+        dialogId > 0 -> PeerKind.User
+        chat != null && ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
+        else -> PeerKind.Group
+    }
+    val name = if (kind == PeerKind.Self) "收藏消息"
+    else DialogObject.getDialogTitle(chat ?: controller.getUser(dialogId)).ifBlank { if (dialogId > 0) "用户 $dialogId" else "会话 $dialogId" }
+    return ChatSelection(account, dialogId, name, kind)
+}
+
 @Composable
 internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
     val scope = rememberCoroutineScope()
-    var revision by remember(accountSlot) { mutableIntStateOf(0) }
-    var busy by remember { mutableStateOf(false) }
-    var feedback by remember { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var editingDraft by remember { mutableStateOf<FolderEditDraft?>(null) }
-    var deleteCandidate by remember { mutableStateOf<MessagesController.DialogFilter?>(null) }
-
     val controller = remember(accountSlot) { MessagesController.getInstance(accountSlot) }
+    var revision by remember(accountSlot) { mutableIntStateOf(0) }
+    var busy by remember(accountSlot) { mutableStateOf(false) }
+    val note = remember(accountSlot) { mutableStateOf<ActionNote?>(null) }
+    var editing by remember(accountSlot) { mutableStateOf<FolderEditDraft?>(null) }
+    var editFailure by remember(accountSlot) { mutableStateOf<String?>(null) }
+    var deleting by remember(accountSlot) { mutableStateOf<MessagesController.DialogFilter?>(null) }
 
     DisposableEffect(accountSlot) {
         controller.loadRemoteFilters(false)
@@ -190,356 +203,210 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
         onDispose { nc.removeObserver(obs, NotificationCenter.dialogFiltersUpdated) }
     }
 
-    val customFilters = remember(accountSlot, revision) {
-        controller.dialogFilters
-            .filter { !it.isDefault() }
-            .sortedBy { it.order }
-    }
+    val customFilters = remember(accountSlot, revision) { controller.dialogFilters.filter { !it.isDefault() }.sortedBy { it.order } }
 
-    val selectableDialogs = remember(accountSlot, revision) {
-        (controller.getDialogs(0) + controller.getDialogs(1))
-            .distinctBy { it.id }
-            .filter { DialogObject.isUserDialog(it.id) || DialogObject.isChatDialog(it.id) }
-            .map { d ->
-                val title = if (d.id == UserConfig.getInstance(accountSlot).clientUserId) "收藏消息"
-                else if (d.id > 0) DialogObject.getDialogTitle(controller.getUser(d.id))
-                else DialogObject.getDialogTitle(controller.getChat(-d.id))
-                d.id to title.ifBlank { "会话 ${d.id}" }
-            }
-    }
-
-    fun swapOrder(index: Int, delta: Int) {
-        val target = index + delta
-        if (busy || target !in customFilters.indices) return
-        val reordered = customFilters.toMutableList()
-        val moved = reordered.removeAt(index)
-        reordered.add(target, moved)
+    /** Changes the folders on the server, and says with [onFailure] why that did not work. */
+    fun act(failure: String, onFailure: (String) -> Unit, change: suspend () -> Unit) {
         busy = true
-        error = null
-        feedback = null
+        note.value = null
         scope.launch {
-            runCatching {
+            try {
                 check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
-                val fullOrder = controller.dialogFilters.map { it.id }
-                val req = TLRPC.TL_messages_updateDialogFiltersOrder().apply {
-                    order.addAll(buildFolderOrderWithDefault(fullOrder, reordered.map { it.id }))
-                }
-                sendExpressiveRpc(accountSlot, req)
-            }.onSuccess {
-                reordered.forEachIndexed { idx, f -> f.order = idx }
+                change()
                 controller.loadRemoteFilters(true)
                 revision++
-                feedback = "已更新文件夹排序。"
-            }.onFailure { err ->
-                error = formatExpressiveRpcError(err, "调整排序失败")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                onFailure(failureText(error, failure))
+            } finally {
+                busy = false
             }
-            busy = false
         }
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        item("folders-header") {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                feedback?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                }
-                error?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
-                Button(
-                    enabled = !busy,
+    fun move(index: Int, delta: Int) {
+        val target = index + delta
+        if (busy || target !in customFilters.indices) return
+        val reordered = customFilters.toMutableList().apply { add(target, removeAt(index)) }
+        act("调整排序失败", { note.value = ActionNote(it, failed = true) }) {
+            val fullOrder = controller.dialogFilters.map { it.id }
+            sendExpressiveRpc(accountSlot, TLRPC.TL_messages_updateDialogFiltersOrder().apply {
+                order.addAll(buildFolderOrderWithDefault(fullOrder, reordered.map { it.id }))
+            })
+            reordered.forEachIndexed { index, folder -> folder.order = index }
+        }
+    }
+
+    fun save(draft: FolderEditDraft) {
+        editFailure = null
+        act("保存文件夹失败", { editFailure = it }) {
+            val pinnedIds = draft.existing?.pinnedDialogs?.let { sp ->
+                (0 until sp.size()).map { sp.keyAt(it) to sp.valueAt(it) }.sortedBy { it.second }.map { it.first }
+            }.orEmpty()
+            // Fetch the server copy so emoticon / title entities / chatlist structure survive the edit.
+            val remote = if (draft.existing != null) runCatching {
+                (sendExpressiveRpc(accountSlot, TLRPC.TL_messages_getDialogFilters()) as? TLRPC.TL_messages_dialogFilters)
+                    ?.filters?.firstOrNull { it.id == draft.id && it !is TLRPC.TL_dialogFilterDefault }
+            }.getOrNull() else null
+            val effectiveFlags = if (draft.existing != null) {
+                draft.flags or (draft.existing.flags and (MessagesController.DIALOG_FILTER_FLAG_CHATLIST or MessagesController.DIALOG_FILTER_FLAG_CHATLIST_ADMIN))
+            } else draft.flags
+            val tlFilter = buildTlDialogFilterFromInternalFlags(
+                id = draft.id,
+                title = draft.title.trim(),
+                internalFlags = effectiveFlags,
+                pinned = buildInputPeersFromIds(controller, pinnedIds),
+                include = buildInputPeersFromIds(controller, draft.includes),
+                exclude = buildInputPeersFromIds(controller, draft.excludes),
+                existingColor = draft.existing?.color ?: -1,
+                remote = remote,
+                existingTitleEntities = draft.existing?.entities,
+                existingTitle = draft.existing?.name
+            )
+            sendExpressiveRpc(accountSlot, TLRPC.TL_messages_updateDialogFilter().apply {
+                flags = 1
+                id = draft.id
+                filter = asUpdatableDialogFilter(tlFilter)
+            })
+            editing = null
+        }
+    }
+
+    SettingsPage({ ActionNoteLine(note) }) {
+        customFilters.forEachIndexed { index, folder ->
+            key(folder.id) {
+                SettingsLine(
+                    folder.name.orEmpty().ifBlank { "未命名文件夹" }, about = describeFolder(folder),
                     onClick = {
-                        val nextId = allocateNextDialogFilterId(customFilters.map { it.id })
-                        editingDraft = FolderEditDraft(
-                            existing = null,
-                            id = nextId,
-                            title = "",
-                            flags = MessagesController.DIALOG_FILTER_FLAG_CONTACTS or MessagesController.DIALOG_FILTER_FLAG_GROUPS,
-                            includeDialogIds = emptySet(),
-                            excludeDialogIds = emptySet()
-                        )
+                        editFailure = null
+                        editing = FolderEditDraft(folder, folder.id, folder.name.orEmpty(), folder.flags, folder.alwaysShow.toSet(), folder.neverShow.toSet())
                     },
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("新建文件夹") }
+                    end = if (customFilters.size < 2) null else ({
+                        Row {
+                            BarButton(ExpressiveIcons.ArrowUp, "上移", enabled = index > 0 && !busy) { move(index, -1) }
+                            BarButton(ExpressiveIcons.ArrowDown, "下移", enabled = index < customFilters.lastIndex && !busy) { move(index, 1) }
+                        }
+                    })
+                )
             }
         }
-
-        if (customFilters.isNotEmpty()) {
-            itemsIndexed(customFilters, key = { _, f -> f.id }) { idx, filter ->
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(Modifier.fillMaxWidth().padding(start = 14.dp, top = 6.dp, end = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                filter.name.orEmpty().ifBlank { "未命名文件夹" },
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                listOfNotNull(
-                                    describeFilterFlags(filter.flags),
-                                    "固定包含 ${filter.alwaysShow.size} 个".takeIf { filter.alwaysShow.isNotEmpty() },
-                                    "固定排除 ${filter.neverShow.size} 个".takeIf { filter.neverShow.isNotEmpty() }
-                                ).joinToString(" · "),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        @Composable
-                        fun tool(icon: ImageVector, label: String, modifier: Modifier = Modifier, enabled: Boolean = true, tint: Color = LocalContentColor.current, onClick: () -> Unit) =
-                            IconButton(onClick, Modifier.size(40.dp), enabled = enabled && !busy) {
-                                Icon(icon, contentDescription = label, modifier = modifier.size(20.dp), tint = if (enabled && !busy) tint else LocalContentColor.current)
-                            }
-                        tool(ExpressiveIcons.ArrowDown, "上移", Modifier.rotate(180f), enabled = idx > 0) { swapOrder(idx, -1) }
-                        tool(ExpressiveIcons.ArrowDown, "下移", enabled = idx < customFilters.lastIndex) { swapOrder(idx, +1) }
-                        tool(ExpressiveIcons.Edit, Ex.edit) {
-                            editingDraft = FolderEditDraft(
-                                existing = filter,
-                                id = filter.id,
-                                title = filter.name.orEmpty(),
-                                flags = filter.flags,
-                                includeDialogIds = filter.alwaysShow.toSet(),
-                                excludeDialogIds = filter.neverShow.toSet()
-                            )
-                        }
-                        tool(ExpressiveIcons.Delete, "删除", tint = MaterialTheme.colorScheme.error) { deleteCandidate = filter }
-                    }
-                }
-            }
+        SettingsLine("新建文件夹", tint = MaterialTheme.colorScheme.primary) {
+            editFailure = null
+            editing = FolderEditDraft(
+                null, allocateNextDialogFilterId(customFilters.map { it.id }), "",
+                MessagesController.DIALOG_FILTER_FLAG_CONTACTS or MessagesController.DIALOG_FILTER_FLAG_GROUPS, emptySet(), emptySet()
+            )
         }
     }
 
-    editingDraft?.let { draft ->
-        var title by remember(draft.id) { mutableStateOf(draft.title) }
-        var flags by remember(draft.id) { mutableIntStateOf(draft.flags) }
-        var includes by remember(draft.id) { mutableStateOf(draft.includeDialogIds) }
-        var excludes by remember(draft.id) { mutableStateOf(draft.excludeDialogIds) }
-        var dialogErr by remember(draft.id) { mutableStateOf<String?>(null) }
-
-        AlertDialog(
-            onDismissRequest = { if (!busy) editingDraft = null },
-            shape = RoundedCornerShape(24.dp),
-            title = { Text(if (draft.existing == null) "新建对话文件夹" else "编辑文件夹", fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(
-                    Modifier.fillMaxWidth().heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    val titleValidation = remember(title) { validateDialogFolderTitle(title) }
-                    OutlinedTextField(
-                        value = title,
-                        onValueChange = { title = it.take(12); dialogErr = null },
-                        label = { Text("文件夹名称（1~12 字）") },
-                        singleLine = true,
-                        isError = titleValidation != null && title.isNotEmpty(),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Text("包含会话类型", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FOLDER_INCLUDE_OPTIONS.forEach { opt ->
-                            val selected = (flags and opt.flag) != 0
-                            FilterChip(
-                                selected = selected,
-                                onClick = { flags = if (selected) flags and opt.flag.inv() else flags or opt.flag },
-                                label = { Text(opt.label) },
-                                shape = RoundedCornerShape(12.dp)
-                            )
-                        }
-                    }
-                    Text("排除条件", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FOLDER_EXCLUDE_OPTIONS.forEach { opt ->
-                            val selected = (flags and opt.flag) != 0
-                            FilterChip(
-                                selected = selected,
-                                onClick = { flags = if (selected) flags and opt.flag.inv() else flags or opt.flag },
-                                label = { Text(opt.label) },
-                                shape = RoundedCornerShape(12.dp)
-                            )
-                        }
-                    }
-                    if (selectableDialogs.isNotEmpty()) {
-                        // P1-11: full searchable picker for both "always include" and "always exclude".
-                        Text(
-                            "固定包含 ${includes.size} 个 · 固定排除 ${excludes.size} 个会话",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        var pickerQuery by remember(draft.id) { mutableStateOf("") }
-                        OutlinedTextField(
-                            value = pickerQuery,
-                            onValueChange = { pickerQuery = it },
-                            label = { Text("搜索会话") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        val query = pickerQuery.trim()
-                        val matched = remember(query, selectableDialogs, includes, excludes) {
-                            val base = if (query.isEmpty()) {
-                                // Selected dialogs first so they can always be removed.
-                                selectableDialogs.sortedBy { (did, _) -> if (did in includes || did in excludes) 0 else 1 }
-                            } else selectableDialogs.filter { (_, name) -> name.contains(query, ignoreCase = true) }
-                            base.take(60)
-                        }
-                        matched.forEach { (did, name) ->
-                            val isInc = did in includes
-                            val isExc = did in excludes
-                            Row(
-                                Modifier.fillMaxWidth().padding(vertical = 1.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                                FilterChip(
-                                    selected = isInc,
-                                    onClick = {
-                                        includes = if (isInc) includes - did else includes + did
-                                        excludes = excludes - did
-                                    },
-                                    label = { Text("包含") },
-                                    shape = RoundedCornerShape(10.dp)
-                                )
-                                FilterChip(
-                                    selected = isExc,
-                                    onClick = {
-                                        excludes = if (isExc) excludes - did else excludes + did
-                                        includes = includes - did
-                                    },
-                                    label = { Text("排除") },
-                                    shape = RoundedCornerShape(10.dp)
-                                )
-                            }
-                        }
-                        if (query.isNotEmpty() && matched.isEmpty()) {
-                            Text("没有匹配的已加载会话。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                    dialogErr?.let {
-                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = !busy,
-                    onClick = {
-                        validateDialogFolderTitle(title)?.let {
-                            dialogErr = it
-                            return@TextButton
-                        }
-                        if ((flags and MessagesController.DIALOG_FILTER_FLAG_ALL_CHATS) == 0 && includes.isEmpty()) {
-                            dialogErr = "请至少选择一种会话类型或固定包含一个会话。"
-                            return@TextButton
-                        }
-                        busy = true
-                        dialogErr = null
-                        error = null
-                        val cleanName = title.trim()
-                        scope.launch {
-                            try {
-                                check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
-                                val pinnedIds = draft.existing?.pinnedDialogs?.let { sp ->
-                                    (0 until sp.size()).map { sp.keyAt(it) to sp.valueAt(it) }.sortedBy { it.second }.map { it.first }
-                                }.orEmpty()
-                                // Fetch the server copy so emoticon / title entities / chatlist structure survive the edit.
-                                val remote = if (draft.existing != null) runCatching {
-                                    (sendExpressiveRpc(accountSlot, TLRPC.TL_messages_getDialogFilters()) as? TLRPC.TL_messages_dialogFilters)
-                                        ?.filters?.firstOrNull { it.id == draft.id && it !is TLRPC.TL_dialogFilterDefault }
-                                }.getOrNull() else null
-                                val effectiveFlags = if (draft.existing != null) {
-                                    flags or (draft.existing.flags and (MessagesController.DIALOG_FILTER_FLAG_CHATLIST or MessagesController.DIALOG_FILTER_FLAG_CHATLIST_ADMIN))
-                                } else flags
-                                val tlFilter = buildTlDialogFilterFromInternalFlags(
-                                    id = draft.id,
-                                    title = cleanName,
-                                    internalFlags = effectiveFlags,
-                                    pinned = buildInputPeersFromIds(controller, pinnedIds),
-                                    include = buildInputPeersFromIds(controller, includes),
-                                    exclude = buildInputPeersFromIds(controller, excludes),
-                                    existingColor = draft.existing?.color ?: -1,
-                                    remote = remote,
-                                    existingTitleEntities = draft.existing?.entities,
-                                    existingTitle = draft.existing?.name
-                                )
-                                val req = TLRPC.TL_messages_updateDialogFilter().apply {
-                                    flags = 1
-                                    id = draft.id
-                                    filter = asUpdatableDialogFilter(tlFilter)
-                                }
-                                sendExpressiveRpc(accountSlot, req)
-                                controller.loadRemoteFilters(true)
-                                editingDraft = null
-                                feedback = "文件夹「$cleanName」已保存。"
-                                revision++
-                            } catch (c: CancellationException) {
-                                throw c
-                            } catch (err: Exception) {
-                                dialogErr = formatExpressiveRpcError(err, "保存文件夹失败")
-                            } finally {
-                                busy = false
-                            }
-                        }
-                    }
-                ) { Text(if (busy) "保存中…" else "保存") }
-            },
-            dismissButton = {
-                TextButton(enabled = !busy, onClick = { editingDraft = null }) { Text(Ex.cancel) }
+    editing?.let { draft ->
+        FolderEditor(draft, accountSlot, busy, editFailure, onDismiss = { editing = null }, onDelete = { deleting = draft.existing }, onSave = ::save)
+    }
+    deleting?.let { folder ->
+        AskDialog("删除文件夹「${folder.name.orEmpty()}」？", Ex.delete, onAction = {
+            deleting = null
+            act("删除文件夹失败", { editFailure = it }) {
+                sendExpressiveRpc(accountSlot, TLRPC.TL_messages_updateDialogFilter().apply {
+                    flags = 0
+                    id = folder.id
+                    filter = null
+                })
+                editing = null
             }
-        )
+        }, onDismiss = { deleting = null }, dangerous = true) { Text("里面的会话不会删除。") }
+    }
+}
+
+/** The name of a folder and which chats it shows. */
+@Composable
+private fun FolderEditor(
+    draft: FolderEditDraft, accountSlot: Int, busy: Boolean, failure: String?,
+    onDismiss: () -> Unit, onDelete: () -> Unit, onSave: (FolderEditDraft) -> Unit
+) {
+    var title by remember(draft) { mutableStateOf(draft.title) }
+    var flags by remember(draft) { mutableIntStateOf(draft.flags) }
+    var includes by remember(draft) { mutableStateOf(draft.includes) }
+    var excludes by remember(draft) { mutableStateOf(draft.excludes) }
+    var problem by remember(draft) { mutableStateOf<String?>(null) }
+    /** Whether chats that are always shown are being picked, or those that never are. */
+    var pickingShown by remember(draft) { mutableStateOf<Boolean?>(null) }
+    val next = draft.copy(title = title, flags = flags, includes = includes, excludes = excludes)
+    val leave = askingToLeave(next != draft, onDismiss)
+
+    fun save() {
+        problem = validateDialogFolderTitle(title)
+            ?: "请至少选一种会话，或者加上总是包含的会话。".takeIf { (flags and MessagesController.DIALOG_FILTER_FLAG_ALL_CHATS) == 0 && includes.isEmpty() }
+        if (problem == null) onSave(next)
     }
 
-    deleteCandidate?.let { target ->
-        AlertDialog(
-            onDismissRequest = { if (!busy) deleteCandidate = null },
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("删除文件夹", color = MaterialTheme.colorScheme.error) },
-            text = { Text("确定要删除文件夹「${target.name.orEmpty()}」吗？文件夹内的会话不会被删除。") },
-            confirmButton = {
-                TextButton(
-                    enabled = !busy,
-                    onClick = {
-                        busy = true
-                        error = null
-                        scope.launch {
-                            try {
-                                check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
-                                val req = TLRPC.TL_messages_updateDialogFilter().apply {
-                                    flags = 0
-                                    id = target.id
-                                    filter = null
-                                }
-                                sendExpressiveRpc(accountSlot, req)
-                                controller.loadRemoteFilters(true)
-                                deleteCandidate = null
-                                feedback = "已删除文件夹「${target.name.orEmpty()}」。"
-                                revision++
-                            } catch (c: CancellationException) {
-                                throw c
-                            } catch (err: Exception) {
-                                error = formatExpressiveRpcError(err, "删除文件夹失败")
-                                deleteCandidate = null
-                            } finally {
-                                busy = false
-                            }
-                        }
-                    }
-                ) { Text("删除", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(enabled = !busy, onClick = { deleteCandidate = null }) { Text(Ex.cancel) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) leave() },
+        title = { Text(if (draft.existing == null) "新建文件夹" else "编辑文件夹") },
+        text = {
+            // A new one has no name yet. An existing one is mostly opened for its chats.
+            val nameField = if (draft.existing == null) Modifier.focusRequester(rememberTypingFocus()) else Modifier
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                OutlinedTextField(
+                    title, { title = it.take(12); problem = null }, nameField.fillMaxWidth(), label = { Text("名称（最多 12 字）") },
+                    singleLine = true, shape = RoundedCornerShape(16.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done)
+                )
+                FolderKinds("包含", FOLDER_INCLUDE_OPTIONS, flags) { flags = it; problem = null }
+                FolderKinds("排除", FOLDER_EXCLUDE_OPTIONS, flags) { flags = it }
+                SettingsLine("总是包含", value = pickedChats(includes)) { pickingShown = true }
+                SettingsLine("总是排除", value = pickedChats(excludes)) { pickingShown = false }
+                if (draft.existing != null) TextButton(onDelete, enabled = !busy) { Text("删除文件夹", color = MaterialTheme.colorScheme.error) }
+                (problem ?: failure)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             }
-        )
+        },
+        confirmButton = { TextButton(::save, enabled = !busy) { Text(if (busy) "保存中…" else Ex.save) } },
+        dismissButton = { TextButton(leave, enabled = !busy) { Text(Ex.cancel) } }
+    )
+    pickingShown?.let { shown ->
+        FolderChatPicker(if (shown) "总是包含" else "总是排除", accountSlot, if (shown) includes else excludes, onClose = { pickingShown = null }) { picked ->
+            pickingShown = null
+            problem = null
+            // A chat is either always shown or never.
+            if (shown) { includes = picked; excludes = excludes - picked } else { excludes = picked; includes = includes - picked }
+        }
+    }
+}
+
+private fun pickedChats(chats: Set<Long>): String = if (chats.isEmpty()) "选择" else "${chats.size} 个会话"
+
+/** Kinds of chats that a folder takes in or leaves out, more than one at a time. */
+@Composable
+private fun FolderKinds(title: String, options: List<FolderFlagOption>, flags: Int, onChange: (Int) -> Unit) = ChoiceLine(title) {
+    options.forEach { option ->
+        val on = (flags and option.flag) != 0
+        ChoiceChip(option.label, on) { onChange(if (on) flags and option.flag.inv() else flags or option.flag) }
+    }
+}
+
+/** The chats that a folder always shows, or never. Those that were [chosen] come first, so that they can be taken out again. */
+@Composable
+private fun FolderChatPicker(title: String, accountSlot: Int, chosen: Set<Long>, onClose: () -> Unit, onDone: (Set<Long>) -> Unit) {
+    var picked by remember { mutableStateOf(chosen) }
+    var query by remember { mutableStateOf("") }
+    val chats = remember(accountSlot) {
+        val controller = MessagesController.getInstance(accountSlot)
+        val dialogs = (controller.getDialogs(0).orEmpty() + controller.getDialogs(1).orEmpty()).map { it.id }.filter { DialogObject.isUserDialog(it) || DialogObject.isChatDialog(it) }
+        val account = DialogAccount.of(accountSlot)
+        (chosen + dialogs).map { peerSelection(account, it) }
+    }
+    val shown = remember(chats, query) { chats.filter { it.name.contains(query.trim(), ignoreCase = true) } }
+    PickWindow(title, askingToLeave(picked != chosen, onClose), bottom = {
+        Button(
+            { onDone(picked) }, Modifier.fillMaxWidth().padding(horizontal = PAGE_EDGE, vertical = 8.dp).heightIn(min = 48.dp), shape = RoundedCornerShape(16.dp)
+        ) { Text(if (picked.isEmpty()) Ex.done else "${Ex.done}（${picked.size}）") }
+    }) {
+        SearchField(query, { query = it }, Modifier.padding(horizontal = PAGE_EDGE), "搜索会话")
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), rememberFoundPosition(query), PaddingValues(horizontal = 6.dp, vertical = 6.dp)) {
+            items(shown, key = { it.dialogId }) { chat ->
+                val on = chat.dialogId in picked
+                PeerRow(chat.name, chat.dialogId, chat.kind, "", { picked = if (on) picked - chat.dialogId else picked + chat.dialogId }, chosen = on)
+            }
+            if (shown.isEmpty()) item("none") { PageNote("没有找到会话。") }
+        }
     }
 }

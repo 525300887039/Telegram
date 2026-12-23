@@ -198,7 +198,7 @@ internal val LocalTransferTap = compositionLocalOf<TransferTap?> { null }
         scope.launch {
             try { if (cancel) latest.cancel() else latest.start() }
             catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-            catch (failure: Exception) { failed = true; onFailure(failure.message ?: "操作失败，请重试。") }
+            catch (failure: Exception) { failed = true; onFailure(failureText(failure, if (cancel) "没有停下来" else "没有开始")) }
             finally { busy = false; confirm = false; onRefresh() }
         }
     }
@@ -210,10 +210,9 @@ internal val LocalTransferTap = compositionLocalOf<TransferTap?> { null }
     TransferOnPicture(state, badge, upload, failed = failed || state.error != null, enabled = !busy) {
         if (upload) confirm = true else action(cancel = state.running)
     }
-    if (confirm && state.running) AlertDialog(onDismissRequest = { if (!busy) confirm = false }, title = { Text("取消本次发送？") }, text = {
-        Text("停止上传并移除待发消息。已交付服务器的消息可能无法取消，请刷新核对。")
-    }, confirmButton = { TextButton(enabled = !busy, onClick = { action(true) }) { Text("确认取消发送") } },
-        dismissButton = { TextButton(enabled = !busy, onClick = { confirm = false }) { Text("继续发送") } })
+    if (confirm && state.running) AskDialog(
+        "停止发送？", "停止发送", onAction = { action(true) }, onDismiss = { if (!busy) confirm = false }, dangerous = true, enabled = !busy
+    ) { Text("这条消息会删除。如果已经交给了服务器，可能停不下来。") }
 }
 
 @Composable

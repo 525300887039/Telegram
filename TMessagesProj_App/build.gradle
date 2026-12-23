@@ -25,6 +25,9 @@ dependencies {
     implementation 'com.google.zxing:core:3.5.4'
     // Expose the host's already-resolved FragmentActivity type to Expressive Kotlin navigation.
     implementation 'androidx.fragment:fragment:1.5.7'
+    // The version that Compose brings into the app anyway. Without this line only the older one of the fragments is compiled against,
+    // which has no photo picker.
+    implementation 'androidx.activity:activity:1.8.2'
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
     implementation files('../TMessagesProj/libs/libgsaverification-client.aar')
     testImplementation 'junit:junit:4.13.2'

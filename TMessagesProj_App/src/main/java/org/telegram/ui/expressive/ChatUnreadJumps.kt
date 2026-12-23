@@ -179,7 +179,7 @@ internal fun UnreadJumpButtons(
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
-                            if (isActive && screen.jump === lookup) onFeedback(formatExpressiveRpcError(failure, "没有找到这条消息"))
+                            if (isActive && screen.jump === lookup) onFeedback(failureText(failure, "没有找到这条消息"))
                         } finally {
                             if (screen.jump === lookup) {
                                 lookup.loading = null

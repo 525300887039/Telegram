@@ -31,8 +31,6 @@ import java.util.concurrent.TimeUnit
 // The chat list, recording and playback in everyday use. Like the repairs of the audit, this is for a signed-out device, and
 // nothing is asked of an account.
 
-private fun ReadOnlyDialogsCheck.says(text: String) = nodes().any { it.text?.startsWith(text) == true }
-
 /** Silence will do: what matters is that it ends. */
 private fun silence(file: File, ms: Int): File {
     val size = 8 * ms * 2 // 8 kHz, one channel, 16 bits
@@ -208,6 +206,7 @@ internal fun ReadOnlyDialogsCheck.checkRecordingIsKept(activity: Activity, folde
         override val lifecycle: Lifecycle get() = registry
     }
     val attached = Collections.synchronizedList(ArrayList<DraftAttachment>())
+    val sentAtOnce = Collections.synchronizedList(ArrayList<Boolean>())
     var slowStart: CountDownLatch? = null
     var controller: VoiceRecorderController? = null
     var open by mutableStateOf(true)
@@ -216,7 +215,7 @@ internal fun ReadOnlyDialogsCheck.checkRecordingIsKept(activity: Activity, folde
         Text("会话")
         if (open) CompositionLocalProvider(LocalLifecycleOwner provides owner) {
             val recorder = remember {
-                VoiceRecorderController(context, key, store) { slowStart?.await(5, TimeUnit.SECONDS); StillRecorder(it) }.also { it.onVoiceReady = { voice -> attached += voice } }
+                VoiceRecorderController(context, key, store) { slowStart?.await(5, TimeUnit.SECONDS); StillRecorder(it) }.also { it.onVoiceReady = { voice, send -> attached += voice; sentAtOnce += send } }
             }
             controller = recorder
             VoiceRecorderEffects(recorder)
@@ -225,7 +224,7 @@ internal fun ReadOnlyDialogsCheck.checkRecordingIsKept(activity: Activity, folde
     }
     val player = MediaController.getInstance()
     fun start() = runOnMainSync { checkNotNull(controller).requestAndStartRecording() }
-    fun record() { start(); await("recording") { says("录音中") } }
+    fun record() { start(); await("recording") { hasDescription("正在录音") } }
     fun files() = folder.walkTopDown().filter { it.name.startsWith("voice_") }.toList()
     fun verifyAttachment(count: Int) {
         // onVoiceReady publishes the attachment before addVoice clears the preview on the same main-thread turn.
@@ -242,12 +241,14 @@ internal fun ReadOnlyDialogsCheck.checkRecordingIsKept(activity: Activity, folde
 
     record()
     check(player.isRecordingAudio) { "The sounds of the app would be in the recording" }
+    keepShot("recording")
     runOnMainSync { open = false }
     await("kept when the chat is left") { store.keptRecording(key) != null }
     check(!player.isRecordingAudio)
     runOnMainSync { open = true }
-    await("there again") { says("语音试听") }
-    press("加入语音草稿")
+    await("there again") { has("先不发") }
+    keepShot("recorded")
+    press("先不发")
     await("attached") { attached.size == 1 }
     verifyAttachment(1)
 
@@ -255,23 +256,37 @@ internal fun ReadOnlyDialogsCheck.checkRecordingIsKept(activity: Activity, folde
     runOnMainSync { owner.registry.currentState = Lifecycle.State.STARTED }
     await("kept when the app is left") { store.keptRecording(key) != null }
     runOnMainSync { owner.registry.currentState = Lifecycle.State.RESUMED }
-    await("waits to be used") { says("语音试听") }
+    await("waits to be used") { has("先不发") }
     press("丢弃")
-    await("thrown away") { store.keptRecording(key) == null && files().isEmpty() && !says("语音试听") }
+    await("thrown away") { store.keptRecording(key) == null && files().isEmpty() && !has("先不发") }
 
     record()
     press("取消")
-    await("cancelled") { !says("录音中") }
+    await("cancelled") { !hasDescription("正在录音") }
     settle()
-    check(store.keptRecording(key) == null && files().isEmpty() && !says("语音试听"))
+    check(store.keptRecording(key) == null && files().isEmpty() && !has("先不发"))
 
-    // A release while starting must stop the same engine even after a recomposition.
+    // A release while starting must stop the same engine even after a recomposition. Nothing was said by then.
     slowStart = CountDownLatch(1)
     runOnMainSync { checkNotNull(controller).apply { beginHold(); finishHold(350) } }
     settle()
     checkNotNull(slowStart).countDown()
-    await("slow recorder stopped and attached once") { attached.size == 2 && !player.isRecordingAudio }
-    verifyAttachment(2)
+    await("slow recorder stopped, and it says why nothing was sent") { has(VOICE_TOO_SHORT) && !player.isRecordingAudio && files().isEmpty() }
+    settle()
+    check(attached.size == 1 && store.keptRecording(key) == null && !hasDescription("正在录音"))
+
+    // Letting go sends what was said, or puts it into the draft where every message is asked about.
+    slowStart = null
+    for (atOnce in listOf(true, false)) {
+        val before = attached.size
+        runOnMainSync { checkNotNull(controller).apply { sendOnRelease = atOnce; beginHold() } }
+        await("held") { hasDescription("正在录音") }
+        SystemClock.sleep(SHORTEST_VOICE_MS + 100)
+        runOnMainSync { checkNotNull(controller).finishHold(SHORTEST_VOICE_MS + 100) }
+        await("handed over when the button is let go") { attached.size == before + 1 && !player.isRecordingAudio }
+        verifyAttachment(before + 1)
+        check(sentAtOnce.last() == atOnce) { "Let go with $atOnce, but handed over with ${sentAtOnce.last()}" }
+    }
 
     // The chat is left while the recorder is still on its way.
     slowStart = CountDownLatch(1)
@@ -289,7 +304,8 @@ internal fun ReadOnlyDialogsCheck.checkRecordingIsKept(activity: Activity, folde
     runOnMainSync { checkNotNull(controller).occupied = true }
     start()
     settle()
-    check(!says("录音中") && !player.isRecordingAudio) { "A recording would replace what is attached" }
+    check(!hasDescription("正在录音") && !player.isRecordingAudio) { "A recording would replace what is attached" }
+    check(has("上一条还没有发完，稍后再录。")) { "The button does nothing, and does not say why" }
     runOnMainSync { open = false; owner.registry.currentState = Lifecycle.State.DESTROYED }
 }
 

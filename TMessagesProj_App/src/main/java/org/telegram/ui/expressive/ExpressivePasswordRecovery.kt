@@ -2,10 +2,14 @@ package org.telegram.ui.expressive
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -20,7 +24,7 @@ internal fun describePasswordRecoveryError(rpcText: String): String = when {
     rpcText.contains("CODE_EMPTY") -> "请输入邮箱验证码。"
     rpcText.contains("CODE_INVALID") -> "验证码不正确，请检查邮件后重试。"
     rpcText.contains("PASSWORD_RECOVERY_EXPIRED") -> "验证码已过期，请重新获取。"
-    rpcText.startsWith("FLOOD_WAIT_") -> "操作过于频繁，请 ${rpcText.removePrefix("FLOOD_WAIT_").toIntOrNull() ?: 60} 秒后再试。"
+    waitAskedFor(rpcText) != null -> tooOftenText(waitAskedFor(rpcText)!!)
     else -> "找回失败（$rpcText）"
 }
 
@@ -31,7 +35,7 @@ internal fun describePasswordRecoveryError(rpcText: String): String = when {
 @Composable
 internal fun PasswordRecoveryDialog(
     rpc: suspend (TLObject) -> TLObject,
-    rpcErrorText: (Throwable) -> String,
+    rpcErrorText: (Throwable) -> String?,
     onRecovered: (TLObject) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -45,50 +49,57 @@ internal fun PasswordRecoveryDialog(
         error = null
         scope.launch {
             try {
-                val res = rpc(TLRPC.TL_auth_requestPasswordRecovery()) as? TLRPC.TL_auth_passwordRecovery ?: error("EMPTY_RESPONSE")
+                val res = rpc(TLRPC.TL_auth_requestPasswordRecovery()) as? TLRPC.TL_auth_passwordRecovery ?: error("服务器没有说明验证码寄到了哪里，请重试。")
                 pattern = res.email_pattern.orEmpty()
             } catch (c: CancellationException) { throw c }
-            catch (e: Exception) { error = describePasswordRecoveryError(rpcErrorText(e)) }
+            catch (e: Exception) { error = rpcErrorText(e)?.let(::describePasswordRecoveryError) ?: failureText(e, "验证码没有寄出") }
+            finally { busy = false }
+        }
+    }
+    fun recover() {
+        if (busy || code.isBlank()) return
+        busy = true
+        error = null
+        scope.launch {
+            try {
+                onRecovered(rpc(TLRPC.TL_auth_recoverPassword().apply { this.code = code.trim() }))
+            } catch (c: CancellationException) { throw c }
+            catch (e: Exception) { error = rpcErrorText(e)?.let(::describePasswordRecoveryError) ?: failureText(e, "没有找回密码") }
             finally { busy = false }
         }
     }
     LaunchedEffect(Unit) { requestCode() }
+    val sentTo = pattern
+    val problem = error
+    val leave = askingToLeave(code.isNotEmpty(), onDismiss)
     AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        shape = RoundedCornerShape(24.dp),
+        onDismissRequest = { if (!busy) leave() },
         title = { Text("通过邮箱重置两步验证") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when {
-                    pattern == null && busy -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                    pattern != null -> {
-                        Text("验证码已发送至 $pattern。重置后两步验证密码将被移除，可稍后重新设置。", style = MaterialTheme.typography.bodySmall)
+                    sentTo != null -> {
+                        Text("验证码已发送至 $sentTo。重置后两步验证密码将被移除，可稍后重新设置。", style = MaterialTheme.typography.bodyMedium)
                         OutlinedTextField(
-                            code, { code = it.filter(Char::isLetterOrDigit).take(12) },
-                            label = { Text("邮箱验证码") }, singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.fillMaxWidth()
+                            code, { code = it.filter(Char::isLetterOrDigit).take(12); error = null },
+                            Modifier.fillMaxWidth().focusRequester(rememberTypingFocus()),
+                            label = { Text("邮箱验证码") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { recover() })
                         )
-                        TextButton(enabled = !busy, onClick = { requestCode() }) { Text("重新发送验证码") }
+                        if (problem != null) Text(problem, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                        TextButton(::requestCode, enabled = !busy) { Text("重新发送验证码") }
                     }
+                    problem != null -> PageNote(problem, onRetry = ::requestCode)
+                    else -> PageLoading()
                 }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
         },
         confirmButton = {
-            TextButton(enabled = !busy && pattern != null && code.isNotBlank(), onClick = {
-                busy = true
-                error = null
-                scope.launch {
-                    try {
-                        val res = rpc(TLRPC.TL_auth_recoverPassword().apply { this.code = code.trim() })
-                        onRecovered(res)
-                    } catch (c: CancellationException) { throw c }
-                    catch (e: Exception) { error = describePasswordRecoveryError(rpcErrorText(e)) }
-                    finally { busy = false }
-                }
-            }) { Text(Ex.reset) }
+            TextButton(::recover, enabled = !busy && sentTo != null && code.isNotBlank()) {
+                Text(if (busy && sentTo != null) "重置中…" else Ex.reset, color = if (busy || sentTo == null || code.isBlank()) Color.Unspecified else MaterialTheme.colorScheme.error)
+            }
         },
-        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(Ex.cancel) } }
+        dismissButton = { TextButton(leave, enabled = !busy) { Text(Ex.cancel) } }
     )
 }

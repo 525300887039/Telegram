@@ -1,36 +1,48 @@
 package org.telegram.ui.expressive
 
-import android.graphics.BitmapFactory
+import android.content.Context
+import android.net.Uri
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
 import org.telegram.tgnet.tl.TL_account
-import java.io.File
 
-private val TELEGRAM_EDIT_USERNAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]{4,31}$")
+private val TELEGRAM_EDIT_USERNAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*$")
 
+/** What is wrong with a username, as far as that can be told without the server. An empty one is right: it takes the username away. */
 internal fun validateTelegramUsername(raw: String): String? {
     val clean = raw.trim().removePrefix("@")
-    if (clean.isEmpty()) return null
-    if (clean.length !in 5..32) return "用户名长度需为 5 到 32 个字符（留空可清空）。"
-    if (!TELEGRAM_EDIT_USERNAME_REGEX.matches(clean)) {
-        return "用户名仅支持字母、数字和下划线，且必须以字母开头。"
+    return when {
+        clean.isEmpty() -> null
+        !TELEGRAM_EDIT_USERNAME_REGEX.matches(clean) -> "只能用字母、数字和下划线，并以字母开头"
+        clean.length < 5 -> "太短，至少要 5 个字符"
+        clean.length > 32 -> "太长，最多 32 个字符"
+        else -> null
     }
-    return null
 }
 
 internal fun performExpressiveLogout(
@@ -76,290 +88,197 @@ internal fun performExpressiveLogout(
     onCompleted()
 }
 
+/** What others see of an account. [about] is null as long as it is not known here. */
+internal data class ProfileText(val first: String = "", val last: String = "", val about: String? = null, val username: String = "")
+
+/** What is not the same any more, and nothing else goes to the server. Null is what stays as it is. */
+internal data class ProfileChange(val name: Pair<String, String>?, val about: String?, val username: String?) {
+    val any: Boolean get() = name != null || about != null || username != null
+}
+
+internal fun profileChange(saved: ProfileText, typed: ProfileText): ProfileChange = ProfileChange(
+    name = (typed.first.trim() to typed.last.trim()).takeIf { it != saved.first to saved.last },
+    // Before it is known what is there, an empty field does not mean that it should be empty.
+    about = typed.about?.trim()?.takeIf { it != saved.about.orEmpty() },
+    username = typed.username.takeIf { it != saved.username }
+)
+
+/** What stands under a username that was typed, and whether it could be saved like this. */
+internal data class UsernameVerdict(val text: String, val usable: Boolean)
+
+/** [check] asks the server for what stands against the name, or null if nothing does. */
+internal suspend fun judgeUsername(name: String, check: suspend (String) -> String?): UsernameVerdict {
+    if (name.isEmpty()) return UsernameVerdict("保存后就没有用户名了", usable = true)
+    validateTelegramUsername(name)?.let { return UsernameVerdict(it, usable = false) }
+    return try {
+        val against = check(name)
+        UsernameVerdict(against ?: "可以使用", usable = against == null)
+    } catch (e: Exception) {
+        // Nothing is known about it then. The server says so when it is saved.
+        UsernameVerdict(failureText(e, "没能检查"), usable = true)
+    }
+}
+
+/** Asks about the username once the typing has come to a rest. Null as long as there is nothing to say. */
 @Composable
-internal fun ExpressiveEditProfileScreen(
-    accountSlot: Int,
-    onProfileUpdated: () -> Unit
-) {
+private fun rememberUsernameVerdict(name: String, saved: String, check: suspend (String) -> String?): UsernameVerdict? {
+    var verdict by remember { mutableStateOf<UsernameVerdict?>(null) }
+    LaunchedEffect(name, saved) {
+        verdict = null
+        // Capital letters do not make it another name. The server would say that it is taken, by oneself.
+        if (name.equals(saved, ignoreCase = true)) return@LaunchedEffect
+        delay(500)
+        verdict = judgeUsername(name, check)
+    }
+    return verdict
+}
+
+/** What the page of the own profile has done for it. */
+internal class ProfileEditor(
+    val checkUsername: suspend (String) -> String? = { null },
+    val save: suspend (ProfileChange) -> Unit = {},
+    /** Lets another picture be chosen, and comes back once others see it. */
+    val changePicture: (suspend () -> Unit)? = null
+)
+
+@Composable
+internal fun ExpressiveEditProfileScreen(accountSlot: Int, onProfileUpdated: () -> Unit, onLeave: () -> Unit) {
     val context = LocalContext.current
-    val imagePicker = LocalImageUriPicker.current
-    val scope = rememberCoroutineScope()
-
-    var avatarRefreshToken by remember(accountSlot) { mutableIntStateOf(0) }
-    val userConfig = remember(accountSlot) { UserConfig.getInstance(accountSlot) }
-    val controller = remember(accountSlot) { MessagesController.getInstance(accountSlot) }
-
-    val initialUser = remember(accountSlot, avatarRefreshToken) { userConfig.currentUser }
-    val initialFull = remember(accountSlot, avatarRefreshToken) {
-        initialUser?.let { controller.getUserFull(it.id) }
+    val pickImage = LocalImageUriPicker.current
+    val controller = MessagesController.getInstance(accountSlot)
+    val revision = rememberNotificationRevision(accountSlot, NotificationCenter.mainUserInfoChanged, NotificationCenter.userInfoDidLoad)
+    val user = remember(accountSlot, revision) { UserConfig.getInstance(accountSlot).currentUser } ?: return
+    val saved = remember(accountSlot, revision) {
+        ProfileText(
+            user.first_name.orEmpty(), user.last_name.orEmpty(), controller.getUserFull(user.id)?.let { it.about.orEmpty() },
+            UserObject.getPublicUsername(user, true).orEmpty()
+        )
     }
-    val bioLimit = if (userConfig.isPremium) 140 else 70
-
-    var firstName by remember(accountSlot) { mutableStateOf(initialUser?.first_name.orEmpty()) }
-    var lastName by remember(accountSlot) { mutableStateOf(initialUser?.last_name.orEmpty()) }
-    var bio by remember(accountSlot) { mutableStateOf(initialFull?.about.orEmpty()) }
-    // P0-11: only send "about" once the real bio is known or the user edited it; never wipe an unloaded bio.
-    var bioLoaded by remember(accountSlot) { mutableStateOf(initialFull != null) }
-    var bioModified by remember(accountSlot) { mutableStateOf(false) }
-    var username by remember(accountSlot) { mutableStateOf(initialUser?.username.orEmpty()) }
-
-    var avatarFile by remember(accountSlot, avatarRefreshToken) {
-        mutableStateOf(initialUser?.let { localAvatarFile(accountSlot, it) })
+    val pictureId = remember(accountSlot, revision) { user.photo?.photo_id ?: 0L }
+    LaunchedEffect(accountSlot) { if (saved.about == null) controller.loadUserInfo(user, false, 0) }
+    key(accountSlot) {
+        EditProfilePage(
+            user.id, pictureId, saved, controller.aboutLimit,
+            ProfileEditor(
+                checkUsername = { usernameTaken(accountSlot, it) },
+                // Something can be saved already when the rest of it fails.
+                save = { try { saveProfile(accountSlot, it) } finally { onProfileUpdated() } },
+                changePicture = if (pickImage == null) null else ({
+                    pickImage()?.let { sendOwnPicture(context, accountSlot, it); onProfileUpdated() }
+                })
+            ),
+            onLeave
+        )
     }
-    var busyAvatar by remember { mutableStateOf(false) }
-    var busyProfile by remember { mutableStateOf(false) }
-    var busyUsername by remember { mutableStateOf(false) }
-    var usernameCheckNote by remember { mutableStateOf<String?>(null) }
-    var feedback by remember { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
+}
 
-    DisposableEffect(accountSlot, initialUser?.id) {
-        initialUser?.let { u ->
-            if (initialFull == null) {
-                controller.loadUserInfo(u, false, 0)
-            }
-        }
-        val nc = NotificationCenter.getInstance(accountSlot)
-        val obs = NotificationCenter.NotificationCenterDelegate { id, _, _ ->
-            if (id == NotificationCenter.mainUserInfoChanged || id == NotificationCenter.userInfoDidLoad) {
-                avatarRefreshToken++
-                userConfig.currentUser?.let { u ->
-                    avatarFile = localAvatarFile(accountSlot, u)
-                    val full = controller.getUserFull(u.id)
-                    if (full != null && !bioModified && !bioLoaded) {
-                        bio = full.about.orEmpty()
-                    }
-                    if (full != null) bioLoaded = true
-                }
-            }
-        }
-        nc.addObserver(obs, NotificationCenter.mainUserInfoChanged)
-        nc.addObserver(obs, NotificationCenter.userInfoDidLoad)
-        onDispose {
-            nc.removeObserver(obs, NotificationCenter.mainUserInfoChanged)
-            nc.removeObserver(obs, NotificationCenter.userInfoDidLoad)
-        }
+private const val NO_ANSWER = "网络没有响应，请重试。"
+
+private suspend fun usernameTaken(slot: Int, name: String): String? = try {
+    val free = sendTimedExpressiveRpc(slot, TL_account.checkUsername().apply { username = name }, NO_ANSWER) is TLRPC.TL_boolTrue
+    if (free) null else "已被占用"
+} catch (e: ExpressiveRpcException) {
+    // This is an answer as well.
+    if ("USERNAME_" in e.rpcText) failureText(e, "不能使用") else throw e
+}
+
+private fun checkOwnAccount(slot: Int) =
+    check(UserConfig.selectedAccount == slot && UserConfig.getInstance(slot).isClientActivated) { "当前账号已切换，请返回后重试。" }
+
+private suspend fun saveProfile(slot: Int, change: ProfileChange) {
+    checkOwnAccount(slot)
+    val controller = MessagesController.getInstance(slot)
+    if (change.name != null || change.about != null) {
+        val user = sendTimedExpressiveRpc(slot, TL_account.updateProfile().apply {
+            change.name?.let { (first, last) -> flags = flags or 1 or 2; first_name = first; last_name = last }
+            change.about?.let { flags = flags or 4; about = it }
+        }, NO_ANSWER) as TLRPC.User
+        if (change.about != null) controller.getUserFull(user.id)?.let { it.about = change.about } ?: controller.loadUserInfo(user, true, 0)
+        keepOwnUser(slot, user)
     }
-
-    val displayName = ContactsController.formatName(firstName, lastName).ifBlank {
-        initialUser?.username?.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "账号 ${accountSlot + 1}"
+    if (change.username != null) {
+        keepOwnUser(slot, sendTimedExpressiveRpc(slot, TL_account.updateUsername().apply { username = change.username }, NO_ANSWER) as TLRPC.User)
     }
+}
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        feedback?.let { note ->
-            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                Text(note, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+private fun keepOwnUser(slot: Int, user: TLRPC.User) {
+    MessagesController.getInstance(slot).putUser(user, false)
+    UserConfig.getInstance(slot).run { setCurrentUser(user); saveConfig(true) }
+    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.mainUserInfoChanged)
+    NotificationCenter.getInstance(slot).postNotificationName(NotificationCenter.mainUserInfoChanged)
+}
+
+/** Comes back once the new picture is the one of the account. The core does not tell when the server refuses it, so there is a limit to the wait. */
+private suspend fun sendOwnPicture(context: Context, slot: Int, uri: Uri) {
+    checkOwnAccount(slot)
+    val location = withContext(Dispatchers.IO) { prepareAvatarPhotoSize(context, uri) }.location
+    fun shown(): Long = UserConfig.getInstance(slot).currentUser?.photo?.photo_id ?: 0L
+    val before = shown()
+    val sent = CompletableDeferred<Boolean>()
+    val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
+        if (id == NotificationCenter.mainUserInfoChanged) { if (shown() != before) sent.complete(true) }
+        else if ((args.firstOrNull() as? String)?.endsWith("/${location.volume_id}_${location.local_id}.jpg") == true) sent.complete(false)
+    }
+    val center = NotificationCenter.getInstance(slot)
+    val events = listOf(NotificationCenter.mainUserInfoChanged, NotificationCenter.fileUploadFailed)
+    events.forEach { center.addObserver(observer, it) }
+    try {
+        MessagesController.getInstance(slot).uploadAndApplyUserAvatar(location)
+        check(withTimeoutOrNull(60_000) { sent.await() } == true) { "头像没有换成，请重试。" }
+    } finally {
+        events.forEach { center.removeObserver(observer, it) }
+    }
+}
+
+@Composable
+internal fun EditProfilePage(userId: Long, pictureId: Long, saved: ProfileText, aboutLimit: Int, editor: ProfileEditor, onLeave: () -> Unit) {
+    // Null is what was not touched. It shows what is saved, also if that comes in later.
+    var first by rememberSaveable { mutableStateOf<String?>(null) }
+    var last by rememberSaveable { mutableStateOf<String?>(null) }
+    var about by rememberSaveable { mutableStateOf<String?>(null) }
+    var username by rememberSaveable { mutableStateOf<String?>(null) }
+    val typed = ProfileText(first ?: saved.first, last ?: saved.last, about, username ?: saved.username)
+    val change = profileChange(saved, typed)
+    val verdict = rememberUsernameVerdict(typed.username, saved.username, editor.checkUsername)
+    val saving = rememberPageTask()
+    val picture = rememberPageTask()
+    AskBeforeLeaving(change.any, onLeave)
+    if (change.any) FinishButton(saving.busy) {
+        val nameFits = change.username == null || validateTelegramUsername(typed.username) == null && verdict?.usable != false
+        IconButton(
+            { saving.run("保存失败") { editor.save(change); first = null; last = null; about = null; username = null; null } },
+            enabled = typed.first.isNotBlank() && nameFits, colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.primary)
+        ) { Icon(ExpressiveIcons.Check, contentDescription = Ex.save) }
+    }
+    PageTaskNote(saving)
+    PageTaskNote(picture)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = PAGE_EDGE, vertical = 8.dp), Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            OwnPicture(saved.first, userId, pictureId, picture.busy, editor.changePicture?.let { choose -> { picture.run("头像没有换成") { choose(); null } } })
+            Column(Modifier.weight(1f), Arrangement.spacedBy(8.dp)) {
+                FormField("名字", typed.first, { first = it.take(64) }, enabled = !saving.busy)
+                FormField("姓氏（可选）", typed.last, { last = it.take(64) }, enabled = !saving.busy)
             }
         }
-        error?.let { err ->
-            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.errorContainer) {
-                Text(err, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
-            }
-        }
+        val words = about ?: saved.about.orEmpty()
+        FormField(if (words.isEmpty()) "简介" else "简介（${words.length}/$aboutLimit）", words, { about = it.take(aboutLimit) }, enabled = !saving.busy, lines = 3)
+        FormField(
+            "用户名", typed.username, { username = it.trim().removePrefix("@").take(32) }, enabled = !saving.busy, prefix = "@",
+            note = verdict?.text, wrong = verdict?.usable == false, keyboard = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii)
+        )
+    }
+}
 
-        SettingsCard("个人头像") {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                ExpressiveAvatar(displayName, initialUser?.id ?: 0L, PeerKind.User, avatarFile, size = 64.dp)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    FilledTonalButton(
-                        enabled = !busyAvatar && imagePicker != null,
-                        onClick = {
-                            if (imagePicker == null || busyAvatar) return@FilledTonalButton
-                            busyAvatar = true
-                            error = null
-                            feedback = null
-                            scope.launch {
-                                try {
-                                    check(UserConfig.selectedAccount == accountSlot && UserConfig.getInstance(accountSlot).isClientActivated) {
-                                        "当前账号已切换，请返回后重试。"
-                                    }
-                                    val uri = imagePicker.invoke()
-                                    if (uri != null) {
-                                        val photoSize = withContext(Dispatchers.IO) { prepareAvatarPhotoSize(context, uri) }
-                                        controller.uploadAndApplyUserAvatar(photoSize.location)
-                                        feedback = "新头像已提交上传，正在同步至服务器…"
-                                        onProfileUpdated()
-                                    }
-                                } catch (c: CancellationException) {
-                                    throw c
-                                } catch (failure: Exception) {
-                                    error = failure.message ?: "更换头像失败。"
-                                } finally {
-                                    busyAvatar = false
-                                }
-                            }
-                        },
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Text(if (busyAvatar) "正在处理头像…" else "更换头像")
-                    }
-                }
-            }
-        }
-
-        SettingsCard("姓名与个人简介") {
-            OutlinedTextField(
-                value = firstName,
-                onValueChange = { firstName = it.take(64) },
-                label = { Text("名字（必填）") },
-                singleLine = true,
-                enabled = !busyProfile,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = lastName,
-                onValueChange = { lastName = it.take(64) },
-                label = { Text("姓氏（可选）") },
-                singleLine = true,
-                enabled = !busyProfile,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = bio,
-                onValueChange = { bio = it.take(bioLimit); bioModified = true },
-                label = { Text("个人简介（${bio.length}/$bioLimit）") },
-                maxLines = 3,
-                enabled = !busyProfile,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-            Button(
-                enabled = !busyProfile && firstName.isNotBlank(),
-                onClick = {
-                    val cleanFirst = firstName.trim()
-                    if (cleanFirst.isEmpty()) {
-                        error = "名字不能为空。"
-                        return@Button
-                    }
-                    busyProfile = true
-                    error = null
-                    feedback = null
-                    scope.launch {
-                        runCatching {
-                            check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
-                            val includeBio = shouldIncludeBioInProfileUpdate(bioLoaded, bioModified)
-                            val req = TL_account.updateProfile().apply {
-                                flags = 1 or 2 or (if (includeBio) 4 else 0)
-                                first_name = cleanFirst
-                                last_name = lastName.trim()
-                                if (includeBio) about = bio.trim()
-                            }
-                            (sendExpressiveRpc(accountSlot, req) as TLRPC.User) to includeBio
-                        }.onSuccess { (updatedUser, includedBio) ->
-                            controller.putUser(updatedUser, false)
-                            userConfig.setCurrentUser(updatedUser)
-                            userConfig.saveConfig(true)
-                            if (includedBio) {
-                                controller.getUserFull(updatedUser.id)?.let { full ->
-                                    full.about = bio.trim()
-                                }
-                            }
-                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.mainUserInfoChanged)
-                            NotificationCenter.getInstance(accountSlot).postNotificationName(NotificationCenter.mainUserInfoChanged)
-                            feedback = "个人资料已更新。"
-                            onProfileUpdated()
-                        }.onFailure { err ->
-                            error = formatExpressiveRpcError(err, "更新个人资料失败")
-                        }
-                        busyProfile = false
-                    }
-                },
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
-            ) {
-                Text(if (busyProfile) "正在保存…" else "保存姓名与简介")
-            }
-        }
-
-        SettingsCard("用户名（@username）") {
-            val validationError = remember(username) { validateTelegramUsername(username) }
-            OutlinedTextField(
-                value = username,
-                onValueChange = {
-                    username = it.trim().removePrefix("@").take(32)
-                    usernameCheckNote = null
-                },
-                label = { Text("用户名（留空保存将清空）") },
-                prefix = { Text("@") },
-                singleLine = true,
-                enabled = !busyUsername,
-                isError = validationError != null,
-                supportingText = validationError?.let { msg -> { Text(msg) } },
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-            usernameCheckNote?.let { note ->
-                Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(
-                    enabled = !busyUsername && validationError == null && username.isNotBlank(),
-                    onClick = {
-                        busyUsername = true
-                        error = null
-                        usernameCheckNote = null
-                        val clean = username.trim().removePrefix("@")
-                        scope.launch {
-                            runCatching {
-                                check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
-                                sendExpressiveRpc(accountSlot, TL_account.checkUsername().apply { this.username = clean })
-                            }.onSuccess { res ->
-                                val ok = res is TLRPC.TL_boolTrue
-                                usernameCheckNote = if (ok) "@$clean 可以使用。" else "@$clean 已被占用或不可用。"
-                            }.onFailure { err ->
-                                error = formatExpressiveRpcError(err, "检查用户名失败")
-                            }
-                            busyUsername = false
-                        }
-                    },
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.weight(1f).heightIn(min = 44.dp)
-                ) { Text("检查可用性") }
-
-                Button(
-                    enabled = !busyUsername && validationError == null,
-                    onClick = {
-                        busyUsername = true
-                        error = null
-                        feedback = null
-                        val clean = username.trim().removePrefix("@")
-                        scope.launch {
-                            runCatching {
-                                check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
-                                sendExpressiveRpc(accountSlot, TL_account.updateUsername().apply { this.username = clean }) as TLRPC.User
-                            }.onSuccess { updatedUser ->
-                                controller.putUser(updatedUser, false)
-                                userConfig.setCurrentUser(updatedUser)
-                                userConfig.saveConfig(true)
-                                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.mainUserInfoChanged)
-                                NotificationCenter.getInstance(accountSlot).postNotificationName(NotificationCenter.mainUserInfoChanged)
-                                username = updatedUser.username.orEmpty()
-                                usernameCheckNote = null
-                                feedback = if (clean.isEmpty()) "已清空用户名。" else "用户名已更新为 @$clean。"
-                                onProfileUpdated()
-                            }.onFailure { err ->
-                                error = formatExpressiveRpcError(err, "更新用户名失败")
-                            }
-                            busyUsername = false
-                        }
-                    },
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.weight(1f).heightIn(min = 44.dp)
-                ) { Text(if (busyUsername) "提交中…" else "保存用户名") }
-            }
-        }
+/** A tap chooses another one. The ring stays until others see the new one. */
+@Composable
+private fun OwnPicture(name: String, userId: Long, pictureId: Long, sending: Boolean, onChange: (() -> Unit)?) = Box(
+    Modifier.clip(CircleShape).clickable(enabled = onChange != null && !sending, role = Role.Button) { onChange?.invoke() }.semantics { contentDescription = "更换头像" }
+) {
+    // It looks for the picture of somebody once only.
+    key(pictureId) { ExpressiveAvatar(name, userId, size = 80.dp) }
+    val over = Color.Black.copy(alpha = 0.45f)
+    if (sending) Box(Modifier.matchParentSize().background(over), Alignment.Center) { CircularProgressIndicator(Modifier.size(28.dp), Color.White, 3.dp) }
+    else if (onChange != null) Box(Modifier.align(Alignment.BottomCenter).size(80.dp, 24.dp).background(over), Alignment.Center) {
+        Icon(ExpressiveIcons.Image, contentDescription = null, modifier = Modifier.size(15.dp), tint = Color.White)
     }
 }

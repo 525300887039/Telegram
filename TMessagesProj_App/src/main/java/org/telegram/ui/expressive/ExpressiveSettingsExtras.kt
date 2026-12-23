@@ -10,7 +10,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
@@ -36,114 +35,142 @@ internal val CACHE_LIMIT_CHOICES_GB = listOf(5, 16, 32, Int.MAX_VALUE)
 
 internal fun formatCacheLimit(gb: Int): String = if (gb == Int.MAX_VALUE) "不限" else "$gb GB"
 
-private fun scheduleKeepMediaCleanup() {
+/** Frees at once what the settings do not keep any more. */
+private fun freeNow() {
     SharedConfig.lastKeepMediaCheckTime = 0
     runCatching { AutoDeleteMediaTask.run() }
 }
 
+/** Whether files go at once when [wanted] is chosen instead of [now]. */
+internal fun keepsLess(now: Int, wanted: Int): Boolean =
+    CacheByChatsController.getDaysInSeconds(wanted) < CacheByChatsController.getDaysInSeconds(now)
+
+private fun keepMediaLabel(value: Int) = KEEP_MEDIA_CHOICES.firstOrNull { it.value == value }?.label ?: "自动"
+
+/** Files of all accounts are kept the same way, and it is not known whose they are. */
+private fun alsoOthers(): String =
+    if ((0 until UserConfig.MAX_ACCOUNT_COUNT).count { UserConfig.getInstance(it).isClientActivated } > 1) "（包括其他账号的）" else ""
+
+/** Something to keep less of, for which files are deleted at once. */
+private class LessKept(val title: String, val about: String, val action: String, val save: () -> Unit)
+
 @Composable
-internal fun KeepMediaSettingsCard(accountSlot: Int) {
+private fun AskToKeepLess(asked: LessKept, onDone: () -> Unit) = AskDialog(asked.title, asked.action, onAction = {
+    onDone()
+    asked.save()
+    freeNow()
+}, onDismiss = onDone, dangerous = true) { Text(asked.about) }
+
+/** How long files that nobody opens stay on the device, for each kind of chat. */
+@Composable
+internal fun KeepMediaLines(accountSlot: Int) {
     val cache = remember(accountSlot) { MessagesController.getInstance(accountSlot).cacheByChatsController }
-    var revision by remember { mutableIntStateOf(0) }
-    val types = listOf(
+    var changes by remember { mutableIntStateOf(0) }
+    var asked by remember { mutableStateOf<LessKept?>(null) }
+    listOf(
         CacheByChatsController.KEEP_MEDIA_TYPE_USER to "私聊",
         CacheByChatsController.KEEP_MEDIA_TYPE_GROUP to "群组",
         CacheByChatsController.KEEP_MEDIA_TYPE_CHANNEL to "频道"
-    )
-    var limit by remember { mutableIntStateOf(SharedConfig.getPreferences().getInt("cache_limit", Int.MAX_VALUE)) }
-    SettingsCard(Ex.keepMedia) {
-        Text("到期没打开过的媒体会从本机删除，需要时可以重新下载。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        types.forEach { (type, label) ->
-            val current = remember(revision) { cache.getKeepMedia(type) }
-            SettingsChoices(label) {
-                KEEP_MEDIA_CHOICES.forEach { choice ->
-                    FilterChip(
-                        selected = current == choice.value,
-                        onClick = { cache.setKeepMedia(type, choice.value); revision++; scheduleKeepMediaCleanup() },
-                        label = { Text(choice.label) }
-                    )
-                }
-            }
-        }
-        SettingsChoices("最多占用") {
-            CACHE_LIMIT_CHOICES_GB.forEach { gb ->
-                FilterChip(
-                    selected = limit == gb,
-                    onClick = {
-                        limit = gb
-                        SharedConfig.getPreferences().edit().putInt("cache_limit", gb).apply()
-                        scheduleKeepMediaCleanup()
-                    },
-                    label = { Text(formatCacheLimit(gb)) }
+    ).forEach { (type, label) ->
+        val now = remember(accountSlot, changes) { cache.getKeepMedia(type) }
+        MenuLine(label, KEEP_MEDIA_CHOICES.map { it.value }, now, ::keepMediaLabel) { wanted ->
+            fun save() { cache.setKeepMedia(type, wanted); changes++ }
+            if (keepsLess(now, wanted)) {
+                val time = keepMediaLabel(wanted)
+                asked = LessKept(
+                    "${label}只保留 ${time}内打开过的文件？", "${label}里超过 ${time}没打开过的图片、视频和文件${alsoOthers()}会马上从本机删除，需要时可以重新下载。", "清除更早的", ::save
                 )
+            } else {
+                save()
+                freeNow()
             }
         }
     }
+    asked?.let { AskToKeepLess(it) { asked = null } }
+}
+
+/** How much the files on the device may take up. */
+@Composable
+internal fun CacheLimitLine() {
+    val prefs = remember { SharedConfig.getPreferences() }
+    var now by remember { mutableIntStateOf(prefs.getInt("cache_limit", Int.MAX_VALUE)) }
+    var asked by remember { mutableStateOf<LessKept?>(null) }
+    MenuLine("缓存最多占用", CACHE_LIMIT_CHOICES_GB, now, ::formatCacheLimit) { wanted ->
+        fun save() { now = wanted; prefs.edit().putInt("cache_limit", wanted).apply() }
+        if (wanted < now) asked = LessKept(
+            "缓存最多占用 ${formatCacheLimit(wanted)}？", "超出的部分${alsoOthers()}会从最久没打开过的文件开始马上从本机删除，需要时可以重新下载。", "清除超出的", ::save
+        ) else {
+            save()
+            freeNow()
+        }
+    }
+    asked?.let { AskToKeepLess(it) { asked = null } }
 }
 
 // ---------------------------------------------------------------------------------------------
 // P2-B7: privacy — default auto-delete timer and archive & mute new non-contacts
 // ---------------------------------------------------------------------------------------------
 
-
+/** What becomes of messages in new chats, and of chats that strangers begin. */
 @Composable
-internal fun PrivacyExtrasCard(accountSlot: Int) {
+internal fun PrivacyExtrasLines(accountSlot: Int, note: MutableState<ActionNote?>) {
     val scope = rememberCoroutineScope()
-    var ttl by remember(accountSlot) { mutableStateOf<Int?>(null) }
+    var ttl by remember(accountSlot) { mutableIntStateOf(0) }
     var global by remember(accountSlot) { mutableStateOf<TLRPC.GlobalPrivacySettings?>(null) }
-    var error by remember(accountSlot) { mutableStateOf<String?>(null) }
+    var failure by remember(accountSlot) { mutableStateOf<String?>(null) }
     var busy by remember(accountSlot) { mutableStateOf(false) }
-    LaunchedEffect(accountSlot) {
-        runCatching { (sendExpressiveRpc(accountSlot, TLRPC.TL_messages_getDefaultHistoryTTL()) as? TLRPC.TL_defaultHistoryTTL)?.period ?: 0 }
-            .onSuccess { ttl = it }.onFailure { error = formatExpressiveRpcError(it, "读取默认自毁设置失败") }
-        runCatching { sendExpressiveRpc(accountSlot, TL_account.getGlobalPrivacySettings()) as? TLRPC.GlobalPrivacySettings }
-            .onSuccess { global = it }.onFailure { error = formatExpressiveRpcError(it, "读取隐私设置失败") }
+    var attempt by remember(accountSlot) { mutableIntStateOf(0) }
+    LaunchedEffect(accountSlot, attempt) {
+        failure = null
+        try {
+            ttl = (sendExpressiveRpc(accountSlot, TLRPC.TL_messages_getDefaultHistoryTTL()) as TLRPC.TL_defaultHistoryTTL).period
+            global = sendExpressiveRpc(accountSlot, TL_account.getGlobalPrivacySettings()) as TLRPC.GlobalPrivacySettings
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            failure = failureText(error, "读取失败")
+        }
     }
-    SettingsCard(Ex.privacyExtras) {
-        SettingsChoices("新聊天自动删除消息") {
-            HISTORY_TTL_CHOICES.forEach { period ->
-                FilterChip(
-                    selected = ttl == period,
-                    enabled = ttl != null && !busy,
-                    onClick = {
-                        busy = true
-                        scope.launch {
-                            try {
-                                sendExpressiveRpc(accountSlot, TLRPC.TL_messages_setDefaultHistoryTTL().apply { this.period = period })
-                                ttl = period
-                                error = null
-                            } catch (c: CancellationException) { throw c }
-                            catch (e: Exception) { error = formatExpressiveRpcError(e, "设置失败") }
-                            finally { busy = false }
-                        }
-                    },
-                    label = { Text(formatHistoryTtlChoice(period)) }
-                )
+    fun save(change: suspend () -> Unit) {
+        busy = true
+        note.value = null
+        scope.launch {
+            try {
+                change()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                note.value = ActionNote(failureText(error, "设置失败"), failed = true)
+            } finally {
+                busy = false
             }
         }
-        val settings = global
-        SettingsSwitchRow(
-            title = "自动归档并静音陌生人",
-            checked = settings?.archive_and_mute_new_noncontact_peers == true,
-            onCheckedChange = { enabled ->
-                val current = settings ?: return@SettingsSwitchRow
-                busy = true
-                scope.launch {
-                    try {
-                        current.archive_and_mute_new_noncontact_peers = enabled
-                        val res = sendExpressiveRpc(accountSlot, TL_account.setGlobalPrivacySettings().apply { this.settings = current })
-                        global = (res as? TLRPC.GlobalPrivacySettings) ?: current
-                        error = null
-                    } catch (c: CancellationException) { throw c }
-                    catch (e: Exception) {
-                        current.archive_and_mute_new_noncontact_peers = !enabled
-                        error = formatExpressiveRpcError(e, "设置失败")
-                    }
-                    finally { busy = false }
+    }
+    SettingsHeading(Ex.privacyExtras)
+    val settings = global
+    val problem = failure
+    when {
+        problem != null -> PageNote(problem, onRetry = { attempt++ })
+        settings == null -> PageLoading()
+        else -> {
+            MenuLine("新聊天自动删除消息", HISTORY_TTL_CHOICES, ttl, ::formatHistoryTtlChoice, busy) { period ->
+                save {
+                    sendExpressiveRpc(accountSlot, TLRPC.TL_messages_setDefaultHistoryTTL().apply { this.period = period })
+                    ttl = period
                 }
             }
-        )
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            SwitchLine("自动归档并静音陌生人", settings.archive_and_mute_new_noncontact_peers, enabled = !busy) { on ->
+                save {
+                    settings.archive_and_mute_new_noncontact_peers = on
+                    try {
+                        global = sendExpressiveRpc(accountSlot, TL_account.setGlobalPrivacySettings().apply { this.settings = settings }) as TLRPC.GlobalPrivacySettings
+                    } catch (error: Exception) {
+                        settings.archive_and_mute_new_noncontact_peers = !on
+                        throw error
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -240,36 +267,18 @@ internal fun Modifier.expressiveChatBackground(base: Color): Modifier {
 }
 
 @Composable
-internal fun AppearanceExtrasSection() {
-    ExpressiveAppearanceStore.ensureLoaded()
-    SettingsChoices(Ex.fontSize) {
-        FONT_SCALE_CHOICES.forEach { s ->
-            FilterChip(
-                selected = ExpressiveAppearanceStore.fontScale == s,
-                onClick = { ExpressiveAppearanceStore.fontScale = s; ExpressiveAppearanceStore.save() },
-                label = { Text("${(s * 100).toInt()}%") }
-            )
+internal fun AppearanceLines() {
+    val store = ExpressiveAppearanceStore
+    store.ensureLoaded()
+    ChoiceLine(Ex.fontSize) {
+        FONT_SCALE_CHOICES.forEach { scale -> ChoiceChip("${(scale * 100).toInt()}%", store.fontScale == scale) { store.fontScale = scale; store.save() } }
+    }
+    ChoiceLine(Ex.bubbleColor) {
+        BubbleColorChoice.entries.forEach { choice ->
+            ChoiceChip(choice.label, store.bubbleColor == choice, colour = if (choice == BubbleColorChoice.Theme) null else Color(choice.argb)) { store.bubbleColor = choice; store.save() }
         }
     }
-    SettingsChoices(Ex.bubbleColor) {
-        BubbleColorChoice.entries.forEach { c ->
-            FilterChip(
-                selected = ExpressiveAppearanceStore.bubbleColor == c,
-                onClick = { ExpressiveAppearanceStore.bubbleColor = c; ExpressiveAppearanceStore.save() },
-                leadingIcon = if (c != BubbleColorChoice.Theme) ({
-                    Box(Modifier.size(14.dp).background(Color(c.argb), shape = androidx.compose.foundation.shape.CircleShape))
-                }) else null,
-                label = { Text(c.label) }
-            )
-        }
-    }
-    SettingsChoices(Ex.chatBackground) {
-        ChatBackgroundChoice.entries.forEach { b ->
-            FilterChip(
-                selected = ExpressiveAppearanceStore.chatBackground == b,
-                onClick = { ExpressiveAppearanceStore.chatBackground = b; ExpressiveAppearanceStore.save() },
-                label = { Text(b.label) }
-            )
-        }
+    ChoiceLine(Ex.chatBackground) {
+        ChatBackgroundChoice.entries.forEach { choice -> ChoiceChip(choice.label, store.chatBackground == choice) { store.chatBackground = choice; store.save() } }
     }
 }

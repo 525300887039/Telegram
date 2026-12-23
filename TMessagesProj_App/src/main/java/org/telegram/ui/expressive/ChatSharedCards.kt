@@ -95,7 +95,7 @@ internal fun SharedContactDialog(contact: SharedContact, onOpenProfile: ((Long) 
                     ContactAction(ExpressiveIcons.Copy, "复制号码") {
                         onDismiss()
                         copyTextToClipboard(context, contact.phone)
-                        onFeedback("已复制号码")
+                        copiedNote("已复制号码")?.let(onFeedback)
                     }
                 }
             }

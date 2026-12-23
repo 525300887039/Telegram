@@ -7,14 +7,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 /** What the cloud found for a search. */
 internal data class CloudSearchResults(
     val query: String,
-    val tab: GlobalSearchTab,
     val peers: List<GlobalSearchPeer> = emptyList(),
-    val messages: List<GlobalSearchMessage> = emptyList(),
-    val nextCursor: GlobalMessageCursor? = null,
-    val reachedEnd: Boolean = true
-) {
-    fun isFor(query: String, tab: GlobalSearchTab): Boolean = this.query == query && this.tab == tab
-}
+    /** Of each kind that was looked at. */
+    val messages: Map<GlobalSearchTab, GlobalMessagesPage> = emptyMap()
+)
 
 /** What the user set the chat list of one account to. It outlives the list, which makes way for a chat on a phone. */
 @Stable
@@ -34,6 +30,10 @@ internal class DialogListView(
 
     /** Kept in memory only, for the way back from a chat that was opened out of these results. */
     var found by mutableStateOf<CloudSearchResults?>(null)
+    /** The search whose chats, contacts or others are all shown instead of the first few. */
+    var allChatsFor by mutableStateOf<String?>(null)
+    var allContactsFor by mutableStateOf<String?>(null)
+    var allOthersFor by mutableStateOf<String?>(null)
 
     fun cancelSelection(): Boolean {
         if (selectedIds.isEmpty()) return false

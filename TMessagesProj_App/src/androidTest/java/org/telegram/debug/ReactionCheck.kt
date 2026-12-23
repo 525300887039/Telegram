@@ -64,9 +64,9 @@ internal fun ReadOnlyDialogsCheck.checkReactions(activity: Activity, folder: Fil
     check(nodes().first { it.isLongClickable }.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) { "The sticker cannot be held down" }
     await("held down, it is selected") { has("已选 1 条消息") }
     tapDescription("更多操作")
-    await("the way to its menu") { has("消息操作") && !has("已选 1 条消息") }
+    await("the way to its menu") { hasPane("消息操作") }
     sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
-    await("the menu is closed") { !has("消息操作") }
+    await("the menu is closed") { !hasPane("消息操作") && !has("已选 1 条消息") }
 
     // Telegram keeps those of an album on its first message.
     next(listOf(row(22, "", media = picture, group = 5), row(21, "相册", likes = 8, media = picture, group = 5)))
@@ -77,9 +77,9 @@ internal fun ReadOnlyDialogsCheck.checkReactions(activity: Activity, folder: Fil
     next(listOf(row(22, "", media = picture, group = 5), row(21, "相册", media = picture, group = 5)))
     await("without reactions") { !has("👍 9") && has("相册") }
     tap("相册")
-    await("the menu offers some") { has("消息操作") && has("🎉") }
+    await("the menu offers some") { hasPane("消息操作") && has("🎉") }
     tap("🎉")
-    await("picked for the album") { has("🎉 1") && !has("消息操作") && sent.toList() == listOf(21 to listOf("🎉")) }
+    await("picked for the album") { has("🎉 1") && !hasPane("消息操作") && sent.toList() == listOf(21 to listOf("🎉")) }
     answer.complete(Unit)
 
     next(listOf(row(40, "看看是谁", likes = 2).apply { source!!.reactions = TLRPC.TL_messageReactions().apply { can_see_list = true } }))
@@ -91,7 +91,7 @@ internal fun ReadOnlyDialogsCheck.checkReactions(activity: Activity, folder: Fil
     tap("加载更多")
     await("everybody, and nothing left to load") { has("甲") && has("乙") && !has("加载更多") }
     tap("关闭")
-    await("the list is closed") { !has("乙") && !has("消息操作") }
+    await("the list is closed") { !has("乙") && !hasPane("消息操作") }
 
     asked.clear()
     next(listOf(row(32, "自己的", mine = true), row(31, "别人的")))

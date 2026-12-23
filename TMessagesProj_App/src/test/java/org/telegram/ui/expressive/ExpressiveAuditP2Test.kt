@@ -1,6 +1,7 @@
 package org.telegram.ui.expressive
 
 import androidx.media3.common.Player
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -166,22 +167,20 @@ class ExpressiveAuditP2Test {
     @Test
     fun memberPages_mergeWithoutDuplicates() {
         val a = ManagedMember(1, "A"); val b = ManagedMember(2, "B"); val c = ManagedMember(3, "C")
-        assertEquals(listOf(a, b), mergeMemberPage(listOf(c), listOf(a, b), 0))
-        assertEquals(listOf(a, b, c), mergeMemberPage(listOf(a, b), listOf(b, c), 2))
+        val members = RowList<ManagedMember> { it.userId }
+        runBlocking {
+            members.load("C") { listOf(c) }
+            members.load("") { listOf(a, b) }
+            assertEquals(listOf(a, b), members.rows)
+            members.load("") { listOf(b, c) }
+            assertEquals(listOf(a, b, c), members.rows)
+        }
         assertEquals("关闭", formatSlowmodeChoice(0))
         assertEquals("5分钟", formatSlowmodeChoice(300))
         assertEquals("1 周", formatHistoryTtlChoice(604_800))
     }
 
     // ---- P2-B5 chat interactions ----
-    @Test
-    fun cloudCursor_clamps() {
-        assertEquals(1, stepCloudCursor(0, 3, older = true))
-        assertEquals(2, stepCloudCursor(2, 3, older = true))
-        assertEquals(0, stepCloudCursor(0, 3, older = false))
-        assertEquals(0, stepCloudCursor(5, 0, older = true))
-    }
-
     @Test
     fun quoteRange_trimsAndClamps() {
         val text = "hello  big world"
@@ -323,7 +322,7 @@ class ExpressiveAuditP2Test {
     @Test
     fun uatQrLoginExplainsAHangingConnection() {
         assertTrue(QR_SLOW_CONNECTION_HINT_MS in 10_000L..30_000L)
-        assertTrue(QR_SLOW_CONNECTION_HINT.contains("配置代理"))
+        assertTrue(QR_SLOW_CONNECTION_HINT.contains("「代理」"))
     }
 
     @Test

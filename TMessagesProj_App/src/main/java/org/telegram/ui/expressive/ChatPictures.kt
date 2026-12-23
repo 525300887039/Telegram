@@ -118,8 +118,22 @@ internal fun rememberPicture(file: File?, stamp: Long, maxPx: Int, attempt: Int 
 internal fun pictureRatio(width: Int, height: Int): Float? =
     if (width > 0 && height > 0) (width.toFloat() / height).coerceIn(0.5f, 3f) else null
 
-/** As large as there is room, in the shape [ratio], but no taller than [tallest]. */
-internal fun Modifier.pictureBounds(ratio: Float, tallest: Dp = 320.dp): Modifier = heightIn(max = tallest).aspectRatio(ratio)
+/** How much of a picture is cut for the words below it, which are no wider than the picture is. */
+internal enum class PictureRoom(val leastRatio: Float, val leastWidth: Dp) {
+    Alone(0.5f, 0.dp),
+    FewWords(0.75f, 0.dp),
+    ManyWords(0.9f, 360.dp);
+
+    companion object {
+        fun above(words: Int) = if (words == 0) Alone else if (words <= 60) FewWords else ManyWords
+    }
+}
+
+/** As large as there is room, in the shape [ratio], but no taller than [tallest], unless the words below it need it to be. */
+internal fun Modifier.pictureBounds(ratio: Float, tallest: Dp = 320.dp, room: PictureRoom = PictureRoom.Alone): Modifier {
+    val shown = ratio.coerceAtLeast(room.leastRatio)
+    return heightIn(max = maxOf(tallest, room.leastWidth / shown)).aspectRatio(shown)
+}
 
 /**
  * A photo or a video's cover in a chat. It has its place from the start: first with the preview that came inside the message,
@@ -136,17 +150,16 @@ internal fun MessagePicture(
     video: Boolean = media.kind == MediaKind.Video,
     description: String = media.title,
     transfer: (@Composable () -> Unit)? = null,
-    /** A picture that is narrower is cut. */
-    leastRatio: Float = 0.5f
+    room: PictureRoom = PictureRoom.Alone
 ) {
     var attempt by remember(media.image) { mutableIntStateOf(0) }
     val picture = rememberPicture(media.image, media.imageStamp, 1024, attempt)
     val preview = rememberInlinePreview(media.preview)
     val bitmap = picture.bitmap ?: preview
     val ratio = pictureRatio(media.width, media.height) ?: picture.bitmap?.let { pictureRatio(it.width, it.height) } ?: (4f / 3f)
-    val shape = RoundedCornerShape(if (leastRatio > 0.5f) 14.dp else 16.dp)
+    val shape = RoundedCornerShape(if (room != PictureRoom.Alone) 14.dp else 16.dp)
     Box(
-        modifier.pictureBounds(ratio.coerceAtLeast(leastRatio), tallest).clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHighest)
+        modifier.pictureBounds(ratio, tallest, room).clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHighest)
             .semantics { contentDescription = description }
             .then(
                 // The picture covers most of the bubble, so it also passes the bubble's long press on.

@@ -120,7 +120,7 @@ internal fun ColumnScope.ChannelCommentsScreen(
             destination.visit.discussion = resolved
             anchor = resolved
         } catch (c: CancellationException) { throw c }
-        catch (e: Exception) { error = e.message ?: "无法加载评论区，请重试。" }
+        catch (e: Exception) { error = failureText(e, "评论没有加载出来") }
         finally { loading = false }
     }
 

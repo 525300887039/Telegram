@@ -16,6 +16,8 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.layoutId
@@ -32,6 +34,40 @@ import org.telegram.messenger.MessageObject
 import kotlin.math.ceil
 
 // A message takes the room that it needs: its bubble ends where its content ends, and when it was sent stands beside its last words.
+
+/** What a bubble is drawn with: its ground, the text on it, and the colours of the app as far as they can be told from that ground. */
+@Immutable
+internal class BubbleColors(val paper: Color, val ink: Color, val scheme: ColorScheme)
+
+/** How far two colours stand out from each other: 1 is not at all, and text can be read from about 4.5. */
+internal fun contrast(a: Color, b: Color): Float {
+    val one = a.luminance() + 0.05f
+    val other = b.luminance() + 0.05f
+    return maxOf(one, other) / minOf(one, other)
+}
+
+private const val READABLE = 4.5f
+
+/** The accent of the app is made for its pages. On [paper] it comes closer to the colour of the text, until it can be read. */
+internal fun bubbleColors(scheme: ColorScheme, paper: Color): BubbleColors {
+    // One of the last two can be read on any colour.
+    val inks = listOf(scheme.onPrimaryContainer, scheme.onSurface, scheme.surface, Color.White, Color.Black)
+    val ink = inks.firstOrNull { contrast(it, paper) >= READABLE } ?: inks.maxBy { contrast(it, paper) }
+    val accent = (0..4).map { lerp(scheme.primary, ink, it / 4f) }.firstOrNull { contrast(it, paper) >= READABLE } ?: ink
+    return BubbleColors(paper, ink, scheme.copy(primary = accent, onPrimary = paper))
+}
+
+@Composable
+internal fun rememberOwnBubbleColors(): BubbleColors {
+    val scheme = MaterialTheme.colorScheme
+    val paper = ownBubbleColor(scheme.primaryContainer)
+    return remember(scheme, paper) { bubbleColors(scheme, paper) }
+}
+
+/** Draws [content] with the colours that go with its bubble; without [colors] it is an ordinary one. */
+@Composable
+internal fun OnPaper(colors: BubbleColors?, content: @Composable () -> Unit) =
+    if (colors == null) content() else MaterialTheme(colors.scheme, content = content)
 
 /** How a part of a message takes part in the width of the bubble. */
 internal enum class BubblePart {
@@ -152,9 +188,9 @@ internal fun MessageBody(
         }
         when {
             picture -> Box(Modifier.layoutId(BubblePart.Lead)) {
-                if (album != null) CachedAlbumGrid(album.items, onMedia, transfer)
+                if (album != null) CachedAlbumGrid(album.items, onMedia, onHold, transfer)
                 else CachedMediaContent(media!!, { onMedia(message.id) }, accountSlot = accountSlot, onLongPress = onHold,
-                    transfer = transfer?.let { { it(message) } }, leastRatio = if (text) 0.75f else 0.5f)
+                    transfer = transfer?.let { { it(message) } }, room = PictureRoom.above(if (text) message.text.length else 0))
                 if (statsOnPicture) Surface(
                     Modifier.align(Alignment.BottomEnd).padding(6.dp), shape = RoundedCornerShape(10.dp),
                     color = Color.Black.copy(alpha = 0.55f), contentColor = Color.White

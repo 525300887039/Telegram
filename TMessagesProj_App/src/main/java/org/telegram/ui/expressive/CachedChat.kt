@@ -1,6 +1,5 @@
 package org.telegram.ui.expressive
 
-import android.content.SharedPreferences
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -41,12 +40,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
 import org.telegram.messenger.*
-import java.io.File
-import java.text.DateFormat
-import java.util.Date
 
 internal const val TYPING_SEND_INTERVAL_MS = 4_000L
 
@@ -356,7 +350,7 @@ private fun ChatUrlAuthDialog(
                     authBusy = true
                     scope.launch {
                         val finalUrl = runCatching { nativeAcceptUrlAuth(target, authMsgId, ask, allowWrite) }
-                            .onFailure { screen.actionError = formatExpressiveRpcError(it, "授权登录失败") }
+                            .onFailure { screen.actionError = failureText(it, "授权登录失败") }
                             .getOrNull()
                         authBusy = false
                         screen.urlAuthPrompt = null
@@ -382,23 +376,17 @@ private fun KeyboardConfirmDialog(
     screen.keyboardConfirm?.let { (keyboard, text) ->
         val destination = remember(keyboard, text) { business?.destination?.invoke() }
         val reply = remember(keyboard, text) { replyId() }
-        AlertDialog(
-            onDismissRequest = { screen.keyboardConfirm = null },
-            title = { Text("发送到当前会话") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    destination?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                    Text(text, maxLines = 6, overflow = TextOverflow.Ellipsis)
-                    if (reply != 0) Text("作为回复发送", style = MaterialTheme.typography.bodySmall)
-                }
-            },
-            confirmButton = { TextButton(onClick = {
-                screen.keyboardConfirm = null
-                if (reply == replyId() && destination == business?.destination?.invoke()) onSend(keyboard, text)
-                else screen.actionError = "回复目标或发言身份已变化，请重新核对。"
-            }) { Text("确认发送") } },
-            dismissButton = { TextButton(onClick = { screen.keyboardConfirm = null }) { Text(Ex.cancel) } }
-        )
+        AskDialog("发送这条消息？", Ex.send, onAction = {
+            screen.keyboardConfirm = null
+            if (reply == replyId() && destination == business?.destination?.invoke()) onSend(keyboard, text)
+            else screen.actionError = "回复目标或发言身份已变化，请重新核对。"
+        }, onDismiss = { screen.keyboardConfirm = null }) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                destination?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                Text(text, maxLines = 6, overflow = TextOverflow.Ellipsis)
+                if (reply != 0) Text("作为回复发送", style = MaterialTheme.typography.bodySmall)
+            }
+        }
     }
 }
 
@@ -453,8 +441,8 @@ private fun ChatSelectionBar(
             if (onReply != null) Action("回复", ExpressiveIcons.Reply, onClick = onReply)
             Action("复制", ExpressiveIcons.Copy, enabled = selectedMessages.any { messageActions.canCopy(it) }) {
                 runCatching { messageActions.copyBatch(selectedMessages) }
-                    .onSuccess { screen.feedback = "已复制 ${selectedMessages.size} 条消息"; screen.selectedIds = emptySet(); screen.actionError = null }
-                    .onFailure { screen.actionError = it.message }
+                    .onSuccess { screen.feedback = copiedNote("已复制 ${selectedMessages.size} 条消息"); screen.selectedIds = emptySet(); screen.actionError = null }
+                    .onFailure { screen.actionError = failureText(it, "没有复制") }
             }
             Action("转发", ExpressiveIcons.Forward, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canForward(it) }) { screen.batchForwardOpen = true }
             Action("删除", ExpressiveIcons.Delete, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canDelete(it) }) { screen.batchDeleteOpen = true }
@@ -480,7 +468,7 @@ private fun ChatMembershipBar(
                 scope.launch {
                     runCatching { joinFn() }
                         .onSuccess { msg -> screen.specialBarNotice = msg; screen.feedback = msg; screen.actionError = null }
-                        .onFailure { screen.specialBarNotice = it.message ?: "加入失败" }
+                        .onFailure { screen.specialBarNotice = failureText(it, "没有加入成功") }
                     screen.specialBarBusy = false
                 }
             }
@@ -493,7 +481,7 @@ private fun ChatMembershipBar(
                 scope.launch {
                     runCatching { startFn() }
                         .onSuccess { screen.specialBarNotice = null; screen.actionError = null }
-                        .onFailure { screen.specialBarNotice = it.message ?: "启动失败" }
+                        .onFailure { screen.specialBarNotice = failureText(it, "没有启动成功") }
                     screen.specialBarBusy = false
                 }
             }
@@ -742,15 +730,12 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             try {
                 submitReplyKeyboardText(sender, text, replyId)
                 screen.actionError = null
-                if (keyboard.singleUse) {
-                    screen.dismissedReplyKeyboardMsgId = keyboard.messageId
-                    screen.replyKeyboardOpen = false
-                }
+                if (keyboard.singleUse) screen.panel = null
                 onRefresh()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                screen.actionError = failure.message.orEmpty().ifBlank { "发送失败，请重试。" }
+                screen.actionError = failureText(failure, "没有发送")
             } finally {
                 screen.keyboardSending = false
             }
@@ -789,16 +774,15 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         }
     }
 
-    // Register back press handler priority: viewer -> emoji/reply panels -> multi-select -> in-chat search
+    // Register back press handler priority: viewer -> panel below the field -> multi-select -> in-chat search
     DisposableEffect(target) {
         onRegisterBackHandler {
             when {
                 viewer != null -> { viewer = null; true }
-                screen.emojiPanelOpen -> { screen.emojiPanelOpen = false; true }
-                screen.replyKeyboardOpen -> { screen.replyKeyboardOpen = false; true }
+                screen.panel != null && !searchOpen && screen.selectedIds.isEmpty() -> { screen.panel = null; true }
                 screen.selectedIds.isNotEmpty() -> { screen.selectedIds = emptySet(); true }
                 searchOpen -> { closeSearch(); true }
-                else -> false
+                else -> screen.wayBack()
             }
         }
         onDispose { onRegisterBackHandler(null) }
@@ -857,14 +841,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     SideEffect { ownReactions.update(messages) }
     val displayItems = remember(messages) { buildChatDisplayItems(messages) }
     val activeReplyKeyboard = remember(messages) { resolveActiveReplyKeyboard(messages) }
-    LaunchedEffect(activeReplyKeyboard?.messageId) {
-        val kb = activeReplyKeyboard
-        if (kb == null) {
-            screen.replyKeyboardOpen = false
-        } else if (kb.messageId != screen.dismissedReplyKeyboardMsgId && !kb.singleUse) {
-            screen.replyKeyboardOpen = true
-        }
-    }
+    ReplyKeyboardEffect(screen, activeReplyKeyboard, writing = draft.composerText.isNotEmpty())
 
     var positionRestored by remember(target, initialAnchorId) { mutableStateOf(false) }
     val returningToLatest = screen.jump?.id == 0
@@ -1014,24 +991,24 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         if (idx < 0) return@LaunchedEffect
         jump.scroll = coroutineContext[kotlinx.coroutines.Job]
         try {
-            position.scrollToRow(idx, animate = !reducedMotion)
+            if (jump.offset != null) position.scrollToRow(idx, animate = !reducedMotion, jump.offset) else position.showInMiddle(idx, animate = !reducedMotion)
         } catch (stopped: kotlinx.coroutines.CancellationException) {
             if (!isActive) throw stopped
             // A finger took over the list.
         }
         if (screen.jump === jump) {
             jump.scroll = null
-            screen.highlightMessageId = jump.id
+            if (jump.offset == null) screen.highlightMessageId = jump.id
             screen.unreadFromJump = jump.unread
             screen.replaceJump()
         }
     }
-    fun requestJump(msgId: Int, fromSearch: Boolean, unread: CachedMessage? = null) {
+    fun requestJump(msgId: Int, fromSearch: Boolean, unread: CachedMessage? = null, offset: Int? = null) {
         if (msgId == 0) return
         onCancelPendingOrigin()
-        if (!fromSearch) screen.search.cancel()
+        if (fromSearch) screen.cameFrom = emptyList() else screen.search.cancel()
         searchedMessageId = msgId
-        val request = ChatJump(msgId, fromSearch, unread)
+        val request = ChatJump(msgId, fromSearch, unread, offset)
         screen.replaceJump(request)
         if (displayItems.any { it.containsMessage(msgId) }) return
         if (onJumpToMessage == null) {
@@ -1059,7 +1036,10 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             if (screen.jump === request) screen.replaceJump()
         }
     }
-    fun jumpToMessage(msgId: Int) = requestJump(msgId, fromSearch = false)
+    fun jumpToMessage(msgId: Int) {
+        screen.leaveFor(msgId, position, displayItems, atEnd = !hasNewer && !position.canScrollBackward)
+        requestJump(msgId, fromSearch = false)
+    }
     val searchGeneration = screen.search.generation
     fun currentSearch() = searchOpen && chatInView && viewer == null && screen.selectedIds.isEmpty() &&
         screen.search.generation === searchGeneration
@@ -1104,12 +1084,13 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             }
             is MessageEntityClick.CopyCode -> {
                 runCatching { copyTextToClipboard(composeContext, click.code) }
-                screen.feedback = "已复制代码块"
+                screen.feedback = copiedNote("已复制代码")
             }
         }
     }
 
     val bubbleMaxWidth = expressiveBubbleMaxWidth(LocalExpressiveWindowClass.current)
+    val ownColors = rememberOwnBubbleColors()
 
     // The list goes on to new messages if its end was in view, but not past the first one that was not seen. Paging toward
     // the present is not a new message, and a gesture or a requested jump is never interrupted. Whoever sends a message
@@ -1151,23 +1132,30 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     val showScrollToBottom by remember(position, hasNewer, waiting) {
         derivedStateOf { hasNewer || position.firstVisibleItemIndex > 2 || waiting > 0 && position.canScrollBackward }
     }
-    val searchMatches = remember(target, displayItems, searchOpen, searchQuery, screen.search.filters) {
-        if (searchOpen) localChatMatches(target, displayItems, searchQuery, screen.search.filters) else emptyList()
+    fun findAgain() = findMessages(target, displayItems, searchQuery, screen.search, searchedMessageId)
+    val found = remember(target, displayItems, searchOpen, searchQuery, screen.search.filters, screen.search.hits, searchedMessageId) {
+        if (searchOpen) findAgain() else FoundMessages(emptyList(), -1, 0, secretDialog)
     }
-    val searchedRow = remember(displayItems, searchedMessageId) {
-        if (searchedMessageId == 0) -1 else displayItems.indexOfFirst { it.containsMessage(searchedMessageId) }
-    }
-    val focusedMatch = searchMatches.indexOf(searchedRow)
-    val focusedMatchId = searchedMessageId.takeIf { focusedMatch >= 0 }
+    val focusedMatchId = searchedMessageId.takeIf { found.focused >= 0 }
     fun stepMatch(older: Boolean) {
-        if (!currentSearch() || searchMatches.isEmpty()) return
+        if (!currentSearch()) return
         // A second tap can arrive before the count has recomposed.
-        val from = displayItems.indexOfFirst { it.containsMessage(searchedMessageId) }
-        jumpToSearchMessage(displayItems[nextSearchMatch(searchMatches, from, older)].lead.id)
+        val next = findAgain().next(older)
+        val further = older && screen.search.leavesOut(next)
+        screen.search.goesOn = further
+        if (further) screen.search.request(target, searchQuery) else next?.let(::jumpToSearchMessage)
     }
-    // Reloading around a cloud result must never move the list back to the first local hit.
+    // Reloading around a result must never move the list back to the first one.
     LaunchedEffect(target, searchOpen, searchQuery, searchGeneration) {
-        if (currentSearch()) searchMatches.firstOrNull()?.let { jumpToSearchMessage(displayItems[it].lead.id) }
+        delay(SEARCH_PAUSE_MS)
+        if (searchedMessageId == 0) stepMatch(older = true)
+    }
+    fun changeSearch(text: String, filters: ChatSearchFilters) {
+        if (text == searchQuery && filters == screen.search.filters) return
+        interruptNavigation()
+        screen.search.reset(filters)
+        searchedMessageId = 0
+        searchQuery = text
     }
     fun returnToLatest() {
         if (onLatest == null) return
@@ -1175,12 +1163,30 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         screen.search.cancel()
         val request = ChatJump(0, fromSearch = false)
         screen.replaceJump(request)
+        screen.cameFrom = emptyList()
         screen.highlightMessageId = null
         request.loading = scope.launch { onLatest() }
     }
+    fun goToEnd() {
+        if (hasNewer && onLatest != null) return returnToLatest()
+        interruptNavigation()
+        // New messages that came in further down are not skipped: the first tap goes to them.
+        val unseen = readMark?.let { firstUnreadRow(displayItems, it, secretDialog) } ?: -1
+        scope.launch {
+            if (unseen >= 0 && unseen < position.firstVisibleItemIndex - 1) position.showFromTop(unseen, animate = !reducedMotion)
+            else position.scrollToRow(0, animate = !reducedMotion)
+        }
+    }
+    fun goBack(byArrow: Boolean): Boolean {
+        val place = screen.takePlace(position, displayItems, secretDialog, byArrow) ?: return false
+        if (place.messageId == 0) goToEnd() else requestJump(place.messageId, fromSearch = false, offset = place.offset)
+        return true
+    }
+    SideEffect { screen.wayBack = { goBack(byArrow = false) } }
     LaunchedEffect(sentHere) {
         if (sentHere == 0 || !mayFollowSend()) return@LaunchedEffect
         dividerAfter = null
+        screen.cameFrom = emptyList()
         if (hasNewer && positionRestored) returnToLatest()
     }
     LaunchedEffect(result, hasNewer, loading, returningToLatest, initialAnchorId) {
@@ -1199,7 +1205,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                 val place = opening.readingPlace(target, draft)
                 val anchorId = if (explicit) initialAnchorId else place.messageId
                 val index = if (anchorId == 0) -1 else displayItems.indexOfFirst { it.containsMessage(anchorId) }
-                position.scrollToItem(index.coerceAtLeast(0), if (index < 0 || explicit) 0 else place.offset)
+                if (explicit) position.showInMiddle(index) else position.scrollToItem(index.coerceAtLeast(0), if (index < 0) 0 else place.offset)
             }
             if (explicit) screen.highlightMessageId = initialAnchorId
             positionRestored = true
@@ -1240,6 +1246,9 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             canExport = { msg -> messageActions?.canExportMedia?.invoke(msg) ?: true },
             onOpenExternal = messageActions?.openExternal,
             onSaveToLocal = messageActions?.saveMedia,
+            onShare = messageActions?.shareMedia,
+            onForward = { msg -> if (messageActions?.canForward?.invoke(msg) != true) null else ({ viewer = null; screen.forwarding = msg }) },
+            onShowInChat = { msg -> viewer = null; jumpToMessage(msg.id) },
             onShown = { if (autoMarkReadEnabled) onContentSeen?.invoke(listOf(it), true) }
         ) { viewer = null }
     }
@@ -1272,12 +1281,16 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             onDismiss = { screen.pollOpen = false }
         )
     }
+    if (screen.unsentOpen && business != null) UnsentDialog(
+        target, draft, store, business,
+        onDraft = { composerCursor.pendingSelection = TextRange(it.text.length); save(it) },
+        onDismiss = { screen.unsentOpen = false }
+    )
     if (!secretDialog && screen.scheduledQueueOpen && scheduledProvider != null) {
         ChatScheduledQueueDialog(
             provider = scheduledProvider,
             initialItems = screen.scheduledItems,
             onChanged = { screen.scheduledItems = it },
-            onFeedback = { screen.feedback = it; screen.actionError = null },
             onDismiss = { screen.scheduledQueueOpen = false }
         )
     }
@@ -1321,7 +1334,6 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             onRefresh = onRefresh,
             onDismiss = { screen.actionTarget = null },
             pinnedMessageId = pinnedMessageId,
-            onEnterMultiSelect = { leaveSearch(); screen.selectedIds = actionRow.map { it.id }.toSet() },
             onQuoteReply = { msg, start, end ->
                 save(draft.copy(replyId = msg.id, quoteReplyId = msg.id, quoteStart = start, quoteEnd = end))
             },
@@ -1329,6 +1341,15 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             row = actionRow,
             ownReactions = ownReactions
         )
+        screen.forwarding?.let { message ->
+            AdvancedForwardDialog(
+                messages = listOf(message),
+                actions = messageActions,
+                onFeedback = { screen.feedback = it; screen.actionError = null },
+                onDone = { screen.forwarding = null; onRefresh() },
+                onDismiss = { screen.forwarding = null }
+            )
+        }
         if (screen.batchForwardOpen && selectedMessages.isNotEmpty()) {
             AdvancedForwardDialog(
                 messages = selectedMessages,
@@ -1342,58 +1363,41 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             BatchDeleteDialog(
                 messages = selectedMessages,
                 actions = messageActions,
-                onFeedback = { screen.feedback = it; screen.actionError = null },
                 onDone = { screen.batchDeleteOpen = false; screen.selectedIds = emptySet(); onRefresh() },
                 onDismiss = { screen.batchDeleteOpen = false }
             )
         }
     }
-    ChatBarTools {
-        val searchable = searchOpen || onLoadCloudLatest != null || messageActions != null || onJumpToMessage != null
+    if (searchOpen) ChatSearchField(target, screen.search, searchQuery, ::changeSearch, ::closeSearch)
+    else ChatBarTools {
+        val searchable = onLoadCloudLatest != null || messageActions != null || onJumpToMessage != null
         ChatTools(
-            searchOpen = searchOpen,
-            onSearch = if (multiSelectMode || !searchable) null else ({ if (searchOpen) closeSearch() else { interruptNavigation(); searchOpen = true } }),
+            onSearch = if (multiSelectMode || !searchable) null else ({ interruptNavigation(); searchOpen = true }),
             scheduled = if (secretDialog || scheduledProvider == null) 0 else screen.scheduledItems.size,
             onScheduled = { screen.scheduledQueueOpen = true },
             unread = unreadCount,
             onMarkRead = if (onMarkRead == null || unreadCount == 0 && !unreadMark) null else ({
                 runCatching { onMarkRead() }
                     .onSuccess { screen.feedback = "已标记为已读"; screen.actionError = null }
-                    .onFailure { screen.actionError = it.message }
+                    .onFailure { screen.actionError = failureText(it, "没有标为已读") }
             }),
-            onPins = if (!secretDialog && onJumpToMessage != null) ::showPins else null,
+            onPins = if (pinnedMessageId > 0 && !secretDialog && onJumpToMessage != null) ::showPins else null,
             onReactions = onOpenReactionRank?.let { open -> { leaveSearch(); open() } },
             onSecretInfo = if (secretDialog) ({ screen.secretInfoOpen = true }) else null,
+            unsent = { business != null && (business.draftElsewhere(draft) != null || store.submittedCopies(target).isNotEmpty()) },
+            onUnsent = { screen.unsentOpen = true },
             onReload = { onRefresh(); onLoadCloudLatest?.invoke() }
         )
     }
-    if (pinnedMessageId > 0) PinnedMessageBar(
+    if (pinnedMessageId > 0 && !searchOpen) PinnedMessageBar(
         messages.firstOrNull { it.id == pinnedMessageId }?.preview ?: pinnedText,
         onJump = { jumpToMessage(pinnedMessageId) },
         onShowAll = if (!secretDialog && onJumpToMessage != null) ::showPins else null
     )
-    if (searchOpen) {
-        ChatSearchBar(
-            key = target, state = screen.search, query = searchQuery, messages = messages,
-            matches = searchMatches.size, focused = focusedMatch,
-            onChange = { text, filters ->
-                if (text != searchQuery || filters != screen.search.filters) {
-                    interruptNavigation()
-                    screen.search.reset(filters)
-                    searchedMessageId = 0
-                    searchQuery = text
-                }
-            },
-            onClose = ::closeSearch,
-            onStep = ::stepMatch,
-            onCancelJump = ::interruptNavigation,
-            onCloudJump = if (secretDialog || !chatInView || onJumpToMessage == null) null else ::jumpToSearchMessage
-        )
-    }
     val collapseReadOnlyComposer = isReadOnlyChannel &&
         draft.text.isEmpty() && draft.replyId == 0 && !draft.hasAttachments && draft.submission.isEmpty()
     // Where there is no composer, its place for errors is missing too.
-    val composerShown = screen.selectedIds.isEmpty() && bottomBarMode == ChatBottomBarMode.Normal && !collapseReadOnlyComposer
+    val composerShown = screen.selectedIds.isEmpty() && !searchOpen && bottomBarMode == ChatBottomBarMode.Normal && !collapseReadOnlyComposer
     val failure = screen.actionError.takeIf { !composerShown }
     (failure ?: screen.feedback)?.let { note ->
         ChatNote(note, failed = failure != null, onClose = { if (failure != null) screen.actionError = null else screen.feedback = null })
@@ -1494,7 +1498,8 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     if (multiSelectMode && selectable) {
                         Surface(
                             shape = CircleShape,
-                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
+                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                            border = if (isSelected) null else BorderStroke(2.dp, MaterialTheme.colorScheme.outline),
                             modifier = Modifier.padding(end = 8.dp).size(22.dp).clickable { toggleSelection() }
                         ) {
                             if (isSelected) {
@@ -1505,8 +1510,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                         }
                     }
                     val bubbleShape = groupedBubbleShape(message.mine, message.service, groupedWithAbove, groupedWithBelow)
-                    val bubbleColor = if (message.mine) ownBubbleColor(MaterialTheme.colorScheme.primaryContainer) else MaterialTheme.colorScheme.surface
-                    val bubbleInk = if (message.mine) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                    val colors = if (message.mine) ownColors else null
                     val openActions = if (messageActions == null) null else ({ screen.actionTarget = message })
                     val bubbleActions = remember(item, canReply, messageActions, isSelected) {
                         buildList {
@@ -1564,7 +1568,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                 scope.launch {
                                     try { business.retry(failed) }
                                     catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                                    catch (failure: Exception) { screen.actionError = failure.message ?: "重试失败，请核对原消息。" }
+                                    catch (failure: Exception) { screen.actionError = failureText(failure, "没有重新发送") }
                                     finally { screen.retrying = null; onRefresh() }
                                 }
                             }
@@ -1612,8 +1616,8 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                             }
                         } else Surface(
                             shape = bubbleShape,
-                            color = bubbleColor,
-                            contentColor = bubbleInk,
+                            color = colors?.paper ?: MaterialTheme.colorScheme.surface,
+                            contentColor = colors?.ink ?: MaterialTheme.colorScheme.onSurface,
                             border = if (isSelected || marked) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
                             modifier = (if (message.inlineKeyboard.isEmpty() || message.media != null) Modifier else Modifier.fillMaxWidth())
                                 .widthIn(max = bubbleMaxWidth)
@@ -1628,43 +1632,48 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                 )
                         ) {
                             Box(Modifier.padding(4.dp), propagateMinConstraints = true) {
-                                MessageBody(
-                                    item = item,
-                                    sender = sender,
-                                    onSender = follow(message.writer),
-                                    onOrigin = follow(message.origin),
-                                    onReplied = follow(message.replied(target.dialogId)),
-                                    onHold = onHold,
-                                    onMedia = { opened ->
-                                        val set = message.takeIf { it.media?.isSticker == true }?.let { stickerSetOfMessage(it.source) }
-                                        when {
-                                            multiSelectMode && selectable -> toggleSelection()
-                                            set != null -> screen.stickerSetInput = set
-                                            item !is ChatDisplayItem.Album && screen.openShared(composeContext, message) -> Unit
-                                            else -> showViewer(opened)
-                                        }
-                                    },
-                                    onEntity = if (multiSelectMode && selectable) ({ _ -> toggleSelection() }) else entityClickHandler,
-                                    onVote = messageActions?.votePoll?.let { vote ->
-                                        { optionBytes ->
-                                            if (multiSelectMode && selectable) toggleSelection()
-                                            else scope.launch {
-                                                runCatching { vote(message, optionBytes) }
-                                                    .onSuccess {
-                                                        screen.feedback = if (optionBytes.isEmpty()) "已撤回投票" else "已提交投票"
-                                                        screen.actionError = null
-                                                        onRefresh()
-                                                    }
-                                                    .onFailure { screen.actionError = it.message }
+                                OnPaper(colors) {
+                                    MessageBody(
+                                        item = item,
+                                        sender = sender,
+                                        onSender = follow(message.writer),
+                                        onOrigin = follow(message.origin),
+                                        onReplied = follow(message.replied(target.dialogId)),
+                                        onHold = onHold,
+                                        onMedia = { opened ->
+                                            val set = message.takeIf { it.media?.isSticker == true }?.let { stickerSetOfMessage(it.source) }
+                                            when {
+                                                multiSelectMode && selectable -> toggleSelection()
+                                                set != null -> screen.stickerSetInput = set
+                                                item !is ChatDisplayItem.Album && screen.openShared(composeContext, message) -> Unit
+                                                message.media?.opensElsewhere == true && messageActions?.openExternal != null -> scope.launch {
+                                                    runCatching { messageActions.openExternal.invoke(message) }.onFailure { screen.actionError = failureText(it, "没有打开这个文件") }
+                                                }
+                                                else -> showViewer(opened)
                                             }
-                                        }
-                                    },
-                                    accountSlot = target.account.slot,
-                                    audioEnabled = viewer == null,
-                                    transfer = transfer,
-                                    chips = chips,
-                                    stats = stats
-                                )
+                                        },
+                                        onEntity = if (multiSelectMode && selectable) ({ _ -> toggleSelection() }) else entityClickHandler,
+                                        onVote = messageActions?.votePoll?.let { vote ->
+                                            { optionBytes ->
+                                                if (multiSelectMode && selectable) toggleSelection()
+                                                else scope.launch {
+                                                    runCatching { vote(message, optionBytes) }
+                                                        .onSuccess {
+                                                            screen.feedback = if (optionBytes.isEmpty()) "已撤回投票" else "已提交投票"
+                                                            screen.actionError = null
+                                                            onRefresh()
+                                                        }
+                                                        .onFailure { screen.actionError = failureText(it, "投票没有提交") }
+                                                }
+                                            }
+                                        },
+                                        accountSlot = target.account.slot,
+                                        audioEnabled = viewer == null,
+                                        transfer = transfer,
+                                        chips = chips,
+                                        stats = stats
+                                    )
+                                }
                             }
                         }
                         if (message.inlineKeyboard.isNotEmpty() && !message.service) {
@@ -1694,7 +1703,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                                             }
                                                             onRefresh()
                                                         }
-                                                        .onFailure { err -> screen.actionError = err.message ?: "回调请求失败" }
+                                                        .onFailure { screen.actionError = failureText(it, "按钮没有回应") }
                                                     screen.pendingBotCallbackKey = null
                                                 }
                                             } else {
@@ -1719,8 +1728,8 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                         }
                                         is InlineButtonAction.CopyText -> {
                                             runCatching { copyTextToClipboard(composeContext, action.copyText) }
-                                                .onSuccess { screen.feedback = "已复制内容" }
-                                                .onFailure { screen.actionError = it.message }
+                                                .onSuccess { screen.feedback = copiedNote() }
+                                                .onFailure { screen.actionError = failureText(it, "没有复制") }
                                         }
                                         is InlineButtonAction.SwitchInline -> {
                                             val botUser = runCatching {
@@ -1773,6 +1782,8 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         } else if (filling == HistoryPage.Newer) {
             LinearProgressIndicator(Modifier.align(Alignment.BottomCenter).fillMaxWidth())
         }
+        // The message that a tap leads to may have to come from the server.
+        BusyLine(screen.jump?.let { wanted -> displayItems.none { it.containsMessage(wanted.id) } } == true, Modifier.align(Alignment.TopCenter))
         Column(
             Modifier.align(Alignment.BottomEnd).padding(14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -1792,19 +1803,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     }
                 ) {
                     SmallFloatingActionButton(
-                        onClick = {
-                            if (hasNewer && onLatest != null) {
-                                returnToLatest()
-                            } else {
-                                interruptNavigation()
-                                // New messages that came in further down are not skipped: the first tap goes to them.
-                                val unseen = readMark?.let { firstUnreadRow(displayItems, it, secretDialog) } ?: -1
-                                scope.launch {
-                                    if (unseen >= 0 && unseen < position.firstVisibleItemIndex - 1) position.showFromTop(unseen, animate = !reducedMotion)
-                                    else position.scrollToRow(0, animate = !reducedMotion)
-                                }
-                            }
-                        },
+                        onClick = { if (!goBack(byArrow = true)) goToEnd() },
                         shape = CircleShape,
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                         contentColor = MaterialTheme.colorScheme.onSurface
@@ -1825,6 +1824,13 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                 save(draft.withReply(chosen.id)); screen.selectedIds = emptySet()
             }) else null
         )
+    } else if (searchOpen) {
+        ChatSearchRow(
+            target, screen.search, searchQuery, messages, found, ::changeSearch, ::stepMatch,
+            onFound = if (secretDialog || !chatInView || onJumpToMessage == null) null else ({
+                if (searchedMessageId == 0 || screen.search.goesOn) stepMatch(older = true)
+            })
+        )
     } else if (bottomBarMode != ChatBottomBarMode.Normal) {
         ChatMembershipBar(screen, bottomBarMode, scope, onJoinChannel, onBotStart)
     } else {
@@ -1844,8 +1850,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                         when {
                             keyEvent.key == Key.Escape -> {
                                 when {
-                                    screen.emojiPanelOpen -> { screen.emojiPanelOpen = false; true }
-                                    screen.replyKeyboardOpen -> { screen.replyKeyboardOpen = false; true }
+                                    screen.panel != null -> { screen.panel = null; true }
                                     searchOpen -> { closeSearch(); true }
                                     screen.selectedIds.isNotEmpty() -> { screen.selectedIds = emptySet(); true }
                                     else -> false
@@ -1907,30 +1912,12 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     draft = draft,
                     store = store,
                     business = business,
+                    cursor = composerCursor,
                     confirmBeforeSend = confirmBeforeSend,
-                    tooLong = screen.tooLong,
-                    onTooLongChange = { screen.tooLong = it },
+                    hasStickers = stickerProvider != null,
+                    replyKeyboard = activeReplyKeyboard,
                     onDraft = ::save,
-                    onRefresh = onRefresh,
-                    onSendReviewChange = { screen.sendReviewActive = it },
-                    onTextEdited = { screen.textEditRevision++ },
-                    hasStickerProvider = stickerProvider != null,
-                    emojiPanelOpen = screen.emojiPanelOpen,
-                    onToggleEmojiPanel = {
-                        screen.emojiPanelOpen = !screen.emojiPanelOpen
-                        if (screen.emojiPanelOpen) screen.replyKeyboardOpen = false
-                    },
-                    replyKeyboardPlaceholder = activeReplyKeyboard?.placeholder.orEmpty(),
-                    hasReplyKeyboard = activeReplyKeyboard != null,
-                    replyKeyboardOpen = screen.replyKeyboardOpen,
-                    onToggleReplyKeyboard = {
-                        screen.replyKeyboardOpen = !screen.replyKeyboardOpen
-                        if (screen.replyKeyboardOpen) screen.emojiPanelOpen = false
-                    },
-                    externalSendNonce = screen.externalSendNonce,
-                    externalDraftToSend = screen.externalDraftToSend,
-                    onExternalSendConsumed = { screen.externalDraftToSend = null },
-                    cursorState = composerCursor
+                    onRefresh = onRefresh
                 )
             } else {
                 Text("本机草稿 · 不发送或同步", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1946,17 +1933,10 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     shape = RoundedCornerShape(26.dp),
                     isError = screen.tooLong,
                     leadingIcon = if (stickerProvider != null) ({
-                        IconButton(
-                            enabled = draft.submission.isEmpty(),
-                            onClick = { screen.emojiPanelOpen = !screen.emojiPanelOpen }
-                        ) {
-                            Icon(
-                                ExpressiveIcons.Emoji,
-                                contentDescription = if (screen.emojiPanelOpen) "收起表情面板" else "打开表情与贴纸面板",
-                                tint = if (screen.emojiPanelOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
+                        PanelButton(
+                            screen, ComposerPanel.Emoji, draft.submission.isEmpty(), ExpressiveIcons.Emoji,
+                            open = "打开表情与贴纸面板", close = "收起表情面板"
+                        )
                     }) else null,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedContainerColor = MaterialTheme.colorScheme.surface,
@@ -1965,49 +1945,10 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     )
                 )
             }
-            if (screen.emojiPanelOpen && stickerProvider != null) {
-                CompositionLocalProvider(LocalChatMediaActive provides (LocalChatMediaActive.current && viewer == null)) {
-                    ChatEmojiStickerPanel(
-                        provider = stickerProvider,
-                        onInsertEmoji = { emoji ->
-                            val before = draft.composerText
-                            val selection = if (business == null) TextRange(before.length) else composerCursor.selection
-                            val (nextText, nextSel) = insertAtSelection(before, selection, emoji)
-                            screen.tooLong = nextText.length > composerTextLimit(target.account.slot, draft.hasAttachments && draft.submission.isEmpty())
-                            if (!screen.tooLong) {
-                                composerCursor.pendingSelection = nextSel
-                                if (nextText != before) screen.textEditRevision++
-                                save(draft.withComposerText(nextText))
-                            }
-                        },
-                        onStickerSent = { msg ->
-                            screen.feedback = msg
-                            onRefresh()
-                        },
-                        onClose = { screen.emojiPanelOpen = false },
-                        confirmBeforeSend = confirmBeforeSend,
-                        confirmationTarget = if (target.isCommentThread) business?.destination else null,
-                        replyToId = if (draft.submission.isEmpty()) draft.replyId else 0
-                    )
-                }
-            } else if (screen.replyKeyboardOpen && activeReplyKeyboard != null) {
-                ReplyKeyboardPanel(
-                    keyboard = activeReplyKeyboard,
-                    enabled = draft.submission.isEmpty() && !screen.keyboardSending,
-                    onButtonTap = { btn ->
-                        when {
-                            !btn.isSupported -> screen.feedback = btn.unsupportedHint ?: "暂不支持该快捷键盘按钮"
-                            business == null -> save(draft.copy(text = btn.text.take(4096), entitySpans = emptyList()))
-                            confirmBeforeSend -> screen.keyboardConfirm = activeReplyKeyboard to btn.text
-                            else -> sendKeyboardButton(activeReplyKeyboard, btn.text)
-                        }
-                    },
-                    onDismiss = {
-                        screen.dismissedReplyKeyboardMsgId = activeReplyKeyboard.messageId
-                        screen.replyKeyboardOpen = false
-                    }
-                )
-            }
+            ComposerPanels(
+                target, screen, { draft }, business, stickerProvider, activeReplyKeyboard, composerCursor, confirmBeforeSend, playing = viewer == null,
+                onDraft = ::save, onKeyboardText = ::sendKeyboardButton, onSent = onRefresh
+            )
         }
     }
     }

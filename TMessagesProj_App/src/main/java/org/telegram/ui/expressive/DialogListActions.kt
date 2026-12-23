@@ -171,7 +171,7 @@ internal suspend fun leaveAndDeleteDialog(account: DialogAccount, dialogId: Long
         val updates = try {
             sendTimedExpressiveRpc(account.slot, request, "网络超时，暂未确认是否已退出，请稍后重试。")
         } catch (e: ExpressiveRpcException) {
-            if (!isAlreadyOutOfChat(e)) error(formatExpressiveRpcError(e, "退出失败"))
+            if (!isAlreadyOutOfChat(e)) error(failureText(e, "退出失败"))
             null
         }
         check(account.isCurrent()) { "账号状态已变化，请重新打开列表。" }

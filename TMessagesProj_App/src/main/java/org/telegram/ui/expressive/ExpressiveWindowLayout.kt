@@ -58,7 +58,7 @@ internal val READABLE_WIDTH = 680.dp
  * Adaptive 3-tier shell driven solely by real-time BoxWithConstraints maxWidth:
  * - Compact (<600dp): single-pane stack (bottom NavigationBar owned by host Scaffold)
  * - Medium (600..839dp): the [rail] and one pane
- * - Expanded (>=840dp): the [rail], the list (45 %, 340dp at most) and beside it the open page
+ * - Expanded (>=840dp): the [rail], the list (45 %, 340dp at most) and beside it the open page, if there is one
  *
  * Beside a rail no bar goes across the window: the rail reaches up to its edge, and the panes begin [top] below it.
  */
@@ -94,20 +94,14 @@ internal fun ExpressiveAdaptiveShell(
             Row(Modifier.fillMaxSize()) {
                 rail()
                 VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                Box(Modifier.listPaneWidth().fillMaxHeight().padding(top = top)) {
+                // Without a page beside it the list has all of the window.
+                Box((if (hasDetail) Modifier.listPaneWidth() else Modifier.weight(1f)).fillMaxHeight().padding(top = top)) {
                     list(listPane)
                 }
-                VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                Box(Modifier.weight(1f).fillMaxHeight().padding(top = top)) {
-                    if (hasDetail) {
+                if (hasDetail) {
+                    VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Box(Modifier.weight(1f).fillMaxHeight().padding(top = top)) {
                         detail(detailPane)
-                    } else {
-                        Text(
-                            "选择一个会话",
-                            Modifier.align(Alignment.Center),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 }
             }

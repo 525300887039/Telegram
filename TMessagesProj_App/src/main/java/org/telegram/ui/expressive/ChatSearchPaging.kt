@@ -36,18 +36,39 @@ internal fun searchSenderId(key: ChatKey, from: Long, mine: Boolean, post: Boole
 
 internal fun CachedMessage.searchSenderId(key: ChatKey): Long = searchSenderId(key, senderId, mine, source?.post == true)
 
+/** The loaded rows that say [query] or have it in the name of their file, as the server would find them. */
 internal fun localChatMatches(key: ChatKey, rows: List<ChatDisplayItem>, query: String, filters: ChatSearchFilters): List<Int> {
     val needle = query.trim()
     if (needle.isEmpty() && !filters.active) return emptyList()
     fun matches(message: CachedMessage): Boolean {
         if (filters.active && !filters.accepts(message.date, message.searchSenderId(key))) return false
-        return needle.isEmpty() || message.text.contains(needle, ignoreCase = true) ||
-            message.sender.contains(needle, ignoreCase = true) || message.forwarded.contains(needle, ignoreCase = true) ||
-            message.replyPreview.contains(needle, ignoreCase = true) || message.media?.title?.contains(needle, ignoreCase = true) == true
+        return needle.isEmpty() || message.text.contains(needle, ignoreCase = true) || message.media?.title?.contains(needle, ignoreCase = true) == true
     }
     return rows.mapIndexedNotNull { index, row ->
         if (row.messages.any(::matches)) index else null
     }
+}
+
+/** What a search found, newest first. [focused] is the place of the message that it shows, or -1 if [shown] is none of them. */
+internal class FoundMessages(val ids: List<Int>, val focused: Int, private val shown: Int, private val secret: Boolean) {
+    /** Where a step leads to, or null if there is nothing that way. If the reader went elsewhere meanwhile, it starts from there. */
+    fun next(older: Boolean): Int? = when {
+        focused >= 0 -> ids.getOrNull(if (older) focused + 1 else focused - 1)
+        shown == 0 -> ids.firstOrNull()
+        older -> ids.firstOrNull { isNewerMessage(shown, it, secret) }
+        else -> ids.lastOrNull { isNewerMessage(it, shown, secret) }
+    }
+}
+
+/** What the server has told of so far, along with what the loaded [rows] have. */
+internal fun findMessages(key: ChatKey, rows: List<ChatDisplayItem>, query: String, state: ChatSearchState, shown: Int): FoundMessages {
+    val secret = isSecretDialog(key.dialogId)
+    val known = state.hits.mapTo(HashSet()) { it.id }
+    // An album is one row, and the server names the one of its pictures that has the words.
+    val here = localChatMatches(key, rows, query, state.filters).map { rows[it] }.filter { row -> row.allIds.none { it in known } }.map { it.lead.id }
+    val ids = (known + here.filter { secret || it > 0 }).sortedWith { a, b -> if (a == b) 0 else if (isNewerMessage(a, b, secret)) -1 else 1 }
+    val row = rows.firstOrNull { it.containsMessage(shown) }
+    return FoundMessages(ids, ids.indexOfFirst { it == shown || row?.containsMessage(it) == true }, shown, secret)
 }
 
 /** Request identity, including across closing and reopening the very same query, also keys the loading effect. */
@@ -86,11 +107,18 @@ internal class ChatSearchState {
         private set
     private var offset by mutableStateOf<Int?>(0)
     private var received = 0
-    private var stableTotal: Int? = null
+    /** How many there are in all, as far as the server says the same with every page. */
+    var total by mutableStateOf<Int?>(null)
+        private set
+    /** Whether the reader wants to be taken to an older message as soon as the server has told of more. */
+    var goesOn = false
     val hasMore get() = offset != null
     val started get() = offset != 0 || pending != null || error != null
 
-    fun cancel() { pending = null; error = null }
+    /** Whether only the server knows what comes next: it has told of messages down to a newer one than [id]. */
+    fun leavesOut(id: Int?): Boolean = offset.let { it != null && it > 0 && (id == null || id < it) }
+
+    fun cancel() { pending = null; error = null; goesOn = false }
 
     fun reset(next: ChatSearchFilters = ChatSearchFilters()) {
         generation = Any()
@@ -99,7 +127,7 @@ internal class ChatSearchState {
         cursor = 0
         offset = 0
         received = 0
-        stableTotal = null
+        total = null
         filters = next
     }
 
@@ -109,14 +137,6 @@ internal class ChatSearchState {
         if (!pinnedOnly && query.isBlank() && !filters.active) return
         error = null
         pending = ChatSearchRequest(key, query.trim(), filters, pinnedOnly, from)
-    }
-
-    fun step(older: Boolean): Int? {
-        if (pending != null || hits.isEmpty()) return null
-        val next = stepCloudCursor(cursor, hits.size, older)
-        if (cursor == next) return null
-        cursor = next
-        return hits[next].id
     }
 
     /** Returns the first new search hit, never an automatic chat jump for a pinned list. */
@@ -136,10 +156,10 @@ internal class ChatSearchState {
             received += raw.size
             // A deletion above the offset still counts in received. Only a consistent exact count
             // across every page can close a full page early. Otherwise probe using the raw boundary.
-            if (request.offsetId == 0) stableTotal = page.total
-            else if (stableTotal != page.total) stableTotal = null
+            if (request.offsetId == 0) total = page.total
+            else if (total != page.total) total = null
             val more = (page.total ?: 0) > received ||
-                (page.rawIds.size >= request.limit && stableTotal != received)
+                (page.rawIds.size >= request.limit && total != received)
             offset = raw.minOrNull()?.takeIf { it > 1 && more }
             if (fresh.isEmpty()) return null
             cursor = first
@@ -148,11 +168,11 @@ internal class ChatSearchState {
             throw cancelled
         } catch (failure: Exception) {
             if (pending === request) {
-                val label = if (request.pinnedOnly) "置顶列表加载失败" else "云端搜索失败"
+                val label = if (request.pinnedOnly) "置顶列表加载失败" else "搜索没有成功"
                 error = when ((failure as? ExpressiveRpcException)?.rpcText) {
                     "CHAT_ADMIN_REQUIRED", "CHANNEL_PRIVATE", "CHAT_FORBIDDEN", "USER_BANNED_IN_CHANNEL" -> "当前账号无权查看这些消息。"
                     "FROM_PEER_INVALID", "USER_ID_INVALID" -> "发送人资料不可用，请重新选择。"
-                    else -> formatExpressiveRpcError(failure, label)
+                    else -> failureText(failure, label)
                 }
             }
             return null

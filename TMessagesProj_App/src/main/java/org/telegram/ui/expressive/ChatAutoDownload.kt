@@ -136,11 +136,12 @@ internal object ChatAutoDownloadCoordinator {
     private fun isWifiConnected(): Boolean =
         runCatching { ApplicationLoader.isConnectedOrConnectingToWiFi() }.getOrDefault(true)
 
-    private fun currentPolicy(): AutoDownloadPolicy =
-        AutoDownloadPolicy(enabled = readExpressiveAutoDownload(), onWifi = isWifiConnected())
+    /** Nothing is loaded by itself on a kind of network that this is turned off for in the settings. */
+    internal fun currentPolicy(account: Int): AutoDownloadPolicy =
+        AutoDownloadPolicy(enabled = DownloadController.getInstance(account).autodownloadMask != 0, onWifi = isWifiConnected())
 
     fun requestAvatarAutoDownload(account: Int, peer: TLObject?) {
-        if (peer == null || !readExpressiveAutoDownload()) return
+        if (peer == null) return
         if (!UserConfig.isValidAccount(account) || !UserConfig.getInstance(account).isClientActivated) return
         if (localAvatarFile(account, peer) != null) return
         val small = when (peer) {
@@ -161,7 +162,7 @@ internal object ChatAutoDownloadCoordinator {
         val media = source.media ?: return
         if (message.media?.image != null || !hasRemoteMedia(source) || isTtlSecretMedia(media)) return
         if (!UserConfig.isValidAccount(account) || !UserConfig.getInstance(account).isClientActivated) return
-        val policy = currentPolicy()
+        val policy = currentPolicy(account)
         if (!policy.enabled) return
         val size = thumbSize(media) ?: return
         val location = when (media) {
@@ -182,7 +183,7 @@ internal object ChatAutoDownloadCoordinator {
         if (!hasRemoteMedia(source) || !message.replyable) return
         if (!UserConfig.isValidAccount(account) || !UserConfig.getInstance(account).isClientActivated) return
         val tlMedia = source.media ?: return
-        val policy = currentPolicy()
+        val policy = currentPolicy(account)
         if (!policy.enabled) return
         val isSecret = isTtlSecretMedia(tlMedia)
         if (isSecret) return

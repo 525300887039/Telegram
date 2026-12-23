@@ -92,14 +92,6 @@ class ExpressiveListsAndPlaybackTest {
     }
 
     @Test
-    fun cloudResultsBelongToOneSearchOnly() {
-        val found = CloudSearchResults("猫", GlobalSearchTab.Messages)
-        assertTrue(found.isFor("猫", GlobalSearchTab.Messages))
-        assertFalse(found.isFor("猫咪", GlobalSearchTab.Messages))
-        GlobalSearchTab.entries.filter { it != GlobalSearchTab.Messages }.forEach { assertFalse(found.isFor("猫", it)) }
-    }
-
-    @Test
     fun theLastMessageOfATopicIsWaitedForUntilItWasSeen() {
         val rows = listOf(9, 8, 7).map { id -> CachedMessage(id, "消息 $id", 100 + id, false, true, source = TLRPC.TL_message().apply { this.id = id }) }
         val items = rows.map { ChatDisplayItem.Single(it) }

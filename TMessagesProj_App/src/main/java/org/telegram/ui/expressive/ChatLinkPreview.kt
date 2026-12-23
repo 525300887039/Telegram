@@ -5,6 +5,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -80,7 +81,8 @@ internal fun LinkPreviewCard(media: CachedMedia, onOpen: (() -> Unit)?, onLongPr
     val accent = MaterialTheme.colorScheme.primary
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+        color = LocalContentColor.current.copy(alpha = 0.07f),
+        contentColor = LocalContentColor.current,
         modifier = modifier
     ) {
         Column(
@@ -94,7 +96,7 @@ internal fun LinkPreviewCard(media: CachedMedia, onOpen: (() -> Unit)?, onLongPr
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     if (media.site.isNotEmpty()) Text(media.site, style = MaterialTheme.typography.labelMedium, color = accent, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (media.title.isNotEmpty()) Text(media.title, style = MaterialTheme.typography.titleSmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    if (media.detail.isNotEmpty()) Text(media.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 5, overflow = TextOverflow.Ellipsis)
+                    if (media.detail.isNotEmpty()) Text(media.detail, style = MaterialTheme.typography.bodySmall, color = LocalContentColor.current.copy(alpha = 0.75f), maxLines = 5, overflow = TextOverflow.Ellipsis)
                 }
                 if (media.link?.small == true) SmallLinkPicture(media)
             }

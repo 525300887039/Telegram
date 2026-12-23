@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -39,11 +40,12 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
             var fail = true
             val loader = CloudHistoryLoader({ current }) { offset, _, _ ->
                 calls++
-                if (fail) error("isolated cloud error")
+                if (fail) throw java.io.IOException("isolated cloud error")
                 CloudFetchPage(if (offset == 0) 30 else 5, reachedEnd = offset > 0)
             }
             check(!loader.load(0, 30))
-            check(!loader.loading && loader.error == "isolated cloud error" && !loader.exhausted)
+            // What the system says is not for the reader, that it did not work is.
+            check(!loader.loading && loader.error == "更早的消息没有加载出来，请重试。（IOException）" && !loader.exhausted)
             fail = false
             check(loader.retry())
             check(loader.error == null && loader.lastLoadedCount == 30 && !loader.exhausted && calls == 2)
@@ -303,23 +305,22 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
 
         // Open message action sheet on message #20 ("路线 A 待编辑消息")
         openMenuFor("路线 A 待编辑消息")
-        await("action menu opened") { has("消息操作") && has("复制文字") && has("编辑消息") && has("转发消息") && has("删除消息") }
+        await("action menu opened") { hasPane("消息操作") && has("复制") && has("编辑") && has("转发") && has("删除") }
         capture("actions")
 
         // Copy text
-        tap("复制文字")
-        await("copied feedback") { has("已复制") }
+        tap("复制")
+        await("the menu closes") { !hasPane("消息操作") }
         runOnMainSync {
             val clip = (targetContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).primaryClip
             check(clip?.getItemAt(0)?.text?.toString() == "路线 A 待编辑消息") { "Clipboard mismatch: ${clip?.getItemAt(0)?.text}" }
         }
-        tap("知道了")
 
         // Re-open menu on #20 -> Edit
         openMenuFor("路线 A 待编辑消息")
-        await("action menu for edit") { has("编辑消息") }
-        tap("编辑消息")
-        await("edit dialog open") { has("确认保存编辑") }
+        await("action menu for edit") { has("编辑") }
+        tap("编辑")
+        await("edit dialog open") { has("编辑消息") && has("保存") }
         val editField = nodes().last { it.className == "android.widget.EditText" }
         check(editField.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "路线 A 已编辑内容")
@@ -335,20 +336,18 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
             settle()
         }
         capture("edit")
-        tap("确认保存编辑")
-        await("edit applied") { editedTo == (20 to "路线 A 已编辑内容") && has("路线 A 已编辑内容") && has("消息已更新") }
-        tap("知道了")
+        tap("保存")
+        await("edit applied") { editedTo == (20 to "路线 A 已编辑内容") && has("路线 A 已编辑内容") && !has("编辑消息") }
 
         // Re-open menu on #20 -> Forward
         openMenuFor("路线 A 已编辑内容")
-        await("action menu for forward") { has("转发消息") }
-        tap("转发消息")
-        // P2-B5: advanced forward dialog — tick targets, then send with one button.
-        await("forward picker open") { has("转发消息") && has("收藏消息") && has("产品协作群") }
+        await("action menu for forward") { has("转发") }
+        tap("转发")
+        await("forward picker open") { has("转发到") && has("收藏消息") && has("产品协作群") }
         capture("forward")
         tap("收藏消息")
-        await("forward target ticked") { has("转发（1）") }
-        tap("转发（1）")
+        await("forward target ticked") { hasDescription("移除 收藏消息") }
+        tap("转发")
         await("forward executed") { forwardedTo == (20 to 101L) && has("已转发到 收藏消息") }
         tap("知道了")
 
@@ -356,20 +355,21 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
         openMenuFor("路线 A 已编辑内容")
         await("quick reaction bar visible") { has("👍") && has("❤️") }
         tap("🔥")
-        await("reaction chip added") { reactedOps.lastOrNull() == (20 to listOf("🔥")) && has("🔥 1") && !has("消息操作") }
+        await("reaction chip added") { reactedOps.lastOrNull() == (20 to listOf("🔥")) && has("🔥 1") && !hasPane("消息操作") }
         capture("reactions")
         tap("🔥 1")
         await("reaction chip toggled off") { reactedOps.size == 2 && reactedOps.last().second.isEmpty() && !has("🔥 1") }
 
         // In-chat search: open search bar, match multiple messages, navigate older match, then close
         tapDescription("搜索")
-        await("in-chat search open") { hasDescription("收起搜索") }
+        await("in-chat search open") { hasDescription("返回") }
         val searchBox = nodes().first { it.className == "android.widget.EditText" }
         check(searchBox.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "消息")
         }))
         settle()
-        if (!has("命中 1 / 4")) {
+        SystemClock.sleep(SEARCH_PAUSE_MS)
+        if (searchText() != "消息") {
             searchBox.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
             settle()
             nodes().first { it.className == "android.widget.EditText" }.performAction(
@@ -378,22 +378,22 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
             )
             settle()
         }
-        await("in-chat search matches") { has("命中 1 / 4") && has("更早一条") }
-        tap("更早一条")
-        await("in-chat search navigated") { has("命中 2 / 4") }
+        await("in-chat search matches") { has("1 / 4") }
+        tapDescription("更早的结果")
+        await("in-chat search navigated") { has("2 / 4") }
         capture("search")
-        tapDescription("收起搜索")
-        await("in-chat search closed") { hasDescription("搜索") && !has("更早一条") }
+        tapDescription("返回")
+        await("in-chat search closed") { hasDescription("搜索") && !hasDescription("更早的结果") }
 
         // Re-open menu on #20 -> Delete
         openMenuFor("路线 A 已编辑内容")
         settle()
-        await("action menu for delete") { has("删除消息") }
-        tap("删除消息")
-        await("delete confirm open") { has("删除消息？") && has("同时为对方删除") && has("确认删除") }
+        await("action menu for delete") { has("删除") }
+        tap("删除")
+        await("delete confirm open") { has("删除这条消息？") && has("同时为对方删除") }
         capture("delete")
-        tap("确认删除")
-        await("message deleted") { deletedSpec == (20 to true) && !has("路线 A 已编辑内容") && has("已删除消息") }
+        tap("删除")
+        await("message deleted") { deletedSpec == (20 to true) && !has("路线 A 已编辑内容") }
 
         check(UserConfig.selectedAccount == originalAccount)
         progress("PASS: cloud history loader/UI, folder/archive tabs, mark-as-read, copy/edit/forward/delete isolated checks")

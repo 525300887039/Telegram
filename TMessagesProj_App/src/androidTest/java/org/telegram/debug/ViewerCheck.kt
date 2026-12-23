@@ -97,7 +97,7 @@ internal fun ReadOnlyDialogsCheck.checkVideoOpens(activity: Activity, folder: Fi
         val shown = nodes().mapNotNull { it.text?.toString()?.ifBlank { null } }
         shown.containsAll(words) && shown.all { it in words || Regex("0:0\\d").matches(it) }
     }
-    check(listOf(CLOSE_VIEWER, "保存到本地", "更多", "暂停播放", "播放进度").all(::hasDescription)) { "Controls: ${nodes().mapNotNull { it.contentDescription }}" }
+    check(listOf(CLOSE_VIEWER, "保存", "更多", "暂停播放", "播放进度").all(::hasDescription)) { "Controls: ${nodes().mapNotNull { it.contentDescription }}" }
     await("the controls leave by themselves") { videoPlays() && nodes().none { it.contentDescription?.toString() in listOf(CLOSE_VIEWER, "播放进度", "暂停播放") } && !has("视频说明") }
     val swipes = Settings.Secure.getInt(targetContext.contentResolver, "navigation_mode", 0) == 2
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) await("so do the bars of the system, but for the one that a swipe back needs") {
@@ -137,7 +137,7 @@ internal fun ReadOnlyDialogsCheck.checkVideoOpens(activity: Activity, folder: Fi
     await("it is played the same way") { has("播放速度 1.5x") && has("取消静音") }
     press("用其他应用打开")
     await("the file is handed over") { files.toList() == listOf(2) }
-    pressControl("保存到本地")
+    pressControl("保存")
     await("it says that the file was saved") { has("已保存") && files.toList() == listOf(2, -2) }
     await("only for a while") { !has("已保存") }
 
@@ -167,15 +167,15 @@ internal fun ReadOnlyDialogsCheck.checkOtherPages(activity: Activity, folder: Fi
     val rows = listOf(row(1, MediaKind.Document, File(folder, "说明.pdf").apply { writeText("pdf") }, "3 B · application/pdf"), row(2, MediaKind.Audio, sound, "0:06 · 40 KB"))
     val done = ArrayList<String>()
     show(activity) { LocalMediaViewer(rows, 1, onOpenExternal = { done += "open ${it.id}" }, onSaveToLocal = { done += "save ${it.id}"; Result.success("已保存") }) {} }
-    await("a file") { has("说明.pdf") && has("3 B · application/pdf") && has("1 / 2") && has("保存到本地") }
-    check(!hasDescription("更多") && !hasDescription("保存到本地")) { "The same buttons twice" }
+    await("a file") { has("说明.pdf") && has("3 B · application/pdf") && has("1 / 2") && has("保存") }
+    check(!hasDescription("更多") && !hasDescription("保存")) { "The same buttons twice" }
     keepShot("file")
-    press("用系统应用打开")
+    press("用其他应用打开")
     await("it is opened") { done.toList() == listOf("open 1") }
     turnPage()
     await("something to listen to") { has(sound.name) && hasDescription("播放") && has("2 / 2") }
     keepShot("sound")
-    pressDescription("保存到本地")
+    pressDescription("保存")
     await("it is saved") { done.toList() == listOf("open 1", "save 2") && has("已保存") }
     pressDescription("更多")
     await("a menu") { has("用其他应用打开") }
@@ -209,7 +209,7 @@ internal fun ReadOnlyDialogsCheck.checkWhitePage(activity: Activity, folder: Fil
     }
     try {
         for (text in listOf("白底截图的说明", "1 / 2")) contrast(nodes().first { it.text?.toString() == text }).let { check(it >= 4.5) { "$text: $it" } }
-        for (icon in listOf(CLOSE_VIEWER, "保存到本地", "更多")) contrast(nodes().first { it.contentDescription?.toString() == icon }).let { check(it >= 3.0) { "$icon: $it" } }
+        for (icon in listOf(CLOSE_VIEWER, "保存", "更多")) contrast(nodes().first { it.contentDescription?.toString() == icon }).let { check(it >= 3.0) { "$icon: $it" } }
     } finally { shot.recycle() }
 }
 

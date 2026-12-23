@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -26,6 +27,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -103,6 +105,8 @@ private class QrCameraController(
     private var lastDecodeAt = 0L
     var previewSize: Size = Size(1280, 720)
         private set
+    var sensorOrientation = 90
+        private set
 
     private fun pickCamera(manager: CameraManager): Pair<String, Size>? {
         val candidates = manager.cameraIdList.mapNotNull { id ->
@@ -136,6 +140,7 @@ private class QrCameraController(
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val (id, size) = runCatching { pickCamera(manager) }.getOrNull() ?: run { onError("未找到可用的相机。"); return }
         previewSize = size
+        sensorOrientation = runCatching { manager.getCameraCharacteristics(id).get(CameraCharacteristics.SENSOR_ORIENTATION) }.getOrNull() ?: 90
         delivered.set(false)
         val imageReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
         texture.setDefaultBufferSize(size.width, size.height)
@@ -197,7 +202,7 @@ private class QrCameraController(
                     override fun onDisconnected(device: CameraDevice) { device.close(); if (camera === device) camera = null }
                     override fun onError(device: CameraDevice, error: Int) { device.close(); if (camera === device) camera = null; onError("相机打开失败（$error）。") }
                 }, handler)
-            }.onFailure { onError("无法打开相机：${it.message.orEmpty()}") }
+            }.onFailure { onError(failureText(it, "相机没有打开")) }
         }
     }
 
@@ -215,6 +220,26 @@ private class QrCameraController(
     }
 }
 
+/**
+ * The camera turns its picture upright for a device that is held the way it was made. This turns it on with the screen, and lets it
+ * fill the view without stretching it.
+ */
+private fun TextureView.turnPicture(picture: Size, sensorOrientation: Int, rotation: Int) {
+    if (width == 0 || height == 0) return
+    val across = sensorOrientation % 180 == 0
+    val pictureWidth = (if (across) picture.width else picture.height).toFloat()
+    val pictureHeight = (if (across) picture.height else picture.width).toFloat()
+    val sideways = rotation % 2 != 0
+    val scale = maxOf(width / (if (sideways) pictureHeight else pictureWidth), height / (if (sideways) pictureWidth else pictureHeight))
+    setTransform(Matrix().apply {
+        setScale(pictureWidth / width, pictureHeight / height)
+        postTranslate(-pictureWidth / 2, -pictureHeight / 2)
+        postRotate(-90f * rotation)
+        postScale(scale, scale)
+        postTranslate(width / 2f, height / 2f)
+    })
+}
+
 /** P2-B1: full-screen scanner; also decodes a QR picked from the gallery. */
 @Composable
 internal fun QrScannerDialog(onResult: (String) -> Unit, onDismiss: () -> Unit) {
@@ -225,6 +250,7 @@ internal fun QrScannerDialog(onResult: (String) -> Unit, onDismiss: () -> Unit) 
     var permission by remember { mutableStateOf<Boolean?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val latestResult by rememberUpdatedState(onResult)
+    val wide = LocalConfiguration.current.run { screenWidthDp > screenHeightDp }
     LaunchedEffect(Unit) {
         permission = requestPermissions?.invoke(arrayOf(Manifest.permission.CAMERA)) ?: false
     }
@@ -235,14 +261,16 @@ internal fun QrScannerDialog(onResult: (String) -> Unit, onDismiss: () -> Unit) 
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("扫描桌面端 / 网页端登录二维码", style = MaterialTheme.typography.titleLarge)
+                Text("扫描登录二维码", style = MaterialTheme.typography.titleLarge)
                 Text(
                     "在电脑上打开 Telegram Desktop 或 web.telegram.org，选择「用手机扫码登录」。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Box(
-                    Modifier.fillMaxWidth().aspectRatio(3f / 4f).clip(RoundedCornerShape(24.dp)),
+                    // No higher than what is left, so that the buttons below stay in view.
+                    Modifier.weight(1f, fill = false)
+                        .then(if (wide) Modifier.aspectRatio(1f, matchHeightConstraintsFirst = true) else Modifier.aspectRatio(3f / 4f)).clip(RoundedCornerShape(24.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     when (permission) {
@@ -277,8 +305,10 @@ internal fun QrScannerDialog(onResult: (String) -> Unit, onDismiss: () -> Unit) 
                                     TextureView(ctx).apply {
                                         textureRef = this
                                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) = controller.start(st)
-                                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+                                            private fun turn() = turnPicture(controller.previewSize, controller.sensorOrientation, display?.rotation ?: 0)
+                                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) { controller.start(st); turn() }
+                                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = turn()
+
                                             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { controller.stopPreview(); return true }
                                             override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                                         }

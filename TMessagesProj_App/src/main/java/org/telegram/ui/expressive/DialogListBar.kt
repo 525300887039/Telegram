@@ -12,9 +12,6 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -22,12 +19,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
@@ -115,7 +110,7 @@ internal fun ChosenBar(list: ListBarSlot, modifier: Modifier = Modifier) = Anima
 }
 
 @Composable
-private fun BarRow(leading: (@Composable () -> Unit)?, title: (@Composable () -> Unit)?, tools: (@Composable () -> Unit)?) {
+internal fun BarRow(leading: (@Composable () -> Unit)?, title: (@Composable () -> Unit)?, tools: (@Composable () -> Unit)?) {
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         if (leading != null) leading() else Spacer(Modifier.width(12.dp))
         Box(Modifier.weight(1f)) { title?.invoke() }
@@ -153,24 +148,8 @@ internal fun BarSearchField(query: String, asked: Int, onChange: (String) -> Uni
         focus.requestFocus()
         keyboard?.show()
     }
-    val style = MaterialTheme.typography.bodyLarge
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        BasicTextField(
-            value = query,
-            onValueChange = onChange,
-            modifier = Modifier.weight(1f).focusRequester(focus),
-            textStyle = style.copy(color = MaterialTheme.colorScheme.onSurface),
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
-            decorationBox = { field ->
-                Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) Text("搜索", style = style, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                    field()
-                }
-            }
-        )
+        BareSearchField(query, onChange, Modifier.weight(1f).focusRequester(focus))
         if (query.isNotEmpty()) BarButton(ExpressiveIcons.Close, "清除搜索") { onChange(""); focus.requestFocus() }
     }
 }

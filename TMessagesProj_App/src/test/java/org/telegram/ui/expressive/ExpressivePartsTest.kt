@@ -1,0 +1,82 @@
+package org.telegram.ui.expressive
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** What the pages share since 2026-12-23. */
+class ExpressivePartsTest {
+    @Test
+    fun waiting_isToldInAUnitThatFits() {
+        assertEquals("1 秒", waitText(1))
+        assertEquals("99 秒", waitText(99))
+        assertEquals("a wait must not be told too short", "2 分钟", waitText(100))
+        assertEquals("59 分钟", waitText(59 * 60))
+        assertEquals("2 小时", waitText(100 * 60))
+        assertEquals("24 小时", waitText(86_213))
+        assertEquals("2 天", waitText(48 * 3600))
+        assertEquals("操作过于频繁，请 24 小时后再试。", tooOftenText(86_213))
+    }
+
+    @Test
+    fun waiting_isReadFromWhatTheServerSays() {
+        assertEquals(86_213, waitAskedFor("FLOOD_WAIT_86213"))
+        assertEquals(30, waitAskedFor("SLOWMODE_WAIT_30"))
+        assertEquals(12, waitAskedFor("FLOOD_PREMIUM_WAIT_12"))
+        assertNull(waitAskedFor("FLOOD_WAIT_X"))
+        assertNull(waitAskedFor("PEER_FLOOD"))
+        assertEquals("操作过于频繁，请 2 分钟后再试。", formatExpressiveRpcError(ExpressiveRpcException(420, "FLOOD_WAIT_100"), "没有成功"))
+    }
+
+    @Test
+    fun failures_areToldInWords() {
+        assertEquals("名称不能为空。", failureText(IllegalStateException("名称不能为空。"), "没有保存"))
+        assertEquals("操作过于频繁，请 2 分钟后再试。", failureText(ExpressiveRpcException(420, "FLOOD_WAIT_100"), "没有保存"))
+        for (error in listOf(IllegalArgumentException("Failed to find configured root"), IllegalStateException(), java.io.FileNotFoundException("/data/a: open failed"))) {
+            assertEquals("what the system says is not for the reader", "没有保存，请重试。（${error.javaClass.simpleName}）", failureText(error, "没有保存"))
+        }
+    }
+
+    @Test
+    fun ownBubble_canBeReadWhateverItsColour() {
+        // As a phone with a vivid wallpaper has it: the bubble and the accent are hardly apart.
+        val vivid = ExpressiveLightColors.copy(primary = Color(0xFF6B3FD4), primaryContainer = Color(0xFF8559F0), onPrimaryContainer = Color.White)
+        for (scheme in listOf(ExpressiveLightColors, ExpressiveDarkColors, vivid)) {
+            val papers = listOf(scheme.primaryContainer) + BubbleColorChoice.entries.filter { it != BubbleColorChoice.Theme }.flatMap {
+                val light = Color(it.argb)
+                listOf(light, Color(light.red * 0.35f, light.green * 0.35f, light.blue * 0.45f))
+            }
+            for (paper in papers) {
+                val colors = bubbleColors(scheme, paper)
+                assertTrue("words on $paper", contrast(colors.ink, paper) >= 4.5f)
+                assertTrue("links on $paper", contrast(colors.scheme.primary, paper) >= 4.5f)
+                assertTrue("a button on $paper", contrast(colors.scheme.onPrimary, colors.scheme.primary) >= 4.5f)
+            }
+        }
+        val usual = bubbleColors(ExpressiveLightColors, ExpressiveLightColors.primaryContainer)
+        assertEquals("the accent stays where it can be read", ExpressiveLightColors.primary, usual.scheme.primary)
+        assertEquals(ExpressiveLightColors.onPrimaryContainer, usual.ink)
+    }
+
+    @Test
+    fun picture_isWideEnoughForManyWords() {
+        assertEquals(PictureRoom.Alone, PictureRoom.above(0))
+        assertEquals(PictureRoom.FewWords, PictureRoom.above(60))
+        assertEquals(PictureRoom.ManyWords, PictureRoom.above(61))
+        val upright = PictureRoom.ManyWords.run { leastWidth / leastRatio }
+        assertTrue("$upright is too high for a tablet that lies", upright <= 400.dp)
+    }
+
+    @Test
+    fun savedPictures_haveNamesOfTheirOwn() {
+        fun photo(id: Int, date: Int) = CachedMessage(id, "", date, mine = false, replyable = true, media = CachedMedia(MediaKind.Photo, "图片", ""))
+        val names = listOf(photo(7, 1_700_000_000), photo(8, 1_700_000_000), photo(7, 1_700_000_001)).map(::exportName)
+        assertTrue(names[0], Regex("Telegram_\\d{8}_\\d{6}_7").matches(names[0]))
+        assertNotEquals(names[0], names[1])
+        assertNotEquals(names[0], names[2])
+    }
+}

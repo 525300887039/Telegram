@@ -52,7 +52,7 @@ internal fun LockedReplyBanner(
                     onDraft(restored)
                     check(store.read(key).sameContent(restored) && store.flush()) { "保存失败，通知回复仍在。" }
                     remove()
-                }.onFailure { error = it.message }
+                }.onFailure { error = failureText(it, "没有放进输入框") }
             }) { Text("放入输入框") }
         },
         dismissButton = { Row {
@@ -102,7 +102,7 @@ internal fun InlineQueryReplacement(
                 open(ChatSelection(source.account, destination.dialogId, destination.name, destination.kind,
                     destination.avatarFile, initialTopicId = destination.topicId))
             }
-        }.fold({ onClose("已填入行内查询内容") }, { onClose(it.message ?: "无法替换草稿。") })
+        }.fold({ onClose("已填入行内查询内容") }, { onClose(failureText(it, "没有替换草稿")) })
     }
     if (before.submission.isNotEmpty() || before.nextText.isNotEmpty()) {
         LaunchedEffect(Unit) { onClose("目标有待核对的提交，请先处理。") }

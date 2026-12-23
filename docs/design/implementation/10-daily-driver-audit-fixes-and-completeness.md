@@ -689,7 +689,7 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 
 ## 十八、2026-12-23 全部页面检查：可以改的地方
 
-七个子代理分别检查了聊天阅读、输入与发送、消息操作与查看器、资料与联系人、设置、登录与外框，以及各页是否一致，报告合并去重后逐条对照代码。**下面都还没有改**，由用户决定做哪些。
+七个子代理分别检查了聊天阅读、输入与发送、消息操作与查看器、资料与联系人、设置、登录与外框，以及各页是否一致，报告合并去重后逐条对照代码。**这 66 项当天都已改完**，现在的做法、清单以外一起改的和没有做的见第十九节。下面写的是改之前的样子。
 
 - 「核对」一栏：「截图」是在模拟器的平板画面上看到的，「代码」是确认过代码确实如此、没有在设备上重现，「未复核」是只有子代理看过。
 - 行号对应提交 `04525bf53`。
@@ -780,3 +780,136 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 | D7 | 页边距、圆角、单选的勾各页差一点 | 页边距 14 dp，输入框和按钮圆角 16 dp，单选不带勾 | 中 | 未逐条复核 | `ExpressiveDesign.kt:117` |
 | D8 | 语音播放条的「播放」「暂停」「关闭」是文字，通话里的按钮也是文字 | 换成图标 | 小 | 代码 | `ExpressiveAudioPlayerBar.kt:225-236`、`ExpressiveCallOverlay.kt:755-869` |
 | D9 | 错误里有服务器代码、几万秒和内部说法 | 等待时间写成小时或分钟，其余写「没有成功，请稍后重试」，代码放在括号里 | 小 | 未逐条复核 | `ExpressiveAuth.kt:94-109`、`ExpressiveCreateFlows.kt:103-119` |
+
+## 十九、2026-12-23 第十八节的 66 项：现在的做法和没有做的
+
+第十八节的 A1–D9 都已改完。下面按编号写现在的做法，文字和位置以代码为准。设备检查随 `fixes` 套件运行：聊天 [ChatMenusCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ChatMenusCheck.kt)，外框和搜索 [HomeFrameCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/HomeFrameCheck.kt)、[ChatListCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ChatListCheck.kt)，联系人 [ContactPagesCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ContactPagesCheck.kt)，资料和群 [ProfileAndGroupCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ProfileAndGroupCheck.kt)，设置和登录 [SettingsPagesCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/SettingsPagesCheck.kt)，输入框 [ComposerPanelsCheck.kt](../../../TMessagesProj_App/src/androidTest/java/org/telegram/debug/ComposerPanelsCheck.kt)。
+
+### 聊天
+
+| 编号 | 现在的做法 | 主要文件 |
+| --- | --- | --- |
+| A1、C3 | 点一条消息只列动作，没有标题、摘要和「取消」，放不下时可以滚动。顺序是回复、复制、转发、编辑、保存、选择文字、置顶、删除；有人回应过时，最上面是「查看回应的人」。多选用长按 | [MessageMenu.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/MessageMenu.kt)、[ChatMessageActions.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageActions.kt) |
+| B15 | 「选择文字」里可以复制，也可以引用选中的部分 | [MessageMenu.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/MessageMenu.kt) |
+| A2 | 有名字的文件保留原名，图片用「Telegram_日期_时间_消息编号」。系统不再接受同名时换一个名字再存。相册整组保存 | [ExpressiveFileExport.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveFileExport.kt)、[ChatMessageActions.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageActions.kt) |
+| A3 | 相册里的每张图都能长按选中 | [ExpressiveChatPresentation.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveChatPresentation.kt) |
+| A4 | 气泡里的字、链接和按钮按底色取色，对比度不低于 4.5 | [ChatBubble.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBubble.kt) |
+| C12 | 说明超过 60 个字的图片至少 360 dp 宽 | [ChatPictures.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatPictures.kt) |
+| B3 | 点已下载、这里又不能看的文件，直接用系统里的应用打开 | [CachedChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt)、[LocalMediaViewer.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/LocalMediaViewer.kt) |
+| B14 | 查看器的「更多」里有「转发」「在聊天中查看」「分享到其他应用」「用其他应用打开」 | [LocalMediaViewer.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/LocalMediaViewer.kt) |
+| B7、B8 | 跳到的消息放在屏幕中间，长消息从开头显示。↓ 第一次回到刚才读到的地方，还停在那条消息上时返回键也一样。取消息超过 0.3 秒才显示一条进度线 | [ChatReadPosition.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatReadPosition.kt)、[ChatScreenState.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatScreenState.kt) |
+| B9、C14 | 标题栏直接变成输入框，停下 0.35 秒后自动问服务器，本机和服务器的结果合在一起，写成「3 / 28」。搜索时收起消息输入框和置顶条 | [ChatSearchBar.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatSearchBar.kt)、[ChatSearchPaging.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatSearchPaging.kt) |
+| C10 | 转发窗口的列表用满高度，三个选项收进「转发选项」 | [ChatAdvancedActions.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatAdvancedActions.kt)、[PickWindow.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/PickWindow.kt) |
+| C19 | 有置顶消息时菜单里才有「全部置顶消息」，置顶条约 40 dp | [ChatPinned.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatPinned.kt)、[ChatTopBar.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatTopBar.kt) |
+| C17 | 机器人键盘没有标题行，按发送人筛选时不带编号，多选的空圆圈有描边 | [ChatBotKeyboards.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBotKeyboards.kt)、[ChatSearchBar.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatSearchBar.kt)、[CachedChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/CachedChat.kt) |
+
+### 输入和发送
+
+| 编号 | 现在的做法 | 主要文件 |
+| --- | --- | --- |
+| A5 | 附件、表情和机器人键盘共用 `screen.panel`，和键盘一起只开一个。返回键先关面板 | [ChatScreenState.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatScreenState.kt)、[ChatComposerPanels.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatComposerPanels.kt) |
+| C2 | 附件面板只有照片和视频、文件、拍照、录像、投票。「没有发出的内容」在右上角菜单，有内容时才出现 | [ChatComposerPanels.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatComposerPanels.kt)、[ChatTopBar.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatTopBar.kt) |
+| B5、B6 | 用系统的照片选择器，一次最多 10 个，再多就先收下前面的，并说明。文件可以多选，逐条发出，文字跟着第一条。选好后在输入框上方排成一排，点开看，小叉移除 | [ChatAttachmentStrip.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatAttachmentStrip.kt)、[ChatAttachments.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatAttachments.kt) |
+| B4、C13 | 松手就发，不到 1 秒不发。开了「发送前二次确认」时先留在输入框上方。没确认发出的消息写成「这条可能没发出」「已经发出」「放回输入框」 | [ChatVoiceRecorder.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatVoiceRecorder.kt)、[ChatComposerParts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatComposerParts.kt) |
+| B17、A11 | 选好时间后按钮就是「定时发送」，点一下就提交。已经排好的可以「改时间」，「取消定时」先问一次 | [ChatScheduledQueue.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatScheduledQueue.kt)、[ChatBusiness.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatBusiness.kt) |
+| C6 | 断线只写在标题下。点发送时再说明没有发出，文字还在 | [ChatPermissions.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatPermissions.kt) |
+| C11 | 表情只有一行分类，右端是删除键，按住连续删。表情用完整的列表，系统画不出的不显示。面板不高于窗口的 45% | [ChatEmojiPanel.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatEmojiPanel.kt)、[ChatEmojiCatalog.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatEmojiCatalog.kt) |
+
+### 外框、搜索和通话
+
+| 编号 | 现在的做法 | 主要文件 |
+| --- | --- | --- |
+| B1、C1 | 平板横屏从左边打开的内容替换右边的整叠页面，返回一次就关掉。右边没有内容时，列表占满窗口 | [ExpressiveNavigation.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveNavigation.kt)、[ExpressiveWindowLayout.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveWindowLayout.kt) |
+| B11 | 从资料页、排行打开的消息叠在它们上面，返回时原来的列表还在原处 | [ExpressiveNavigation.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveNavigation.kt) |
+| B12 | 会话、联系人和公开频道先各显示几个，矮的屏幕更少，其余点「全部 N 个」。摘要从搜的词附近开始，词用强调色。切换分类时留着已找到的 | [DialogSearch.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/DialogSearch.kt)、[ReadOnlyDialogs.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ReadOnlyDialogs.kt) |
+| A13、B13 | 链接最多等 12 秒，不成功会说明，窗口随时能关。代理链接只弹窗，不离开聊天 | [ExpressiveLinkActions.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveLinkActions.kt) |
+| A9 | 资料页里的关联频道按真正的类型打开 | [ExpressiveRoot.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveRoot.kt) |
+| A14、D8 | 收起的通话和语音播放是同一种条，把页面往下推，不再盖住标题栏。通话和播放的按钮都是图标 | [ExpressiveCallOverlay.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveCallOverlay.kt)、[ExpressiveAudioPlayerBar.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveAudioPlayerBar.kt) |
+| B18 | 应用被系统清掉后再打开，回到最后看的会话 | [ExpressiveActivity.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveActivity.kt)、[ExpressiveNavigation.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveNavigation.kt) |
+| C18 | 分享进来时，已选的名字在发送按钮上方，列表不动 | [ExpressiveShareSheet.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveShareSheet.kt) |
+| C22 | 有两个以上账号时，当前账号的头像在左侧栏，手机在标题栏 | [AccountButton.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/AccountButton.kt) |
+
+### 联系人、资料和群
+
+| 编号 | 现在的做法 | 主要文件 |
+| --- | --- | --- |
+| A6、A7、C4 | 联系人和会话列表一样平铺，两种排序下拉才出现。「最近」「一周内」「一个月内」按先后排，姓名按拼音排。排序和位置按账号保存 | [ExpressiveContacts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveContacts.kt) |
+| A8、C16 | 建的都是超级群组，简介会写进去。「创建」「添加」在标题栏右端 | [ExpressiveCreateFlows.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveCreateFlows.kt) |
+| C15 | 改过以后右端才出现 ✓，用户名边输入边检查，失败时写中文 | [ExpressiveAccountProfileEdit.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveAccountProfileEdit.kt) |
+| B2、C21 | 资料页第一个按钮是「发消息」，群和频道是「打开」。点成员打开他的资料，点自己打开「编辑个人资料」。没有内容的分类不显示 | [ExpressiveProfile.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveProfile.kt)、[GroupMembers.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/GroupMembers.kt) |
+| B10 | 图片和视频排成方格，点一下就看，左右可以翻，翻到头会接着加载 | [ProfileMedia.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ProfileMedia.kt)、[SharedMediaRepository.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/SharedMediaRepository.kt) |
+| C9 | 普通成员只看到成员名单 | [GroupManagement.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/GroupManagement.kt) |
+| A11 | 吊销邀请链接先问一次，读取失败可以重试 | [GroupInvites.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/GroupInvites.kt) |
+| C20 | 默认「近 7 天」，搜索在标题栏，按回应筛选下拉才出现 | [ExpressiveReactionRank.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveReactionRank.kt) |
+
+### 设置和登录
+
+| 编号 | 现在的做法 | 主要文件 |
+| --- | --- | --- |
+| C5、A16 | 首页只有账号一行和入口。外观和聊天合成一页。退出登录会写明账号，以及私密聊天会丢失 | [ExpressiveSettingsHome.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveSettingsHome.kt)、[ExpressiveSettingsChat.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveSettingsChat.kt) |
+| A12 | 自动下载只有移动网络、Wi-Fi、漫游三个开关。去掉了两个没有作用的开关 | [ExpressiveDataStorage.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveDataStorage.kt)、[ChatAutoDownload.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatAutoDownload.kt) |
+| C7 | 「消息通知」在最前。可能收不到消息时才有一行提示和「打开」，技术状态收在「诊断」里 | [ExpressiveNotificationSettings.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveNotificationSettings.kt) |
+| C8、A11 | 缓存只写大小和「清理」，类别在确认窗口里，没有内容的不列。缩短保留时间、降低上限前先问 | [ExpressiveDataStorage.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveDataStorage.kt) |
+| A17 | 勾在界面实际显示的语言上，简体、繁体、英文排在最前 | [ExpressiveLanguageSettings.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveLanguageSettings.kt) |
+| A10 | 编辑消息、文件夹和代理时，改过内容要离开会先问 | [ExpressiveParts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveParts.kt)、[ExpressiveFoldersSettings.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveFoldersSettings.kt)、[ExpressiveSettingsNetworkStorage.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveSettingsNetworkStorage.kt) |
+| B16 | 进入就弹键盘。密码满 4 位自动提交；验证码只在服务器给出位数时自动提交 | [ExpressivePasscode.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressivePasscode.kt)、[ExpressiveAuth.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveAuth.kt)、[ExpressiveTyping.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveTyping.kt) |
+| C22 | 登录页只有一个手机号输入框，区号按 SIM 卡或系统地区填好 | [ExpressiveAuth.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveAuth.kt) |
+| A15 | 横屏时相机画面是正方形，按钮一直看得到。画面跟着屏幕旋转，不拉伸 | [ExpressiveQrScanner.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveQrScanner.kt) |
+
+### 各页统一的做法
+
+以后改页面直接用这些，不要再写新的样子。
+
+| 编号 | 做法 | 主要文件 |
+| --- | --- | --- |
+| D1 | 会话列表用 `ChatRow`，其他列人和会话的地方用 `PeerRow`，它的底层也是 `ChatRow` | [DialogListRow.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/DialogListRow.kt)、[ExpressiveParts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveParts.kt) |
+| D2 | 挑会话、挑人用 `PickWindow`：手机是整页，平板是接近满高的窗口。确定按钮在底部，点窗口外面不会关 | [PickWindow.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/PickWindow.kt) |
+| D3 | 搜索框用 `SearchField`，叉只清空。列表的位置用 `rememberFoundPosition(query)`：换了搜索词从头看，拖动时收起键盘 | [ExpressiveParts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveParts.kt) |
+| D4 | 询问用 `AskDialog`：右边直接写要做的事，危险的是红色，左边都是「取消」。能输入内容的窗口用 `askingToLeave`，页面用 `AskBeforeLeaving` | [ExpressiveParts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveParts.kt)、[ExpressiveNavigation.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveNavigation.kt) |
+| D5 | 看得出结果的不提示。其余用 `ChatNote` 或 `PageTask`，失败是红色 | [ChatMessageParts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ChatMessageParts.kt)、[PageState.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/PageState.kt) |
+| D6 | 加载中用 `PageLoading`，失败和没有内容用 `PageNote`，失败的带「重试」。整页读一次用 `rememberPageData`，分页的列表用 `RowList` | [ExpressiveParts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveParts.kt)、[PageState.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/PageState.kt) |
+| D7 | 页边距 `PAGE_EDGE`（14 dp），输入框和按钮圆角 16 dp，单选不带勾 | [ExpressiveParts.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveParts.kt) |
+| D9 | 失败的原因一律由 `failureText(error, "没有做成什么")` 写：服务器的代码译成中文，等待时间写成分钟或小时；这个应用自己写的原因原样显示；系统的英文报错不显示，只留类型 | [PageState.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/PageState.kt)、[ExpressiveCreateFlows.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ExpressiveCreateFlows.kt) |
+
+### 清单以外一起改的
+
+- 会话列表的搜索也找联系人的姓名、用户名和手机号，没有聊过天、断网时都能找到。
+- 编辑资料、群设置时，点左侧栏或列表里的另一行也会先问「放弃修改？」，以前只有返回键会问。
+- 没有录指纹的设备，解锁时不再弹出系统的指纹窗口。
+- 四处发送前的确认窗口（消息、机器人按钮、行内结果、停止发送）用同一种样子。
+- 群管理里的话题没有加载出来时可以重试，以前一直转圈。
+- 点待发送的文件，直接用系统里的应用打开，以前打开的是一个几乎空白的页面。
+- 手机宽度时，「编辑文件夹」里标签放在选项上面，不再挤成竖排。
+- 「我的气泡颜色」改名「气泡颜色」。
+
+### 没有做的
+
+- 在应用里直接申请「不受电池优化限制」：要在清单里加 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 权限，由用户决定。现在是跳到系统的设置页。
+- 图片和文件不能一起发，选了另一种会先问是否替换。慢速模式下一次选多个文件会被拒绝并说明。
+- 私密聊天里只搜已加载的消息，服务器看不到内容。
+
+### 没有用真实账号或真机验证的
+
+- 建群、建频道、添加联系人、保存资料、换头像、添加成员、禁言、吊销链接，以及已排好的定时消息「改时间」。
+- 登录的整个过程，包括验证码自动提交、两步验证和用邮箱找回。
+- 真手按住录音的手感；系统照片选择器一次选多于 10 个；视频和 HEIC 的缩略图；横屏扫码时画面的方向。
+- 图片方格滑动时的性能，阅读性能的检查只量文件列表。
+
+### 修改这些地方时注意
+
+- 从列表打开用 `nav.openFromList`，会替换右边的整叠；从页面里打开一条消息用 `nav.openMessage`，会叠在上面。两者不要混用。
+- 换到别处一律经过 `nav.leaving { … }`，否则没保存的内容不会先问。
+- 页面里加载的内容用 `rememberInPage` 保存，只要还能返回这一页就一直在。
+- 标题栏的按钮和搜索由页面用 `ChatBarTools`、`TakeBar` 放进去，返回键用 `OnBack`。每个页面有自己的 `ChatBarSlot`，换页动画期间不会串到新的页面。
+- 收起的通话、播放条在页面上方占位置，不要再用浮层。
+- 搜索结果里，会话和其他人的数量由 `firstFound(height)` 决定。横屏时键盘弹出后只剩两行，所以拖动结果会收起键盘。
+- `failureText` 的第二个参数只写没有做成的事，不带「请重试」和句号，它自己会加。自己抛出的原因写成一句中文。
+- `androidx.activity` 写明 1.8.2，就是 Compose 带进应用的那个版本。没有这一行，编译时看到的是更旧的版本，里面没有系统照片选择器。
+
+### 检查的写法
+
+- 选字窗口和有的弹窗，横屏时系统报告的窗口位置比实际高约 13 dp，检查按报告的坐标点会偏。真实触摸不受影响。
+- 模拟器有相机挖孔，顶部 137 px 归状态栏，在那里按下会抛出异常。没有发出「抬起」的触摸会一直留在系统里，之后所有触摸都点不到应用。回归脚本现在每套开始前先取消一次。
+- `callActivityOnSaveInstanceState` 会让 Compose 的动画停下，检查里之后要把生命周期设回 `RESUMED`。
+- 「设置」的检查会临时把测试版的密码锁设成 1234，结束时还原。中途崩溃时测试版会锁住，输入 1234 解开。
+- 回归脚本要知道 `fixes` 有多少项，现在由脚本自己数，不再写死。

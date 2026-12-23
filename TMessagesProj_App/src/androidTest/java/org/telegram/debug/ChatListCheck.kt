@@ -18,6 +18,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import java.util.Collections
 
 /** The page with the chats: on a phone one bar and under it nothing but chats, beside a rail the chats alone. Fixtures only. */
@@ -209,7 +211,8 @@ internal fun ReadOnlyDialogsCheck.checkChatListPage(activity: Activity) {
 
     page("plain")
     val first = text("产品协作群")
-    val above = if (railed) checkNotNull(androidx.core.view.ViewCompat.getRootWindowInsets(activity.window.decorView)).getInsets(androidx.core.view.WindowInsetsCompat.Type.statusBars()).top else described("搜索").bottom
+    // The hole of a camera can be higher than the bar around it.
+    val above = if (railed) checkNotNull(ViewCompat.getRootWindowInsets(activity.window.decorView)).getInsets(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()).top else described("搜索").bottom
     check(first.top - above < 36 * density) { "There is room above the first chat: it begins at ${first.top}, what is above it ends at $above" }
     if (railed) check(text("搜索").let { it.right < first.left && it.top > above } && here("消息") && !here("搜索")) { "The search is not in the rail: ${text("搜索")}" }
     check(field() == null && !has("仅未读") && !has("归档 · 1 未读")) { "The search or the filters are there without being asked for" }

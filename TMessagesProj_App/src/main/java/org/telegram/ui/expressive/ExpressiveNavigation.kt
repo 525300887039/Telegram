@@ -176,6 +176,21 @@ internal class ExpressiveNavState(initialTab: HomeTab = HomeTab.Chats) {
         }
     }
 
+    /** A tab of the rail. The chats are the plain list then, not a search in it. Without room [beside] it, an open page makes way. */
+    fun selectTab(tab: HomeTab, list: DialogListView?, beside: Boolean) {
+        if (tab == HomeTab.Chats) {
+            list?.cancelSelection()
+            list?.stopSearch()
+        }
+        if (beside) homeTab = tab else resetToHome(tab)
+    }
+
+    /** The search of the rail, from any page. */
+    fun searchChats(list: DialogListView, beside: Boolean) {
+        if (beside) homeTab = HomeTab.Chats else resetToHome(HomeTab.Chats)
+        list.search()
+    }
+
     fun resetToHome(tab: HomeTab = HomeTab.Chats) {
         backStack.clear()
         backStack.add(ExpressiveDestination.Home)

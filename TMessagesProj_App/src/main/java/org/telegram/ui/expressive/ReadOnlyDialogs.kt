@@ -633,19 +633,15 @@ private fun ListSection(title: String) = Text(
     }
     val tabs = folders.filterNot { it.isArchive }
     ListBar(
-        leading = when {
-            multiSelectMode -> ({ BarButton(ExpressiveIcons.Close, "取消选择", !busy) { selectedIds = emptySet() } })
-            view.searching -> ({ BarButton(ExpressiveIcons.Back, "关闭搜索") { view.stopSearch() } })
-            else -> null
-        },
-        title = when {
-            multiSelectMode -> ({ Text("已选 ${selectedRows.size} 个", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) })
-            view.searching -> ({ BarSearchField(query) { query = it } })
-            tabs.size > 1 -> ({ FolderTabs(tabs, selectedFolderId, onSelectFolder) })
-            else -> null
-        },
-        tools = when {
-            multiSelectMode -> ({
+        tabs = if (tabs.size > 1) ({ FolderTabs(tabs, selectedFolderId, onSelectFolder) }) else null,
+        search = if (view.searching) BarContent(
+            leading = { BarButton(ExpressiveIcons.Back, "关闭搜索") { view.stopSearch() } },
+            title = { BarSearchField(query, view.asked) { query = it } }
+        ) else null,
+        chosen = if (multiSelectMode) BarContent(
+            leading = { BarButton(ExpressiveIcons.Close, "取消选择", !busy) { selectedIds = emptySet() } },
+            title = { Text("已选 ${selectedRows.size} 个", style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            tools = {
                 val allPinned = selectedRows.all { it.pinned }
                 val allMuted = selectedRows.all { it.muted }
                 val anyUnread = selectedRows.any { it.hasUnread }
@@ -677,10 +673,9 @@ private fun ListSection(title: String) = Text(
                         item(Ex.delete, ExpressiveIcons.Delete, MaterialTheme.colorScheme.error) { deleteRevoke = false; deleteConfirm = selectedRows to false }
                     }
                 }
-            })
-            view.searching -> null
-            else -> ({ BarButton(ExpressiveIcons.Search, "搜索") { view.searching = true } })
-        }
+            }
+        ) else null,
+        onSearch = view::search
     )
 
     deleteConfirm?.let { (targets, onlyHistory) ->

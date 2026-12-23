@@ -167,7 +167,7 @@ internal fun ReadOnlyDialogsCheck.checkPanesKeepState(activity: Activity) {
     var chats = 0
     show(activity) {
         ExpressiveAdaptiveShell(
-            windowClass = windowClass, homeTab = HomeTab.Chats, onSelectTab = {}, tabsEnabled = true, hasDetail = chatOpen,
+            windowClass = windowClass, hasDetail = chatOpen, rail = { ExpressiveNavRail(HomeTab.Chats, {}, tabsEnabled = true) },
             listPane = { val number = remember { ++lists }; Text("列表 $number") },
             detailPane = { val number = remember { ++chats }; Text("会话 $number") }
         )

@@ -41,6 +41,16 @@ internal class DialogListView(
         return true
     }
 
+    /** Counts how often the search was asked for: while it is open, whoever asks again wants to type. */
+    var asked by mutableIntStateOf(0)
+        private set
+
+    fun search() {
+        selectedIds = emptySet()
+        searching = true
+        asked++
+    }
+
     fun stopSearch() {
         searching = false
         query = ""

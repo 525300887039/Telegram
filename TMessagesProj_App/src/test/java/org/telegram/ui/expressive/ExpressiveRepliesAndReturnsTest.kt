@@ -89,6 +89,36 @@ class ExpressiveRepliesAndReturnsTest {
         assertEquals("they all stand in one place", 2, nav.backStack.size)
     }
 
+    @Test
+    fun theRailLeadsToTheSearchAndToThePlainListFromEveryPage() {
+        val list = DialogListView()
+        val nav = ExpressiveNavState().also { it.openChat(club) }
+        nav.searchChats(list, beside = false)
+        assertSame("a chat that covers the list makes way", ExpressiveDestination.Home, nav.current)
+        assertTrue(list.searching)
+        list.query = "读书"
+        nav.openChat(club)
+        nav.searchChats(list, beside = false)
+        assertEquals("back to what was found", "读书", list.query)
+        nav.openChat(club)
+        nav.selectTab(HomeTab.Chats, list, beside = false)
+        assertTrue(nav.current == ExpressiveDestination.Home && !list.searching && list.query.isEmpty())
+
+        nav.openChat(club)
+        nav.homeTab = HomeTab.Settings
+        nav.searchChats(list, beside = true)
+        assertEquals(HomeTab.Chats, nav.homeTab)
+        assertEquals("beside the list the chat stays", club, nav.chat.selection)
+        nav.selectTab(HomeTab.Contacts, list, beside = true)
+        assertTrue("another page does not end a search", list.searching && nav.homeTab == HomeTab.Contacts)
+        list.selectedIds = setOf(1L)
+        nav.selectTab(HomeTab.Chats, list, beside = true)
+        assertTrue(!list.searching && list.selectedIds.isEmpty() && nav.homeTab == HomeTab.Chats)
+        list.selectedIds = setOf(1L)
+        nav.searchChats(list, beside = true)
+        assertTrue("nothing stays chosen behind a search", list.selectedIds.isEmpty())
+    }
+
     // ---- Places and contacts ----
     @Test
     fun aSharedContactCanBeCalled() {

@@ -16,10 +16,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
 import java.util.Collections
 
-/** The page with the chats: one bar, and under it nothing but chats. Fixtures only. */
+/** The page with the chats: on a phone one bar and under it nothing but chats, beside a rail the chats alone. Fixtures only. */
 
 private fun chats(): List<DialogRow> = listOf(
     DialogRow(-1, "产品协作群", 12, false, "评审纪要已经发到群文件里了，大家抽空看一下", "10:42", pinned = true, kind = PeerKind.Group, senderPrefix = "陈越", mentions = 1),
@@ -48,40 +49,52 @@ private val sorted = listOf(DialogFolder(0, "全部", 9), DialogFolder(3, "工�
 
 /** The home screen as the app puts it together. An account is all that is missing. */
 @Composable
-private fun Home(dark: Boolean, list: @Composable () -> Unit) = ExpressiveTheme(dark = dark, dynamicColor = false) {
+private fun Home(dark: Boolean, view: DialogListView, note: String?, list: @Composable () -> Unit) = ExpressiveTheme(dark = dark, dynamicColor = false) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val size = expressiveWindowClass(maxWidth)
-        val wide = size == ExpressiveWindowClass.Expanded
+        val phone = size == ExpressiveWindowClass.Compact
+        val beside = size == ExpressiveWindowClass.Expanded
+        val nav = remember { ExpressiveNavState() }
         val bar = remember { ListBarSlot() }
-        val title: @Composable () -> Unit = { HomeTitle(HomeTab.Chats.label, null, bar.title) }
         val newChat: @Composable () -> Unit = {
-            if (bar.leading == null) FloatingActionButton(onClick = {}, shape = RoundedCornerShape(18.dp), containerColor = MaterialTheme.colorScheme.primaryContainer) {
+            if (bar.taken == null) FloatingActionButton(onClick = {}, shape = RoundedCornerShape(18.dp), containerColor = MaterialTheme.colorScheme.primaryContainer) {
                 Icon(ExpressiveIcons.EditSquare, "新建聊天", Modifier.size(22.dp))
             }
         }
         CompositionLocalProvider(LocalExpressiveWindowClass provides size, LocalListBar provides bar) {
             Scaffold(
                 topBar = {
-                    if (!wide) PageBar(bar, title, {}) { if (size == ExpressiveWindowClass.Compact) BarButton(ExpressiveIcons.Bookmark, "收藏消息") {} }
+                    if (phone) PageBar(bar, { HomeTitle(HomeTab.Chats.label, note, bar.tabs) }, {}) { BarButton(ExpressiveIcons.Bookmark, "收藏消息") {} }
                 },
                 bottomBar = {
-                    if (size == ExpressiveWindowClass.Compact) NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
+                    if (phone) NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
                         listOf(HomeTab.Chats to ExpressiveIcons.Chat, HomeTab.Contacts to ExpressiveIcons.Contacts, HomeTab.Settings to ExpressiveIcons.Settings).forEach { (tab, icon) ->
                             NavigationBarItem(tab == HomeTab.Chats, {}, { Icon(icon, null, Modifier.size(22.dp)) }, label = { Text(tab.label) })
                         }
                     }
                 },
-                floatingActionButton = { if (!wide) newChat() },
+                floatingActionButton = { if (phone) newChat() },
                 containerColor = MaterialTheme.colorScheme.background
             ) { padding ->
-                Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
-                    ExpressiveAdaptiveShell(size, HomeTab.Chats, {}, true, hasDetail = false, onOpenSavedMessages = {}, listPane = {
+                val top = if (phone) 0.dp else padding.calculateTopPadding()
+                val sides = LocalLayoutDirection.current
+                val around = PaddingValues(padding.calculateStartPadding(sides), padding.calculateTopPadding() - top, padding.calculateEndPadding(sides), padding.calculateBottomPadding())
+                Box(Modifier.fillMaxSize().padding(around).consumeWindowInsets(padding).imePadding()) {
+                    ExpressiveAdaptiveShell(size, hasDetail = false, top = top, rail = {
+                        ExpressiveNavRail(
+                            nav.homeTab.takeIf { !view.searching }, { nav.selectTab(it, view, beside) }, tabsEnabled = true,
+                            onSearch = { nav.searchChats(view, beside) }, searching = view.searching && nav.homeTab == HomeTab.Chats, onOpenSavedMessages = {}, note = note, top = top
+                        )
+                    }, listPane = {
                         Box(Modifier.fillMaxSize()) {
                             Column(Modifier.fillMaxSize()) {
-                                if (wide) PaneBar(bar, title) {}
-                                list()
+                                if (!phone) PaneBar(bar)
+                                if (nav.homeTab == HomeTab.Chats) list() else Text("另一页")
                             }
-                            if (wide) Box(Modifier.align(Alignment.BottomEnd).padding(16.dp)) { newChat() }
+                            if (!phone) {
+                                Box(Modifier.align(Alignment.BottomEnd).padding(16.dp)) { newChat() }
+                                ChosenBar(bar, Modifier.align(Alignment.BottomCenter))
+                            }
                         }
                     }, detailPane = {})
                 }
@@ -113,13 +126,20 @@ internal fun ReadOnlyDialogsCheck.drag(x: Float, from: Float, to: Float, atEnd: 
 /** Pulls the chat list down at its top by [distance] dp. */
 internal fun ReadOnlyDialogsCheck.pullList(distance: Int, atEnd: () -> Unit = {}) {
     val density = targetContext.resources.displayMetrics.density
-    // The button of the bar stands at the end of it, above the list and above nothing else.
-    val bar = Rect().also { nodes().first { it.contentDescription?.toString() in setOf("搜索", "清除搜索") }.getBoundsInScreen(it) }
-    val from = bar.bottom + 24 * density
+    // The button stands at the end of the bar above the list, or at the top of the rail before it.
+    val button = Rect().also { (nodes().lastOrNull { it.contentDescription?.toString() in setOf("搜索", "清除搜索") } ?: searchInRail()).getBoundsInScreen(it) }
+    val from = button.bottom + 24 * density
+    val x = if (button.left < 100 * density) button.right + 160 * density else button.left - 80 * density
     // The first of it only tells a pull from a tap.
     val slop = android.view.ViewConfiguration.get(targetContext).scaledTouchSlop
-    drag(bar.left - 80 * density, from, from + slop + distance * density, atEnd)
+    drag(x, from, from + slop + distance * density, atEnd)
 }
+
+/** A rail has words under its icons, and nothing but the words is read out. */
+private fun ReadOnlyDialogsCheck.searchInRail() = nodes().first { it.text?.toString() == "搜索" }
+
+/** Opens the search of the chat list, from the bar above it or from the rail. */
+internal fun ReadOnlyDialogsCheck.openListSearch() = if (hasDescription("搜索")) tapDescription("搜索") else tap("搜索")
 
 /** The filters of the chat list are out of sight until the list is pulled down. */
 internal fun ReadOnlyDialogsCheck.pullFilters() {
@@ -131,7 +151,7 @@ internal fun ReadOnlyDialogsCheck.pullFilters() {
 /** Opens the search of the chat list if it is closed, and puts the keyboard away, which takes half of the list. */
 internal fun ReadOnlyDialogsCheck.searchList(text: String) {
     if (nodes().none { it.className == "android.widget.EditText" }) {
-        tapDescription("搜索")
+        openListSearch()
         await("the search of the list") { nodes().any { it.className == "android.widget.EditText" } }
     }
     search(text)
@@ -164,12 +184,16 @@ internal fun ReadOnlyDialogsCheck.checkChatListPage(activity: Activity) {
     var dark by mutableStateOf(false)
     var folders by mutableStateOf(everything)
     var open by mutableStateOf<Long?>(null)
+    var note by mutableStateOf<String?>(null)
+    val railed = activity.resources.configuration.screenWidthDp >= 600
+    /** Whether the rail shows this as the place where one is. */
+    fun here(name: String) = nodes().first { it.text?.toString() == name }.andAround().any { it.isSelected }
     fun page(name: String, fresh: DialogListView = DialogListView()) {
         view = fresh
         runOnMainSync {
             checkNotNull(composeView(activity.window.decorView)).setContent {
                 // Nothing is left of the page before.
-                key(fresh) { Home(dark) {
+                key(fresh) { Home(dark, fresh, note) {
                     ReadOnlyDialogRows(
                         chats(), view = fresh, folders = folders, selectedFolderId = fresh.folderId, onSelectFolder = { fresh.folderId = it }, actions = actions,
                         activeDialogId = open, onOpen = { opened += it.id }, globalSearch = server, onPullRefresh = { refreshed++ }
@@ -185,7 +209,9 @@ internal fun ReadOnlyDialogsCheck.checkChatListPage(activity: Activity) {
 
     page("plain")
     val first = text("产品协作群")
-    check(first.top - described("搜索").bottom < 36 * density) { "There is room between the bar and the first chat: ${described("搜索")}, $first" }
+    val above = if (railed) checkNotNull(androidx.core.view.ViewCompat.getRootWindowInsets(activity.window.decorView)).getInsets(androidx.core.view.WindowInsetsCompat.Type.statusBars()).top else described("搜索").bottom
+    check(first.top - above < 36 * density) { "There is room above the first chat: it begins at ${first.top}, what is above it ends at $above" }
+    if (railed) check(text("搜索").let { it.right < first.left && it.top > above } && here("消息") && !here("搜索")) { "The search is not in the rail: ${text("搜索")}" }
     check(field() == null && !has("仅未读") && !has("归档 · 1 未读")) { "The search or the filters are there without being asked for" }
     val times = chats().map { it.time }.toSet()
     val ends = nodes().filter { it.isVisibleToUser && it.text?.toString() in times }.map { box(it).right }.toSet()
@@ -231,10 +257,18 @@ internal fun ReadOnlyDialogsCheck.checkChatListPage(activity: Activity) {
     }
     await("no room for the list") { has("下面是键盘") && !has("林晓") }
 
-    // The search takes the bar, and gives it back.
+    // What there is to say about the connection moves nothing.
+    note = "等待网络…"
+    page("offline")
+    check(has("等待网络…") && text("产品协作群").top == first.top) { "The list makes room for a note" }
+    if (railed) check(text("等待网络…").right < first.left && text("等待网络…").top > text("收藏").bottom) { "The note is at ${text("等待网络…")}" }
+    note = null
+
+    // The search takes the bar, and gives it back. In a rail it stays where it is.
     page("search")
-    tapDescription("搜索")
-    await("the field, ready to type in") { field()?.isFocused == true && !hasDescription("搜索") && hasDescription("关闭搜索") && !has("仅未读") }
+    openListSearch()
+    await("the field, ready to type in") { field()?.isFocused == true && (railed || !hasDescription("搜索")) && hasDescription("关闭搜索") && !has("仅未读") }
+    if (railed) check(here("搜索") && !here("消息")) { "The rail does not say that this is the search" }
     keepShot("list-search-empty")
     searchList("林")
     await("only the match") { has("林晓") && !has("王明") }
@@ -245,28 +279,46 @@ internal fun ReadOnlyDialogsCheck.checkChatListPage(activity: Activity) {
     tapDescription("清除搜索")
     await("ready for something else") { field()?.isFocused == true && listQuery().isEmpty() && has("王明") }
     tapDescription("关闭搜索")
-    await("the bar as it was") { field() == null && hasDescription("搜索") }
-    tapDescription("搜索")
+    await("the bar as it was") { field() == null && (hasDescription("搜索") || here("消息")) }
+    openListSearch()
     await("the field again") { field()?.isFocused == true }
     hideKeyboard()
     await("the chats without the keyboard") { has("林晓") }
     tap("林晓")
     await("opened, and there is nothing to come back to") { opened.toList() == listOf(3L) && field() == null }
+    if (railed) {
+        await("the rail says so") { here("消息") }
+        searchList("林")
+        await("only the match again") { has("林晓") && !has("王明") }
+        // It is where one is already, so that a screen reader has nothing to press. A finger has.
+        text("搜索").let { drag(it.exactCenterX(), it.exactCenterY(), it.exactCenterY()) }
+        await("typing goes on where it was") { field()?.isFocused == true && listQuery() == "林" }
+        tap("消息")
+        await("the plain list") { field() == null && has("王明") && here("消息") }
+        tap("联系人")
+        await("another page") { has("另一页") && here("联系人") }
+        tap("搜索")
+        // On a phone that lies on its side, the keyboard leaves room for the field alone.
+        await("the search from there") { field()?.isFocused == true && here("搜索") }
+        tapDescription("关闭搜索")
+        await("the list without it") { field() == null && has("林晓") }
+    }
 
     // Chats are chosen without moving any.
     page("choosing")
     val before = text("王明")
     fun hold(name: String) {
-        check(generateSequence(nodes().first { it.text?.toString() == name }) { it.parent }.first { it.isLongClickable }.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) { "Cannot hold $name" }
+        check(nodes().first { it.text?.toString() == name }.andAround().first { it.isLongClickable }.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) { "Cannot hold $name" }
         settle()
     }
     hold("林晓")
     tap("王明")
-    await("two of them") { has("已选 2 个") && !hasDescription("搜索") && !hasDescription("新建聊天") }
+    await("two of them") { has("已选 2 个") && (railed || !hasDescription("搜索")) && !hasDescription("新建聊天") }
     check(text("王明") == before) { "The list moved from $before to ${text("王明")}" }
+    check(described("取消选择").let { if (railed) it.top > before.bottom else it.bottom < first.top }) { "What can be done is at ${described("取消选择")}" }
     keepShot("list-selecting")
     tapDescription("标为已读")
-    await("both are read") { done.toList() == listOf("read [3, 5] true") && hasDescription("搜索") }
+    await("both are read") { done.toList() == listOf("read [3, 5] true") && hasDescription("新建聊天") }
     hold("收藏消息"); tapDescription("更多操作")
     await("no archive for the own notes") { has("清空记录") && !has("归档") }
     keepShot("list-selecting-menu")
@@ -275,11 +327,20 @@ internal fun ReadOnlyDialogsCheck.checkChatListPage(activity: Activity) {
     tap("林晓"); tapDescription("更多操作"); tap("归档")
     await("only the other one goes there") { done.last() == "archive [3] true" }
 
-    // Folders stand where the name of the page is, the archive with the filters.
+    // Folders stand where the name of the page is, the archive with the filters. Beside a rail they are what there is a bar for.
     folders = sorted
     open = 5
     page("folders")
-    check(has("工作") && !has("归档 · 1 未读") && text("产品协作群").top == first.top) { "Folders take a line of their own" }
+    check(has("工作") && !has("归档 · 1 未读") && text("产品协作群").top - first.top < if (railed) 60 * density else 1f) { "Folders take more than their line" }
+    if (railed) {
+        val there = text("工作")
+        hold("林晓")
+        await("one chosen") { has("已选 1 个") }
+        check(text("工作") == there) { "The folders make way for what is over the list" }
+        keepShot("list-folders-selecting")
+        tapDescription("取消选择")
+        await("none chosen") { !has("已选 1 个") }
+    }
     tap("工作")
     await("the folder") { view.folderId == 3 }
     pullFilters()

@@ -100,10 +100,8 @@ internal fun ReadOnlyDialogsCheck.checkAdaptivePerf(activity: Activity) {
                     Column(Modifier.fillMaxSize().systemBarsPadding()) {
                         ExpressiveAdaptiveShell(
                             windowClass = simulatedClass,
-                            homeTab = HomeTab.Chats,
-                            onSelectTab = {},
-                            tabsEnabled = true,
                             hasDetail = activeSelection != null,
+                            rail = { ExpressiveNavRail(HomeTab.Chats, {}, tabsEnabled = true) },
                             listPane = {
                                 Column(Modifier.fillMaxSize()) {
                                     ReadOnlyDialogRows(

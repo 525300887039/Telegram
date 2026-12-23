@@ -1,5 +1,9 @@
 package org.telegram.ui.expressive
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -27,55 +31,86 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
-/** The place for what the chat list puts into the bar above it. */
+/** What a whole bar says and offers. */
+internal data class BarContent(val leading: @Composable () -> Unit, val title: @Composable () -> Unit, val tools: (@Composable () -> Unit)? = null)
+
+/** The place for what the chat list has to say and to offer around itself. */
 internal class ListBarSlot {
-    /** Goes before the title. While there is something, the whole bar is the list's: for a search or for the chats that were chosen. */
-    var leading by mutableStateOf<(@Composable () -> Unit)?>(null)
-    /** In place of the name of the page. */
-    var title by mutableStateOf<(@Composable () -> Unit)?>(null)
-    var tools by mutableStateOf<(@Composable () -> Unit)?>(null)
+    /** The folders. They stand where the name of the page would. */
+    var tabs by mutableStateOf<(@Composable () -> Unit)?>(null)
+    /** While something is searched for. */
+    var search by mutableStateOf<BarContent?>(null)
+    /** While chats are chosen: what can be done with them. */
+    var chosen by mutableStateOf<BarContent?>(null)
+    /** Opens the search. */
+    var onSearch by mutableStateOf<(() -> Unit)?>(null)
+    /** The list is there for one thing now, and nothing else is offered beside it. */
+    val taken: BarContent? get() = chosen ?: search
 }
 
 internal val LocalListBar = staticCompositionLocalOf<ListBarSlot?> { null }
 
-/** Puts these into the bar of the page. Where no bar has a place for them they stand above the list. */
+/** Hands these to the page around the list. Where there is none they stand above the list. */
 @Composable
-internal fun ListBar(leading: (@Composable () -> Unit)?, title: (@Composable () -> Unit)?, tools: (@Composable () -> Unit)?) {
+internal fun ListBar(tabs: (@Composable () -> Unit)?, search: BarContent?, chosen: BarContent?, onSearch: () -> Unit) {
     val slot = LocalListBar.current
     if (slot == null) {
-        BarRow(leading, title, tools)
+        val taken = chosen ?: search
+        BarRow(taken?.leading, taken?.title ?: tabs, if (taken != null) taken.tools else ({ SearchButton(onSearch) }))
         return
     }
-    SideEffect { slot.leading = leading; slot.title = title; slot.tools = tools }
-    DisposableEffect(slot) { onDispose { slot.leading = null; slot.title = null; slot.tools = null } }
+    SideEffect { slot.tabs = tabs; slot.search = search; slot.chosen = chosen; slot.onSearch = onSearch }
+    DisposableEffect(slot) { onDispose { slot.tabs = null; slot.search = null; slot.chosen = null; slot.onSearch = null } }
 }
+
+@Composable
+private fun SearchButton(onSearch: () -> Unit) = BarButton(ExpressiveIcons.Search, "搜索", onClick = onSearch)
 
 /** The bar above a page that has the window for itself. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PageBar(list: ListBarSlot, title: @Composable () -> Unit, leading: @Composable () -> Unit, tools: @Composable RowScope.() -> Unit) {
-    val taken = list.leading != null
+    val taken = list.taken
     TopAppBar(
         colors = TopAppBarDefaults.topAppBarColors(
             containerColor = MaterialTheme.colorScheme.surface,
             titleContentColor = MaterialTheme.colorScheme.onSurface
         ),
-        title = { if (taken) list.title?.invoke() else title() },
-        navigationIcon = { list.leading.let { if (it != null) it() else leading() } },
+        title = { if (taken != null) taken.title() else title() },
+        navigationIcon = { if (taken != null) taken.leading() else leading() },
         actions = {
-            list.tools?.invoke()
-            if (!taken) tools()
+            if (taken != null) taken.tools?.invoke() else {
+                list.onSearch?.let { SearchButton(it) }
+                tools()
+            }
         }
     )
 }
 
-/** The bar above the pane of the list, where the open chat stands beside it. */
+/** Beside a rail, which says what page it is and has the search, a bar is there for folders or to type in only. */
 @Composable
-internal fun PaneBar(list: ListBarSlot, title: @Composable () -> Unit, tools: @Composable () -> Unit) {
-    val taken = list.leading != null
-    BarRow(list.leading, if (taken) list.title else title) {
-        list.tools?.invoke()
-        if (!taken) tools()
+internal fun PaneBar(list: ListBarSlot) {
+    val search = list.search
+    val tabs = list.tabs
+    if (search != null) BarRow(search.leading, search.title, search.tools) else if (tabs != null) BarRow(null, tabs, null)
+}
+
+/** What can be done with the chosen chats, beside a rail. It is over the end of the list, which would have to move for a bar. */
+@Composable
+internal fun ChosenBar(list: ListBarSlot, modifier: Modifier = Modifier) = AnimatedVisibility(
+    list.chosen != null, modifier, enter = slideInVertically { it } + fadeIn(), exit = ExitTransition.None
+) {
+    val chosen = list.chosen ?: return@AnimatedVisibility
+    Surface(
+        Modifier.padding(horizontal = 8.dp, vertical = 16.dp), CircleShape,
+        MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.colorScheme.onSurface, shadowElevation = 6.dp
+    ) {
+        Row(Modifier.heightIn(min = 56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            chosen.leading()
+            // Beside an open chat there is just enough room for it.
+            Box(Modifier.weight(1f, fill = false)) { chosen.title() }
+            chosen.tools?.invoke()
+        }
     }
 }
 
@@ -104,12 +139,20 @@ internal fun HomeTitle(name: String, note: String?, instead: (@Composable () -> 
 internal fun BarButton(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) =
     IconButton(onClick = onClick, enabled = enabled) { Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp)) }
 
-/** What is searched for. The keyboard comes with an empty one only: on the way back from a chat its results are what counts. */
+/**
+ * What is searched for. The keyboard comes with an empty one only: on the way back from a chat its results are what counts.
+ * Whoever [asked] for the search again wants to type.
+ */
 @Composable
-internal fun BarSearchField(query: String, onChange: (String) -> Unit) {
+internal fun BarSearchField(query: String, asked: Int, onChange: (String) -> Unit) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    LaunchedEffect(Unit) { if (query.isEmpty()) focus.requestFocus() }
+    val before = remember { asked }
+    LaunchedEffect(asked) {
+        if (query.isNotEmpty() && asked == before) return@LaunchedEffect
+        focus.requestFocus()
+        keyboard?.show()
+    }
     val style = MaterialTheme.typography.bodyLarge
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         BasicTextField(

@@ -21,6 +21,8 @@ internal fun ReadOnlyDialogsCheck.checkReactions(activity: Activity, folder: Fil
     val sticker = CachedMedia(MediaKind.Sticker, "贴纸 😀", file = image, image = image, isSticker = true, width = 64, height = 64)
     val sent = Collections.synchronizedList(ArrayList<Pair<Int, List<String>>>())
     val asked = Collections.synchronizedList(ArrayList<Int>())
+    val pages = Collections.synchronizedList(ArrayList<String>())
+    val opened = Collections.synchronizedList(ArrayList<Long>())
     var answer = CompletableDeferred<Unit>()
     /** Others have left [likes] on it. */
     fun row(id: Int, text: String, likes: Int = 0, media: CachedMedia? = null, group: Long = 0, mine: Boolean = false) = CachedMessage(
@@ -37,6 +39,7 @@ internal fun ReadOnlyDialogsCheck.checkReactions(activity: Activity, folder: Fil
         },
         pollReactions = { asked.addAll(it.map(CachedMessage::id)) },
         reactionUsers = { _, offset ->
+            pages.add(offset.orEmpty())
             ReactionUsers(listOf(ReactionUser(if (offset == null) 1 else 2, if (offset == null) "甲" else "乙", ReactionOption("👍"))), 2, next = "more")
         }
     )
@@ -45,7 +48,7 @@ internal fun ReadOnlyDialogsCheck.checkReactions(activity: Activity, folder: Fil
         answer = CompletableDeferred()
         runOnMainSync { rows = messages }
     }
-    show(activity) { CachedChatBody(ChatKey(DialogAccount(0, 101, 85), -9232), Result.success(rows), store, messageActions = actions, onRefresh = {}) }
+    show(activity) { CachedChatBody(ChatKey(DialogAccount(0, 101, 85), -9232), Result.success(rows), store, messageActions = actions, onOpenPeer = { id, _ -> opened.add(id) }, onRefresh = {}) }
 
     await("the reactions of others") { has("👍 3") }
     tap("👍 3")
@@ -87,11 +90,11 @@ internal fun ReadOnlyDialogsCheck.checkReactions(activity: Activity, folder: Fil
     tap("看看是谁")
     await("the way to them") { has("查看回应的人") }
     tap("查看回应的人")
-    await("the first page") { has("回应的人（2）") && has("甲") && has("加载更多") }
-    tap("加载更多")
-    await("everybody, and nothing left to load") { has("甲") && has("乙") && !has("加载更多") }
-    tap("关闭")
-    await("the list is closed") { !has("乙") && !hasPane("消息操作") }
+    await("everybody, page after page") { has("回应的人（2）") && has("甲") && has("乙") && !hasDescription("正在加载") }
+    check(pages.toList() == listOf("", "more")) { "Asked for the pages $pages" }
+    keepShot("reaction-users")
+    tap("乙")
+    await("one of them leads to their profile") { opened.toList() == listOf(2L) && !has("乙") && !hasPane("消息操作") }
 
     asked.clear()
     next(listOf(row(32, "自己的", mine = true), row(31, "别人的")))

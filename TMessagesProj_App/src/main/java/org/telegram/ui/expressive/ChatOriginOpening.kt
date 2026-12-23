@@ -6,9 +6,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import org.telegram.messenger.UserConfig
 
@@ -95,7 +95,7 @@ internal fun rememberChatOpening(
                 visit.arrived = true
             }
         } catch (_: TimeoutCancellationException) {
-            if (current()) failure = "定位消息超时，请检查网络后重试。"
+            if (current()) failure = "这条消息没有加载出来，请检查网络后重试。"
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -103,24 +103,20 @@ internal fun rememberChatOpening(
         }
     }
     if (opening == null) {
-        Column(Modifier.fillMaxWidth().padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (failure == null) {
-                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(8.dp))
-                }
-                Text(failure ?: "正在定位消息…", style = MaterialTheme.typography.bodyMedium)
-            }
-            Row {
-                if (failure != null) TextButton(onClick = {
-                    failure = null
-                    attempt = ChatArrival(first.messageId, first.restored)
-                }) { Text(Ex.retry) }
-                if (request.messageId != 0) TextButton(onClick = {
-                    failure = null
-                    attempt = ChatArrival(0)
-                }) { Text(if (failure == null) "取消定位" else "继续浏览") }
-            }
+        val problem = failure
+        // What is here at once comes without a word.
+        var slow by remember(request) { mutableStateOf(false) }
+        LaunchedEffect(request) { delay(300); slow = true }
+        if (slow || problem != null) Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            if (problem == null) PageLoading() else PageNote(problem, onRetry = {
+                failure = null
+                attempt = ChatArrival(first.messageId, first.restored)
+            })
+            // Only this message is missing. The chat can be read.
+            if (request.messageId != 0) TextButton(onClick = {
+                failure = null
+                attempt = ChatArrival(0)
+            }) { Text("直接看聊天") }
         }
     }
     return opening

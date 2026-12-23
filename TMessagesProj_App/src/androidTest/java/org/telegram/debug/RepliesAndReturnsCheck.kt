@@ -365,6 +365,13 @@ internal fun ReadOnlyDialogsCheck.checkComingBack(activity: Activity, store: Cha
         await("the chat") { inView().isNotEmpty() }
         SystemClock.sleep(500)
         check(!searching()) { "The search opens again" }
+
+        // A link to a message that is not here, and that nobody can ask the server for.
+        runOnMainSync { nav.openChat(chat, initialAnchorId = 9_000) }
+        await("a way into the chat without it") { has("直接看聊天") && inView().isEmpty() }
+        keepShot("chat-waiting")
+        tap("直接看聊天")
+        await("the chat") { inView().isNotEmpty() && !has("直接看聊天") }
     } finally {
         show(activity) {}
         settle()

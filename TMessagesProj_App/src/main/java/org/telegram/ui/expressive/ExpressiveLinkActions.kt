@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -117,49 +116,37 @@ internal fun StickerSetLinkDialog(
         is TLRPC.TL_inputStickerSetShortName -> "sn:${inputOverride.short_name}"
         else -> ""
     }
-    var set by remember(shortName, overrideKey) { mutableStateOf<TLRPC.TL_messages_stickerSet?>(null) }
-    var error by remember(shortName, overrideKey) { mutableStateOf<String?>(null) }
-    var busy by remember(shortName, overrideKey) { mutableStateOf(false) }
-    var installed by remember(shortName, overrideKey) { mutableStateOf(false) }
     val input = remember(shortName, overrideKey) { inputOverride ?: TLRPC.TL_inputStickerSetShortName().apply { short_name = shortName } }
-    LaunchedEffect(shortName, overrideKey) {
-        runCatching {
-            sendExpressiveRpc(accountSlot, TLRPC.TL_messages_getStickerSet().apply { stickerset = input; hash = 0 }) as? TLRPC.TL_messages_stickerSet
-                ?: error("贴纸包不存在或已被删除。")
-        }.onSuccess {
-            set = it
-            installed = MediaDataController.getInstance(accountSlot).isStickerPackInstalled(it.set.id)
-        }.onFailure { error = failureText(it, "无法加载贴纸包") }
+    val data = rememberPageData(input) {
+        withTimeout(LINK_PATIENCE_MS) { sendExpressiveRpc(accountSlot, TLRPC.TL_messages_getStickerSet().apply { stickerset = input; hash = 0 }) } as? TLRPC.TL_messages_stickerSet
+            ?: error("贴纸包不存在或已被删除。")
     }
+    val pack = data.value
+    var installed by remember(pack) { mutableStateOf(pack != null && MediaDataController.getInstance(accountSlot).isStickerPackInstalled(pack.set.id)) }
+    var busy by remember(input) { mutableStateOf(false) }
+    var error by remember(input) { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(24.dp),
-        title = { Text(set?.set?.title ?: if (emoji) "表情包" else "贴纸包", fontWeight = FontWeight.SemiBold) },
+        title = { Text(pack?.set?.title ?: if (emoji) "表情包" else "贴纸包", fontWeight = FontWeight.SemiBold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val loaded = set
-                when {
-                    error != null -> Text(error!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                    loaded == null -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        Text("正在加载…", style = MaterialTheme.typography.bodySmall)
-                    }
-                    else -> {
-                        Text("${loaded.documents.size} 个${if (emoji || loaded.set.emojis) "自定义表情" else "贴纸"} · @${loaded.set.short_name ?: shortName}", style = MaterialTheme.typography.bodySmall)
-                        val emojis = loaded.packs.orEmpty().mapNotNull { it.emoticon?.takeIf { e -> e.isNotBlank() } }.distinct().take(40)
-                        if (emojis.isNotEmpty()) Text(emojis.joinToString(" "), style = MaterialTheme.typography.titleMedium)
-                        if (installed) Text("已添加到你的贴纸面板。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                    }
+                PageContent(data) { loaded ->
+                    Text("${loaded.documents.size} 个${if (emoji || loaded.set.emojis) "自定义表情" else "贴纸"} · @${loaded.set.short_name ?: shortName}", style = MaterialTheme.typography.bodySmall)
+                    val emojis = loaded.packs.orEmpty().mapNotNull { it.emoticon?.takeIf { e -> e.isNotBlank() } }.distinct().take(40)
+                    if (emojis.isNotEmpty()) Text(emojis.joinToString(" "), style = MaterialTheme.typography.titleMedium)
+                    if (installed) Text("已添加到你的贴纸面板。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
         },
         confirmButton = {
-            val loaded = set
             TextButton(
-                enabled = loaded != null && !busy,
+                enabled = pack != null && !busy,
                 onClick = {
-                    val target = loaded ?: return@TextButton
+                    val target = pack ?: return@TextButton
                     busy = true
+                    error = null
                     scope.launch {
                         try {
                             if (installed) {
@@ -173,7 +160,7 @@ internal fun StickerSetLinkDialog(
                         } catch (c: CancellationException) {
                             throw c
                         } catch (e: Exception) {
-                            error = failureText(e, if (installed) "移除失败" else "添加失败")
+                            error = failureText(e, if (installed) "没有移除" else "没有添加")
                         } finally {
                             busy = false
                         }

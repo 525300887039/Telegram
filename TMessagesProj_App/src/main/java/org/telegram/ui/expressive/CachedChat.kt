@@ -1028,7 +1028,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                 screen.feedback = "目标消息已被删除或无法访问。"
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 if (!isActive || screen.jump !== request) throw cancelled
-                screen.feedback = "定位消息超时，请重试。"
+                screen.feedback = "这条消息没有加载出来，请重试。"
             } catch (_: Exception) {
                 if (screen.jump !== request) return@launch
                 screen.feedback = "无法定位消息，请检查网络后重试。"
@@ -1339,7 +1339,8 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             },
             mediaCaptionLimit = mediaCaptionLimit,
             row = actionRow,
-            ownReactions = ownReactions
+            ownReactions = ownReactions,
+            onOpenPeer = openPeer?.let { open -> { id -> open(id, 0) } }
         )
         screen.forwarding?.let { message ->
             AdvancedForwardDialog(

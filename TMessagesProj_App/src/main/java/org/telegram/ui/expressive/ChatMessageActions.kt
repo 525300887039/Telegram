@@ -767,7 +767,8 @@ internal fun MessageActionDialogs(
     mediaCaptionLimit: Int = 1024,
     /** All messages of the selected row: reactions, forwarding, saving and deleting are for an album as a whole. */
     row: List<CachedMessage> = listOfNotNull(selectedMessage),
-    ownReactions: OwnReactions? = null
+    ownReactions: OwnReactions? = null,
+    onOpenPeer: ((peerId: Long) -> Unit)? = null
 ) {
     var modal by remember(selectedMessage) {
         mutableStateOf<MessageActionModal?>(selectedMessage?.let { MessageActionModal.Menu(it) })
@@ -935,7 +936,10 @@ internal fun MessageActionDialogs(
         is MessageActionModal.ReactionUsers -> {
             val load = actions.reactionUsers
             if (load == null) LaunchedEffect(current) { modal = null }
-            else ReactionUsersDialog(account, load = { offset -> load(current.message, offset) }, onDismiss = ::closeAll)
+            else ReactionUsersDialog(
+                account, load = { offset -> load(current.message, offset) },
+                onOpen = onOpenPeer?.let { open -> { id -> closeAll(); open(id) } }, onDismiss = ::closeAll
+            )
         }
     }
 }

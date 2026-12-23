@@ -105,6 +105,8 @@ internal fun ReadOnlyDialogsCheck.checkVideoOpens(activity: Activity, folder: Fi
         !insets.isVisible(WindowInsets.Type.statusBars()) && insets.isVisible(WindowInsets.Type.navigationBars()) == swipes
     }
     keepShot("video-bare")
+    // On a slow device the six seconds are over by now. Then it begins once more.
+    if (!videoPlays()) pressControl("继续播放")
     pressControl("暂停播放")
     await("it stops") { hasDescription("继续播放") && !videoPlays() }
     SystemClock.sleep(4_000)

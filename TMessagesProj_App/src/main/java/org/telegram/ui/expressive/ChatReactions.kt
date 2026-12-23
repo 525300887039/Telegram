@@ -5,6 +5,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -16,15 +17,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
 import org.telegram.tgnet.tl.TL_update
+import java.io.File
 
 // ---- What can be picked ----
 
@@ -180,7 +183,9 @@ internal suspend fun nativePollReactions(key: ChatKey, messages: List<CachedMess
     controller.processUpdates(updates, false)
 }
 
-internal data class ReactionUser(val peerId: Long, val name: String, val reaction: ReactionOption?)
+internal data class ReactionUser(
+    val peerId: Long, val name: String, val reaction: ReactionOption?, val kind: PeerKind = PeerKind.User, val avatar: File? = null
+)
 internal data class ReactionUsers(val users: List<ReactionUser>, val total: Int, val next: String? = null)
 
 internal suspend fun nativeReactionUsers(key: ChatKey, message: CachedMessage, offset: String?): ReactionUsers {
@@ -195,15 +200,20 @@ internal suspend fun nativeReactionUsers(key: ChatKey, message: CachedMessage, o
         ?: error("回应列表格式异常，请重试。")
     controller.putUsers(page.users, false)
     controller.putChats(page.chats, false)
-    return ReactionUsers(
+    val users = withContext(Dispatchers.IO) {
         page.reactions.map { row ->
             val peerId = DialogObject.getPeerDialogId(row.peer_id)
-            val name = DialogObject.getDialogTitle(if (peerId > 0) controller.getUser(peerId) else controller.getChat(-peerId))
-            ReactionUser(peerId, name, if (row.reaction is TLRPC.TL_reactionPaid) ReactionOption(PAID_REACTION) else ReactionOption.fromTl(row.reaction))
-        },
-        page.count,
-        page.next_offset?.takeIf { it.isNotEmpty() }
-    )
+            val chat = controller.getChat(-peerId)
+            val peer = if (peerId > 0) controller.getUser(peerId) else chat
+            ReactionUser(
+                peerId, DialogObject.getDialogTitle(peer),
+                if (row.reaction is TLRPC.TL_reactionPaid) ReactionOption(PAID_REACTION) else ReactionOption.fromTl(row.reaction),
+                if (peerId > 0) PeerKind.User else if (ChatObject.isChannelAndNotMegaGroup(chat)) PeerKind.Channel else PeerKind.Group,
+                localAvatarFile(key.account.slot, peer)
+            )
+        }
+    }
+    return ReactionUsers(users, page.count, page.next_offset?.takeIf { it.isNotEmpty() })
 }
 
 // ---- On the screen ----
@@ -268,38 +278,30 @@ internal fun QuickReactionBar(
 
 /** Who reacted, where Telegram tells. */
 @Composable
-internal fun ReactionUsersDialog(account: DialogAccount, load: suspend (offset: String?) -> ReactionUsers, onDismiss: () -> Unit) {
-    var pages by remember { mutableStateOf<List<ReactionUsers>>(emptyList()) }
-    var request by remember { mutableIntStateOf(0) }
-    var loading by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(request) {
-        loading = true
-        error = null
-        try { pages = pages + load(pages.lastOrNull()?.next) }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (failure: Exception) { error = failureText(failure, "回应列表没有加载出来") }
-        loading = false
+internal fun ReactionUsersDialog(
+    account: DialogAccount, load: suspend (offset: String?) -> ReactionUsers, onOpen: ((peerId: Long) -> Unit)?, onDismiss: () -> Unit
+) {
+    val list = remember { RowList<ReactionUser> { it.peerId to it.reaction } }
+    val position = rememberLazyListState()
+    var last by remember { mutableStateOf<ReactionUsers?>(null) }
+    RowListEffect(list, position, Unit) { known ->
+        val before = last?.takeIf { known.isNotEmpty() }
+        // Telegram names a next page even after the last one.
+        if (before != null && (before.next == null || known.size >= before.total)) emptyList()
+        else load(before?.next).also { last = it }.users
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(28.dp),
-        title = { Text(pages.lastOrNull()?.let { "回应的人（${it.total}）" } ?: "回应的人") },
+        title = { Text(last?.let { "回应的人（${it.total}）" } ?: "回应的人") },
         text = {
-            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
-                items(pages.flatMap { it.users }) { user ->
-                    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
-                        Text(user.name.ifBlank { "用户 ${user.peerId}" }, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        user.reaction?.let { ReactionText(account, listOf(it to ""), style = MaterialTheme.typography.titleMedium) }
-                    }
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 400.dp), position) {
+                items(list.rows.orEmpty()) { user ->
+                    PeerRow(
+                        user.name.ifBlank { "用户 ${user.peerId}" }, user.peerId, user.kind, "", { onOpen?.invoke(user.peerId) }, enabled = onOpen != null,
+                        avatarFile = user.avatar, end = { user.reaction?.let { ReactionText(account, listOf(it to ""), style = MaterialTheme.typography.titleMedium) } }
+                    )
                 }
-                if (loading) item { Box(Modifier.fillMaxWidth().padding(12.dp), Alignment.Center) { CircularProgressIndicator(Modifier.size(24.dp)) } }
-                error?.let { text -> item { Text(text, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) } }
-                // Telegram names a next page even after the last one.
-                val more = pages.lastOrNull()?.let { page -> page.next != null && pages.sumOf { it.users.size } < page.total } == true
-                if (!loading && (error != null || more)) {
-                    item { TextButton(onClick = { request++ }) { Text(if (error != null) "重试" else "加载更多") } }
-                }
+                rowListEnd(list, "没有人回应")
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text(Ex.close) } }

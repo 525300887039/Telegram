@@ -370,13 +370,10 @@ internal fun PinnedMessagesDialog(key: ChatKey, onJump: (Int) -> Unit, onDismiss
                 }
                 when {
                     isSecretDialog(key.dialogId) -> Text("私密聊天仅支持本机搜索。")
-                    state.pending != null -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                    state.error != null -> {
-                        Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error)
-                        TextButton(onClick = { state.request(key, "", pinnedOnly = true) }) { Text("重试") }
-                    }
+                    state.pending != null -> PageLoading()
+                    state.error != null -> PageNote(state.error.orEmpty()) { state.request(key, "", pinnedOnly = true) }
                     state.hasMore -> TextButton(onClick = { state.request(key, "", pinnedOnly = true) }) { Text("加载更多") }
-                    state.hits.isEmpty() -> Text("没有置顶消息。")
+                    state.hits.isEmpty() -> PageNote("没有置顶消息")
                 }
             }
         },

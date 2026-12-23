@@ -3,7 +3,6 @@ package org.telegram.ui.expressive
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -130,31 +129,8 @@ internal fun ColumnScope.ChannelCommentsScreen(
     val post = CommentPost(destination.selection.dialogId, destination.channelMessageId, previewText)
     if (loading || error != null) CommentPostHeader(post, onOpenPeer)
 
-    if (loading) {
-        Row(
-            Modifier.fillMaxWidth().padding(16.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-        }
-        return
-    }
-
-    error?.let { err ->
-        Surface(
-            color = MaterialTheme.colorScheme.errorContainer,
-            contentColor = MaterialTheme.colorScheme.onErrorContainer,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
-        ) {
-            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { reloadEpoch++ }) { Text(Ex.retry) }
-            }
-        }
-        return
-    }
+    if (loading) { PageLoading(); return }
+    error?.let { PageNote(it) { reloadEpoch++ }; return }
 
     val resolved = anchor ?: return
     // P0-6: the discussion group is not a forum; rootMessageId is a comment thread id, not a topic id.

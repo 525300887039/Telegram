@@ -219,7 +219,7 @@ private fun UnreadJumpButton(kind: UnreadJump, count: Int, onClick: () -> Unit, 
         ) {
             Box(contentAlignment = Alignment.Center) { Text(kind.sign, fontWeight = FontWeight.Bold) }
         }
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+        PageMenu(menuOpen, { menuOpen = false }) {
             DropdownMenuItem(
                 text = { Text("全部标为已读") },
                 leadingIcon = { Icon(ExpressiveIcons.DoneAll, contentDescription = null, modifier = Modifier.size(18.dp)) },

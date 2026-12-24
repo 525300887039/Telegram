@@ -21,7 +21,7 @@ internal fun AccountButton(accounts: List<SettingsAccountInfo>, onSwitch: (Int) 
     fun face(account: SettingsAccountInfo) = ExpressiveAvatar(account.name, account.userId, PeerKind.User, account.avatarFile, size = 32.dp)
     Box {
         IconButton(onClick = { open = true }, modifier = Modifier.semantics { contentDescription = "切换账号，现在是「${current.name}」" }) { face(current) }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        PageMenu(open, { open = false }) {
             accounts.forEach { account ->
                 DropdownMenuItem(
                     text = { Text(account.name, Modifier.widthIn(max = 220.dp), maxLines = 1, overflow = TextOverflow.Ellipsis) },

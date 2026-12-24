@@ -324,7 +324,7 @@ private fun ViewerMenu(row: CachedMessage, viewer: ViewerState, export: ViewerEx
     DisposableEffect(row.id) { onDispose { viewer.menuOpen = false } }
     Box {
         IconButton(onClick = { viewer.menuOpen = true }) { Icon(ExpressiveIcons.MoreVert, contentDescription = "更多") }
-        DropdownMenu(expanded = viewer.menuOpen, onDismissRequest = { viewer.menuOpen = false }) {
+        PageMenu(viewer.menuOpen, { viewer.menuOpen = false }) {
             @Composable fun choice(label: String, run: () -> Unit) = DropdownMenuItem(text = { Text(label) }, onClick = { viewer.menuOpen = false; run() })
             if (video) {
                 // Stays open: the speed wanted can be a few taps away.

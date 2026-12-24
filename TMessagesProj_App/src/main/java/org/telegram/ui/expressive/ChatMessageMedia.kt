@@ -135,7 +135,7 @@ private fun MediaRow(
         Column {
             Text(media.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (detail.isNotBlank()) Text(
-                detail, style = MaterialTheme.typography.bodySmall, color = LocalContentColor.current.copy(alpha = 0.7f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                detail, style = MaterialTheme.typography.bodySmall, color = LocalContentColor.current.copy(alpha = SIDE_INK), maxLines = 2, overflow = TextOverflow.Ellipsis,
                 onTextLayout = words.after(if (icon == null) 0.dp else MEDIA_LINE_START)
             )
         }
@@ -184,22 +184,21 @@ private fun PollContent(media: CachedMedia, poll: CachedPoll, onVotePoll: ((List
     Column(Modifier.widthIn(min = 240.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Column {
             Text(media.title, style = MaterialTheme.typography.titleSmall)
-            Text(media.detail, style = MaterialTheme.typography.bodySmall, color = LocalContentColor.current.copy(alpha = 0.7f))
+            Text(media.detail, style = MaterialTheme.typography.bodySmall, color = LocalContentColor.current.copy(alpha = SIDE_INK))
         }
         poll.options.forEachIndexed { index, opt ->
             val pct = if (poll.totalVoters > 0) ((opt.voters * 100f) / poll.totalVoters).toInt() else 0
             val pending = index in pendingChoices
             val quizWrong = poll.isQuiz && interaction.showResults && opt.chosen && !opt.correct
             val quizRight = poll.isQuiz && interaction.showResults && opt.correct
+            val (ground, ink) = when {
+                quizWrong -> colors.errorContainer to colors.onErrorContainer
+                quizRight -> colors.tertiaryContainer to colors.onTertiaryContainer
+                opt.chosen || pending -> colors.primaryContainer to colors.onPrimaryContainer
+                else -> colors.surfaceContainerHigh to colors.onSurface
+            }
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(
-                    when {
-                        quizWrong -> colors.errorContainer
-                        quizRight -> colors.tertiaryContainer
-                        opt.chosen || pending -> colors.primaryContainer
-                        else -> colors.surfaceContainerHigh
-                    }
-                ).then(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(ground).then(
                     if (interaction.canSelect && opt.optionBytes.isNotEmpty()) Modifier.clickable {
                         if (interaction.needsSubmit) pendingChoices = if (pending) pendingChoices - index else pendingChoices + index
                         else onVotePoll?.invoke(listOf(opt.optionBytes))
@@ -214,17 +213,9 @@ private fun PollContent(media: CachedMedia, poll: CachedPoll, onVotePoll: ((List
                     interaction.needsSubmit -> if (pending) "☑ " else "☐ "
                     else -> ""
                 }
-                Text(
-                    prefix + opt.text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
-                    color = when {
-                        quizWrong -> colors.onErrorContainer
-                        quizRight -> colors.onTertiaryContainer
-                        opt.chosen || pending -> colors.onPrimaryContainer
-                        else -> colors.onSurface
-                    }
-                )
+                Text(prefix + opt.text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = ink)
                 if (interaction.showResults && poll.totalVoters > 0) Text(
-                    "$pct% (${opt.voters})", Modifier.padding(start = 8.dp), style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant
+                    "$pct% (${opt.voters})", Modifier.padding(start = 8.dp), style = MaterialTheme.typography.labelSmall, color = ink
                 )
             }
         }
@@ -273,7 +264,7 @@ internal fun PlayerRow(
         Column(Modifier.weight(1f)) {
             if (title != null) Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             progress?.invoke()
-            Text(time, style = MaterialTheme.typography.labelSmall, color = LocalContentColor.current.copy(alpha = 0.7f), onTextLayout = words.after(MEDIA_LINE_START))
+            Text(time, style = MaterialTheme.typography.labelSmall, color = LocalContentColor.current.copy(alpha = SIDE_INK), onTextLayout = words.after(MEDIA_LINE_START))
         }
         if (speed != null) Text(
             speed, Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClickLabel = "播放速度", onClick = onSpeed).padding(horizontal = 8.dp, vertical = 6.dp),

@@ -46,15 +46,22 @@ internal fun contrast(a: Color, b: Color): Float {
     return maxOf(one, other) / minOf(one, other)
 }
 
-private const val READABLE = 4.5f
+internal const val READABLE = 4.5f
 
-/** The accent of the app is made for its pages. On [paper] it comes closer to the colour of the text, until it can be read. */
+/** What stands beside the words of a message is fainter than they are, but no less than can be read on every bubble. */
+internal const val SIDE_INK = 0.8f
+
+/** The accent of the app is made for its pages, and so is its red. On [paper] they come closer to the colour of the text, until they can be read. */
 internal fun bubbleColors(scheme: ColorScheme, paper: Color): BubbleColors {
     // One of the last two can be read on any colour.
     val inks = listOf(scheme.onPrimaryContainer, scheme.onSurface, scheme.surface, Color.White, Color.Black)
     val ink = inks.firstOrNull { contrast(it, paper) >= READABLE } ?: inks.maxBy { contrast(it, paper) }
-    val accent = (0..4).map { lerp(scheme.primary, ink, it / 4f) }.firstOrNull { contrast(it, paper) >= READABLE } ?: ink
-    return BubbleColors(paper, ink, scheme.copy(primary = accent, onPrimary = paper))
+    fun readable(colour: Color) = (0..4).map { lerp(colour, ink, it / 4f) }.firstOrNull { contrast(it, paper) >= READABLE } ?: ink
+    val accent = readable(scheme.primary)
+    // What is chosen has the colour of the bubble itself elsewhere. Here it has to differ from it.
+    return BubbleColors(paper, ink, scheme.copy(
+        primary = accent, onPrimary = paper, primaryContainer = accent, onPrimaryContainer = paper, error = readable(scheme.error)
+    ))
 }
 
 @Composable
@@ -257,7 +264,7 @@ private fun ReplyBar(sender: String, text: String, lines: Int, onOpen: (() -> Un
 /** When a message was sent, how often it was seen, and whether it arrived. */
 @Composable
 internal fun MessageStats(message: CachedMessage, members: List<CachedMessage>, account: DialogAccount, secret: Boolean) {
-    val ink = LocalContentColor.current.copy(alpha = 0.7f)
+    val ink = LocalContentColor.current.copy(alpha = SIDE_INK)
     val style = MaterialTheme.typography.labelSmall
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
         if (message.views > 0) {

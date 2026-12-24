@@ -88,6 +88,10 @@ internal fun ReadOnlyDialogsCheck.checkAuditFixes(activity: Activity) {
         part("links: the preview shows the picture of the page") { checkLinkPreview(activity, folder, ChatDraftStore(prefs)) }
         part("chat pages: filled with messages") { checkChatPages(activity, folder, clip(folder, "said.m4a"), ChatDraftStore(prefs)) }
         part("chat pages: a tap on the words is for the message") { checkTapsOnWords(activity, ChatDraftStore(prefs)) }
+        part("chat pages: the own bubble has the chosen colour, by day and by night") { checkBubbleColours(activity, ChatDraftStore(prefs)) }
+        part("chat pages: what others say stands out from every background, and dots are dots") { checkChatBackgrounds(activity, ChatDraftStore(prefs)) }
+        part("theme: the system hears of it, for what it draws by itself") { checkSystemTheme(activity) }
+        part("notifications: who has no picture gets a colour, the same by day and by night") { checkNotificationAvatars() }
         part("message menu: short, in order, and what was typed is not lost") { checkMessageMenu(activity, folder, ChatDraftStore(prefs)) }
         part("jumps: to the middle of the page, and back to where the reader was") { checkWayBack(activity, ChatDraftStore(prefs)) }
         part("forward window: most of it is for the chats") { checkForwardWindow(activity); checkUprightPicture(activity, folder, ChatDraftStore(prefs)) }

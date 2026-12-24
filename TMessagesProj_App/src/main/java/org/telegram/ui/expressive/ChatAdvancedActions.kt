@@ -533,7 +533,7 @@ private fun ForwardOptionsMenu(options: ForwardOptions, asCopy: Boolean, onChang
     Box {
         BarButton(ExpressiveIcons.MoreVert, "转发选项") { open = true }
         // Stays open: more than one of them can be wanted.
-        DropdownMenu(open, { open = false }) {
+        PageMenu(open, { open = false }) {
             if (!asCopy) {
                 choice("不显示发送人", options.hideSender, options.copy(hideSender = !options.hideSender, hideCaptions = false))
                 choice("不带说明文字", options.hideCaptions, options.copy(hideCaptions = !options.hideCaptions, hideSender = options.hideSender || !options.hideCaptions))

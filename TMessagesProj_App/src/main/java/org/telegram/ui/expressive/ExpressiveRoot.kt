@@ -5,7 +5,6 @@ import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -54,6 +53,7 @@ internal fun ExpressiveRootScreen(
     onConsumeIncomingAction: (Long) -> Boolean,
     onRegisterChatBackHandler: ((() -> Boolean)?) -> Unit,
     onImeVisibleChanged: (Boolean) -> Unit,
+    theme: ThemeChoice,
     callbacks: ExpressiveHostCallbacks
 ) {
     val context = LocalContext.current
@@ -75,28 +75,6 @@ internal fun ExpressiveRootScreen(
 
     val debugDemoAllowed = BuildConfig.DEBUG && !launcherHome
     val reducedMotion = remember(context) { isReducedMotionEnabled(context) }
-    var themeMode by rememberSaveable {
-        mutableStateOf(
-            when (prefs.getString("theme_mode", null)) {
-                ExpressiveThemeMode.Light.name -> ExpressiveThemeMode.Light
-                ExpressiveThemeMode.Dark.name -> ExpressiveThemeMode.Dark
-                ExpressiveThemeMode.System.name -> ExpressiveThemeMode.System
-                else -> if (prefs.contains("dark")) {
-                    if (prefs.getBoolean("dark", false)) ExpressiveThemeMode.Dark else ExpressiveThemeMode.Light
-                } else ExpressiveThemeMode.System
-            }
-        )
-    }
-    var dynamicColor by rememberSaveable { mutableStateOf(prefs.getBoolean("dynamic_color", true)) }
-    val systemDark = isSystemInDarkTheme()
-    val dark = when (themeMode) {
-        ExpressiveThemeMode.System -> systemDark
-        ExpressiveThemeMode.Light -> false
-        ExpressiveThemeMode.Dark -> true
-    }
-    LaunchedEffect(dark) {
-        callbacks.onDarkThemeChanged(dark)
-    }
 
     var settingsRevision by remember { mutableIntStateOf(0) }
     // Lives above the tab/sub-page branches: returning from a page of settings keeps the scroll position.
@@ -346,7 +324,7 @@ internal fun ExpressiveRootScreen(
     // The same one that the list is shown with. The rail asks it for a search while another page is open.
     val listView = activeAccount?.let { account -> dialogListViews.getOrPut(account.key) { DialogListView() } }
 
-    ExpressiveTheme(dark = dark, dynamicColor = dynamicColor) {
+    ExpressiveTheme(theme) {
         if (passcodeLocked) {
             ExpressivePasscodeGate(onUnlocked = onUnlocked)
             return@ExpressiveTheme
@@ -520,11 +498,8 @@ internal fun ExpressiveRootScreen(
                     }
                 }
                 val themeButton: @Composable () -> Unit = {
-                    if (debugDemoAllowed) TextButton(onClick = {
-                        val nextDark = !dark
-                        themeMode = if (nextDark) ExpressiveThemeMode.Dark else ExpressiveThemeMode.Light
-                        prefs.edit().putBoolean("dark", nextDark).putString("theme_mode", themeMode.name).apply()
-                    }) {
+                    val dark = theme.dark
+                    if (debugDemoAllowed) TextButton(onClick = { theme.mode = if (dark) ExpressiveThemeMode.Light else ExpressiveThemeMode.Dark }) {
                         Text(if (dark) "浅色" else "深色")
                     }
                 }
@@ -886,10 +861,10 @@ internal fun ExpressiveRootScreen(
                                             }
                                         )
                                         SettingsSubSection.Chat -> ExpressiveChatSettingsScreen(
-                                            themeMode = themeMode,
-                                            onThemeMode = { themeMode = it; prefs.edit().putString("theme_mode", it.name).apply() },
-                                            dynamicColor = dynamicColor,
-                                            onDynamicColor = { dynamicColor = it; prefs.edit().putBoolean("dynamic_color", it).apply() }
+                                            themeMode = theme.mode,
+                                            onThemeMode = { theme.mode = it },
+                                            dynamicColor = theme.dynamicColor,
+                                            onDynamicColor = { theme.dynamicColor = it }
                                         )
                                         SettingsSubSection.DataStorage -> ExpressiveDataStorageScreen(slot, onOpenProxy = { nav.push(ExpressiveDestination.SettingsSub(SettingsSubSection.Proxy)) })
                                         SettingsSubSection.Sessions -> ExpressiveSessionsSettingsScreen(slot)

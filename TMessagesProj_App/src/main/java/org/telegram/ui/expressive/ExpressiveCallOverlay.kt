@@ -363,6 +363,8 @@ internal fun audioRouteLabel(route: Int): String = when (route) {
 @Stable
 internal class CallWindow {
     var aside by mutableStateOf<ExpressiveCallUiState?>(null)
+    /** Whether the picture of a call fills the window. What the system draws over it has to be light then. */
+    var onPicture by mutableStateOf(false)
     /** Brings the call back. */
     var open: () -> Unit = {}
 }
@@ -553,6 +555,10 @@ internal fun ExpressiveCallOverlay(
 
     val showVideoCanvas = state.phase != ExpressiveCallPhase.Incoming &&
         (state.isVideo || state.localVideoActive || state.remoteVideoActive)
+    DisposableEffect(window, showVideoCanvas) {
+        window.onPicture = showVideoCanvas
+        onDispose { window.onPicture = false }
+    }
 
     var remoteRenderer by remember { mutableStateOf<TextureViewRenderer?>(null) }
     var localRenderer by remember { mutableStateOf<TextureViewRenderer?>(null) }
@@ -581,6 +587,7 @@ internal fun ExpressiveCallOverlay(
 
     Surface(
         color = if (showVideoCanvas) Color(0xFF0E1014) else MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
+        contentColor = if (showVideoCanvas) Color.White else MaterialTheme.colorScheme.onSurface,
         modifier = modifier.fillMaxSize().zIndex(20f)
     ) {
         Box(
@@ -652,6 +659,7 @@ internal fun ExpressiveCallOverlay(
                 shape = RoundedCornerShape(28.dp),
                 color = if (showVideoCanvas) MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.9f)
                 else MaterialTheme.colorScheme.surfaceContainerLow,
+                contentColor = MaterialTheme.colorScheme.onSurface,
                 tonalElevation = 3.dp,
                 modifier = Modifier
                     .align(cardAlign)

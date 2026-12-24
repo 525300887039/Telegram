@@ -5,11 +5,20 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageShader
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
@@ -184,13 +193,17 @@ internal const val EXPRESSIVE_PREF_CHAT_BACKGROUND = "expressive_chat_background
 
 internal val FONT_SCALE_CHOICES = listOf(0.9f, 1.0f, 1.1f, 1.2f, 1.3f)
 
-internal enum class BubbleColorChoice(val label: String, val argb: Long) {
-    Theme("跟随主题", 0),
-    Blue("蓝", 0xFFD3E3FD),
-    Green("绿", 0xFFD7F5DC),
-    Purple("紫", 0xFFEADDFF),
-    Orange("橙", 0xFFFFE0C2),
-    Pink("粉", 0xFFFFD8E4)
+/** A pale colour that is only made darker turns grey, so each has one of its own for a dark theme. */
+internal enum class BubbleColorChoice(val label: String, private val light: Long, private val dark: Long) {
+    Theme("跟随主题", 0, 0),
+    Blue("蓝", 0xFFD3E3FD, 0xFF1F4A7C),
+    Green("绿", 0xFFD7F5DC, 0xFF1F5434),
+    Purple("紫", 0xFFEADDFF, 0xFF4F378B),
+    Orange("橙", 0xFFFFE0C2, 0xFF6E4014),
+    Pink("粉", 0xFFFFD8E4, 0xFF7A2F50);
+
+    /** Null if the theme decides. */
+    fun paper(dark: Boolean): Color? = if (this == Theme) null else Color(if (dark) this.dark else light)
 }
 
 internal enum class ChatBackgroundChoice(val label: String) {
@@ -241,14 +254,28 @@ internal fun ExpressiveFontScaleProvider(content: @Composable () -> Unit) {
 }
 
 @Composable
+private fun darkPage() = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+
+@Composable
 internal fun ownBubbleColor(default: Color): Color {
     ExpressiveAppearanceStore.ensureLoaded()
-    val choice = ExpressiveAppearanceStore.bubbleColor
-    if (choice == BubbleColorChoice.Theme) return default
-    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val c = Color(choice.argb)
-    // Dark themes use a deepened variant so text stays readable.
-    return if (dark) Color(c.red * 0.35f, c.green * 0.35f, c.blue * 0.45f, 1f) else c
+    return ExpressiveAppearanceStore.bubbleColor.paper(darkPage()) ?: default
+}
+
+/** The bubble of the others. A plain page has the colour that it has elsewhere. */
+@Composable
+internal fun otherBubbleColor(): Color {
+    ExpressiveAppearanceStore.ensureLoaded()
+    return with(MaterialTheme.colorScheme) { if (ExpressiveAppearanceStore.chatBackground == ChatBackgroundChoice.Plain) surfaceContainer else surface }
+}
+
+/** Dots in even rows. They are drawn once, on a tile that is laid out over the whole page. */
+private fun Modifier.dots(colour: Color): Modifier = drawWithCache {
+    val step = 20.dp.roundToPx()
+    val tile = ImageBitmap(step, step)
+    Canvas(tile).drawCircle(Offset(step / 2f, step / 2f), 1.5.dp.toPx(), Paint().apply { color = colour })
+    val tiles = ShaderBrush(ImageShader(tile, TileMode.Repeated, TileMode.Repeated))
+    onDrawBehind { drawRect(tiles) }
 }
 
 @Composable
@@ -260,9 +287,7 @@ internal fun Modifier.expressiveChatBackground(base: Color): Modifier {
         ChatBackgroundChoice.Gradient -> this.background(
             Brush.verticalGradient(listOf(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f), base, MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.35f)))
         )
-        ChatBackgroundChoice.Dots -> this.background(
-            Brush.radialGradient(listOf(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f), base))
-        )
+        ChatBackgroundChoice.Dots -> this.background(base).dots(MaterialTheme.colorScheme.outlineVariant)
     }
 }
 
@@ -274,8 +299,9 @@ internal fun AppearanceLines() {
         FONT_SCALE_CHOICES.forEach { scale -> ChoiceChip("${(scale * 100).toInt()}%", store.fontScale == scale) { store.fontScale = scale; store.save() } }
     }
     ChoiceLine(Ex.bubbleColor) {
+        val dark = darkPage()
         BubbleColorChoice.entries.forEach { choice ->
-            ChoiceChip(choice.label, store.bubbleColor == choice, colour = if (choice == BubbleColorChoice.Theme) null else Color(choice.argb)) { store.bubbleColor = choice; store.save() }
+            ChoiceChip(choice.label, store.bubbleColor == choice, colour = choice.paper(dark)) { store.bubbleColor = choice; store.save() }
         }
     }
     ChoiceLine(Ex.chatBackground) {

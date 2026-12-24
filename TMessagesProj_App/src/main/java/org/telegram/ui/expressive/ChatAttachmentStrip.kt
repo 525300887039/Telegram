@@ -114,7 +114,7 @@ private fun AttachmentTile(
             )
         }
         val ways = listOfNotNull(onForward?.let { "前移" to it }, onRemoveAll?.let { "全部移除" to it })
-        DropdownMenu(menuOpen && ways.isNotEmpty(), onDismissRequest = { menuOpen = false }) {
+        PageMenu(menuOpen && ways.isNotEmpty(), { menuOpen = false }) {
             ways.forEach { (label, run) -> DropdownMenuItem(text = { Text(label) }, onClick = { menuOpen = false; run() }) }
         }
     }

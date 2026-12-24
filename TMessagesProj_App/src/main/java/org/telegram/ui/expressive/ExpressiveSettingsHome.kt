@@ -63,7 +63,7 @@ private fun AccountRow(account: SettingsAccountInfo, end: (@Composable () -> Uni
 private fun AccountMenu(onAddAccount: (() -> Unit)?, onLogout: () -> Unit) = Box {
     var open by remember { mutableStateOf(false) }
     BarButton(ExpressiveIcons.MoreVert, "账号操作") { open = true }
-    DropdownMenu(open, { open = false }) {
+    PageMenu(open, { open = false }) {
         if (onAddAccount != null) DropdownMenuItem({ Text("添加账号") }, { open = false; onAddAccount() })
         DropdownMenuItem({ Text("退出登录", color = MaterialTheme.colorScheme.error) }, { open = false; onLogout() })
     }

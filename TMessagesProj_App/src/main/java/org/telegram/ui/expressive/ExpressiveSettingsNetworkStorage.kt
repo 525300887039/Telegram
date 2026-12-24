@@ -193,7 +193,7 @@ private fun ProxyLine(address: String, about: String, used: Boolean, onUse: () -
         Box {
             var open by remember { mutableStateOf(false) }
             BarButton(ExpressiveIcons.MoreVert, "$address 的操作") { open = true }
-            DropdownMenu(open, { open = false }) {
+            PageMenu(open, { open = false }) {
                 DropdownMenuItem({ Text("测速") }, { open = false; onCheck() })
                 DropdownMenuItem({ Text(Ex.edit) }, { open = false; onEdit() })
                 DropdownMenuItem({ Text(Ex.delete, color = MaterialTheme.colorScheme.error) }, { open = false; onDelete() })

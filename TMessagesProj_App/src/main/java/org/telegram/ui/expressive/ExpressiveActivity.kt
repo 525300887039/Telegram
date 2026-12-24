@@ -316,13 +316,6 @@ class ExpressiveActivity : FragmentActivity() {
                                 Browser.openUrl(this@ExpressiveActivity, url)
                             }
                         },
-                        onDarkThemeChanged = { dark ->
-                            ExpressiveHostBridge.setDarkTheme(dark)
-                            WindowCompat.getInsetsController(window, window.decorView)?.let { ctrl ->
-                                ctrl.isAppearanceLightStatusBars = !dark
-                                ctrl.isAppearanceLightNavigationBars = !dark
-                            }
-                        },
                         onMarkHealthy = { ExpressiveLauncher.guardFor(this@ExpressiveActivity).markHealthy() }
                     )
                 }
@@ -358,13 +351,26 @@ class ExpressiveActivity : FragmentActivity() {
                     val audioActive by remember(audioState) { derivedStateOf { audioState.value.active } }
                     val showAudioBar = !locked && !passcodeLocked && audioActive
                     val callWindow = remember { CallWindow() }
+                    val theme = remember { ThemeChoice(getSharedPreferences(EXPRESSIVE_UI_PREFS_NAME, Context.MODE_PRIVATE)) }
+                    val dark = theme.dark
+                    val lightIcons = dark || callWindow.onPicture
+                    LaunchedEffect(theme.mode) { tellSystemTheme(this@ExpressiveActivity, theme.mode) }
+                    LaunchedEffect(dark) { ExpressiveHostBridge.setDarkTheme(dark) }
+                    LaunchedEffect(lightIcons) {
+                        WindowCompat.getInsetsController(window, window.decorView).run {
+                            isAppearanceLightStatusBars = !lightIcons
+                            isAppearanceLightNavigationBars = !lightIcons
+                        }
+                    }
                     Box(Modifier.fillMaxSize()) {
                         Column(Modifier.fillMaxSize()) {
                             // The first of these lines takes the room of the status bar. The page begins below them.
                             val call = callWindow.aside
-                            if (call != null) CallBar(call, { callWindow.open() }, Modifier.statusBarsPadding())
-                            if (showAudioBar) ExpressiveAudioPlayerBar(if (call == null) Modifier.statusBarsPadding() else Modifier) { slot, dialogId, msgId ->
-                                pendingIncomingAction = ExpressiveIncomingAction.OpenChatById(slot, dialogId, msgId)
+                            ExpressiveTheme(theme) {
+                                if (call != null) CallBar(call, { callWindow.open() }, Modifier.statusBarsPadding())
+                                if (showAudioBar) ExpressiveAudioPlayerBar(if (call == null) Modifier.statusBarsPadding() else Modifier) { slot, dialogId, msgId ->
+                                    pendingIncomingAction = ExpressiveIncomingAction.OpenChatById(slot, dialogId, msgId)
+                                }
                             }
                             @OptIn(ExperimentalLayoutApi::class)
                             Box(
@@ -393,11 +399,12 @@ class ExpressiveActivity : FragmentActivity() {
                                     },
                                     onRegisterChatBackHandler = { handler -> chatBackHandler = handler },
                                     onImeVisibleChanged = { imeVisible = it },
+                                    theme = theme,
                                     callbacks = callbacks
                                 )
                             }
                         }
-                        ExpressiveCallOverlay(callWindow, passcodeLocked = locked, onCallPresenceChanged = ::setCallWindowFlags)
+                        ExpressiveTheme(theme) { ExpressiveCallOverlay(callWindow, passcodeLocked = locked, onCallPresenceChanged = ::setCallWindowFlags) }
                     }
                     }
                 }

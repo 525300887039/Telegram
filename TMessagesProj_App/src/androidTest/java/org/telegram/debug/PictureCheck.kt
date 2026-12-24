@@ -3,14 +3,22 @@ package org.telegram.debug
 import org.telegram.ui.expressive.*
 
 import android.app.Activity
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.os.Build
+import android.util.TypedValue
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.toArgb
 import org.telegram.messenger.FileLoader
 import org.telegram.messenger.NotificationCenter
+import org.telegram.messenger.NotificationsController
+import org.telegram.messenger.ThemePalette
 import org.telegram.tgnet.TLRPC
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -32,7 +40,7 @@ private fun ReadOnlyDialogsCheck.frame(description: String) =
     Rect().also { nodes().first { node -> node.contentDescription?.toString() == description }.getBoundsInScreen(it) }
 
 /** What is on the screen now. There is nothing to be had while a protected page is still closing. */
-private fun ReadOnlyDialogsCheck.screen(): Bitmap {
+internal fun ReadOnlyDialogsCheck.screen(): Bitmap {
     var shot: Bitmap? = null
     await("a screenshot") { uiAutomation.takeScreenshot()?.also { shot = it } != null }
     val raw = checkNotNull(shot)
@@ -269,4 +277,113 @@ internal fun ReadOnlyDialogsCheck.checkOriginalPicture(activity: Activity, folde
         tell(FileLoader.getAttachFileName(original), arrived)
         await("the original, and nothing left to load") { hasDescription(label) && !hasDescription("更多") && shows(Color.CYAN) }
     } finally { arrived.delete() }
+}
+
+/** The bubble of an own message while its chat is open: it has the colour that was chosen at once, by day and by night. */
+internal fun ReadOnlyDialogsCheck.checkBubbleColours(activity: Activity, store: ChatDraftStore) {
+    val words = "我的气泡"
+    val row = CachedMessage(1, words, 1_700_000_000, true, true, source = TLRPC.TL_message().apply { id = 1; message = words })
+    val look = ExpressiveAppearanceStore
+    val chosen = onMain { look.ensureLoaded(); look.bubbleColor }
+    var dark by mutableStateOf(false)
+    fun page(content: @Composable ColumnScope.() -> Unit) = show(activity) { ExpressiveTheme(dark = dark, dynamicColor = false) { content() } }
+    fun paper(): Int {
+        val place = bounds(words)
+        val shot = screen()
+        return try { shot.getPixel(place.left - (6 * activity.resources.displayMetrics.density).toInt(), place.centerY()) } finally { shot.recycle() }
+    }
+    page { CachedChatBody(ChatKey(DialogAccount(0, 101, 83), -9240), Result.success(listOf(row)), store, onRefresh = {}) }
+    await("the message") { has(words) }
+    try {
+        for (night in listOf(false, true, false)) for (choice in BubbleColorChoice.entries) {
+            runOnMainSync { dark = night; look.bubbleColor = choice }
+            val wanted = (choice.paper(night) ?: (if (night) ExpressiveDarkColors else ExpressiveLightColors).primaryContainer).toArgb()
+            await("$choice, dark $night") { paper() == wanted }
+            keepShot("bubble-${if (night) "dark" else "light"}-$choice")
+        }
+        for (night in listOf(false, true)) {
+            runOnMainSync { dark = night; look.bubbleColor = BubbleColorChoice.Green }
+            page { Surface { SettingsPage { AppearanceLines() } } }
+            await("the choices") { has(BubbleColorChoice.Green.label) }
+            settle()
+            keepShot("bubble-choices-${if (night) "dark" else "light"}")
+        }
+    } finally { runOnMainSync { look.bubbleColor = chosen } }
+}
+
+/** The bubble of the others can be told from the page on every background. */
+internal fun ReadOnlyDialogsCheck.checkChatBackgrounds(activity: Activity, store: ChatDraftStore) {
+    val words = "对方的气泡"
+    val row = CachedMessage(1, words, 1_700_000_000, false, true, source = TLRPC.TL_message().apply { id = 1; message = words })
+    val look = ExpressiveAppearanceStore
+    val chosen = onMain { look.ensureLoaded(); look.chatBackground }
+    var dark by mutableStateOf(false)
+    show(activity) {
+        val column = this
+        ExpressiveTheme(dark = dark, dynamicColor = false) {
+            with(column) { CachedChatBody(ChatKey(DialogAccount(0, 101, 83), -9241), Result.success(listOf(row)), store, onRefresh = {}) }
+        }
+    }
+    await("the message") { has(words) }
+    val dp = activity.resources.displayMetrics.density
+    try {
+        for (night in listOf(false, true)) for (choice in ChatBackgroundChoice.entries) {
+            runOnMainSync { dark = night; look.chatBackground = choice }
+            val colors = if (night) ExpressiveDarkColors else ExpressiveLightColors
+            val plain = choice == ChatBackgroundChoice.Plain
+            val bubble = (if (plain) colors.surfaceContainer else colors.surface).toArgb()
+            val page = (if (plain) colors.surface else colors.surfaceContainer).toArgb()
+            await("$choice, dark $night") {
+                val place = bounds(words)
+                val shot = screen()
+                try {
+                    val beside = HashSet<Int>()
+                    val left = shot.width * 3 / 4
+                    for (y in place.centerY() until place.centerY() + (24 * dp).toInt()) for (x in left until left + (80 * dp).toInt()) beside += shot.getPixel(x, y)
+                    shot.getPixel(place.left - (6 * dp).toInt(), place.centerY()) == bubble && bubble !in beside && when (choice) {
+                        ChatBackgroundChoice.Gradient -> true
+                        ChatBackgroundChoice.Dots -> page in beside && colors.outlineVariant.toArgb() in beside
+                        else -> beside == setOf(page)
+                    }
+                } finally { shot.recycle() }
+            }
+            keepShot("background-${if (night) "dark" else "light"}-$choice")
+        }
+    } finally { runOnMainSync { look.chatBackground = chosen } }
+}
+
+/** The start of the app and the windows for a date and a time go by the theme of the app, which can differ from that of the system. */
+internal fun ReadOnlyDialogsCheck.checkSystemTheme(activity: Activity) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+    fun dark() = activity.resources.configuration.isNightModeActive
+    val system = onMain { dark() }
+    try {
+        for (mode in listOf(ExpressiveThemeMode.Dark, ExpressiveThemeMode.Light, ExpressiveThemeMode.Dark)) {
+            runOnMainSync { tellSystemTheme(activity, mode) }
+            await("$mode") { onMain { dark() } == (mode == ExpressiveThemeMode.Dark) }
+        }
+    } finally { runOnMainSync { tellSystemTheme(activity, ExpressiveThemeMode.System) } }
+    await("the theme of the system again") { onMain { dark() } == system }
+    // The start is drawn with a theme other than that of the system only if its ground is a resource.
+    for (night in listOf(Configuration.UI_MODE_NIGHT_NO, Configuration.UI_MODE_NIGHT_YES)) {
+        val start = activity.createConfigurationContext(Configuration(activity.resources.configuration).apply { uiMode = uiMode and Configuration.UI_MODE_NIGHT_MASK.inv() or night })
+        start.setTheme(activity.packageManager.getActivityInfo(activity.componentName, 0).themeResource)
+        check(TypedValue().also { start.theme.resolveAttribute(android.R.attr.windowBackground, it, true) }.resourceId != 0) { "The start keeps to the theme of the system, night mode $night" }
+    }
+}
+
+internal fun ReadOnlyDialogsCheck.checkNotificationAvatars() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+    fun colours(dark: Boolean) = (1L..7L).map { person ->
+        ThemePalette.setCurrentThemeDark(dark)
+        val picture = checkNotNull(NotificationsController.loadMultipleAvatars(arrayListOf<Any>(TLRPC.TL_user().apply { id = person; first_name = "林" })))
+        try { picture.getPixel(picture.width / 2, picture.height / 12) } finally { picture.recycle() }
+    }
+    val before = ThemePalette.isCurrentThemeDark()
+    try {
+        val day = colours(false)
+        check(day.toSet().size == 7) { "Some have the same: ${day.map(Integer::toHexString)}" }
+        for (colour in day) listOf(Color.red(colour), Color.green(colour), Color.blue(colour)).let { check(it.max() - it.min() > 60) { "Grey: ${Integer.toHexString(colour)}" } }
+        check(day == colours(true)) { "Not the same at night" }
+    } finally { ThemePalette.setCurrentThemeDark(before) }
 }

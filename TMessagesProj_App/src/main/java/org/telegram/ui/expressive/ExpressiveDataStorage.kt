@@ -184,7 +184,7 @@ private fun AutoDownloadLines(accountSlot: Int) {
         Box {
             var open by remember { mutableStateOf(false) }
             BarButton(ExpressiveIcons.MoreVert, "更多") { open = true }
-            DropdownMenu(open, { open = false }) { DropdownMenuItem({ Text("恢复自动下载的默认设置") }, { open = false; resetting = true }) }
+            PageMenu(open, { open = false }) { DropdownMenuItem({ Text("恢复自动下载的默认设置") }, { open = false; resetting = true }) }
         }
     }
     SettingsHeading("自动下载")

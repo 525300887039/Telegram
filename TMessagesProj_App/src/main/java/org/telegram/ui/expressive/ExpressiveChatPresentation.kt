@@ -14,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -357,13 +358,13 @@ private fun AlbumMediaTile(
                     Icon(
                         ExpressiveIcons.Play,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.surface,
+                        tint = Color.White,
                         modifier = Modifier.size(12.dp)
                     )
                     Text(
                         text = media.detail.substringBefore(" · ").ifBlank { "视频" },
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.surface,
+                        color = Color.White,
                         maxLines = 1
                     )
                 }

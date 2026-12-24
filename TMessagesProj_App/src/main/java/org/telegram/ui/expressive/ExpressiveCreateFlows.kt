@@ -220,7 +220,7 @@ internal fun NewChatButton(account: DialogAccount, onPickContact: (() -> Unit)?,
         ) {
             Icon(ExpressiveIcons.EditSquare, contentDescription = "新建聊天", modifier = Modifier.size(22.dp))
         }
-        DropdownMenu(open, { open = false }) {
+        PageMenu(open, { open = false }) {
             if (onPickContact != null) item("选择联系人", ExpressiveIcons.Contacts, onPickContact)
             item("新建群组", ExpressiveIcons.Chat) { onNew(ExpressiveDestination.CreateGroup(account)) }
             item("新建频道", ExpressiveIcons.Channel) { onNew(ExpressiveDestination.CreateChannel(account)) }

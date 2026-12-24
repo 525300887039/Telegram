@@ -13,10 +13,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleRegistry
 import org.telegram.messenger.voip.VoIPGroupNotification
+import org.telegram.messenger.voip.VoIPService
 import org.telegram.tgnet.TLRPC
 import org.telegram.ui.expressive.*
 import java.util.Collections
@@ -175,6 +177,41 @@ internal fun ReadOnlyDialogsCheck.checkCallWindow(activity: Activity) {
     done.clear()
     for (word in words.drop(1)) tap(word)
     check(done.toList() == listOf("sound", "camera", "turn", "end")) { "$done" }
+
+    // A video fills the window, and what the system draws over it has to be light. Neither is so for a voice, or a call that was put aside.
+    fun put(call: VoIPService?, name: String, value: Any?) = VoIPService::class.java.getDeclaredField(name).apply { isAccessible = true }.set(call, value)
+    try {
+        for (video in listOf(true, false)) {
+            runOnMainSync {
+                put(null, "sharedInstance", VoIPService().also { call ->
+                    call.videoCall = video
+                    put(call, "user", TLRPC.TL_user().apply { id = 7; first_name = "林晓" })
+                    put(call, "currentState", VoIPService.STATE_ESTABLISHED)
+                    for (sinks in listOf("localSink", "remoteSink")) put(call, sinks, Array(2) { VoIPService.ProxyVideoSink() })
+                })
+            }
+            val window = CallWindow()
+            show(activity) { ExpressiveTheme(dark = true, dynamicColor = false) { ExpressiveCallOverlay(window) } }
+            await("the call") { hasDescription("收起通话") && has("林晓") }
+            await("words that can be read at night, video $video") {
+                val shot = screen()
+                try {
+                    listOf("林晓", "静音").all { word ->
+                        val box = nodes().first { it.text?.toString() == word }.box()
+                        (box.top until box.bottom).any { y -> (box.left until box.right).any { x -> shot.getPixel(x, y) == ExpressiveDarkColors.onSurface.toArgb() } }
+                    }
+                } finally { shot.recycle() }
+            }
+            keepShot("call-${if (video) "video" else "voice"}-dark")
+            await("light or not, video $video") { onMain { window.onPicture } == video }
+            tapDescription("收起通话")
+            await("the page again") { onMain { window.aside != null && !window.onPicture } }
+        }
+    } finally {
+        show(activity) { Text("通话结束") }
+        settle()
+        runOnMainSync { put(null, "sharedInstance", null) }
+    }
 
     // An invitation needs no account to be shown.
     val before = VoIPGroupNotification.currentState

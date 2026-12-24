@@ -61,6 +61,11 @@ internal fun AskDialog(
     dismissButton = { TextButton(onClick = onDismiss) { Text(Ex.cancel) } }
 )
 
+/** What a button of a page opens. A chat has the colour that menus have elsewhere, so these are of the next one. */
+@Composable
+internal fun PageMenu(open: Boolean, onClose: () -> Unit, content: @Composable ColumnScope.() -> Unit) =
+    DropdownMenu(open, onClose, containerColor = MaterialTheme.colorScheme.surfaceContainerHigh, content = content)
+
 /**
  * What closes a window in which something can be changed: at once as long as nothing was [changed], otherwise after a question.
  * A finger beside the window must not take away what was typed.

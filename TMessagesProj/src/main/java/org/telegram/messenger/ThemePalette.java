@@ -173,6 +173,13 @@ public final class ThemePalette {
             115, 116, 117, 118, 119, 120, 121
     };
 
+    // Those who have no picture, by the order of the keys: red, orange, violet, green, cyan, blue and pink. They are the same by day and night.
+    private static final int[] AVATAR_COLORS = {
+            0xFFFF845E, 0xFFFEBB5B, 0xFFB694F9, 0xFF9AD164, 0xFF5BCBE3, 0xFF5CAFFA, 0xFFFF8AAC,
+            0xFFD45246, 0xFFF68136, 0xFF6C61DF, 0xFF46BA43, 0xFF359AD4, 0xFF408ACF, 0xFFD95574,
+            0xFFCC5049, 0xFFD67722, 0xFF955CDB, 0xFF40A920, 0xFF309EBA, 0xFF368AD1, 0xFFC7508B
+    };
+
     private ThemePalette() {
     }
 
@@ -199,6 +206,9 @@ public final class ThemePalette {
     }
 
     private static int getDefaultColor(int key) {
+        if (key >= keys_avatar_background[0] && key < keys_avatar_background[0] + AVATAR_COLORS.length) {
+            return AVATAR_COLORS[key - keys_avatar_background[0]];
+        }
         switch (key) {
             case key_text_RedBold:
             case key_text_RedRegular:

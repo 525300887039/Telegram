@@ -96,7 +96,7 @@ internal fun LinkPreviewCard(media: CachedMedia, onOpen: (() -> Unit)?, onLongPr
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     if (media.site.isNotEmpty()) Text(media.site, style = MaterialTheme.typography.labelMedium, color = accent, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (media.title.isNotEmpty()) Text(media.title, style = MaterialTheme.typography.titleSmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    if (media.detail.isNotEmpty()) Text(media.detail, style = MaterialTheme.typography.bodySmall, color = LocalContentColor.current.copy(alpha = 0.75f), maxLines = 5, overflow = TextOverflow.Ellipsis)
+                    if (media.detail.isNotEmpty()) Text(media.detail, style = MaterialTheme.typography.bodySmall, color = LocalContentColor.current.copy(alpha = 0.85f), maxLines = 5, overflow = TextOverflow.Ellipsis)
                 }
                 if (media.link?.small == true) SmallLinkPicture(media)
             }

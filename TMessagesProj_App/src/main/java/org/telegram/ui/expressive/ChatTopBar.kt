@@ -119,7 +119,7 @@ internal fun ChatTools(
     )
     Box {
         IconButton(onClick = { left = unsent(); open = true }) { Icon(ExpressiveIcons.MoreVert, contentDescription = "更多会话操作") }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        PageMenu(open, { open = false }) {
             actions.forEach { (label, icon, run) ->
                 DropdownMenuItem(text = { Text(label) }, leadingIcon = { Icon(icon, null, Modifier.size(20.dp)) }, onClick = { open = false; run() })
             }

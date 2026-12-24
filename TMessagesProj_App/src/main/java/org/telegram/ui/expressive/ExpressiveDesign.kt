@@ -1,8 +1,12 @@
 package org.telegram.ui.expressive
 
+import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -132,6 +136,64 @@ internal val ExpressiveTypography = Typography(
     labelSmall = TextStyle(fontSize = 11.sp, lineHeight = 15.sp, fontWeight = FontWeight.Medium)
 )
 
+/** Pale containers by day and deep ones at night, of the tones that the system mixes its colours from. */
+@RequiresApi(Build.VERSION_CODES.S)
+private fun usualContainers(context: Context, dark: Boolean): ColorScheme {
+    fun tone(id: Int) = Color(context.getColor(id))
+    return if (dark) ExpressiveDarkColors.copy(
+        primaryContainer = tone(android.R.color.system_accent1_700), onPrimaryContainer = tone(android.R.color.system_accent1_100),
+        secondaryContainer = tone(android.R.color.system_accent2_700), onSecondaryContainer = tone(android.R.color.system_accent2_100),
+        tertiaryContainer = tone(android.R.color.system_accent3_700), onTertiaryContainer = tone(android.R.color.system_accent3_100)
+    ) else ExpressiveLightColors.copy(
+        primaryContainer = tone(android.R.color.system_accent1_100), onPrimaryContainer = tone(android.R.color.system_accent1_900),
+        secondaryContainer = tone(android.R.color.system_accent2_100), onSecondaryContainer = tone(android.R.color.system_accent2_900),
+        tertiaryContainer = tone(android.R.color.system_accent3_100), onTertiaryContainer = tone(android.R.color.system_accent3_900)
+    )
+}
+
+/**
+ * The accent stands on cards and bubbles as well as on pages. Some systems give containers of a middle tone, on which it cannot
+ * be read. Then those of [usual] are taken.
+ */
+internal fun ColorScheme.withReadableContainers(usual: ColorScheme): ColorScheme =
+    if (listOf(primaryContainer, secondaryContainer, tertiaryContainer, errorContainer).all { contrast(primary, it) >= READABLE }) this
+    else copy(
+        primaryContainer = usual.primaryContainer, onPrimaryContainer = usual.onPrimaryContainer,
+        secondaryContainer = usual.secondaryContainer, onSecondaryContainer = usual.onSecondaryContainer,
+        tertiaryContainer = usual.tertiaryContainer, onTertiaryContainer = usual.onTertiaryContainer,
+        errorContainer = usual.errorContainer, onErrorContainer = usual.onErrorContainer
+    )
+
+/** What was chosen about the colours. All that a window shows goes by it: the page, the lines above it, and a call. */
+@Stable
+internal class ThemeChoice(private val prefs: SharedPreferences) {
+    private var chosenMode by mutableStateOf(
+        ExpressiveThemeMode.entries.firstOrNull { it.name == prefs.getString("theme_mode", null) } ?: when {
+            !prefs.contains("dark") -> ExpressiveThemeMode.System
+            prefs.getBoolean("dark", false) -> ExpressiveThemeMode.Dark
+            else -> ExpressiveThemeMode.Light
+        }
+    )
+    private var chosenDynamic by mutableStateOf(prefs.getBoolean("dynamic_color", true))
+
+    var mode: ExpressiveThemeMode
+        get() = chosenMode
+        set(value) { chosenMode = value; prefs.edit().putString("theme_mode", value.name).apply() }
+    var dynamicColor: Boolean
+        get() = chosenDynamic
+        set(value) { chosenDynamic = value; prefs.edit().putBoolean("dynamic_color", value).apply() }
+
+    val dark: Boolean
+        @Composable get() = when (mode) {
+            ExpressiveThemeMode.System -> isSystemInDarkTheme()
+            ExpressiveThemeMode.Light -> false
+            ExpressiveThemeMode.Dark -> true
+        }
+}
+
+@Composable
+internal fun ExpressiveTheme(theme: ThemeChoice, content: @Composable () -> Unit) = ExpressiveTheme(theme.dark, theme.dynamicColor, content)
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun ExpressiveTheme(dark: Boolean, dynamicColor: Boolean = true, content: @Composable () -> Unit) {
@@ -142,7 +204,7 @@ internal fun ExpressiveTheme(dark: Boolean, dynamicColor: Boolean = true, conten
     val scheme = remember(dark, dynamicColor, context, configuration) {
         when {
             dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-                if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+                (if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)).withReadableContainers(usualContainers(context, dark))
             dark -> ExpressiveDarkColors
             else -> ExpressiveLightColors
         }

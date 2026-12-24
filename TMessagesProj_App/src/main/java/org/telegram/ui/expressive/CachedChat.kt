@@ -1617,7 +1617,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                             }
                         } else Surface(
                             shape = bubbleShape,
-                            color = colors?.paper ?: MaterialTheme.colorScheme.surface,
+                            color = colors?.paper ?: otherBubbleColor(),
                             contentColor = colors?.ink ?: MaterialTheme.colorScheme.onSurface,
                             border = if (isSelected || marked) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
                             modifier = (if (message.inlineKeyboard.isEmpty() || message.media != null) Modifier else Modifier.fillMaxWidth())

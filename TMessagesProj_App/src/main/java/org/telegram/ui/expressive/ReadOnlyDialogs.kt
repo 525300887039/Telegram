@@ -568,7 +568,7 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                 }
                 Box {
                     BarButton(ExpressiveIcons.MoreVert, "更多操作", !busy) { more = true }
-                    DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+                    PageMenu(more, { more = false }) {
                         @Composable
                         fun item(label: String, icon: ImageVector, tint: Color = LocalContentColor.current, onClick: () -> Unit) = DropdownMenuItem(
                             text = { Text(label, color = tint) },

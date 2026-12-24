@@ -441,7 +441,7 @@ private fun ProfileMenu(snapshot: ProfileSnapshot, blocked: Boolean, enabled: Bo
     ChatBarTools {
         Box {
             BarButton(ExpressiveIcons.MoreVert, "更多操作") { open = true }
-            DropdownMenu(open, { open = false }) {
+            PageMenu(open, { open = false }) {
                 if (onSecretChat != null) Entry(ExpressiveIcons.Shield, "私密聊天", onClick = onSecretChat)
                 if (person) Entry(ExpressiveIcons.Block, if (blocked) "解除屏蔽" else "屏蔽用户", danger = !blocked, onClick = onBlock)
                 if (leave != null) Entry(ExpressiveIcons.Delete, leave, danger = true, onClick = onLeave)

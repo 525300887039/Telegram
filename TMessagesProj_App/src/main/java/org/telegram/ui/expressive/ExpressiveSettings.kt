@@ -1,5 +1,8 @@
 package org.telegram.ui.expressive
 
+import android.app.UiModeManager
+import android.content.Context
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -29,6 +32,18 @@ internal enum class ExpressiveThemeMode(val label: String) {
     System("跟随系统"),
     Light("浅色"),
     Dark("深色")
+}
+
+/** The system draws the first moment of the app and its windows for dates and times, and goes by what it is told here. It remembers it. */
+internal fun tellSystemTheme(context: Context, mode: ExpressiveThemeMode) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+    context.getSystemService(UiModeManager::class.java)?.setApplicationNightMode(
+        when (mode) {
+            ExpressiveThemeMode.System -> UiModeManager.MODE_NIGHT_AUTO
+            ExpressiveThemeMode.Light -> UiModeManager.MODE_NIGHT_NO
+            ExpressiveThemeMode.Dark -> UiModeManager.MODE_NIGHT_YES
+        }
+    )
 }
 
 internal data class SettingsAccountInfo(
@@ -188,7 +203,7 @@ internal fun <T : Any> MenuLine(title: String, choices: List<T>, chosen: T?, lab
         end = {
             Box(contentAlignment = Alignment.CenterEnd) {
                 if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else if (chosen != null) LineValue(label(chosen))
-                DropdownMenu(open, { open = false }) {
+                PageMenu(open, { open = false }) {
                     choices.forEach { choice ->
                         DropdownMenuItem(
                             text = { Text(label(choice)) },

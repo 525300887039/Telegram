@@ -1037,12 +1037,21 @@ public class NotificationsController extends BaseController implements Notificat
         LocalAdFilter filter = LocalAdFilter.getInstance(account);
         ArrayList<TLRPC.Message> rows = new ArrayList<>();
         if (messages != null) rows.addAll(messages);
+        HashMap<TLRPC.Message, TLRPC.Message> known = new HashMap<>();
         if (pushes != null) {
             for (MessageObject push : pushes) {
-                if (filter.canFilter(push) && push.messageOwner.peer_id != null) rows.add(push.messageOwner);
+                if (!filter.canFilter(push) || push.messageOwner.peer_id == null) continue;
+                TLRPC.Message part = LocalAdFilter.knownPart(push);
+                known.put(part, push.messageOwner);
+                rows.add(part);
             }
         }
-        return filter.hiddenInBatch(0, rows, true);
+        HashSet<TLRPC.Message> blocked = new HashSet<>();
+        for (TLRPC.Message row : filter.hiddenInBatch(0, rows, true)) {
+            TLRPC.Message push = known.get(row);
+            blocked.add(push == null ? row : push);
+        }
+        return blocked;
     }
 
     // A generic FCM preview can already be visible when the caption or an edit reaches us.
@@ -1512,12 +1521,8 @@ public class NotificationsController extends BaseController implements Notificat
             LongSparseArray<Boolean> settingsCache = new LongSparseArray<>();
             Set<TLRPC.Message> blocked = blockedNotifications(currentAccount, messages, push);
             HashSet<Pair<Long, Integer>> blockedIds = new HashSet<>();
-            LongSparseIntArray removed = new LongSparseIntArray();
-            HashSet<Long> surviving = new HashSet<>(), filteredDialogs = new HashSet<>();
             for (TLRPC.Message row : blocked) {
-                long dialog = MessageObject.getDialogId(row);
-                filteredDialogs.add(dialog);
-                if (row.id != 0) blockedIds.add(new Pair<>(dialog, row.id));
+                if (row.id != 0) blockedIds.add(new Pair<>(MessageObject.getDialogId(row), row.id));
             }
 
             if (messages != null) {
@@ -1526,12 +1531,7 @@ public class NotificationsController extends BaseController implements Notificat
                     if (message == null || message.peer_id == null) {
                         continue;
                     }
-                    long dialog = MessageObject.getDialogId(message);
-                    if (blocked.contains(message) || blockedIds.contains(new Pair<>(dialog, message.id))) {
-                        removed.put(dialog, removed.get(dialog) + 1);
-                        continue;
-                    }
-                    surviving.add(dialog);
+                    if (blocked.contains(message) || blockedIds.contains(new Pair<>(MessageObject.getDialogId(message), message.id))) continue;
                     if (message.fwd_from != null && message.fwd_from.imported ||
                             message.action instanceof TLRPC.TL_messageActionSetMessagesTTL ||
                             message.silent && (message.action instanceof TLRPC.TL_messageActionContactSignUp || message.action instanceof TLRPC.TL_messageActionUserJoined)) {
@@ -1590,10 +1590,8 @@ public class NotificationsController extends BaseController implements Notificat
                 if (!value) {
                     continue;
                 }
-                int count = dialogs.valueAt(a) - removed.get(dialog_id);
-                // Persisted previews are counted separately below. A blocked preview alone must not
-                // resurrect the cached dialog count when there are no surviving ordinary rows.
-                if (count <= 0 || filteredDialogs.contains(dialog_id) && !surviving.contains(dialog_id)) continue;
+                // Hidden ads count, as they do in the chat list and while the app runs. Only their notification is left out.
+                int count = dialogs.valueAt(a);
                 pushDialogs.put(dialog_id, count);
                 if (getMessagesController().isCommunity(dialog_id)) {
 

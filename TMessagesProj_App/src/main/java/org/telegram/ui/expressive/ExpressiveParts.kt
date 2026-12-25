@@ -2,6 +2,7 @@ package org.telegram.ui.expressive
 
 import android.os.Build
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
@@ -16,6 +17,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -28,6 +30,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import java.io.File
 
 // What more than one page needs, so that the same thing looks the same and works the same wherever it is.
@@ -37,7 +40,8 @@ internal val PAGE_EDGE = 14.dp
 
 /**
  * Asks before something is done. The button at the right says what that is, in red if it cannot be taken back. The one at the
- * left leaves everything as it is.
+ * left leaves everything as it is. With [typing] there is a field in it, and it keeps clear of the keyboard, which would cover
+ * the buttons otherwise.
  */
 @Composable
 internal fun AskDialog(
@@ -47,19 +51,28 @@ internal fun AskDialog(
     onDismiss: () -> Unit,
     dangerous: Boolean = false,
     enabled: Boolean = true,
+    typing: Boolean = false,
     content: (@Composable () -> Unit)? = null
-) = AlertDialog(
-    onDismissRequest = onDismiss,
-    title = { Text(title) },
-    text = content,
-    confirmButton = {
-        TextButton(
-            onClick = onAction, enabled = enabled,
-            colors = if (dangerous) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors()
-        ) { Text(action) }
-    },
-    dismissButton = { TextButton(onClick = onDismiss) { Text(Ex.cancel) } }
-)
+) {
+    val leave by rememberUpdatedState(onDismiss)
+    // The system does not always move a small window out of the way. One that fills the screen knows where the keyboard is.
+    val place = if (!typing) Modifier else Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { leave() } }
+        .safeDrawingPadding().padding(horizontal = 24.dp, vertical = 16.dp).wrapContentSize().pointerInput(Unit) { detectTapGestures {} }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = place,
+        properties = if (typing) DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false) else DialogProperties(),
+        title = { if (typing) ClearSystemBars(); Text(title) },
+        text = content,
+        confirmButton = {
+            TextButton(
+                onClick = onAction, enabled = enabled,
+                colors = if (dangerous) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors()
+            ) { Text(action) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(Ex.cancel) } }
+    )
+}
 
 /** What a button of a page opens. A chat has the colour that menus have elsewhere, so these are of the next one. */
 @Composable

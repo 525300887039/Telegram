@@ -1893,7 +1893,7 @@ public class MessagesStorage extends BaseController {
                 state.bindString(8, message.localUserName);
             }
             state.bindInteger(9, (message.localType == 2 ? 1 : 0) | (message.localChannel ? 2 : 0) |
-                    (message.messageOwner.from_scheduled ? 4 : 0));
+                    (message.messageOwner.from_scheduled ? 4 : 0) | (message.localNoText ? 8 : 0));
             state.bindLong(10, NotificationsController.notificationTopic(message));
             state.bindInteger(11, message.isStoryReactionPush ? 2 : message.isReactionPush ? 1 : 0);
             state.step();
@@ -4881,6 +4881,7 @@ public class MessagesStorage extends BaseController {
 
                 MessageObject messageObject = new MessageObject(account, message, messageText, name, userName, (flags & 1) != 0, (flags & 2) != 0, (message.flags & 0x80000000) != 0, false);
                 messageObject.notificationTopicId = topicId;
+                messageObject.localNoText = (flags & 8) != 0;
                 final int is_reaction = cursor.intValue(10);
                 messageObject.isReactionPush = is_reaction == 1;
                 messageObject.isStoryReactionPush = is_reaction == 2;

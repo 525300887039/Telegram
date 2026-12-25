@@ -32,6 +32,8 @@ internal enum class ComposerPanel { Attach, Emoji, Bot }
 internal class ChatScreenState {
     var actionError by mutableStateOf<String?>(null)
     var feedback by mutableStateOf<String?>(null)
+    /** A message somebody went to that is not there, as it is hidden. */
+    var hiddenAd by mutableStateOf<TLRPC.Message?>(null)
 
     // Messages
     var actionTarget by mutableStateOf<CachedMessage?>(null)

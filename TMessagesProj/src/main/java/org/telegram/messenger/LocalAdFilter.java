@@ -50,7 +50,7 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
             this.timestamp = timestamp;
             this.secret = secret || DialogObject.isEncryptedDialog(dialogId);
             this.preview = redactPreview(preview, this.secret);
-            this.dialogTitle = title == null ? "" : title;
+            this.dialogTitle = this.secret || title == null ? "" : title;
         }
     }
 
@@ -109,11 +109,12 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
         final Index hidden = new Index(), allowed = new Index();
         final List<AdFilterMatcher.Rule> rules = new ArrayList<>();
         final List<Record> manual = new ArrayList<>(), logs = new ArrayList<>();
-        final Set<Key> logged = new HashSet<>();
         int enabled;
+        boolean logFull;
     }
 
     private static final int DATABASE_VERSION = 1;
+    public static final int LOG_LIMIT = 500;
     private static final LocalAdFilter[] instances = new LocalAdFilter[UserConfig.MAX_ACCOUNT_COUNT];
     private static final Evaluation VISIBLE = new Evaluation(Visibility.VISIBLE, 0);
     private static final Evaluation MANUAL = new Evaluation(Visibility.HIDDEN_MANUAL, 0);
@@ -123,6 +124,10 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
         @Override protected boolean removeEldestEntry(Map.Entry<Key, Long> eldest) { return size() > 256; }
     };
     private final Map<Key, Record> pending = new LinkedHashMap<>();
+    // What was entered in the log since the rules changed. An open chat asks about the same messages again and again.
+    private final Set<Key> noted = Collections.newSetFromMap(new LinkedHashMap<Key, Boolean>() {
+        @Override protected boolean removeEldestEntry(Map.Entry<Key, Boolean> eldest) { return size() > 4096; }
+    });
     private volatile Snapshot snapshot = new Snapshot();
     private volatile UserConfig.Login owner;
     private volatile int revision;
@@ -147,12 +152,12 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
         db.execSQL("CREATE TABLE hidden_messages (dialog_id INTEGER NOT NULL, mid INTEGER NOT NULL, grouped_id INTEGER NOT NULL DEFAULT 0, hidden_at INTEGER NOT NULL, preview TEXT NOT NULL DEFAULT '', dialog_title TEXT NOT NULL DEFAULT '', is_secret INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(dialog_id, mid))");
         db.execSQL("CREATE INDEX hidden_messages_group_idx ON hidden_messages(dialog_id, grouped_id)");
-        db.execSQL("CREATE TABLE ad_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, scope_dialog_id INTEGER NOT NULL, kind INTEGER NOT NULL, pattern TEXT NOT NULL, display_label TEXT NOT NULL, simhash INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, hit_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, UNIQUE(scope_dialog_id, kind, pattern))");
+        db.execSQL("CREATE TABLE ad_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, scope_dialog_id INTEGER NOT NULL, kind INTEGER NOT NULL, pattern TEXT NOT NULL, display_label TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, hit_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, UNIQUE(scope_dialog_id, kind, pattern))");
         db.execSQL("CREATE TABLE allowed_messages (dialog_id INTEGER NOT NULL, mid INTEGER NOT NULL, grouped_id INTEGER NOT NULL DEFAULT 0, allowed_at INTEGER NOT NULL, PRIMARY KEY(dialog_id, mid))");
         db.execSQL("CREATE INDEX allowed_messages_group_idx ON allowed_messages(dialog_id, grouped_id)");
         db.execSQL("CREATE TABLE blocked_log (dialog_id INTEGER NOT NULL, mid INTEGER NOT NULL, grouped_id INTEGER NOT NULL DEFAULT 0, rule_id INTEGER NOT NULL, blocked_at INTEGER NOT NULL, preview TEXT NOT NULL DEFAULT '', dialog_title TEXT NOT NULL DEFAULT '', is_secret INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(dialog_id, mid))");
         db.execSQL("CREATE INDEX blocked_log_time_idx ON blocked_log(blocked_at DESC)");
-        // Key-only receipts keep the hit counter idempotent even after the preview is evicted.
+        // Key-only receipts keep the hit counter idempotent even after the preview is evicted, and know all that was hidden.
         db.execSQL("CREATE TABLE counted_hits (dialog_id INTEGER NOT NULL, mid INTEGER NOT NULL, PRIMARY KEY(dialog_id, mid))");
     }
 
@@ -189,11 +194,11 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
 
     private static Snapshot readSnapshot(SQLiteDatabase db) {
         Snapshot result = new Snapshot();
-        try (Cursor c = db.rawQuery("SELECT id, scope_dialog_id, kind, pattern, display_label, simhash, enabled, hit_count, created_at FROM ad_rules ORDER BY id DESC", null)) {
+        try (Cursor c = db.rawQuery("SELECT id, scope_dialog_id, kind, pattern, display_label, enabled, hit_count, created_at FROM ad_rules ORDER BY id DESC", null)) {
             while (c.moveToNext()) {
-                boolean enabled = c.getInt(6) != 0;
+                boolean enabled = c.getInt(5) != 0;
                 result.rules.add(new AdFilterMatcher.Rule(c.getLong(0), c.getLong(1), c.getInt(2), c.getString(3),
-                        c.getString(4), c.getLong(5), enabled, c.getInt(7), c.getLong(8)));
+                        c.getString(4), enabled, c.getInt(6), c.getLong(7)));
                 if (enabled) result.enabled++;
             }
         }
@@ -205,7 +210,12 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
         return result;
     }
 
+    /** Reads what is hidden now, with an album as a single entry. */
     private static void readRecords(SQLiteDatabase db, Snapshot result, boolean log) {
+        List<Record> records = log ? result.logs : result.manual;
+        Map<Key, Integer> albums = new HashMap<>();
+        Map<Long, AdFilterMatcher.Rule> rules = new HashMap<>();
+        for (AdFilterMatcher.Rule rule : result.rules) rules.put(rule.id, rule);
         String sql = "SELECT dialog_id, mid, grouped_id, preview, dialog_title, is_secret, " + (log ?
                 "rule_id, blocked_at FROM blocked_log ORDER BY blocked_at DESC, rowid DESC" :
                 "0, hidden_at FROM hidden_messages ORDER BY hidden_at DESC, rowid DESC");
@@ -214,20 +224,27 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
                 Record row = new Record(c.getLong(0), c.getInt(1), c.getLong(2), c.getLong(6), c.getLong(7),
                         c.getString(3), c.getString(4), c.getInt(5) != 0);
                 if (log) {
-                    result.logged.add(new Key(row.dialogId, row.mid));
-                    result.logs.add(row);
+                    // What a rule had hidden is back in view once the rule is off, gone or for another chat.
+                    AdFilterMatcher.Rule rule = rules.get(row.ruleId);
+                    if (rule == null || !rule.covers(row.dialogId)) continue;
                 } else {
                     result.hidden.add(row.dialogId, row.mid, row.groupedId);
-                    result.manual.add(row);
                 }
+                Integer shown = row.groupedId == 0 ? null : albums.putIfAbsent(new Key(row.dialogId, row.groupedId), records.size());
+                if (shown == null) records.add(row);
+                else if (records.get(shown).preview.isEmpty()) records.set(shown, row); // The one with the caption says more.
             }
+            if (log) result.logFull = c.getCount() >= LOG_LIMIT;
         }
     }
 
+    /** Another number whenever other messages may be hidden than before. */
     public int getRevision() { return revision; }
     public List<AdFilterMatcher.Rule> getAllRules() { return Collections.unmodifiableList(snapshot.rules); }
     public List<Record> getHiddenMessages() { return Collections.unmodifiableList(snapshot.manual); }
     public List<Record> getBlockedLogs() { return Collections.unmodifiableList(snapshot.logs); }
+    /** Whether the oldest entries had to go. Clearing the log brings back their messages as well. */
+    public boolean isLogFull() { return snapshot.logFull; }
     public Summary getSummary() {
         Snapshot state = snapshot;
         return new Summary(state.enabled, state.manual.size(), state.logs.size());
@@ -244,14 +261,18 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
     }
 
     private Evaluation evaluate(long dialogId, List<TLRPC.Message> messages, boolean notification) {
+        int asked = revision;
         Snapshot state = snapshot;
         if (!SharedConfig.localAdFilterEnabled || messages.isEmpty() || state.enabled == 0 && state.manual.isEmpty()) return VISIBLE;
-        boolean allowed = false, manual = false;
+        UserConfig.Login login = owner;
+        // The rules are for what others send. A message of one's own can still be on its way, or have failed.
+        boolean allowed = false, manual = false, own = login != null && dialogId == login.userId;
         for (TLRPC.Message message : messages) {
             allowed |= state.allowed.contains(dialogId, message);
             manual |= state.hidden.contains(dialogId, message);
+            own |= message.out;
         }
-        if (allowed || manual || state.enabled == 0) {
+        if (allowed || manual || own || state.enabled == 0) {
             return visibility(true, allowed, manual, false) == Visibility.HIDDEN_MANUAL ? MANUAL : VISIBLE;
         }
         long group = messages.get(0).grouped_id;
@@ -270,16 +291,15 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
             ruleId = result.ruleId;
         }
         synchronized (memoryLock) {
-            if (state != snapshot) return new Evaluation(Visibility.HIDDEN_RULE, ruleId);
+            if (asked != revision) return new Evaluation(Visibility.HIDDEN_RULE, ruleId);
             if (album != null) recentAlbums.put(album, ruleId);
             boolean start = pending.isEmpty();
             for (TLRPC.Message message : messages) {
                 Key key = new Key(dialogId, message.id);
-                // Anonymous pushes have no stable ID. Wait for the resolved message before counting it.
-                if (message.id == 0 || state.logged.contains(key) || pending.containsKey(key)) continue;
-                boolean secret = DialogObject.isEncryptedDialog(dialogId) || DialogObject.isEncryptedDialog(message.dialog_id);
+                // Pushes can lack a stable ID, or the text. Wait for the resolved message before counting it.
+                if (message.id == 0 || notification && message.message == null || !noted.add(key)) continue;
                 pending.put(key, new Record(dialogId, message.id, message.grouped_id, ruleId, System.currentTimeMillis(),
-                        message.message, secret ? "" : DialogObject.getName(currentAccount, dialogId), secret));
+                        message.message, DialogObject.getName(currentAccount, dialogId), DialogObject.isEncryptedDialog(message.dialog_id)));
             }
             if (start && !pending.isEmpty()) Utilities.globalQueue.postRunnable(this::flushLogs, 100);
         }
@@ -298,7 +318,22 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
 
     public boolean shouldBlockNotification(MessageObject row) {
         return SharedConfig.adFilterBlockNotifications && canFilter(row) &&
-                evaluate(row.getDialogId(), Collections.singletonList(row.messageOwner), true).isHidden();
+                evaluate(row.getDialogId(), Collections.singletonList(knownPart(row)), true).isHidden();
+    }
+
+    /** A push that keeps the text back has words about the message and its chat in place of it. No rule is about those. */
+    static TLRPC.Message knownPart(MessageObject row) {
+        TLRPC.Message push = row.messageOwner;
+        if (!row.localNoText) return push;
+        TLRPC.TL_message known = new TLRPC.TL_message();
+        known.id = push.id;
+        known.dialog_id = push.dialog_id;
+        known.peer_id = push.peer_id;
+        known.from_id = push.from_id;
+        known.grouped_id = push.grouped_id;
+        known.post = push.post;
+        known.out = push.out;
+        return known;
     }
 
     boolean canFilter(MessageObject row) {
@@ -346,9 +381,10 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
             if (invalidate) {
                 recentAlbums.clear();
                 pending.clear();
+                noted.clear();
             }
             snapshot = next;
-            revision++;
+            if (invalidate) revision++;
         }
     }
 
@@ -359,7 +395,7 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
             flushLogs();
             transact(change, true);
         }
-        postChanged();
+        post(NotificationCenter.adFilterChanged);
     }
 
     private static void saveRecord(SQLiteDatabase db, Record row) {
@@ -376,8 +412,26 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
         } else {
             values.put("rule_id", row.ruleId);
             values.put("blocked_at", row.timestamp);
-            db.insertOrThrow("blocked_log", null, values);
+            // The rule that hid the message before can be off or gone by now.
+            if (db.insertWithOnConflict("blocked_log", null, values, SQLiteDatabase.CONFLICT_IGNORE) == -1) {
+                db.execSQL("UPDATE blocked_log SET rule_id=? WHERE dialog_id=? AND mid=?", new Object[]{row.ruleId, row.dialogId, row.mid});
+            }
         }
+    }
+
+    private static void countHit(SQLiteDatabase db, Record row) {
+        ContentValues receipt = new ContentValues();
+        receipt.put("dialog_id", row.dialogId);
+        receipt.put("mid", row.mid);
+        if (db.insertWithOnConflict("counted_hits", null, receipt, SQLiteDatabase.CONFLICT_IGNORE) == -1) return;
+        if (row.groupedId != 0) {
+            // An album is one ad, however many pictures it has. They can come one by one.
+            try (Cursor c = db.rawQuery("SELECT 1 FROM blocked_log WHERE dialog_id=? AND grouped_id=? LIMIT 1",
+                    new String[]{String.valueOf(row.dialogId), String.valueOf(row.groupedId)})) {
+                if (c.moveToNext()) return;
+            }
+        }
+        db.execSQL("UPDATE ad_rules SET hit_count = hit_count + 1 WHERE id = ?", new Object[]{row.ruleId});
     }
 
     private void flushLogs() {
@@ -390,17 +444,14 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
             try {
                 transact(db -> {
                     for (Record row : batch.values()) {
-                        ContentValues receipt = new ContentValues();
-                        receipt.put("dialog_id", row.dialogId);
-                        receipt.put("mid", row.mid);
-                        if (db.insertWithOnConflict("counted_hits", null, receipt, SQLiteDatabase.CONFLICT_IGNORE) == -1) continue;
+                        countHit(db, row);
                         saveRecord(db, row);
-                        db.execSQL("UPDATE ad_rules SET hit_count = hit_count + 1 WHERE id = ?", new Object[]{row.ruleId});
                     }
-                    db.execSQL("DELETE FROM blocked_log WHERE rowid IN (SELECT rowid FROM blocked_log ORDER BY blocked_at DESC, rowid DESC LIMIT -1 OFFSET 500)");
+                    db.execSQL("DELETE FROM blocked_log WHERE rowid IN (SELECT rowid FROM blocked_log ORDER BY blocked_at DESC, rowid DESC LIMIT -1 OFFSET " + LOG_LIMIT + ")");
                 }, false);
             } catch (Exception failure) {
                 FileLog.e(failure);
+                synchronized (memoryLock) { noted.removeAll(batch.keySet()); }
                 return;
             } finally {
                 synchronized (memoryLock) {
@@ -408,9 +459,9 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
                     if (!pending.isEmpty()) Utilities.globalQueue.postRunnable(this::flushLogs, 100);
                 }
             }
-            if (Collections.disjoint(snapshot.logged, batch.keySet())) return;
         }
-        postChanged();
+        // Nothing is hidden or shown by this. Only a page with the log has to hear of it.
+        post(NotificationCenter.adFilterLogged);
     }
 
     private static void remove(SQLiteDatabase db, String table, long dialog, int mid, long group) {
@@ -451,7 +502,6 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
         ContentValues values = new ContentValues();
         values.put("enabled", 1);
         values.put("display_label", rule.displayLabel);
-        values.put("simhash", rule.simhash);
         if (db.update("ad_rules", values, "scope_dialog_id=? AND kind=? AND pattern=?",
                 new String[]{String.valueOf(rule.scopeDialogId), String.valueOf(rule.kind), pattern}) != 0) return false;
         values.put("scope_dialog_id", rule.scopeDialogId);
@@ -511,11 +561,14 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
 
     public void clearAllHiddenAndLogs() {
         write(db -> {
+            Object[] now = {System.currentTimeMillis()};
+            // The log has only the latest of what the rules hid, the receipts have all of it.
+            db.execSQL("INSERT OR IGNORE INTO allowed_messages SELECT dialog_id, mid, 0, ? FROM counted_hits", now);
             for (String table : new String[]{"hidden_messages", "blocked_log"}) {
-                db.execSQL("INSERT OR REPLACE INTO allowed_messages SELECT dialog_id, mid, grouped_id, ? FROM " + table,
-                        new Object[]{System.currentTimeMillis()});
+                db.execSQL("INSERT OR REPLACE INTO allowed_messages SELECT dialog_id, mid, grouped_id, ? FROM " + table, now);
                 db.delete(table, null, null);
             }
+            db.delete("counted_hits", null, null);
         });
     }
 
@@ -539,11 +592,11 @@ public final class LocalAdFilter extends SQLiteOpenHelper {
             }
             owner = null;
         }
-        postChanged();
+        post(NotificationCenter.adFilterChanged);
     }
 
-    private void postChanged() {
-        AndroidUtilities.runOnUIThread(() -> NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.adFilterChanged));
+    private void post(int event) {
+        AndroidUtilities.runOnUIThread(() -> NotificationCenter.getInstance(currentAccount).postNotificationName(event));
     }
 
     public static void setGlobalEnabled(boolean enabled) {

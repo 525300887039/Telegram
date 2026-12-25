@@ -99,7 +99,7 @@ internal fun ReadOnlyDialogsCheck.checkAdFilter(activity: Activity) {
         check(added == 2) { "Expected 2 rules added, got $added" }
         check(filterA.evaluate(dialogA, listOf(item10)).visibility == LocalAdFilter.Visibility.HIDDEN_MANUAL)
         check(filterA.evaluate(dialogA, listOf(item11)).visibility == LocalAdFilter.Visibility.HIDDEN_MANUAL)
-        check(filterA.hiddenMessages.size == 2) { "Expected 2 hidden records, got ${filterA.hiddenMessages.size}" }
+        check(filterA.hiddenMessages.size == 1) { "Expected a single record of the album, got ${filterA.hiddenMessages.size}" }
         check(filterA.allRules.size == 2) { "Expected 2 rules, got ${filterA.allRules.size}" }
 
         val item12 = msg(dialogA, 12, "#推广 第二条广告", entities = listOf(hashtagEntity("#推广 第二条广告", "#推广")))
@@ -307,6 +307,9 @@ internal fun ReadOnlyDialogsCheck.checkAdFilter(activity: Activity) {
 
         runOnMainSync { inSettings = false }
         await("restored message reappears in chat") { has(text1) && (has(text2) || has(text3)) }
+
+        // ---- Part D: What else goes on in chats with hidden ads ----
+        checkAdFilterChats(activity, account, store)
     } finally {
         runOnMainSync {
             runCatching { LocalAdFilter.getInstance(slot).clearAll() }

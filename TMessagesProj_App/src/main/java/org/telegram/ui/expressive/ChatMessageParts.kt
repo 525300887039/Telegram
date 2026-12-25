@@ -38,9 +38,9 @@ internal fun ReadingTime(text: String, onRead: () -> Unit) {
     }
 }
 
-/** What came of an action, above the messages, for as long as it takes to read. */
+/** What came of an action, above the messages, for as long as it takes to read. [action] is what can be done about it. */
 @Composable
-internal fun ChatNote(text: String, failed: Boolean, onClose: () -> Unit) {
+internal fun ChatNote(text: String, failed: Boolean, action: String? = null, onAction: () -> Unit = {}, onClose: () -> Unit) {
     ReadingTime(text, onClose)
     Surface(
         color = if (failed) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
@@ -50,7 +50,7 @@ internal fun ChatNote(text: String, failed: Boolean, onClose: () -> Unit) {
     ) {
         Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = onClose, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text(Ex.gotIt) }
+            TextButton(onClick = if (action == null) onClose else onAction, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text(action ?: Ex.gotIt) }
         }
     }
 }

@@ -1,6 +1,5 @@
 package org.telegram.ui.expressive
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -28,22 +27,11 @@ import java.util.Date
 
 @Composable
 internal fun AdFilterSettingsLine(slot: Int, open: () -> Unit) {
-    val revision = rememberAdFilterRevision(slot)
+    val revision = rememberAdFilterLogRevision(slot)
     val summary = remember(slot, revision) { LocalAdFilter.getInstance(slot).summary }
     val count = summary.hiddenCount + summary.blockedLogCount
     SettingsLine("广告过滤管理", about = "管理本机规则和已隐藏消息",
         value = if (SharedConfig.localAdFilterEnabled) "${summary.enabledRuleCount} 条规则 · $count 条已隐藏" else "已关闭", onClick = open)
-}
-
-private fun kindLabel(kind: Int) = when (kind) {
-    AdFilterMatcher.KIND_HASHTAG -> "#标签"
-    AdFilterMatcher.KIND_LINK_TARGET -> "链接"
-    AdFilterMatcher.KIND_MENTION -> "@账号"
-    AdFilterMatcher.KIND_FORWARD_FROM -> "转发来源"
-    AdFilterMatcher.KIND_VIA_BOT -> "机器人"
-    AdFilterMatcher.KIND_SENDER -> "发送人"
-    AdFilterMatcher.KIND_TEXT_SIMILAR -> "相似文案"
-    else -> "关键词"
 }
 
 private enum class HiddenSource(val label: String) { All("全部"), Manual("手动隐藏"), Blocked("规则拦截") }
@@ -87,7 +75,7 @@ private class FilterActions(val account: DialogAccount, private val scope: Corou
 
 @Composable
 internal fun ExpressiveAdFilterSettingsScreen(slot: Int) {
-    val revision = rememberAdFilterRevision(slot)
+    val revision = rememberAdFilterLogRevision(slot)
     val scope = rememberCoroutineScope()
     val actions = remember(slot) { FilterActions(DialogAccount.of(slot), scope) }
     val rules = remember(actions, revision) { actions.store.allRules }
@@ -134,7 +122,7 @@ internal fun ExpressiveAdFilterSettingsScreen(slot: Int) {
                     }
                     if (records.isNotEmpty()) ClearButton(ClearFilter.Messages, actions)
                     if (shown.isEmpty()) SettingsLine("暂无隐藏记录")
-                    else Text("保留最近 500 条规则拦截记录。恢复相册中的一条消息会恢复整个相册。",
+                    else if (actions.store.isLogFull) Text("只列出最近 ${LocalAdFilter.LOG_LIMIT} 条，更早的可用上面的按钮一起恢复。",
                         Modifier.padding(LINE_EDGE), style = MaterialTheme.typography.bodySmall)
                 }
                 items(shown, key = { "record/${if (it.ruleId == 0L) "m" else "b"}/${it.dialogId}/${it.mid}" }) { HiddenCard(it, byId[it.ruleId], actions) }
@@ -153,7 +141,7 @@ private fun ClearButton(what: ClearFilter, actions: FilterActions) {
 private fun RuleCard(rule: Rule, actions: FilterActions) {
     val label = adDialogTitle(actions.account.slot, rule.scopeDialogId)
     Card(Modifier.fillMaxWidth()) {
-        SwitchLine("${kindLabel(rule.kind)} · ${rule.displayLabel}", rule.enabled, "$label · 已拦截 ${rule.hitCount} 次", enabled = !actions.busy) {
+        SwitchLine("${adRuleKind(rule.kind)} · ${rule.displayLabel}", rule.enabled, "$label · 已拦截 ${rule.hitCount} 次", enabled = !actions.busy) {
             actions.apply { setRuleEnabled(rule.id, it) }
         }
         Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
@@ -168,7 +156,7 @@ private fun RuleCard(rule: Rule, actions: FilterActions) {
 @Composable
 private fun HiddenCard(row: LocalAdFilter.Record, rule: Rule?, actions: FilterActions) {
     val time = remember(row.timestamp) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(row.timestamp)) }
-    val source = if (row.ruleId == 0L) "手动隐藏" else "命中规则：${rule?.displayLabel ?: "已删除"}"
+    val source = if (row.ruleId == 0L) "手动隐藏" else "命中规则：${rule?.let { adRuleName(it.kind, it.displayLabel) } ?: "已删除"}"
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
             Text(row.dialogTitle.ifBlank { adDialogTitle(actions.account.slot, row.dialogId) }, style = MaterialTheme.typography.titleSmall)
@@ -185,8 +173,13 @@ private fun HiddenCard(row: LocalAdFilter.Record, rule: Rule?, actions: FilterAc
 
 @Composable
 private fun FilterDialogs(actions: FilterActions) {
-    val rule = actions.changeScope
-    if (actions.add || rule != null) EditRuleDialog(actions, rule)
+    if (actions.add) AddRuleDialog(actions)
+    actions.changeScope?.let { rule ->
+        ScopePicker(actions.account, rule.scopeDialogId, onClose = { actions.changeScope = null }) { dialog ->
+            actions.changeScope = null
+            if (dialog != rule.scopeDialogId) actions.apply("已更改范围") { setRuleScope(rule.id, dialog) }
+        }
+    }
     actions.clear?.let { what ->
         AskDialog("${what.label}？", "确认", onAction = {
             actions.clear = null
@@ -194,7 +187,7 @@ private fun FilterDialogs(actions: FilterActions) {
                 if (what == ClearFilter.Rules) clearAllRules() else clearAllHiddenAndLogs()
             }
         }, onDismiss = { actions.clear = null }, dangerous = true) {
-            Text(if (what == ClearFilter.Rules) "将删除本账号的所有本机规则，手动隐藏记录会保留。" else "恢复列表中的消息并清空记录，规则仍会拦截其他消息。")
+            Text(if (what == ClearFilter.Rules) "将删除本账号的所有本机规则，手动隐藏记录会保留。" else "恢复所有已隐藏的消息并清空记录，规则仍会拦截以后的广告。")
         }
     }
     actions.disable?.let { matched ->
@@ -202,59 +195,59 @@ private fun FilterDialogs(actions: FilterActions) {
             actions.disable = null
             actions.apply("已恢复显示，规则已停用") { setRuleEnabled(matched.id, false) }
         }, onDismiss = { actions.disable = null }) {
-            Text("消息已恢复显示。停用后，其他命中「${matched.displayLabel}」的消息也可重新显示。")
+            Text("消息已恢复显示。停用后，其他命中「${adRuleName(matched.kind, matched.displayLabel)}」的消息也可重新显示。")
         }
     }
 }
 
 @Composable
-private fun EditRuleDialog(actions: FilterActions, rule: Rule?) {
+private fun AddRuleDialog(actions: FilterActions) {
     var link by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
-    var dialog by remember { mutableLongStateOf(rule?.scopeDialogId ?: 0L) }
-    var query by remember { mutableStateOf("") }
-    val slot = actions.account.slot
-    val options = remember(slot) {
-        MessagesController.getInstance(slot).allDialogs.map { it.id }.filter { isSupportedDialogId(it) }.distinct()
-            .map { it to adDialogTitle(slot, it) }
-    }
-    val matches = remember(options, query) { options.filter { it.second.contains(query.trim(), ignoreCase = true) } }
+    var dialog by remember { mutableLongStateOf(0L) }
+    var picking by remember { mutableStateOf(false) }
     val pattern = if (link) AdFilterMatcher.normalizeLinkTarget(input) else AdFilterMatcher.foldForKeyword(input).trim()
-    val valid = if (rule == null) pattern.length >= 2 else dialog != rule.scopeDialogId
-    fun close() { actions.add = false; actions.changeScope = null }
-    AskDialog(if (rule == null) "添加规则" else "更改范围", "保存", onAction = {
+    val valid = pattern.length >= 2
+    AskDialog("添加规则", "保存", onAction = {
+        actions.add = false
         actions.apply("已保存规则") {
-            when {
-                rule != null -> setRuleScope(rule.id, dialog)
-                link -> addManualRule(dialog, AdFilterMatcher.KIND_LINK_TARGET, pattern, pattern)
-                else -> addManualRule(dialog, AdFilterMatcher.KIND_KEYWORD, pattern, input.trim())
+            if (link) addManualRule(dialog, AdFilterMatcher.KIND_LINK_TARGET, pattern, pattern)
+            else addManualRule(dialog, AdFilterMatcher.KIND_KEYWORD, pattern, input.trim())
+        }
+    }, onDismiss = { actions.add = false }, enabled = valid && !actions.busy, typing = true) {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ChoiceChip("关键词", !link) { link = false }
+                ChoiceChip("链接", link) { link = true }
+            }
+            OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text(if (link) "域名或完整链接" else "关键词（至少两个字符）") }, isError = input.isNotBlank() && !valid)
+            if (link) Text(if (valid) "匹配 $pattern" else "公共平台链接需包含路径，例如 t.me/promo_bot", style = MaterialTheme.typography.bodySmall)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ChoiceChip(adDialogTitle(actions.account.slot, 0L), dialog == 0L) { dialog = 0L }
+                ChoiceChip(if (dialog == 0L) "指定会话" else adDialogTitle(actions.account.slot, dialog), dialog != 0L) { picking = true }
             }
         }
-        close()
-    }, onDismiss = ::close, enabled = valid && !actions.busy) {
-        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (rule == null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChoiceChip("关键词", !link) { link = false }
-                    ChoiceChip("链接", link) { link = true }
-                }
-                OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), singleLine = true,
-                    label = { Text(if (link) "域名或完整链接" else "关键词（至少两个字符）") }, isError = input.isNotBlank() && !valid)
-                if (link) Text(if (valid) "匹配 $pattern" else "公共平台链接需包含路径，例如 t.me/promo_bot", style = MaterialTheme.typography.bodySmall)
+    }
+    if (picking) ScopePicker(actions.account, dialog, onClose = { picking = false }) { dialog = it; picking = false }
+}
+
+/** Where a rule holds: in one chat, or in all of them for 0. A tap takes it. */
+@Composable
+private fun ScopePicker(account: DialogAccount, chosen: Long, onClose: () -> Unit, onPick: (Long) -> Unit) {
+    var query by remember { mutableStateOf("") }
+    val chats = remember(account) {
+        val dialogs = MessagesController.getInstance(account.slot).allDialogs.map { it.id }.filter { isSupportedDialogId(it) && it != account.userId }
+        (listOf(0L, chosen) + dialogs).distinct().map { ChatSelection(account, it, adDialogTitle(account.slot, it), if (it == 0L) PeerKind.Group else peerSelection(account, it).kind) }
+    }
+    val shown = remember(chats, query) { chats.filter { it.name.contains(query.trim(), ignoreCase = true) } }
+    PickWindow("生效范围", onClose) {
+        SearchField(query, { query = it }, Modifier.padding(horizontal = PAGE_EDGE), "搜索会话")
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), rememberFoundPosition(query), PaddingValues(horizontal = 6.dp, vertical = 6.dp)) {
+            items(shown, key = { it.dialogId }) { chat ->
+                PeerRow(chat.name, chat.dialogId, chat.kind, "", { onPick(chat.dialogId) }, chosen = chat.dialogId == chosen)
             }
-            SettingsHeading("生效范围")
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ChoiceChip("所有会话", dialog == 0L) { dialog = 0L }
-                if (dialog != 0L) ChoiceChip(adDialogTitle(slot, dialog), true) { dialog = 0L }
-            }
-            OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("搜索已加载的会话") })
-            LazyColumn(Modifier.heightIn(max = 192.dp)) {
-                items(matches, key = { it.first }) { (id, name) ->
-                    Text(name, Modifier.fillMaxWidth().clickable { dialog = id }.padding(vertical = 10.dp),
-                        color = if (dialog == id) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
+            if (shown.isEmpty()) item("none") { PageNote("没有找到会话。") }
         }
     }
 }

@@ -249,6 +249,7 @@ internal fun checkPushStorage(cache: File): Pair<ArrayList<MessageObject>, Colle
                 reply_to = TLRPC.TL_messageReplyHeader().apply { forum_topic = true; reply_to_top_id = topic }
             }
             val push = MessageObject(0, row, "preview", "fixture", null, false, false, true, false)
+            push.localNoText = id == 18
             push.isStoryReactionPush = reaction
             push.isReactionPush = messageReaction
             MessagesStorage.writePushMessage(db, push)
@@ -297,6 +298,7 @@ internal fun checkPushStorage(cache: File): Pair<ArrayList<MessageObject>, Colle
         check(previews.size == 3 && previews.map { it.messageOwner.random_id }.toSet() == setOf(811L, 812L, 813L))
         check(previews.all { it.messageOwner.reply_to.reply_to_top_id == 70 && it.messageText == "preview" })
         check(previews.single { it.id == 18 }.messageOwner.random_id == 813L)
+        check(previews.single { it.localNoText }.id == 18)
         preview(-9112, -29, 0, reaction = true)
         MessagesStorage.deleteStoryReactionPushes(db, -9111)
         check(db.executeInt("SELECT COUNT(*) FROM unread_push_messages WHERE uid = -9111") == 3)

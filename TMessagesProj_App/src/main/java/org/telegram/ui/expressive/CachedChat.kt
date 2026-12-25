@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.telegram.messenger.*
@@ -290,7 +291,7 @@ private class FollowState {
 // Keep these independent effects and controls out of CachedChatBody to stay below the DEX register limit.
 @Composable
 private fun HistoryPrefetchEffect(
-    target: ChatKey, position: LazyListState, messageCount: Int, positionSettled: Boolean,
+    target: ChatKey, position: LazyListState, messageCount: Int, shownCount: Int, positionSettled: Boolean,
     hasOlder: Boolean, hasNewer: Boolean, loading: Boolean, filling: HistoryPage?,
     onOlder: () -> Unit, onNewer: () -> Unit
 ) {
@@ -303,10 +304,15 @@ private fun HistoryPrefetchEffect(
     val nearNewer by remember(position) { derivedStateOf { position.firstVisibleItemIndex < PREFETCH_ROWS } }
     var olderAskedAt by remember(target) { mutableIntStateOf(-1) }
     var newerAskedAt by remember(target) { mutableIntStateOf(-1) }
-    LaunchedEffect(nearOlder, nearNewer, hasOlder, hasNewer, messageCount, positionSettled, loading, filling, olderAskedAt, newerAskedAt) {
+    val hidden = remember(target) { HiddenPages() }
+    LaunchedEffect(nearOlder, nearNewer, hasOlder, hasNewer, messageCount, shownCount, positionSettled, loading, filling, olderAskedAt, newerAskedAt) {
         if (!positionSettled || loading || filling != null || messageCount == 0) return@LaunchedEffect
         val newer = nearNewer && hasNewer
         val older = nearOlder && hasOlder
+        if ((newer || older) && !hidden.goOn(messageCount, shownCount)) {
+            snapshotFlow { position.isScrollInProgress }.first { it }
+            hidden.askedForMore()
+        }
         if (newer && newerAskedAt != messageCount) {
             newerAskedAt = messageCount
             requestNewer()
@@ -846,8 +852,6 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     val visibleMessages = rememberVisibleChatMessages(target, messages)
     val displayItems = remember(visibleMessages) { buildChatDisplayItems(visibleMessages) }
     val activeReplyKeyboard = remember(visibleMessages) { resolveActiveReplyKeyboard(visibleMessages) }
-    HiddenPageEffect(target, messages.lastOrNull()?.id?.takeIf { visibleMessages.isEmpty() },
-        result?.isSuccess == true && hasOlder && !loading && filling == null, onOlder)
     ReplyKeyboardEffect(screen, activeReplyKeyboard, writing = draft.composerText.isNotEmpty())
 
     var positionRestored by remember(target, initialAnchorId) { mutableStateOf(false) }
@@ -998,9 +1002,9 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         if (jump?.id == null || jump.id == 0 || screen.jump !== jump) return@LaunchedEffect
         val idx = displayItems.indexOfFirst { it.containsMessage(jump.id) }
         if (idx < 0) {
-            if (messages.any { it.id == jump.id && !it.gone }) {
+            hiddenAd(target, messages, jump.id)?.let {
                 screen.replaceJump()
-                screen.feedback = HIDDEN_JUMP_NOTE
+                screen.hiddenAd = it
             }
             return@LaunchedEffect
         }
@@ -1036,11 +1040,14 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             try {
                 val found = msgId <= 0 || onEnsureJumpTarget?.invoke(msgId) != false
                 if (!isActive || screen.jump !== request) return@launch
-                if (found) {
+                // The place of a hidden message is no place to go to.
+                val hidden = if (found) storedHiddenAd(target, msgId) else null
+                if (!isActive || screen.jump !== request) return@launch
+                if (found && hidden == null) {
                     onJumpToMessage(msgId)
                     return@launch
                 }
-                screen.feedback = "目标消息已被删除或无法访问。"
+                if (hidden != null) screen.hiddenAd = hidden else screen.feedback = "目标消息已被删除或无法访问。"
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 if (!isActive || screen.jump !== request) throw cancelled
                 screen.feedback = "这条消息没有加载出来，请重试。"
@@ -1206,9 +1213,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     }
     LaunchedEffect(result, displayItems, hasNewer, loading, returningToLatest, initialAnchorId) {
         if (loading || result?.isSuccess != true) return@LaunchedEffect
-        if (!positionRestored && messages.any { it.id == initialAnchorId && !it.gone } && visibleMessages.none { it.id == initialAnchorId }) {
-            screen.feedback = HIDDEN_JUMP_NOTE
-        }
+        if (!positionRestored && initialAnchorId > 0) screen.hiddenAd = hiddenAd(target, messages, initialAnchorId)
         if (displayItems.isEmpty()) {
             if (returningToLatest && !hasNewer && jump === screen.jump) screen.replaceJump()
             return@LaunchedEffect
@@ -1258,7 +1263,10 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             }
         }
     }
-    HistoryPrefetchEffect(target, position, visibleMessages.size, positionSettled, hasOlder, hasNewer, loading, filling, onOlder, onNewer)
+    // Where all that is loaded is hidden, there is no row to settle on.
+    HistoryPrefetchEffect(target, position, messages.size, visibleMessages.size,
+        if (visibleMessages.isEmpty()) result?.isSuccess == true && screen.jump == null else positionSettled,
+        hasOlder, hasNewer, loading, filling, onOlder, onNewer)
     viewer?.let {
         LocalMediaViewer(
             messages = visibleMessages,
@@ -1274,7 +1282,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             onShown = { if (autoMarkReadEnabled) onContentSeen?.invoke(listOf(it), true) }
         ) { viewer = null }
     }
-    MarkAdDialog(target, screen)
+    MarkAdDialog(target, screen, visibleMessages)
     ChatUrlAuthDialog(screen, target, scope, openUrl)
     screen.inlineQuery?.let { request ->
         InlineQueryReplacement(request, target, store, business, onApplyHere = {
@@ -1427,6 +1435,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     (failure ?: screen.feedback)?.let { note ->
         ChatNote(note, failed = failure != null, onClose = { if (failure != null) screen.actionError = null else screen.feedback = null })
     }
+    HiddenAdNote(target, screen, ::jumpToMessage)
     if (result?.isFailure == true) {
         ChatCacheFailure(onRetry ?: onRefresh)
     }

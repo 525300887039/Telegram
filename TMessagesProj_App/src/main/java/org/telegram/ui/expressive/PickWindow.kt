@@ -36,7 +36,7 @@ internal fun PickWindow(
 ) = Dialog({ if (!busy) onClose() }, DialogProperties(dismissOnClickOutside = false, usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
     BoxWithConstraints(Modifier.fillMaxSize(), Alignment.Center) {
         val page = maxWidth < 600.dp
-        if (page) SystemBarsOnPage()
+        ClearSystemBars()
         Surface(
             if (page) Modifier.fillMaxSize() else Modifier.safeDrawingPadding().padding(vertical = 16.dp).width(520.dp).fillMaxHeight(),
             if (page) RectangleShape else RoundedCornerShape(28.dp), MaterialTheme.colorScheme.surface
@@ -54,9 +54,9 @@ internal fun PickWindow(
     }
 }
 
-/** The window of a dialog does not know that its page goes up to the edges of the screen. */
+/** For a dialog whose window goes up to the edges of the screen, which it does not know by itself. */
 @Composable
-private fun SystemBarsOnPage() {
+internal fun ClearSystemBars() {
     val view = LocalView.current
     val window = (view.parent as? DialogWindowProvider)?.window ?: return
     val light = MaterialTheme.colorScheme.surface.luminance() > 0.5f

@@ -13,7 +13,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.messenger.FileLog
-import org.telegram.messenger.LocalAdFilter
 import org.telegram.messenger.MessageObject
 import org.telegram.messenger.MessagesController
 import org.telegram.messenger.MessagesStorage
@@ -42,7 +41,6 @@ private const val FORUM_PINS = 100
 internal fun readPinnedMessage(database: SQLiteDatabase, key: ChatKey, named: Int?, settled: Boolean): StoredPin {
     val spec = cachedMessagesSqlSpec(key)
     val ignored = ignoredRestrictionReasonsForAccount(key.account.slot)
-    val filter = LocalAdFilter.getInstance(key.account.slot)
     fun read(id: Int, fallback: () -> TLRPC.Message?): PinnedMessage? {
         // An edit in history takes precedence over the older copy in the pin table.
         val cursor = database.queryFinalized("SELECT data, ttl FROM ${spec.replyTable} WHERE ${spec.replyScope} AND mid = ?", *(spec.replyArgsPrefix + id).toTypedArray())
@@ -59,12 +57,7 @@ internal fun readPinnedMessage(database: SQLiteDatabase, key: ChatKey, named: In
         source.dialog_id = key.dialogId
         if (key.topicId != 0L && cached == null && (message == null ||
                 MessageObject.getTopicId(key.account.slot, message, MessagesStorage.FORUM_TYPE_CHAT) != key.topicId)) return null
-        val album = mutableListOf<TLRPC.Message>(source)
-        if (source.grouped_id != 0L && filter.summary.enabledRuleCount > 0) {
-            val siblings = database.queryFinalized("SELECT data FROM messages_v2 WHERE uid = ? AND group_id = ? AND mid != ? LIMIT 10", key.dialogId, source.grouped_id, id)
-            try { while (siblings.next()) siblings.message(0)?.let(album::add) } finally { siblings.dispose() }
-        }
-        if (filter.shouldHide(key.dialogId, album)) return null
+        if (isHiddenAd(database, key, source)) return null
         return PinnedMessage(id, message?.let { cachedMessage(it, id, it.date, it.out, ttl, ignored).preview })
     }
     var newest: PinnedMessage? = null

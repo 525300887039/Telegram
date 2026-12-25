@@ -159,6 +159,8 @@ public class MessageObject {
     public boolean localSupergroup;
     public Boolean cachedIsSupergroup;
     public boolean localEdit;
+    /** The push did not tell what the message says. */
+    public boolean localNoText;
     public TLRPC.Message messageOwner;
     public TL_stories.StoryItem storyItem;
     public TLRPC.Document emojiAnimatedSticker;

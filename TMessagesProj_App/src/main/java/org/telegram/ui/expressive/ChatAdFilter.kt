@@ -12,15 +12,22 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
 
-internal const val HIDDEN_JUMP_NOTE = "该消息已被广告过滤隐藏，可在「设置 › 外观与聊天 › 广告过滤管理」中恢复"
 internal const val HIDDEN_PAGE_NOTE = "本页消息已作为广告隐藏，可在「设置 › 外观与聊天 › 广告过滤管理」中恢复"
 
+/** Goes up whenever other messages may be hidden than before. */
 @Composable
 internal fun rememberAdFilterRevision(accountSlot: Int): Int = rememberNotificationRevision(
     accountSlot, NotificationCenter.adFilterChanged, NotificationCenter.adFreeSettingsChanged
+)
+
+/** The same for a page that lists them, where it also matters what the rules have caught since. */
+@Composable
+internal fun rememberAdFilterLogRevision(accountSlot: Int): Int = rememberNotificationRevision(
+    accountSlot, NotificationCenter.adFilterChanged, NotificationCenter.adFreeSettingsChanged, NotificationCenter.adFilterLogged
 )
 
 internal data class FilteredChatWindow(val visibleMessages: List<CachedMessage>, val hiddenCount: Int)
@@ -52,14 +59,15 @@ internal fun filterVisibleChatMessages(key: ChatKey, messages: List<CachedMessag
     return filterVisibleChatMessages(messages) { group -> filter.shouldHide(key.dialogId, group.map { it.adSource() }) }
 }
 
+/** Whoever has seen the newest message in view is done with the hidden ones behind it as well. The one that was seen can be hidden by now. */
 internal fun resolveEffectiveReadTarget(
     rawMessages: List<CachedMessage>, visibleMessages: List<CachedMessage>, seenVisible: CachedMessage?,
     hasNewer: Boolean, secret: Boolean
 ): CachedMessage? {
-    if (!hasNewer && (visibleMessages.isEmpty() || seenVisible != null && seenVisible.id == visibleMessages.newestReadable(secret)?.id)) {
-        return rawMessages.newestReadable(secret)
-    }
-    return seenVisible
+    if (hasNewer) return seenVisible
+    val newest = visibleMessages.newestReadable(secret)
+    val seenAll = newest == null || seenVisible != null && !isNewerMessage(newest.id, seenVisible.id, secret)
+    return if (seenAll) rawMessages.newestReadable(secret) else seenVisible
 }
 
 internal fun adAwareAnchorIndex(id: Int, raw: List<CachedMessage>, items: List<ChatDisplayItem>): Int {
@@ -82,39 +90,134 @@ internal fun rememberVisibleChatMessages(target: ChatKey, messages: List<CachedM
     return remember(target, messages, revision) { filterVisibleChatMessages(target, messages, revision).visibleMessages }
 }
 
-/** The ordinary edge prefetcher needs a visible row. Limit attempts here, even if a page never makes progress. */
-@Composable
-internal fun HiddenPageEffect(target: ChatKey, oldest: Int?, ready: Boolean, onOlder: () -> Unit) {
-    var attempts by remember(target) { mutableIntStateOf(0) }
-    val request by rememberUpdatedState(onOlder)
-    LaunchedEffect(target, oldest, ready) {
-        if (oldest == null) attempts = 0
-        else if (ready && attempts < 3) {
-            attempts++
-            request()
-        }
+/**
+ * Counts the pages that brought nothing to show, because the filter hides all of their messages. The list goes on to the next
+ * one at once, but not through thousands of them without being asked.
+ */
+internal class HiddenPages(private val most: Int = 10) {
+    private var loaded = 0
+    private var shown = 0
+    private var inARow = 0
+
+    /** Whether to go on from here. The same place counts once. */
+    fun goOn(loadedNow: Int, shownNow: Int): Boolean {
+        if (shownNow != shown) inARow = 0 else if (loadedNow != loaded) inARow++
+        loaded = loadedNow
+        shown = shownNow
+        return inARow < most
+    }
+
+    fun askedForMore() { inARow = 0 }
+}
+
+/** The message [id] of [messages], if it is hidden as an ad. */
+internal fun hiddenAd(key: ChatKey, messages: List<CachedMessage>, id: Int): TLRPC.Message? {
+    val source = messages.firstOrNull { it.id == id && !it.gone }?.adSource() ?: return null
+    val album = if (source.grouped_id == 0L) listOf(source) else messages.mapNotNull { it.source }.filter { it.grouped_id == source.grouped_id }
+    return source.takeIf { LocalAdFilter.getInstance(key.account.slot).shouldHide(key.dialogId, album) }
+}
+
+/** The same for a message that is only in the cache. */
+internal suspend fun storedHiddenAd(key: ChatKey, id: Int): TLRPC.Message? = readStorage(key, null) { database ->
+    val spec = cachedMessagesSqlSpec(key)
+    val cursor = database.queryFinalized("SELECT data FROM ${spec.replyTable} WHERE ${spec.replyScope} AND mid = ?", *(spec.replyArgsPrefix + id).toTypedArray())
+    val source = try { if (cursor.next()) cursor.message(0) else null } finally { cursor.dispose() }
+    source?.run {
+        this.id = id
+        dialog_id = key.dialogId
+        takeIf { isHiddenAd(database, key, it) }
     }
 }
 
+/** Looks at the rest of an album as well: the caption can be on any part of it. Storage queue only. */
+internal fun isHiddenAd(database: SQLiteDatabase, key: ChatKey, source: TLRPC.Message): Boolean {
+    val filter = LocalAdFilter.getInstance(key.account.slot)
+    val album = arrayListOf(source)
+    if (source.grouped_id != 0L && filter.summary.enabledRuleCount > 0) {
+        val others = database.queryFinalized("SELECT data FROM messages_v2 WHERE uid = ? AND group_id = ? AND mid != ? LIMIT 10", key.dialogId, source.grouped_id, source.id)
+        try { while (others.next()) others.message(0)?.let(album::add) } finally { others.dispose() }
+    }
+    return filter.shouldHide(key.dialogId, album)
+}
+
+/** Somebody went to a message that is hidden: a tap brings it back. */
+@Composable
+internal fun HiddenAdNote(target: ChatKey, screen: ChatScreenState, onShown: (Int) -> Unit) {
+    val scope = rememberCoroutineScope()
+    val hidden = screen.hiddenAd ?: return
+    ChatNote("这条消息已作为广告隐藏", failed = false, action = "显示", onAction = {
+        screen.hiddenAd = null
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    check(target.account.isCurrent())
+                    LocalAdFilter.getInstance(target.account.slot).allowBlockedMessage(target.dialogId, hidden.id, hidden.grouped_id)
+                }
+                onShown(hidden.id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                screen.actionError = failureText(failure, "没有恢复显示")
+            }
+        }
+    }) { screen.hiddenAd = null }
+}
+
 internal fun adDialogTitle(slot: Int, dialogId: Long): String = when {
-    dialogId == 0L -> "全局"
+    dialogId == 0L -> "所有会话"
     isSecretDialog(dialogId) -> secretChatTitle(slot, dialogId)
     else -> DialogObject.getName(slot, dialogId).orEmpty().ifBlank { "会话 $dialogId" }
 }
 
-private fun suggestedRules(key: ChatKey, messages: List<TLRPC.Message>): List<AdFilterMatcher.Candidate> {
-    val chat = if (key.dialogId < 0) MessagesController.getInstance(key.account.slot).getChat(-key.dialogId) else null
-    // A batch can contain several unrelated ads. A similar-text rule belongs to one post or album only.
-    return messages.groupBy { it.grouped_id.takeIf { id -> id != 0L } ?: it.id }.values
-        .flatMap { AdFilterMatcher.extractCandidates(key.dialogId, it, chat) }
-        .distinctBy { it.kind to it.pattern }
+internal fun adRuleKind(kind: Int) = when (kind) {
+    AdFilterMatcher.KIND_HASHTAG -> "#标签"
+    AdFilterMatcher.KIND_LINK_TARGET -> "链接"
+    AdFilterMatcher.KIND_MENTION -> "@账号"
+    AdFilterMatcher.KIND_FORWARD_FROM -> "转发来源"
+    AdFilterMatcher.KIND_VIA_BOT -> "机器人"
+    AdFilterMatcher.KIND_SENDER -> "发送人"
+    AdFilterMatcher.KIND_TEXT_SIMILAR -> "相似文案"
+    else -> "关键词"
 }
 
+/** What a rule goes by, in words that say it without a heading. A name or a part of a text does not say what about it counts. */
+internal fun adRuleName(kind: Int, label: String): String = when (kind) {
+    AdFilterMatcher.KIND_FORWARD_FROM, AdFilterMatcher.KIND_VIA_BOT, AdFilterMatcher.KIND_SENDER, AdFilterMatcher.KIND_TEXT_SIMILAR -> "${adRuleKind(kind)} $label"
+    else -> label
+}
+
+private fun suggestedRules(key: ChatKey, rows: List<CachedMessage>, visible: List<CachedMessage>): List<AdFilterMatcher.Candidate> {
+    val slot = key.account.slot
+    val chat = if (key.dialogId < 0) MessagesController.getInstance(slot).getChat(-key.dialogId) else null
+    val marked = rows.mapTo(HashSet()) { it.id }
+    val others = visible.asSequence().filter { it.id !in marked }.mapNotNull { it.source?.message }.filter { it.isNotBlank() }
+        .take(100).map(AdFilterMatcher::textRuns).toList()
+    // A batch can contain several unrelated ads. A similar-text rule belongs to one post or album only.
+    return rows.groupBy { row -> row.source?.grouped_id?.takeIf { it != 0L } ?: row.id }.values.flatMap { ad ->
+        val caption = ad.caption()
+        AdFilterMatcher.extractCandidates(key.dialogId, ad.map { it.adSource() }, chat, others).map { rule ->
+            // The rule holds the number of somebody. The message can have a name for them where the app has none.
+            fun named(shown: String) = rule.withLabel(DialogObject.getName(slot, rule.pattern.toLong()).orEmpty().ifBlank { shown }.ifBlank { "未加载名称" })
+            when (rule.kind) {
+                AdFilterMatcher.KIND_FORWARD_FROM -> named(caption.forwarded)
+                AdFilterMatcher.KIND_VIA_BOT -> named("")
+                AdFilterMatcher.KIND_SENDER -> named(caption.sender)
+                AdFilterMatcher.KIND_TEXT_SIMILAR -> rule.withLabel(caption.preview.replace(BLANKS, " ").trim().take(16) + "…")
+                else -> rule
+            }
+        }
+    }.distinctBy { it.kind to it.pattern }
+}
+
+private val BLANKS = Regex("\\s+")
+
+private fun List<CachedMessage>.caption(): CachedMessage = firstOrNull { !it.source?.message.isNullOrBlank() } ?: first()
+
 @Composable
-internal fun MarkAdDialog(target: ChatKey, screen: ChatScreenState) {
+internal fun MarkAdDialog(target: ChatKey, screen: ChatScreenState, visible: List<CachedMessage>) {
     val rows = screen.markAdTarget ?: return
     val messages = remember(rows) { rows.map { it.adSource() } }
-    val candidates = remember(target, rows) { suggestedRules(target, messages) }
+    val candidates = remember(target, rows) { suggestedRules(target, rows, visible) }
     var selected by remember(rows) { mutableStateOf(emptySet<AdFilterMatcher.Candidate>()) }
     var keyword by remember(rows) { mutableStateOf("") }
     var global by remember(rows) { mutableStateOf(false) }
@@ -156,16 +259,15 @@ internal fun MarkAdDialog(target: ChatKey, screen: ChatScreenState) {
     }
     AskDialog(
         if (rows.size == 1 || album) "标记为广告并隐藏" else "标记 ${rows.size} 条消息为广告", "隐藏",
-        onAction = ::submit, onDismiss = { if (!busy) screen.markAdTarget = null }, dangerous = true, enabled = !busy && valid
+        onAction = ::submit, onDismiss = { if (!busy) screen.markAdTarget = null }, dangerous = true, enabled = !busy && valid, typing = true
     ) {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val caption = rows.firstOrNull { !it.source?.message.isNullOrBlank() } ?: rows.first()
-            Text(if (secret) "私密聊天消息" else caption.preview, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(if (secret) "私密聊天消息" else rows.caption().preview, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text("同时自动拦截以后的同类广告（可选）", style = MaterialTheme.typography.titleSmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 candidates.forEach { rule ->
                     FilterChip(rule in selected, { selected = if (rule in selected) selected - rule else selected + rule },
-                        label = { Text(rule.displayLabel, maxLines = 2, overflow = TextOverflow.Ellipsis) })
+                        label = { Text(adRuleName(rule.kind, rule.displayLabel), maxLines = 2, overflow = TextOverflow.Ellipsis) })
                 }
             }
             OutlinedTextField(keyword, { keyword = it }, Modifier.fillMaxWidth(), singleLine = true, isError = !valid,
@@ -185,49 +287,60 @@ internal fun MarkAdDialog(target: ChatKey, screen: ChatScreenState) {
 
 internal data class AdPreview(val text: String = "已隐藏广告", val date: Int? = null, val senderPrefix: String = "")
 
-/** Cache and pending requests are owned by the main thread. A result cannot cross a login or a rule edit. */
+/**
+ * What the chat list says of a chat whose last message is an ad. Cache and pending requests are owned by the main thread.
+ * A result cannot cross a login or a rule edit.
+ */
 internal object DialogPreviewFallbackStore {
-    private data class Key(val account: DialogAccount, val dialogId: Long, val mid: Int, val filterRevision: Int)
+    private data class Chat(val account: DialogAccount, val dialogId: Long)
+    private data class Key(val chat: Chat, val mid: Int, val filterRevision: Int)
     private val cache = LinkedHashMap<Key, AdPreview>()
     private val pending = mutableSetOf<Key>()
+    /** The message that the list showed last. It stays there while the one that follows it is looked for. */
+    private val shown = HashMap<Chat, TLRPC.Message>()
     var revision by mutableIntStateOf(0)
         private set
 
     fun clear() {
         cache.clear()
         pending.clear()
+        shown.clear()
         revision++
     }
 
     fun lookup(account: DialogAccount, dialogId: Long, rows: List<MessageObject>?, ignored: Set<String>): AdPreview? {
         if (!SharedConfig.localAdFilterEnabled || rows.isNullOrEmpty()) return null
         val filter = LocalAdFilter.getInstance(account.slot)
-        if (!filter.shouldHideGroup(dialogId, rows)) return null
-        val key = Key(account, dialogId, rows.first().id, filter.revision)
+        val chat = Chat(account, dialogId)
+        if (!filter.shouldHideGroup(dialogId, rows)) {
+            shown[chat] = rows.first().messageOwner
+            return null
+        }
+        val key = Key(chat, rows.first().id, filter.revision)
         cache[key]?.let { return it }
         if (pending.add(key)) {
             val storage = MessagesStorage.getInstance(account.slot)
             val topIds = rows.mapTo(HashSet()) { it.id }
             val topGroup = rows.first().messageOwner.grouped_id
             if (!storage.storageQueue.postRunnable({
-                val preview = runCatching {
-                    if (account.isCurrent()) scan(storage, key, topIds, topGroup, ignored, filter) else null
-                }.onFailure { FileLog.e(it) }.getOrNull() ?: AdPreview()
+                val latest = runCatching { if (account.isCurrent()) scan(storage, chat, topIds, topGroup, filter) else null }.onFailure { FileLog.e(it) }.getOrNull()
+                val preview = latest?.let { preview(chat, it, ignored) } ?: AdPreview()
                 AndroidUtilities.runOnUIThread {
                     if (pending.remove(key) && account.isCurrent() && key.filterRevision == filter.revision) {
                         cache[key] = preview
                         if (cache.size > 512) cache.remove(cache.keys.first())
+                        if (latest == null) shown.remove(chat) else shown[chat] = latest
                         revision++
                     }
                 }
             })) pending.remove(key)
         }
-        return AdPreview()
+        return shown[chat]?.takeIf { !filter.shouldHide(dialogId, it) }?.let { preview(chat, it, ignored) } ?: AdPreview("")
     }
 
-    private fun scan(storage: MessagesStorage, key: Key, topIds: Set<Int>, topGroup: Long, ignored: Set<String>, filter: LocalAdFilter): AdPreview? {
-        val order = if (isSecretDialog(key.dialogId)) "ASC" else "DESC"
-        val cursor = storage.database.queryFinalized("SELECT mid, data, date FROM messages_v2 WHERE uid = ? ORDER BY date DESC, mid $order LIMIT 30", key.dialogId)
+    private fun scan(storage: MessagesStorage, chat: Chat, topIds: Set<Int>, topGroup: Long, filter: LocalAdFilter): TLRPC.Message? {
+        val order = if (isSecretDialog(chat.dialogId)) "ASC" else "DESC"
+        val cursor = storage.database.queryFinalized("SELECT mid, data, date FROM messages_v2 WHERE uid = ? ORDER BY date DESC, mid $order LIMIT 30", chat.dialogId)
         val rows = ArrayList<TLRPC.Message>()
         try {
             while (cursor.next()) {
@@ -237,15 +350,18 @@ internal object DialogPreviewFallbackStore {
                 if (row is TLRPC.TL_messageEmpty || topGroup != 0L && row.grouped_id == topGroup) continue
                 row.id = mid
                 row.date = cursor.intValue(2)
-                row.dialog_id = key.dialogId
+                row.dialog_id = chat.dialogId
                 rows.add(row)
             }
         } finally { cursor.dispose() }
-        val hidden = filter.hiddenInBatch(key.dialogId, rows, false)
-        val latest = rows.firstOrNull { it !in hidden } ?: return null
-        val slot = key.account.slot
+        val hidden = filter.hiddenInBatch(chat.dialogId, rows, false)
+        return rows.firstOrNull { it !in hidden }
+    }
+
+    private fun preview(from: Chat, latest: TLRPC.Message, ignored: Set<String>): AdPreview {
+        val slot = from.account.slot
         val controller = MessagesController.getInstance(slot)
-        val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
+        val chat = if (from.dialogId < 0) controller.getChat(-from.dialogId) else null
         val prefix = when {
             chat == null || ChatObject.isChannelAndNotMegaGroup(chat) || latest.action != null -> ""
             latest.out -> Ex.you

@@ -106,12 +106,20 @@ internal class RankSource(selection: ChatSelection, seeds: List<CachedMessage>) 
         if (loading) controller.destroy()
     }
 
-    fun ranked(reactions: Set<ReactionKey>, keyword: String): List<RankedResult> = controller.getRankedMessages(reactions.ifEmpty { null }, keyword, 50)
+    fun ranked(reactions: Set<ReactionKey>, keyword: String): List<RankedResult> {
+        val results = controller.getRankedMessages(reactions.ifEmpty { null }, keyword, 0)
+        val hidden = LocalAdFilter.getInstance(slot).hiddenInBatch(dialogId, results.mapNotNull { it.message.messageObject?.messageOwner }, false)
+        return results.asSequence().filterNot { it.message.messageObject?.messageOwner in hidden }.take(50).toList()
+    }
 
     /** The reactions that were found, and how many there are of each. */
     fun reactions(): List<Pair<ReactionKey, Int>> = controller.availableReactions.map { it.key to it.count }
 
     private fun update(id: Int, args: Array<out Any?>) {
+        if (id == NotificationCenter.adFilterChanged) {
+            revision++
+            return
+        }
         if (args.size < 2 || args[0] != dialogId) return
         @Suppress("UNCHECKED_CAST")
         when (id) {
@@ -125,7 +133,7 @@ internal class RankSource(selection: ChatSelection, seeds: List<CachedMessage>) 
     }
 
     private companion object {
-        val EVENTS = intArrayOf(NotificationCenter.didUpdateReactions, NotificationCenter.didReceiveNewMessages, NotificationCenter.replaceMessagesObjects)
+        val EVENTS = intArrayOf(NotificationCenter.adFilterChanged, NotificationCenter.didUpdateReactions, NotificationCenter.didReceiveNewMessages, NotificationCenter.replaceMessagesObjects)
     }
 }
 

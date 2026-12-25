@@ -860,7 +860,10 @@ internal fun ExpressiveRootScreen(
                                                 settingsRevision++
                                             }
                                         )
+                                        SettingsSubSection.AdFilter -> ExpressiveAdFilterSettingsScreen(slot)
                                         SettingsSubSection.Chat -> ExpressiveChatSettingsScreen(
+                                            accountSlot = slot,
+                                            onOpenAdFilter = { nav.push(ExpressiveDestination.SettingsSub(SettingsSubSection.AdFilter)) },
                                             themeMode = theme.mode,
                                             onThemeMode = { theme.mode = it },
                                             dynamicColor = theme.dynamicColor,

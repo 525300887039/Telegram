@@ -245,8 +245,10 @@ internal fun resolveOfflineDialogs(
             else -> DialogObject.getDialogTitle(peer).orEmpty().ifBlank { return@mapNotNull null }
         }
         val aliases = if (chat != null) offlineChatUsernames(chat) else offlineUsernames(user ?: return@mapNotNull null)
-        val preview = if (loaded == null) null else currentDialogPreview(account.slot,
-            controller.dialogMessage.get(id)?.firstOrNull(), ignoredRestrictionReasonsForAccount(account.slot))
+        val latestGroup = loaded?.let { controller.dialogMessage.get(id) }
+        val ignored = ignoredRestrictionReasonsForAccount(account.slot)
+        val fallback = DialogPreviewFallbackStore.lookup(account, id, latestGroup, ignored)
+        val preview = if (loaded == null) null else fallback?.text ?: currentDialogPreview(account.slot, latestGroup?.firstOrNull(), ignored)
         if (!offlinePeerMatches(request.text, name, aliases, user, preview)) return@mapNotNull null
         // A disk-only click must survive a rename since the lookup, even if the old peer is still cached.
         if (loaded == null) {
@@ -261,7 +263,8 @@ internal fun resolveOfflineDialogs(
         val row = (loaded ?: DialogRow(id, name, 0, false)).copy(
             name = name, count = badges.unread, marked = dialog.unread_mark,
             preview = preview ?: if (secret) "私密聊天" else username?.let { "@$it" } ?: "本机会话",
-            time = formatDialogTime(dialog.last_message_date), kind = kind, archived = dialog.folder_id == 1,
+            senderPrefix = fallback?.senderPrefix ?: loaded?.senderPrefix.orEmpty(),
+            time = formatDialogTime(fallback?.date ?: dialog.last_message_date), kind = kind, archived = dialog.folder_id == 1,
             mentions = badges.mentions, unreadReactions = badges.reactions, badgeUnit = badges.unit
         )
         row.takeIf { !request.unread || it.hasUnread }

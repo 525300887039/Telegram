@@ -80,10 +80,12 @@ internal fun ReadOnlyDialogsCheck.checkSearchStaysPut(activity: Activity, store:
         asked += request.query
         ChatSearchPage(listOf(99, 38, 5).map { CloudSearchHit(it, 1_700_000_000 + it * 60, "关键 $it") }, total = 3)
     }
+    val position = LazyListState()
     show(activity) {
         CompositionLocalProvider(LocalChatSearchLoader provides server) {
             CachedChatBody(
                 ChatKey(DialogAccount(0, 101, 81), -9221), Result.success(loaded), store, hasNewer = newer, autoOpenSearch = true,
+                position = position,
                 onJumpToMessage = { loaded = rows(1..40); newer = true }, onRefresh = {} // What opening the history around a far message does.
             )
         }
@@ -92,8 +94,9 @@ internal fun ReadOnlyDialogsCheck.checkSearchStaysPut(activity: Activity, store:
     search("关键")
     await("the server is asked without a further tap, and its messages count") { has("1 / 3") && has("关键 99") && onMain { asked.toList() } == listOf("关键") }
     tap("更早的内容") // The way to a found message moves the list the same way.
-    await("jump") { has("消息 20") && has("3 条") }
+    await("jump") { has("消息 20") && has("3 条") && onMain { !position.isScrollInProgress } }
     settle()
+    await("jump settled") { onMain { !position.isScrollInProgress } }
     fun place() = Rect().also { nodes().first { node -> node.text?.toString() == "消息 20" }.getBoundsInScreen(it) }
     val there = place()
     SystemClock.sleep(1500)

@@ -62,7 +62,11 @@ private fun ReadOnlyDialogsCheck.box(text: String) = Rect().also { nodes().first
 
 private fun ReadOnlyDialogsCheck.checkChatChoices(activity: Activity) {
     var theme by mutableStateOf(ExpressiveThemeMode.System)
-    page(activity, "chat", "主题") { ExpressiveChatSettingsScreen(theme, { theme = it }, true, {}) }
+    var filtering by mutableStateOf(false)
+    page(activity, "chat", "主题") {
+        if (filtering) ExpressiveAdFilterSettingsScreen(0)
+        else ExpressiveChatSettingsScreen(0, { filtering = true }, theme, { theme = it }, true, {})
+    }
     tap(ExpressiveThemeMode.Dark.label)
     await("another theme is chosen") { theme == ExpressiveThemeMode.Dark }
     /** Taps the switch called [title], sees that [value] follows, and puts it back. */
@@ -75,6 +79,15 @@ private fun ReadOnlyDialogsCheck.checkChatChoices(activity: Activity) {
         } finally { runOnMainSync { put(before) } }
     }
     turns("发送前二次确认", ::readExpressiveConfirmBeforeSend) { writeExpressiveConfirmBeforeSend(it) }
+    reach(SettingsSubSection.AdFilter.title)
+    tap(SettingsSubSection.AdFilter.title)
+    await("chat settings open the local filter") { has("启用广告过滤") && has("拦截广告消息通知") }
+    reach("添加规则")
+    tap("添加规则")
+    await("a new rule starts as a global keyword") { has("所有会话") && has("关键词") }
+    tap("取消")
+    runOnMainSync { filtering = false }
+    await("chat settings are back") { has("主题") }
     turns("防撤回（保留已删消息）", { SharedConfig.antiDeleteEnabled }) { SharedConfig.setAntiDeleteEnabled(it) }
     turns("阅后即焚重复查看", { SharedConfig.repeatViewOnceEnabled }) { SharedConfig.setRepeatViewOnceEnabled(it) }
 }

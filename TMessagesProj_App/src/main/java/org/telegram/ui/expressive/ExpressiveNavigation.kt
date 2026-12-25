@@ -33,6 +33,7 @@ internal enum class SettingsSubSection(val title: String) {
     Privacy("隐私与安全"),
     /** How the app looks as well. */
     Chat("外观与聊天"),
+    AdFilter("广告过滤管理"),
     DataStorage("数据与存储"),
     Sessions("已登录的设备"),
     Proxy("代理"),

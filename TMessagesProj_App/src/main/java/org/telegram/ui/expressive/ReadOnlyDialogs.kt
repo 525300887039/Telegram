@@ -124,10 +124,12 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
     }
     DisposableEffect(Unit) {
         val observer = NotificationCenter.NotificationCenterDelegate { id, slot, args ->
-            if (invalidatesOfflineDialogs(id, slot, UserConfig.selectedAccount, args)) searchRevision++
+            if (invalidatesOfflineDialogs(id, slot, UserConfig.selectedAccount, args) ||
+                id == NotificationCenter.adFilterChanged || id == NotificationCenter.adFreeSettingsChanged) searchRevision++
             if (id == NotificationCenter.appDidLogout || id == NotificationCenter.onDatabaseReset) {
                 bootstrappedDialogAccounts.clear()
                 ChatAutoDownloadCoordinator.clear()
+                DialogPreviewFallbackStore.clear()
             }
             if (id == NotificationCenter.fileLoaded || id == NotificationCenter.mainUserInfoChanged || isInterfaceUpdate(id, args, AVATAR_UPDATE_MASK)) {
                 avatarDirty.set(true)
@@ -135,6 +137,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             pulse.trySend(id)
         }
         val events = OFFLINE_DIALOG_EVENTS + intArrayOf(
+            NotificationCenter.adFilterChanged, NotificationCenter.adFreeSettingsChanged,
             NotificationCenter.updateInterfaces,
             NotificationCenter.mainUserInfoChanged,
             NotificationCenter.fileLoaded,
@@ -228,7 +231,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             val sp = activeFilter?.pinnedDialogs
             if (sp == null) emptyMap() else (0 until sp.size()).associate { sp.keyAt(it) to sp.valueAt(it) }
         }
-        val rows = remember(selected, generation, listedFolderId, avatarEpoch, listBadges) {
+        val rows = remember(selected, generation, listedFolderId, avatarEpoch, listBadges, DialogPreviewFallbackStore.revision) {
             val sourceDialogs = when (listedFolderId) {
                 0 -> mainDialogs
                 ARCHIVE_FOLDER_ID -> archivedDialogs
@@ -261,14 +264,17 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                     secret -> secretChatTitle(selected.slot, d.id)
                     else -> DialogObject.getDialogTitle(peer).ifBlank { "未加载名称" }
                 }
-                val latestObject = controller.dialogMessage.get(d.id)?.firstOrNull()
+                val latestGroup = controller.dialogMessage.get(d.id)
+                val fallback = DialogPreviewFallbackStore.lookup(selected, d.id, latestGroup, ignoredRestrictions)
+                val latestObject = latestGroup?.firstOrNull()?.takeIf { fallback == null }
                 val latest = latestObject?.messageOwner
-                val preview = currentDialogPreview(selected.slot, latestObject, ignoredRestrictions)
+                val preview = fallback?.text ?: currentDialogPreview(selected.slot, latestObject, ignoredRestrictions)
+                val previewDate = fallback?.date ?: latest?.date ?: d.last_message_date
                 val badges = listBadges.badges(d, chat)
                 // P2-B7: draft, typing, mentions / reactions, sender name, ticks and online dot.
                 val draft = runCatching { MediaDataController.getInstance(selected.slot).getDraft(d.id, 0) }.getOrNull()
-                    .let { shownDraft(it, latest?.date ?: d.last_message_date, badges.unread, chat) }
-                val time = formatDialogTime(draft?.date ?: latest?.date ?: d.last_message_date)
+                    .let { shownDraft(it, previewDate, badges.unread, chat) }
+                val time = formatDialogTime(draft?.date ?: previewDate)
                 val muted = runCatching { controller.isDialogMuted(d.id, 0) }.getOrDefault(false)
                 val avatar = if (kind == PeerKind.Self) null else {
                     val cached = avatarCache[d.id]?.takeIf { it.isFile && it.length() > 0 }
@@ -294,7 +300,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                     typing = typing,
                     mentions = badges.mentions,
                     unreadReactions = badges.reactions,
-                    senderPrefix = senderPrefix,
+                    senderPrefix = fallback?.senderPrefix ?: senderPrefix,
                     outState = outState,
                     online = online,
                     badgeUnit = badges.unit

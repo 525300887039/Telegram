@@ -146,7 +146,9 @@ internal fun nativeSharedMediaRepository(account: DialogAccount, dialogId: Long)
             controller.putChats(ArrayList(response.chats.filter { it !is TLRPC.TL_community }), false)
             val ignoredRestrictions = ignoredRestrictionReasonsForAccount(account.slot)
             val items = withContext(Dispatchers.IO) {
+                val hidden = LocalAdFilter.getInstance(account.slot).hiddenInBatch(dialogId, response.messages, false)
                 response.messages.mapNotNull { msg ->
+                    if (msg in hidden) return@mapNotNull null
                     if (msg is TLRPC.TL_messageEmpty) return@mapNotNull null
                     val safe = cachedMessage(msg, msg.id, msg.date, msg.out, msg.ttl_period, ignoredRestrictions)
                     val media = safe.source?.let { cachedMedia(it, account.slot) }

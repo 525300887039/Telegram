@@ -1825,8 +1825,9 @@ public class MessagesStorage extends BaseController {
     }
 
     public void removePushPreview(long dialogId, long randomId) {
-        storageQueue.postRunnable(() -> {
+        postForCurrentLogin(() -> {
             try {
+                pushPreviewVersion++;
                 database.executeFast("DELETE FROM unread_push_messages WHERE uid = " + dialogId + " AND COALESCE(mid, 0) = 0 AND random = " + randomId).stepThis().dispose();
             } catch (Exception e) {
                 checkSQLException(e);
@@ -15970,10 +15971,20 @@ public class MessagesStorage extends BaseController {
     // TL_updateDeleteMessages uses bucket zero for private chats and basic groups. A channel
     // may have the same mid, and a negative uid alone cannot distinguish it from a basic group.
     void deleteServerPushes(long bucket, List<Integer> ids) {
+        deleteServerPushes(bucket, ids, 0);
+    }
+
+    void deleteServerPushes(long bucket, List<Integer> ids, long onlyDialog) {
         if (bucket > 0 || ids.isEmpty()) return;
         pushPreviewVersion++;
         String where = "mid > 0 AND mid IN (" + TextUtils.join(",", ids) + ") AND COALESCE(is_reaction, 0) != 2";
         try {
+            // Local filtering knows the exact dialog, including when several dialogs share bucket zero.
+            if (onlyDialog != 0) {
+                database.executeFast("DELETE FROM unread_push_messages WHERE uid = " + onlyDialog +
+                        " AND mid IN (" + TextUtils.join(",", ids) + ") AND COALESCE(is_reaction, 0) = 0").stepThis().dispose();
+                return;
+            }
             if (bucket != 0) {
                 database.executeFast("DELETE FROM unread_push_messages WHERE uid = " + bucket + " AND " + where).stepThis().dispose();
                 return;

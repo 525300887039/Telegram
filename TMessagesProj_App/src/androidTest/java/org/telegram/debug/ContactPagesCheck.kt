@@ -200,7 +200,7 @@ internal fun ReadOnlyDialogsCheck.checkNewPages(activity: Activity) {
     await("a group without contacts") { has("还没有联系人，建好后可以用链接邀请。") && fields().size == 2 }
 
     page(activity, "新建频道") { CreateChannelPage({ name, about -> asked.add(listOf(name, about)); made }) { opened += it } }
-    await("the page of a new channel") { fields().size == 2 && canPress("创建") == false }
+    await("the page of a new channel") { has("新建频道") && fields().size == 2 && canPress("创建") == false }
     type(0, "设计周刊")
     keepWithoutKeyboard(activity, "new-channel")
     tap("创建")

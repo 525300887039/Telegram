@@ -357,7 +357,8 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
     check(loggedOut == -1)
     tap("退出登录")
     await("the account is left") { loggedOut == 0 }
-    SettingsSubSection.entries.filter { it != SettingsSubSection.EditProfile }.forEach { page ->
+    // The profile opens from the account row and the ad filter from chat settings (checkChatChoices).
+    SettingsSubSection.entries.filter { it != SettingsSubSection.EditProfile && it != SettingsSubSection.AdFilter }.forEach { page ->
         var scrollAttempts = 0
         while (!has(page.title) && scrollAttempts++ < 4) scrollDown()
         tap(page.title)
@@ -455,6 +456,11 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
         (captures.get(owner) as List<*>).singleOrNull() as? RecoveredCameraCapture
     }
     fun recreate(old: Activity): ExpressiveActivity {
+        if (skipImeForEmulator) {
+            // MuMu's WindowManager drops reportFocusChanged when recreating an activity with a live Compose Dialog window.
+            show(old) {}
+            settle()
+        }
         runBlocking(Dispatchers.Main) { old.recreate() }
         await("recreated host") { runBlocking(Dispatchers.Main) {
             ExpressiveHostBridge.getCurrentActivity()?.let { it !== old && it.hasWindowFocus() } == true

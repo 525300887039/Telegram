@@ -166,8 +166,9 @@ public class PushListenerController {
             }
             // Snapshot loads and receipts run on this same queue. Store previews before
             // dispatching so a reload behind this push can never see the pre-push state.
+            java.util.Set<TLRPC.Message> blocked = NotificationsController.blockedNotifications(account, null, rows);
             for (MessageObject row : rows) {
-                if (NotificationsController.skipNotification(row, account) || row.isOauthPush || row.isStoryPush || row.isLiveStoryPush) continue;
+                if (NotificationsController.skipNotification(row, account) || blocked.contains(row.messageOwner) || row.isOauthPush || row.isStoryPush || row.isLiveStoryPush) continue;
                 storage.putPushMessage(row);
                 if (row.isReactionPush && row.getId() > 0) {
                     SparseBooleanArray reactions = new SparseBooleanArray(1);
@@ -1476,6 +1477,9 @@ public class PushListenerController {
                                     }
                                     messageOwner.id = msg_id;
                                     messageOwner.random_id = random_id;
+                                    messageOwner.grouped_id = custom.optLong("grouped_id", 0);
+                                    if (messageOwner.grouped_id != 0) messageOwner.flags |= 131072;
+                                    messageOwner.post = channel;
                                     messageOwner.message = message1 != null ? message1 : messageText;
                                     messageOwner.date = (int) (time / 1000);
                                     if (pinned) {

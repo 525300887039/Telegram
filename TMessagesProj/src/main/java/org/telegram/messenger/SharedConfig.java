@@ -262,6 +262,8 @@ public class SharedConfig {
     public static boolean photoViewerBlur = true;
     public static boolean payByInvoice;
     public static volatile boolean adFreeEnabled = true;
+    public static volatile boolean localAdFilterEnabled = true;
+    public static volatile boolean adFilterBlockNotifications = true;
     public static final int DOWNLOAD_SPEED_BOOST_NONE = 0;
     public static final int DOWNLOAD_SPEED_BOOST_AVERAGE = 1;
     public static final int DOWNLOAD_SPEED_BOOST_EXTREME = 2;
@@ -703,6 +705,8 @@ public class SharedConfig {
             payByInvoice = preferences.getBoolean("payByInvoice", false);
             photoViewerBlur = preferences.getBoolean("photoViewerBlur", true);
             adFreeEnabled = preferences.getBoolean("adFreeEnabled", true);
+            localAdFilterEnabled = preferences.getBoolean("localAdFilterEnabled", true);
+            adFilterBlockNotifications = preferences.getBoolean("adFilterBlockNotifications", true);
             downloadSpeedBoostMode = normalizeDownloadSpeedBoostMode(preferences.getInt("downloadSpeedBoostMode", DOWNLOAD_SPEED_BOOST_NONE));
             antiDeleteEnabled = preferences.getBoolean("antiDeleteEnabled", false);
             keepDeletedMediaEnabled = preferences.getBoolean("keepDeletedMediaEnabled", false);
@@ -1083,6 +1087,16 @@ public class SharedConfig {
         }
         adFreeEnabled = enabled;
         MessagesController.getGlobalMainSettings().edit().putBoolean("adFreeEnabled", enabled).apply();
+    }
+
+    public static void setLocalAdFilterEnabled(boolean enabled) {
+        localAdFilterEnabled = enabled;
+        MessagesController.getGlobalMainSettings().edit().putBoolean("localAdFilterEnabled", enabled).apply();
+    }
+
+    public static void setAdFilterBlockNotifications(boolean enabled) {
+        adFilterBlockNotifications = enabled;
+        MessagesController.getGlobalMainSettings().edit().putBoolean("adFilterBlockNotifications", enabled).apply();
     }
 
     public static void setDownloadSpeedBoostMode(int mode) {

@@ -768,6 +768,7 @@ internal fun MessageActionDialogs(
     /** All messages of the selected row: reactions, forwarding, saving and deleting are for an album as a whole. */
     row: List<CachedMessage> = listOfNotNull(selectedMessage),
     ownReactions: OwnReactions? = null,
+    onMarkAd: ((List<CachedMessage>) -> Unit)? = null,
     onOpenPeer: ((peerId: Long) -> Unit)? = null
 ) {
     var modal by remember(selectedMessage) {
@@ -849,6 +850,9 @@ internal fun MessageActionDialogs(
                         if (!pinned && actions.pinScope() != PinScope.Self) go(MessageActionModal.PinOptions(msg))
                         else run("置顶没有改好") { actions.pinMessage(msg, pinned, false, false); onRefresh() }
                     }
+                }
+                if (onMarkAd != null && !msg.service && msg.sendState == 0 && row.isNotEmpty()) {
+                    ActionItem(ExpressiveIcons.Block, "标记为广告", enabled = !busy) { onMarkAd(row); closeAll() }
                 }
                 if (row.all(actions.canDelete)) ActionItem(ExpressiveIcons.Delete, "删除", tint = MaterialTheme.colorScheme.error) {
                     go(MessageActionModal.Delete(msg, row.map { if (it.id == msg.id) msg else it }))

@@ -445,6 +445,10 @@ private fun ChatSelectionBar(
                     .onFailure { screen.actionError = failureText(it, "没有复制") }
             }
             Action("转发", ExpressiveIcons.Forward, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canForward(it) }) { screen.batchForwardOpen = true }
+            Action("标记广告", ExpressiveIcons.Block, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { !it.service && it.sendState == 0 }) {
+                screen.markAdTarget = selectedMessages
+                screen.selectedIds = emptySet()
+            }
             Action("删除", ExpressiveIcons.Delete, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canDelete(it) }) { screen.batchDeleteOpen = true }
             if (chosen != null) Action("更多操作", ExpressiveIcons.MoreVert) { screen.actionTarget = chosen; screen.selectedIds = emptySet() }
         }
@@ -839,8 +843,11 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         OwnReactions(send = { message, reactions -> messageActions?.setReactions?.invoke(message, reactions) }, onRefused = { screen.feedback = it })
     }
     SideEffect { ownReactions.update(messages) }
-    val displayItems = remember(messages) { buildChatDisplayItems(messages) }
-    val activeReplyKeyboard = remember(messages) { resolveActiveReplyKeyboard(messages) }
+    val visibleMessages = rememberVisibleChatMessages(target, messages)
+    val displayItems = remember(visibleMessages) { buildChatDisplayItems(visibleMessages) }
+    val activeReplyKeyboard = remember(visibleMessages) { resolveActiveReplyKeyboard(visibleMessages) }
+    HiddenPageEffect(target, messages.lastOrNull()?.id?.takeIf { visibleMessages.isEmpty() },
+        result?.isSuccess == true && hasOlder && !loading && filling == null, onOlder)
     ReplyKeyboardEffect(screen, activeReplyKeyboard, writing = draft.composerText.isNotEmpty())
 
     var positionRestored by remember(target, initialAnchorId) { mutableStateOf(false) }
@@ -862,12 +869,13 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         if (seen.let { it == null || isNewerMessage(message.id, it.id, secretDialog) }) seen = message
     }
     LiveMessagesEffect(displayItems, position, chatInView, messageActions)
+    val effectiveRead = resolveEffectiveReadTarget(messages, visibleMessages, seen, hasNewer, secretDialog)
     val newestId = messages.newestReadable(secretDialog)?.id
-    val seenLatest = !hasNewer && newestId != null && seen?.id == newestId
+    val seenLatest = !hasNewer && newestId != null && effectiveRead?.id == newestId
     val autoMarkCallback by rememberUpdatedState(onAutoMarkAsRead)
     var lastAutoMarkedKey by remember(target) { mutableStateOf("") }
-    LaunchedEffect(autoMarkReadEnabled, chatInView, seen?.id, seenLatest, unreadCount, unreadMark, readUpTo) {
-        val message = seen ?: return@LaunchedEffect
+    LaunchedEffect(autoMarkReadEnabled, chatInView, effectiveRead?.id, seenLatest, unreadCount, unreadMark, readUpTo) {
+        val message = effectiveRead ?: return@LaunchedEffect
         val markKey = "${message.id}:$seenLatest:$unreadCount:$unreadMark"
         if (!autoMarkReadEnabled || !chatInView || markKey == lastAutoMarkedKey) return@LaunchedEffect
         if (shouldMarkRead(ChatReadState(unreadCount, unreadMark, readUpTo), message.id, seenLatest, secretDialog)) {
@@ -887,11 +895,12 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     LaunchedEffect(positionSettled, hasNewer, newestId) {
         if (endWhenOpened == null && positionSettled && !hasNewer) endWhenOpened = newestId
     }
-    val readMark = listOfNotNull(seen?.id, readUpTo, opening.unreadAfter ?: endWhenOpened)
+    val readMark = listOfNotNull(effectiveRead?.id, readUpTo, opening.unreadAfter ?: endWhenOpened)
         .reduceOrNull { a, b -> if (isNewerMessage(b, a, secretDialog)) b else a }
-    val waiting = remember(messages, readMark, hasNewer, unreadCount) {
-        val loaded = if (readMark == null) 0 else messages.unreadAfter(readMark, secretDialog)
-        if (hasNewer) maxOf(loaded, unreadCount) else loaded
+    val waiting = remember(messages, visibleMessages, readMark, hasNewer, unreadCount) {
+        val loaded = if (readMark == null) 0 else visibleMessages.unreadAfter(readMark, secretDialog)
+        val hidden = if (readMark == null) 0 else messages.unreadAfter(readMark, secretDialog) - loaded
+        if (hasNewer) maxOf(loaded, unreadCount - hidden) else loaded
     }
     // The line in front of the new messages. Those that came while the app was away get one as well.
     var dividerAfter by remember(target, opening) { mutableStateOf(opening.unreadAfter) }
@@ -899,7 +908,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     val latestItems by rememberUpdatedState(displayItems)
     LaunchedEffect(hostActive) {
         if (!hostActive) {
-            if (seenLatest) awayAfter = seen?.id
+            if (seenLatest) awayAfter = effectiveRead?.id
             return@LaunchedEffect
         }
         val read = awayAfter ?: return@LaunchedEffect
@@ -985,10 +994,16 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         }
     }
     // A new window can move the target row. Restart only the scroll, never the lookup.
-    LaunchedEffect(displayItems, hasNewer, jump) {
+    LaunchedEffect(messages, displayItems, hasNewer, jump) {
         if (jump?.id == null || jump.id == 0 || screen.jump !== jump) return@LaunchedEffect
         val idx = displayItems.indexOfFirst { it.containsMessage(jump.id) }
-        if (idx < 0) return@LaunchedEffect
+        if (idx < 0) {
+            if (messages.any { it.id == jump.id && !it.gone }) {
+                screen.replaceJump()
+                screen.feedback = HIDDEN_JUMP_NOTE
+            }
+            return@LaunchedEffect
+        }
         jump.scroll = coroutineContext[kotlinx.coroutines.Job]
         try {
             if (jump.offset != null) position.scrollToRow(idx, animate = !reducedMotion, jump.offset) else position.showInMiddle(idx, animate = !reducedMotion)
@@ -1010,7 +1025,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         searchedMessageId = msgId
         val request = ChatJump(msgId, fromSearch, unread, offset)
         screen.replaceJump(request)
-        if (displayItems.any { it.containsMessage(msgId) }) return
+        if (displayItems.any { it.containsMessage(msgId) } || messages.any { it.id == msgId && !it.gone }) return
         if (onJumpToMessage == null) {
             screen.replaceJump()
             screen.feedback = "原消息未缓存，可先拉取云端历史"
@@ -1125,8 +1140,8 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         follow.running = false
     }
 
-    val selectedMessages = remember(messages, screen.selectedIds) {
-        if (screen.selectedIds.isEmpty()) emptyList() else messages.filter { it.id in screen.selectedIds }
+    val selectedMessages = remember(visibleMessages, screen.selectedIds) {
+        if (screen.selectedIds.isEmpty()) emptyList() else visibleMessages.filter { it.id in screen.selectedIds }
     }
     val multiSelectMode = screen.selectedIds.isNotEmpty()
     val showScrollToBottom by remember(position, hasNewer, waiting) {
@@ -1189,8 +1204,15 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         screen.cameFrom = emptyList()
         if (hasNewer && positionRestored) returnToLatest()
     }
-    LaunchedEffect(result, hasNewer, loading, returningToLatest, initialAnchorId) {
-        if (loading || result?.isSuccess != true || displayItems.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(result, displayItems, hasNewer, loading, returningToLatest, initialAnchorId) {
+        if (loading || result?.isSuccess != true) return@LaunchedEffect
+        if (!positionRestored && messages.any { it.id == initialAnchorId && !it.gone } && visibleMessages.none { it.id == initialAnchorId }) {
+            screen.feedback = HIDDEN_JUMP_NOTE
+        }
+        if (displayItems.isEmpty()) {
+            if (returningToLatest && !hasNewer && jump === screen.jump) screen.replaceJump()
+            return@LaunchedEffect
+        }
         if (returningToLatest) {
             if (hasNewer || jump !== screen.jump) return@LaunchedEffect
             position.scrollToItem(0)
@@ -1204,7 +1226,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             else {
                 val place = opening.readingPlace(target, draft)
                 val anchorId = if (explicit) initialAnchorId else place.messageId
-                val index = if (anchorId == 0) -1 else displayItems.indexOfFirst { it.containsMessage(anchorId) }
+                val index = adAwareAnchorIndex(anchorId, messages, displayItems)
                 if (explicit) position.showInMiddle(index) else position.scrollToItem(index.coerceAtLeast(0), if (index < 0) 0 else place.offset)
             }
             if (explicit) screen.highlightMessageId = initialAnchorId
@@ -1236,10 +1258,10 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             }
         }
     }
-    HistoryPrefetchEffect(target, position, messages.size, positionSettled, hasOlder, hasNewer, loading, filling, onOlder, onNewer)
+    HistoryPrefetchEffect(target, position, visibleMessages.size, positionSettled, hasOlder, hasNewer, loading, filling, onOlder, onNewer)
     viewer?.let {
         LocalMediaViewer(
-            messages = messages,
+            messages = visibleMessages,
             selected = it,
             protectedChat = MessagesController.getInstance(target.account.slot).getChat(-target.dialogId)?.noforwards == true,
             accountSlot = target.account.slot,
@@ -1252,6 +1274,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             onShown = { if (autoMarkReadEnabled) onContentSeen?.invoke(listOf(it), true) }
         ) { viewer = null }
     }
+    MarkAdDialog(target, screen)
     ChatUrlAuthDialog(screen, target, scope, openUrl)
     screen.inlineQuery?.let { request ->
         InlineQueryReplacement(request, target, store, business, onApplyHere = {
@@ -1339,6 +1362,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             },
             mediaCaptionLimit = mediaCaptionLimit,
             row = actionRow,
+            onMarkAd = { screen.markAdTarget = it },
             ownReactions = ownReactions,
             onOpenPeer = openPeer?.let { open -> { id -> open(id, 0) } }
         )
@@ -1390,8 +1414,8 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             onReload = { onRefresh(); onLoadCloudLatest?.invoke() }
         )
     }
-    if (pinnedMessageId > 0 && !searchOpen) PinnedMessageBar(
-        messages.firstOrNull { it.id == pinnedMessageId }?.preview ?: pinnedText,
+    if (pinnedMessageId > 0 && !searchOpen && (messages.none { it.id == pinnedMessageId } || visibleMessages.any { it.id == pinnedMessageId })) PinnedMessageBar(
+        visibleMessages.firstOrNull { it.id == pinnedMessageId }?.preview ?: pinnedText,
         onJump = { jumpToMessage(pinnedMessageId) },
         onShowAll = if (!secretDialog && onJumpToMessage != null) ::showPins else null
     )
@@ -1407,10 +1431,10 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         ChatCacheFailure(onRetry ?: onRefresh)
     }
     Surface(historyModifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
-        ChatMediaScope(target, messages, viewer == null) {
+        ChatMediaScope(target, visibleMessages, viewer == null) {
         Box(Modifier.fillMaxSize().expressiveChatBackground(MaterialTheme.colorScheme.surfaceContainer)) {
         // The first frame would show the end of the chat, whatever the place is that the list is about to go to.
-        val placing = !positionRestored && !loading && result?.isSuccess == true && messages.isNotEmpty()
+        val placing = !positionRestored && !loading && result?.isSuccess == true && displayItems.isNotEmpty()
         LazyColumn(
             Modifier.fillMaxSize().graphicsLayer { alpha = if (placing) 0f else 1f },
             state = position,
@@ -1420,12 +1444,12 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             verticalArrangement = Arrangement.Bottom
         ) {
             // No row for newer messages that are still to come: the list would hold on to that row instead of a message.
-            if (result?.isSuccess == true && messages.isEmpty() && filling == null) item {
+            if (result?.isSuccess == true && displayItems.isEmpty() && filling == null) item {
                 Column(
                     Modifier.fillMaxWidth().padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("还没有消息", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(if (messages.isEmpty()) "还没有消息" else HIDDEN_PAGE_NOTE, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (onLoadCloudLatest != null) TextButton(enabled = cloudHistory?.loading != true, onClick = onLoadCloudLatest) { Text("重新加载") }
                 }
             }
@@ -1827,7 +1851,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         )
     } else if (searchOpen) {
         ChatSearchRow(
-            target, screen.search, searchQuery, messages, found, ::changeSearch, ::stepMatch,
+            target, screen.search, searchQuery, visibleMessages, found, ::changeSearch, ::stepMatch,
             onFound = if (secretDialog || !chatInView || onJumpToMessage == null) null else ({
                 if (searchedMessageId == 0 || screen.search.goesOn) stepMatch(older = true)
             })

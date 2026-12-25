@@ -110,6 +110,7 @@ internal fun classifyChatEvent(id: Int, args: Array<out Any?>, dialogId: Long): 
             val chat = args.getOrNull(0) as? TLRPC.EncryptedChat
             reloadIf(chat == null || org.telegram.messenger.DialogObject.makeEncryptedDialogId(chat.id.toLong()) == dialogId)
         }
+        NotificationCenter.adFilterChanged, NotificationCenter.adFreeSettingsChanged,
         NotificationCenter.didUpdatePollResults,
         NotificationCenter.dialogsNeedReload, NotificationCenter.appDidLogout, NotificationCenter.topicsDidLoaded,
         NotificationCenter.blockedUsersDidLoad, NotificationCenter.channelRightsUpdated,
@@ -119,6 +120,7 @@ internal fun classifyChatEvent(id: Int, args: Array<out Any?>, dialogId: Long): 
 }
 
 internal val CHAT_OBSERVED_EVENTS: IntArray get() = intArrayOf(
+    NotificationCenter.adFilterChanged, NotificationCenter.adFreeSettingsChanged,
     NotificationCenter.dialogsNeedReload, NotificationCenter.didReceiveNewMessages,
     NotificationCenter.replaceMessagesObjects, NotificationCenter.messagesDeleted, NotificationCenter.appDidLogout,
     NotificationCenter.topicsDidLoaded, NotificationCenter.updateInterfaces, NotificationCenter.updateMessageMedia,

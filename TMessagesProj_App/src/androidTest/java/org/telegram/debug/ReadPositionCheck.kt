@@ -129,13 +129,13 @@ internal fun ReadOnlyDialogsCheck.checkChatOpening(activity: Activity, store: Ch
         SystemClock.sleep(READ_DWELL_MS * 3)
         val (read, newest, left) = onMain { Triple(chat.state.readUpTo!!, chat.position.layoutInfo.visibleItemsInfo.first { it.key is Int }.key as Int, chat.state.unread) }
         check(read <= newest && left == 300 - read) { "$unread new: read up to $read of which $newest is the last in view, $left left" }
-        if (newest < 300) {
+        if (left > 0) {
             check(has("$left")) { "$unread new: the button does not say that $left are left" }
             tapDescription(TO_THE_END)
             await("$unread new: the end") { onMain { 300 in chat.inView() && chat.state.unread == 0 } }
         }
         await("$unread new: nothing left") { onMain { chat.state.unread == 0 && chat.state.readUpTo == 300 } && !hasDescription(TO_THE_END) }
-        check(has(NEW_MESSAGES) || newest < 300) { "The line went away while the chat is open" }
+        check(has(NEW_MESSAGES) || left > 0) { "The line went away while the chat is open" }
     }
 
     val chat = FixtureChat(chatKey(100), 1..300)

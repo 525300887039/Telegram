@@ -13,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.messenger.FileLog
+import org.telegram.messenger.LocalAdFilter
 import org.telegram.messenger.MessageObject
 import org.telegram.messenger.MessagesController
 import org.telegram.messenger.MessagesStorage
@@ -25,7 +26,7 @@ import kotlin.math.abs
 internal data class PinnedMessage(val id: Int, val text: String? = null)
 
 /** [current] is false when the server may know better. */
-internal data class StoredPin(val message: PinnedMessage?, val current: Boolean)
+internal data class StoredPin(val message: PinnedMessage?, val current: Boolean, val nativeId: Int = message?.id ?: 0)
 
 /** So many are asked for at once. When the newest is taken down, the next one is known already. */
 private const val PINS = 20
@@ -41,24 +42,47 @@ private const val FORUM_PINS = 100
 internal fun readPinnedMessage(database: SQLiteDatabase, key: ChatKey, named: Int?, settled: Boolean): StoredPin {
     val spec = cachedMessagesSqlSpec(key)
     val ignored = ignoredRestrictionReasonsForAccount(key.account.slot)
+    val filter = LocalAdFilter.getInstance(key.account.slot)
+    fun read(id: Int, fallback: () -> TLRPC.Message?): PinnedMessage? {
+        // An edit in history takes precedence over the older copy in the pin table.
+        val cursor = database.queryFinalized("SELECT data, ttl FROM ${spec.replyTable} WHERE ${spec.replyScope} AND mid = ?", *(spec.replyArgsPrefix + id).toTypedArray())
+        var ttl = 0
+        val cached = try {
+            if (cursor.next()) {
+                ttl = cursor.intValue(1)
+                cursor.message(0)
+            } else null
+        } finally { cursor.dispose() }
+        val message = cached ?: fallback()
+        val source = message ?: TLRPC.TL_messageEmpty()
+        source.id = id
+        source.dialog_id = key.dialogId
+        if (key.topicId != 0L && cached == null && (message == null ||
+                MessageObject.getTopicId(key.account.slot, message, MessagesStorage.FORUM_TYPE_CHAT) != key.topicId)) return null
+        val album = mutableListOf<TLRPC.Message>(source)
+        if (source.grouped_id != 0L && filter.summary.enabledRuleCount > 0) {
+            val siblings = database.queryFinalized("SELECT data FROM messages_v2 WHERE uid = ? AND group_id = ? AND mid != ? LIMIT 10", key.dialogId, source.grouped_id, id)
+            try { while (siblings.next()) siblings.message(0)?.let(album::add) } finally { siblings.dispose() }
+        }
+        if (filter.shouldHide(key.dialogId, album)) return null
+        return PinnedMessage(id, message?.let { cachedMessage(it, id, it.date, it.out, ttl, ignored).preview })
+    }
     var newest: PinnedMessage? = null
+    var known = 0
     val pins = database.queryFinalized("SELECT mid, data FROM chat_pinned_v2 WHERE uid = ? ORDER BY mid DESC LIMIT $FORUM_PINS", key.dialogId)
     try {
         while (newest == null && pins.next()) {
             val id = pins.intValue(0)
-            // The cached message follows its edits; the copy that was pinned does not.
-            val text = cachedPreview(database, spec, id, ignored) ?: pins.message(1)
-                ?.takeIf { key.topicId == 0L || MessageObject.getTopicId(key.account.slot, it, MessagesStorage.FORUM_TYPE_CHAT) == key.topicId }
-                ?.let { cachedMessage(it, id, it.date, it.out, 0, ignored).preview }
-            if (text != null || key.topicId == 0L) newest = PinnedMessage(id, text)
+            if (known == 0) known = id
+            newest = read(id) { pins.message(1) }
         }
     } finally { pins.dispose() }
     if (key.topicId != 0L) return StoredPin(newest, current = newest != null)
-    if (settled) return StoredPin(newest, current = true)
-    val known = newest?.id ?: 0
+    // A local filter must never replace Telegram's actual pinned ID with the visible fallback.
+    if (settled) return StoredPin(newest, current = true, nativeId = known)
     val name = named ?: storedName(database, key)
-    val shown = if (name != null && name > known) PinnedMessage(name, cachedPreview(database, spec, name, ignored)) else newest
-    return StoredPin(shown, current = (shown == null || shown.text != null) && (name == null || name == known))
+    val shown = if (name != null && name > known) read(name) { null } ?: newest else newest
+    return StoredPin(shown, current = (shown == null || shown.text != null) && (name == null || name == known), nativeId = maxOf(known, name ?: 0))
 }
 
 private fun storedName(database: SQLiteDatabase, key: ChatKey): Int? {
@@ -101,6 +125,7 @@ internal fun keepPinnedMessages(key: ChatKey, answer: TLRPC.messages_Messages): 
 
 /** What can change the pinned message: news of the pins, the data of the chat, edits or deletions of messages, and a cleared history. */
 private val PIN_EVENTS: IntArray get() = intArrayOf(
+    NotificationCenter.adFilterChanged, NotificationCenter.adFreeSettingsChanged,
     NotificationCenter.didLoadPinnedMessages, NotificationCenter.pinnedInfoDidLoad, NotificationCenter.chatInfoDidLoad,
     NotificationCenter.userInfoDidLoad, NotificationCenter.replaceMessagesObjects, NotificationCenter.messagesDeleted,
     NotificationCenter.removeAllMessagesFromDialog, NotificationCenter.historyCleared
@@ -136,7 +161,7 @@ internal fun rememberPinnedMessage(key: ChatKey, vararg changes: Any?, fetch: su
         val settled = agreed != null && (named == null || named == agreed)
         val stored = readStorage(key, StoredPin(pinned, current = true)) { readPinnedMessage(it, key, named, settled) }
         pinned = stored.message
-        if (stored.current && named != null && named == namedPin(key)) agree(stored.message?.id ?: 0)
+        if (stored.current && named != null && named == namedPin(key)) agree(stored.nativeId)
         val question = named ?: -1
         if (stored.current || asked == question || !permissionIdentityValid(key)) return@LaunchedEffect
         asked = question

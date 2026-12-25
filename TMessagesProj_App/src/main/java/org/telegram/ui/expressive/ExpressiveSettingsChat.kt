@@ -8,6 +8,8 @@ import org.telegram.messenger.SharedConfig
 /** How the app looks, how its chats behave, and what this device keeps of messages that are gone. */
 @Composable
 internal fun ExpressiveChatSettingsScreen(
+    accountSlot: Int,
+    onOpenAdFilter: () -> Unit,
     themeMode: ExpressiveThemeMode,
     onThemeMode: (ExpressiveThemeMode) -> Unit,
     dynamicColor: Boolean,
@@ -19,6 +21,8 @@ internal fun ExpressiveChatSettingsScreen(
     val prefs = rememberExpressivePreferences()
     SwitchLine("发送前二次确认", prefs.confirmBeforeSend) { writeExpressiveConfirmBeforeSend(it) }
     SwitchLine("自动标为已读", prefs.autoMarkRead, about = "包括看过的 @ 和回应") { writeExpressiveAutoMarkRead(it) }
+    SettingsHeading("消息过滤")
+    AdFilterSettingsLine(accountSlot, onOpenAdFilter)
     SettingsHeading("撤回和受保护的消息")
     KeptMessagesLines()
 }

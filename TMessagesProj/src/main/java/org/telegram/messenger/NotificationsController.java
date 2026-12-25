@@ -86,6 +86,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.Consumer;
 
@@ -618,7 +619,11 @@ public class NotificationsController extends BaseController implements Notificat
     }
 
     public void removeDeletedMessagesFromNotifications(LongSparseArray<ArrayList<Integer>> deletedMessages, boolean isReactions) {
-        removeDeletedMessagesFromNotifications(deletedMessages, isReactions, false);
+        removeDeletedMessagesFromNotifications(deletedMessages, isReactions, false, 0L);
+    }
+
+    void removeDeletedMessagesFromNotifications(LongSparseArray<ArrayList<Integer>> deletedMessages, boolean isReactions, long dialogId) {
+        removeDeletedMessagesFromNotifications(deletedMessages, isReactions, true, dialogId);
     }
 
     // Called in storage order for server deletes. Local notification expiry has no authority
@@ -626,10 +631,10 @@ public class NotificationsController extends BaseController implements Notificat
     void removeServerDeletedMessages(long bucket, ArrayList<Integer> ids) {
         LongSparseArray<ArrayList<Integer>> deleted = new LongSparseArray<>();
         deleted.put(bucket, ids);
-        removeDeletedMessagesFromNotifications(deleted, false, true);
+        removeDeletedMessagesFromNotifications(deleted, false, true, 0L);
     }
 
-    private void removeDeletedMessagesFromNotifications(LongSparseArray<ArrayList<Integer>> deletedMessages, boolean isReactions, boolean persisted) {
+    private void removeDeletedMessagesFromNotifications(LongSparseArray<ArrayList<Integer>> deletedMessages, boolean isReactions, boolean persisted, long onlyDialog) {
         ArrayList<MessageObject> popupArrayRemove = new ArrayList<>(0);
         final long owner = getUserConfig().getClientUserId();
         final int loginTime = getUserConfig().loginTime;
@@ -640,7 +645,7 @@ public class NotificationsController extends BaseController implements Notificat
                 long key = deletedMessages.keyAt(a);
                 if (persisted) {
                     ArrayList<Integer> ids = deletedMessages.valueAt(a);
-                    getMessagesStorage().postForCurrentLogin(() -> getMessagesStorage().deleteServerPushes(key, ids));
+                    getMessagesStorage().postForCurrentLogin(() -> getMessagesStorage().deleteServerPushes(key, ids, onlyDialog));
                 }
                 SparseArray<MessageObject> sparseArray = pushMessagesDict.get(key);
                 if (sparseArray == null) {
@@ -650,6 +655,7 @@ public class NotificationsController extends BaseController implements Notificat
                 for (int b = 0, N = mids.size(); b < N; b++) {
                     int mid = mids.get(b);
                     MessageObject messageObject = sparseArray.get(mid);
+                    if (onlyDialog != 0 && messageObject != null && (messageObject.getDialogId() != onlyDialog || messageObject.isReactionPush)) continue;
                     if (messageObject != null) {
                         if (messageObject.isStoryReactionPush)
                             continue;
@@ -977,15 +983,24 @@ public class NotificationsController extends BaseController implements Notificat
             }
         }
 
+        UserConfig.Login login = getUserConfig().captureLogin();
         notificationsQueue.postRunnable(() -> {
-            boolean updated = false;
+            if (!login.isCurrent()) return;
+            boolean updated = false, retracted = false;
             for (int a = 0, N = editedMessages.size(); a < N; a++) {
                 long dialogId = editedMessages.keyAt(a);
                 ArrayList<MessageObject> messages = editedMessages.valueAt(a);
                 if (messages == null) continue;
+                Set<TLRPC.Message> blocked = blockedNotifications(currentAccount, null, messages);
                 for (int b = 0, N2 = messages.size(); b < N2; b++) {
                     MessageObject messageObject = messages.get(b);
-                    if (messageObject == null || messageObject.isLiveStoryPush || messageObject.currentAccount != currentAccount || messageObject.getDialogId() != dialogId) continue;
+                    if (messageObject == null || messageObject.messageOwner == null || messageObject.messageOwner.peer_id == null ||
+                            messageObject.isLiveStoryPush || messageObject.currentAccount != currentAccount || messageObject.getDialogId() != dialogId) continue;
+                    if (blocked.contains(messageObject.messageOwner)) {
+                        retracted |= retractFilteredPush(messageObject);
+                        updated |= retracted;
+                        continue;
+                    }
                     SparseArray<MessageObject> sparseArray = pushMessagesDict.get(pushBucket(messageObject));
                     if (sparseArray == null) continue;
                     MessageObject oldMessage = sparseArray.get(messageObject.getId());
@@ -1006,13 +1021,78 @@ public class NotificationsController extends BaseController implements Notificat
                     }
                 }
             }
+            if (retracted) filteredCountChanged();
             if (updated) {
                 showOrUpdateNotification(false);
             }
         });
     }
 
+    private static boolean filteringNotifications() {
+        return SharedConfig.localAdFilterEnabled && SharedConfig.adFilterBlockNotifications;
+    }
+
+    static Set<TLRPC.Message> blockedNotifications(int account, List<TLRPC.Message> messages, List<MessageObject> pushes) {
+        if (!filteringNotifications()) return Collections.emptySet();
+        LocalAdFilter filter = LocalAdFilter.getInstance(account);
+        ArrayList<TLRPC.Message> rows = new ArrayList<>();
+        if (messages != null) rows.addAll(messages);
+        if (pushes != null) {
+            for (MessageObject push : pushes) {
+                if (filter.canFilter(push) && push.messageOwner.peer_id != null) rows.add(push.messageOwner);
+            }
+        }
+        return filter.hiddenInBatch(0, rows, true);
+    }
+
+    // A generic FCM preview can already be visible when the caption or an edit reaches us.
+    // The ID index alone is insufficient for unresolved pushes or another part of the same album.
+    private boolean retractFilteredPush(MessageObject incoming) {
+        long dialog = incoming.getDialogId(), random = incoming.messageOwner.random_id;
+        long album = incoming.messageOwner.grouped_id;
+        int mid = incoming.getId();
+        SparseArray<MessageObject> byId = pushMessagesDict.get(pushBucket(incoming));
+        MessageObject byMid = mid == 0 || byId == null ? null : byId.get(mid);
+        MessageObject byRandom = random == 0 ? null : fcmRandomMessagesDict.get(new Pair<>(dialog, random));
+        boolean changed = false;
+        if (random != 0 && mid != 0 && DialogObject.isEncryptedDialog(dialog)) changed = removeAnonymousPreview(random);
+        if (byMid == null && byRandom == null && album == 0) return changed;
+        ArrayList<Integer> ids = new ArrayList<>();
+        for (int i = pushMessages.size() - 1; i >= 0; --i) {
+            MessageObject old = pushMessages.get(i);
+            if (old.getDialogId() != dialog || old.isStoryReactionPush || old.isReactionPush || old.isLiveStoryPush || old.isOauthPush) continue;
+            if (old != byMid && old != byRandom && (album == 0 || album != old.messageOwner.grouped_id)) continue;
+            removePushRow(i, old);
+            Integer count = pushDialogs.get(dialog);
+            if (count != null) setPushCount(dialog, Math.max(0, count - 1));
+            if (old.getId() > 0) ids.add(old.getId());
+            if (old.messageOwner.random_id != 0) getMessagesStorage().removePushPreview(dialog, old.messageOwner.random_id);
+            AndroidUtilities.runOnUIThread(() -> popupMessages.remove(old));
+            changed = true;
+        }
+        if (!ids.isEmpty()) {
+            long bucket = pushBucket(incoming);
+            getMessagesStorage().postForCurrentLogin(() -> getMessagesStorage().deleteServerPushes(bucket, ids, dialog));
+        }
+        return changed;
+    }
+
+    private void filteredCountChanged() {
+        if (delayedPushMessages.isEmpty()) notifyCheck = false;
+        int count = pushDialogs.size();
+        AndroidUtilities.runOnUIThread(() -> {
+            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.pushMessagesUpdated);
+            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.notificationsCountUpdated, currentAccount);
+            getNotificationCenter().postNotificationName(NotificationCenter.dialogsUnreadCounterChanged, count);
+        });
+        if (showBadgeNumber) setBadge(getTotalAllUnreadCount());
+    }
+
     static boolean skipNotification(MessageObject row, int account) {
+        return skipUnrelatedNotification(row, account) || filteringNotifications() && LocalAdFilter.getInstance(account).shouldBlockNotification(row);
+    }
+
+    private static boolean skipUnrelatedNotification(MessageObject row, int account) {
         if (row == null || row.currentAccount != account || row.messageOwner == null || row.messageOwner.peer_id == null) return true;
         TLRPC.Message message = row.messageOwner;
         return row.isImportedForward() || message.action instanceof TLRPC.TL_messageActionSetMessagesTTL ||
@@ -1076,10 +1156,17 @@ public class NotificationsController extends BaseController implements Notificat
             boolean allowPinned = preferences.getBoolean("PinnedMessages", true);
             int popup = 0;
             boolean hasScheduled = false;
+            boolean retracted = false;
+            Set<TLRPC.Message> blocked = blockedNotifications(currentAccount, null, messageObjects);
 
             for (int a = 0; a < messageObjects.size(); a++) {
                 MessageObject messageObject = messageObjects.get(a);
-                if (skipNotification(messageObject, currentAccount)) {
+                if (messageObject != null && blocked.contains(messageObject.messageOwner)) {
+                    retracted |= retractFilteredPush(messageObject);
+                    edited |= retracted;
+                    continue;
+                }
+                if (skipUnrelatedNotification(messageObject, currentAccount)) {
                     if (BuildVars.LOGS_ENABLED) {
                         FileLog.d("skipped message because 1");
                     }
@@ -1249,6 +1336,7 @@ public class NotificationsController extends BaseController implements Notificat
                     popupMessages.addAll(0, popupArrayAdd);
                 });
             }
+            if (retracted) filteredCountChanged();
             if ((isFcm || hasScheduled) && (added || edited)) {
                 if (added && notifyCheck) delayedPushMessages.clear();
                 showOrUpdateNotification(added && notifyCheck);
@@ -1422,6 +1510,15 @@ public class NotificationsController extends BaseController implements Notificat
             personalCount = 0;
             SharedPreferences preferences = getAccountInstance().getNotificationsSettings();
             LongSparseArray<Boolean> settingsCache = new LongSparseArray<>();
+            Set<TLRPC.Message> blocked = blockedNotifications(currentAccount, messages, push);
+            HashSet<Pair<Long, Integer>> blockedIds = new HashSet<>();
+            LongSparseIntArray removed = new LongSparseIntArray();
+            HashSet<Long> surviving = new HashSet<>(), filteredDialogs = new HashSet<>();
+            for (TLRPC.Message row : blocked) {
+                long dialog = MessageObject.getDialogId(row);
+                filteredDialogs.add(dialog);
+                if (row.id != 0) blockedIds.add(new Pair<>(dialog, row.id));
+            }
 
             if (messages != null) {
                 for (int a = 0; a < messages.size(); a++) {
@@ -1429,6 +1526,12 @@ public class NotificationsController extends BaseController implements Notificat
                     if (message == null || message.peer_id == null) {
                         continue;
                     }
+                    long dialog = MessageObject.getDialogId(message);
+                    if (blocked.contains(message) || blockedIds.contains(new Pair<>(dialog, message.id))) {
+                        removed.put(dialog, removed.get(dialog) + 1);
+                        continue;
+                    }
+                    surviving.add(dialog);
                     if (message.fwd_from != null && message.fwd_from.imported ||
                             message.action instanceof TLRPC.TL_messageActionSetMessagesTTL ||
                             message.silent && (message.action instanceof TLRPC.TL_messageActionContactSignUp || message.action instanceof TLRPC.TL_messageActionUserJoined)) {
@@ -1487,7 +1590,10 @@ public class NotificationsController extends BaseController implements Notificat
                 if (!value) {
                     continue;
                 }
-                int count = dialogs.valueAt(a);
+                int count = dialogs.valueAt(a) - removed.get(dialog_id);
+                // Persisted previews are counted separately below. A blocked preview alone must not
+                // resurrect the cached dialog count when there are no surviving ordinary rows.
+                if (count <= 0 || filteredDialogs.contains(dialog_id) && !surviving.contains(dialog_id)) continue;
                 pushDialogs.put(dialog_id, count);
                 if (getMessagesController().isCommunity(dialog_id)) {
 
@@ -1503,6 +1609,8 @@ public class NotificationsController extends BaseController implements Notificat
                     MessageObject messageObject = push.get(a);
                     if (messageObject == null || messageObject.currentAccount != currentAccount || messageObject.messageOwner == null || messageObject.messageOwner.peer_id == null) continue;
                     int mid = messageObject.getId();
+                    if (blocked.contains(messageObject.messageOwner) || !messageObject.isReactionPush && !messageObject.isStoryReactionPush &&
+                            !messageObject.isLiveStoryPush && blockedIds.contains(new Pair<>(messageObject.getDialogId(), mid))) continue;
                     long did = pushBucket(messageObject);
                     SparseArray<MessageObject> sparseArray = messageObject.isLiveStoryPush ? null : pushMessagesDict.get(did);
                     if (mid != 0 && sparseArray != null && sparseArray.indexOfKey(mid) >= 0) continue;

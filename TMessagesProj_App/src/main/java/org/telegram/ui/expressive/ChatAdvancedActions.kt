@@ -198,7 +198,9 @@ internal suspend fun nativeChatSearchPage(request: ChatSearchRequest): ChatSearc
     val key = request.key
     val controller = MessagesController.getInstance(key.account.slot)
     val ignored = ignoredRestrictionReasonsForAccount(key.account.slot)
+    val hidden = LocalAdFilter.getInstance(key.account.slot).hiddenInBatch(key.dialogId, result.messages, false)
     val hits = result.messages.mapNotNull { message ->
+        if (message in hidden) return@mapNotNull null
         if (!inChatSearchScope(key, message)) return@mapNotNull null
         val from = searchSenderId(key, DialogObject.getPeerDialogId(message.from_id), message.out, message.post)
         if (!request.filters.accepts(message.date, from)) return@mapNotNull null
@@ -212,7 +214,7 @@ internal suspend fun nativeChatSearchPage(request: ChatSearchRequest): ChatSearc
         CloudSearchHit(message.id, message.date, row.preview.replace('\n', ' ').take(160), name, from)
     }
     val total = when {
-        result.inexact -> null
+        result.inexact || hidden.isNotEmpty() -> null
         result.count > 0 -> result.count
         result is TLRPC.TL_messages_messages -> result.messages.size
         else -> null

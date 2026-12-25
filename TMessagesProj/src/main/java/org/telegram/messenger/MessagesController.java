@@ -13830,6 +13830,7 @@ public class MessagesController extends BaseController implements NotificationCe
             getConnectionsManager().cleanup(type == 2);
         }
         VoIPGroupNotification.onLogout(ApplicationLoader.applicationContext, currentAccount);
+        LocalAdFilter.getInstance(currentAccount).clearAll();
         getUserConfig().clearConfig();
         SharedPrefsHelper.cleanupAccount(currentAccount);
 

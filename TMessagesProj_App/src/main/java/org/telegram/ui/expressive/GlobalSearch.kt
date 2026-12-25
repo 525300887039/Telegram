@@ -175,7 +175,9 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
             check(account.isActive()) { "账号或锁定状态已变化。" }
             putSafePeers(response.users, response.chats)
             val ignoredRestrictions = ignoredRestrictionReasonsForAccount(account.slot)
+            val hidden = LocalAdFilter.getInstance(account.slot).hiddenInBatch(0L, response.messages, false)
             val items = response.messages.mapNotNull { msg ->
+                if (msg in hidden) return@mapNotNull null
                 val did = DialogObject.getPeerDialogId(msg.peer_id)
                 if (did == 0L) return@mapNotNull null
                 val user = if (did > 0) controller.getUser(did) else null

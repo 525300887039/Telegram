@@ -35,6 +35,7 @@ internal class ChatScreenState {
 
     // Messages
     var actionTarget by mutableStateOf<CachedMessage?>(null)
+    var markAdTarget by mutableStateOf<List<CachedMessage>?>(null)
     var retrying by mutableStateOf<Int?>(null)
     var highlightMessageId by mutableStateOf<Int?>(null)
     var unreadFromJump by mutableStateOf<CachedMessage?>(null)

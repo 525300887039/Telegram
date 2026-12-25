@@ -173,11 +173,16 @@ private fun ReadOnlyDialogsCheck.typeInBar(activity: Activity, store: ChatDraftS
     }
 }
 
-/** The search of the chat list can be asked for again while it still has its words. */
+/** The search of the chat list can be asked for again while it still has its words. The keyboard of the device would take the keys. */
+@OptIn(ExperimentalComposeUiApi::class)
 private fun ReadOnlyDialogsCheck.typeBehindWords(activity: Activity) {
     var query by mutableStateOf("gift")
     var asked by mutableIntStateOf(0)
-    show(activity) { BarSearchField(query, asked) { query = it } }
+    val noKeyboard = PlatformTextInputInterceptor { request, _ ->
+        request.createInputConnection(EditorInfo())
+        awaitCancellation()
+    }
+    show(activity) { InterceptPlatformTextInput(noKeyboard) { BarSearchField(query, asked) { query = it } } }
     await("the words of last time, and no keyboard") { typingField()?.isFocused == false && searchText() == "gift" }
     runOnMainSync { asked++ }
     await("ready to go on typing") { typingField()?.isFocused == true }

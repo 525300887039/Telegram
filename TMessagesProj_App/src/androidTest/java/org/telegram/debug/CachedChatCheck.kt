@@ -178,9 +178,11 @@ internal fun ReadOnlyDialogsCheck.checkCachedChat(activity: Activity, restore: B
     MotionEvent.obtain(start, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, bounds.exactCenterX(), bounds.bottom - 30f, 0).also { sendPointerSync(it); it.recycle() }
     settle()
     await("reading position saved") { store.read(root).anchor != 0 && store.read(root).anchor != 80 }
-    val anchor = store.read(root)
+    // The row that the place is kept by can be cut off at the edge, so that its text is not in view.
+    fun shown() = nodes().mapNotNull { it.text?.toString() }.filter { it.startsWith("Message ") }
+    val before = shown()
     tap("账号二"); tap("会话一")
-    await("reading anchor visible after return") { has("Message ${anchor.anchor}") }
+    await("the same messages are in view after return") { shown() == before }
     uiAutomation.serviceInfo = uiAutomation.serviceInfo.apply {
         flags = flags or android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
     }

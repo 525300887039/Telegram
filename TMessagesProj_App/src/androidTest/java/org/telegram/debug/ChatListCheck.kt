@@ -107,8 +107,8 @@ private fun Home(dark: Boolean, view: DialogListView, note: String?, list: @Comp
     }
 }
 
-/** A finger that comes down at [from], goes to [to] and rests there before it leaves, so that nothing is thrown. */
-internal fun ReadOnlyDialogsCheck.drag(x: Float, from: Float, to: Float, atEnd: () -> Unit = {}) {
+/** A finger that comes down at [from], goes to [to] and rests there before it leaves, so that nothing is thrown. Without a [rest] it is a flick. */
+internal fun ReadOnlyDialogsCheck.drag(x: Float, from: Float, to: Float, rest: Boolean = true, atEnd: () -> Unit = {}) {
     val finger = arrayOf(MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER })
     val down = SystemClock.uptimeMillis()
     fun send(action: Int, y: Float) {
@@ -121,11 +121,14 @@ internal fun ReadOnlyDialogsCheck.drag(x: Float, from: Float, to: Float, atEnd: 
         send(MotionEvent.ACTION_MOVE, from + (to - from) * step / 16)
         SystemClock.sleep(16)
     }
-    SystemClock.sleep(250)
+    if (rest) SystemClock.sleep(250)
     atEnd()
     send(MotionEvent.ACTION_UP, to)
-    settle()
+    if (rest) settle()
 }
+
+/** Longer than pulls in a row may be apart. */
+private const val NEXT_PULL_PAUSE = 1800L
 
 /** Pulls the chat list down at its top by [distance] dp. */
 internal fun ReadOnlyDialogsCheck.pullList(distance: Int, atEnd: () -> Unit = {}) {
@@ -136,7 +139,7 @@ internal fun ReadOnlyDialogsCheck.pullList(distance: Int, atEnd: () -> Unit = {}
     val x = if (button.left < 100 * density) button.right + 160 * density else button.left - 80 * density
     // The first of it only tells a pull from a tap.
     val slop = android.view.ViewConfiguration.get(targetContext).scaledTouchSlop
-    drag(x, from, from + slop + distance * density, atEnd)
+    drag(x, from, from + slop + distance * density, atEnd = atEnd)
 }
 
 /** A rail has words under its icons, and nothing but the words is read out. */
@@ -145,10 +148,10 @@ private fun ReadOnlyDialogsCheck.searchInRail() = nodes().first { it.text?.toStr
 /** Opens the search of the chat list, from the bar above it or from the rail. */
 internal fun ReadOnlyDialogsCheck.openListSearch() = if (hasDescription("搜索")) tapDescription("搜索") else tap("搜索")
 
-/** The filters of the chat list are out of sight until the list is pulled down. */
+/** The filters of the chat list are out of sight until the list is pulled down three times in a row. */
 internal fun ReadOnlyDialogsCheck.pullFilters() {
     if (has("仅未读")) return
-    pullList(60)
+    repeat(3) { pullList(60) }
     await("the filters of the list") { has("仅未读") }
 }
 
@@ -301,12 +304,21 @@ internal fun ReadOnlyDialogsCheck.checkChatListPage(activity: Activity) {
     val ends = nodes().filter { it.isVisibleToUser && it.text?.toString() in times }.map { box(it).right }.toSet()
     check(ends.max() - ends.min() <= 1) { "The times end at $ends" }
 
-    // A short pull brings the filters, and the list takes them away again. A long one asks for news as well.
-    pullList(14)
-    await("not pulled far enough") { !has("仅未读") }
-    pullList(60) { keepShot("list-pulled") }
+    // The third pull in a row brings the filters, and the list takes them away again. A long first one asks for news, a long
+    // second or third one does not.
+    val rest = NEXT_PULL_PAUSE
+    fun hidden(at: String) = check(!has("仅未读") && text("产品协作群") == first) { "$at: the list moved or the filters are there" }
+    pullList(60)
+    hidden("after one pull")
+    pullList(330) { keepShot("list-second"); hidden("in the second pull") }
+    hidden("after two pulls")
+    check(refreshed == 0) { "The second pull asks for news" }
+    SystemClock.sleep(rest)
+    repeat(2) { pullList(60) }
+    hidden("two pulls after a rest")
+    pullList(330) { keepShot("list-pulled") }
     await("the filters") { has("仅未读") && has("归档 · 1 未读") }
-    check(refreshed == 0) { "A short pull asks for news" }
+    check(refreshed == 0) { "The third pull asks for news" }
     val under = text("产品协作群")
     check(under.top > first.top) { "The filters cover the first chat" }
     drag(under.exactCenterX(), under.top + 200 * density, under.top + 100 * density)
@@ -314,6 +326,23 @@ internal fun ReadOnlyDialogsCheck.checkChatListPage(activity: Activity) {
     page("again")
     pullList(330) { keepShot("list-refreshing") }
     await("news were asked for") { refreshed == 1 }
+
+    // Three flicks as fast as a hand makes them: each begins while the line of the first one is still on its way out.
+    page("quick")
+    val chat = text("产品协作群")
+    val flick = android.view.ViewConfiguration.get(targetContext).scaledTouchSlop + 330 * density
+    fun flick(atEnd: () -> Unit = {}) {
+        drag(chat.exactCenterX(), chat.top.toFloat(), chat.top + flick, rest = false, atEnd)
+        SystemClock.sleep(80)
+    }
+    flick()
+    flick {
+        SystemClock.sleep(700)
+        check(nodes().none { it.rangeInfo != null } && !has("仅未读") && text("产品协作群") == chat) { "The second flick shows something" }
+    }
+    flick()
+    await("the filters after three flicks") { has("仅未读") }
+    check(refreshed == 2) { "Three flicks asked for news ${refreshed - 1} times" }
 
     // A filter that is on stays in sight, and the back key turns it off.
     page("filters")

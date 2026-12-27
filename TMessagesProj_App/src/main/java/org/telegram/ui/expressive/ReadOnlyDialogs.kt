@@ -746,14 +746,20 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
     // A search goes through the archive as well.
     val archive = folders.firstOrNull { it.isArchive && !view.searching }
     val inArchive = selectedFolderId == ARCHIVE_FOLDER_ID
-    val filters = rememberPulledRow(position, held = unread || archive != null && inArchive)
+    // Out of the way on purpose: one pull asks for news, the second does nothing, the third brings the filters.
+    val filters = rememberPulledRow(position, held = unread || archive != null && inArchive, pulls = 3) {
+        // Pulled again at once, the line of the first pull would stay where the finger stopped it.
+        @OptIn(ExperimentalMaterial3Api::class)
+        if (!pullRefreshing) scope.launch { pullState.animateToHidden() }
+    }
+    LaunchedEffect(activeDialogId) { filters.startOver() }
     Box(Modifier.fillMaxSize()) {
         PulledRow(filters, row = {
             DialogFilters(unread, { unread = it }, archive, inArchive) { onSelectFolder(if (it) ARCHIVE_FOLDER_ID else 0) }
         }) {
             LazyColumn(
                 state = position,
-                // The row is the first to take what the list does not need of a pull, and refreshing begins after it.
+                // The row is asked first about what the list does not need of a pull, and refreshing gets what it leaves.
                 modifier = Modifier.fillMaxSize().then(pullModifier).nestedScroll(filters),
                 // The last chat can be scrolled out from under the button for a new one.
                 contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = 88.dp)

@@ -650,7 +650,7 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 
 | 现象 | 原因 | 现在的做法 | 主要文件 |
 | --- | --- | --- | --- |
-| 搜索框和「仅未读」「归档」一直占着两行 | 它们排在列表上方，不用时也显示 | 搜索是标题栏里的按钮，点开后标题栏变成输入框。两个筛选在列表顶部往下拉时才出来，往上滑就收起；再往下拉才是刷新。打开的筛选一直看得到，返回键关掉它 | [DialogListBar.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/DialogListBar.kt)、[PulledRow.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/PulledRow.kt) |
+| 搜索框和「仅未读」「归档」一直占着两行 | 它们排在列表上方，不用时也显示 | 搜索是标题栏里的按钮，点开后标题栏变成输入框。两个筛选在列表顶部连续下拉三次才出来，往上滑就收起（2026-12-27 起，原来是一次）。打开的筛选一直看得到，返回键关掉它 | [DialogListBar.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/DialogListBar.kt)、[PulledRow.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/PulledRow.kt) |
 | 有自定义文件夹时，文件夹、「归档」和「仅未读」挤在一行 | 都当成筛选 | 文件夹放在页面标题的位置，后面是有未读的会话数。「归档」和「仅未读」在一起，下拉才有 | [DialogListBar.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/DialogListBar.kt)、[ReadOnlyDialogs.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ReadOnlyDialogs.kt) |
 | 各行的时间不在一条线上，卡片之间有空隙 | 时间后面跟着图标和数字，位置随它们变 | 时间都靠右。未读数、@ 和 ❤ 在第二行末尾，图钉只在没有未读时显示。行与行相连，平板竖屏一屏从 10 个会话变成 13 个 | [DialogListRow.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/DialogListRow.kt) |
 | 长按选会话时列表往下跳，手机横屏时列表被挤出屏幕 | 多选的按钮是列表上方的一张卡片 | 按钮放进标题栏，列表不动。归档、清空和删除在「更多操作」里 | [ReadOnlyDialogs.kt](../../../TMessagesProj_App/src/main/java/org/telegram/ui/expressive/ReadOnlyDialogs.kt) |
@@ -662,7 +662,8 @@ apksigner verify --verbose --print-certs TMessagesProj_App/build/outputs/apk/afa
 
 - 标题栏里的内容由列表通过 `ListBar` 放进 `ListBarSlot`。`taken` 不为空，也就是正在搜索或多选时，整条标题栏归列表用。没有标题栏的地方，例如测试页，它们显示在列表上方。平板的做法见第十七节。
 - 返回键按 `DialogListView` 里的顺序：先退出多选，再依次关掉搜索、「仅未读」和文件夹。新增筛选时也要加进 `stepBack()`。
-- `pullToRefresh` 写在 `nestedScroll(filters)` 前面，这样往下拉先露出筛选，再开始刷新。顺序不能换。
+- `pullToRefresh` 写在 `nestedScroll(filters)` 前面，这样往下拉先问筛选，剩下的才给刷新。顺序不能换。
+- 会话列表的筛选要连续下拉三次（`pulls = 3`）：第一次照常刷新，第二次没有任何反应，第三次露出筛选并轻震一下，不刷新。每次都要从列表顶部开始，间隔不超过 1.5 秒；列表滚动过或打开了会话就重新数。联系人、群成员和回应排行仍是拉一次。
 - 键盘弹出时，很矮的窗口里列表的高度会变成 0，筛选那一行仍要能量出来。`checkChatListPage` 有一段专门检查。
 - 选中和打开的会话用 `surfaceContainerHighest` 做底色。系统的动态配色里，`primaryContainer` 可能很深，灰色的字在上面看不清。
 - 检查里打开筛选用 `pullFilters()`，搜索用 `searchList()`。横屏时键盘弹出后只剩一两行，要先收起键盘再点会话。

@@ -116,14 +116,22 @@ internal fun ReadOnlyDialogsCheck.drag(x: Float, from: Float, to: Float, rest: B
         val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1, finger, at, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
         try { sendPointerSync(event) } finally { event.recycle() }
     }
+    var lastY = from
     send(MotionEvent.ACTION_DOWN, from)
-    for (step in 1..16) {
-        send(MotionEvent.ACTION_MOVE, from + (to - from) * step / 16)
-        SystemClock.sleep(16)
+    try {
+        for (step in 1..16) {
+            lastY = from + (to - from) * step / 16
+            send(MotionEvent.ACTION_MOVE, lastY)
+            SystemClock.sleep(16)
+        }
+        if (rest) SystemClock.sleep(250)
+        atEnd()
+        send(MotionEvent.ACTION_UP, to)
+    } catch (failure: Throwable) {
+        // A failed assertion with the finger still down would also break the next gesture.
+        runCatching { send(MotionEvent.ACTION_CANCEL, lastY) }.exceptionOrNull()?.let(failure::addSuppressed)
+        throw failure
     }
-    if (rest) SystemClock.sleep(250)
-    atEnd()
-    send(MotionEvent.ACTION_UP, to)
     if (rest) settle()
 }
 
@@ -331,8 +339,10 @@ internal fun ReadOnlyDialogsCheck.checkChatListPage(activity: Activity) {
     page("quick")
     val chat = text("产品协作群")
     val flick = android.view.ViewConfiguration.get(targetContext).scaledTouchSlop + 330 * density
+    // On tablets the first row can be close enough to the status bar for it to take the swipe.
+    val startY = chat.top + 60 * density
     fun flick(atEnd: () -> Unit = {}) {
-        drag(chat.exactCenterX(), chat.top.toFloat(), chat.top + flick, rest = false, atEnd)
+        drag(chat.exactCenterX(), startY, startY + flick, rest = false, atEnd)
         SystemClock.sleep(80)
     }
     flick()

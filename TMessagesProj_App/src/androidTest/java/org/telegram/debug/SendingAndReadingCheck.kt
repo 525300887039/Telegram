@@ -73,28 +73,43 @@ internal fun ReadOnlyDialogsCheck.checkBotTopics() {
     val controller = MessagesController.getInstance(0)
     val account = DialogAccount(0, 0, UserConfig.getInstance(0).loginTime)
     val bot = TLRPC.TL_user().apply { id = 9_400_011; access_hash = 1; first_name = "示例机器人"; this.bot = true; bot_forum_view = true }
+    val plainBot = TLRPC.TL_user().apply { id = 9_400_013; access_hash = 1; first_name = "普通机器人"; this.bot = true; bot_forum_view = false }
+    val person = TLRPC.TL_user().apply { id = 9_400_014; access_hash = 1; first_name = "非论坛用户" }
     val group = TLRPC.TL_channel().apply {
         id = 9_400_012; access_hash = 1; title = "示例话题群"; megagroup = true; forum = true; photo = TLRPC.TL_chatPhotoEmpty()
         default_banned_rights = TLRPC.TL_chatBannedRights()
     }
-    runOnMainSync { controller.putUser(bot, false); controller.putChat(group, false) }
+    runOnMainSync {
+        controller.putUser(bot, false); controller.putUser(plainBot, false); controller.putUser(person, false)
+        controller.putChat(group, false)
+    }
     /** The message that is answered, and the topic, in what would be asked of the server. */
     fun asked(dialogId: Long, topic: Int, answered: Int = 0): Pair<Int, Int> {
         fun message(number: Int) = TLRPC.TL_message().apply { id = number; dialog_id = dialogId; peer_id = controller.getPeer(dialogId); message = "消息 $number" }
-        val params = textSendParams(ChatKey(account, dialogId, topic.toLong()), LocalChatDraft("你好", answered), message(answered).takeIf { answered != 0 }, message(topic), "token")
+        val params = textSendParams(ChatKey(account, dialogId, topic.toLong()), LocalChatDraft("你好", answered), message(answered).takeIf { answered != 0 }, message(topic).takeIf { topic != 0 }, "token")
         var built: TLRPC.Message? = null
         params.beforeEnqueue = Utilities.CallbackReturn { rows -> built = rows.single(); false } // As far as it goes: nothing is kept or sent.
         val sender = SendMessagesHelper.getInstance(0)
         var sent = true
         runOnMainSync { sent = sender.sendPreparedMessages(listOf(params)) }
         check(!sent)
-        val reply = sender.createReplyInput(checkNotNull(built).reply_to as TLRPC.TL_messageReplyHeader) as TLRPC.TL_inputReplyToMessage
+        val header = checkNotNull(built).reply_to
+        if (header !is TLRPC.TL_messageReplyHeader) {
+            check(header == null) { "Unexpected reply header: $header" }
+            return 0 to 0
+        }
+        val reply = sender.createReplyInput(header) as TLRPC.TL_inputReplyToMessage
         check((reply.flags and 1 != 0) == (reply.top_msg_id != 0)) { "The topic would not be written" }
         return reply.reply_to_msg_id to reply.top_msg_id
     }
     check(asked(bot.id, 70) == 70 to 70) { "In a topic of a bot: ${asked(bot.id, 70)}" }
     check(asked(bot.id, 70, answered = 71) == 71 to 70) { "An answer there: ${asked(bot.id, 70, answered = 71)}" }
+    check(asked(bot.id, 1, answered = 0) == 0 to 0) { "Sending straight to the general topic of a bot: ${asked(bot.id, 1)}" }
+    check(asked(bot.id, 1, answered = 71) == 71 to 0) { "In the general topic of a bot: ${asked(bot.id, 1, answered = 71)}" }
+    check(asked(plainBot.id, 70) == 70 to 0 && asked(plainBot.id, 0, answered = 71) == 71 to 0) { "For a plain bot without forum view" }
+    check(asked(person.id, 0, answered = 71) == 71 to 0 && asked(person.id, 0) == 0 to 0) { "For a non-forum user" }
     check(asked(-group.id, 70) == 70 to 0 && asked(-group.id, 70, answered = 71) == 71 to 70) { "In a group: ${asked(-group.id, 70)}" }
+    check(asked(-group.id, 0, answered = 71) == 71 to 0) { "An answer outside a group topic: ${asked(-group.id, 0, answered = 71)}" }
 }
 
 /** Goes through all that the composer and the share sheet do, up to the door. */

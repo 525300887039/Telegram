@@ -5180,7 +5180,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 newMsg.reply_to.flags |= 16;
                 newMsg.reply_to.reply_to_msg_id = replyToMsg.getId();
                 // A bot's topics need top_msg_id even for a message sent straight into one, or the server drops it into "All".
-                final boolean botForumTopic = replyToTopMsg != null && replyToTopMsg == replyToMsg && replyToTopMsg.isTopicMainMessage && UserObject.isBotForum(currentAccount, peer);
+                final boolean botForumTopic = replyToTopMsg != null && replyToTopMsg == replyToMsg && replyToTopMsg.isTopicMainMessage && peer > 0 && UserObject.isBotForum(currentAccount, peer);
                 if (replyToTopMsg != null && (replyToTopMsg != replyToMsg || ephemeralReceiverBotId != 0 || botForumTopic) && replyToTopMsg.getId() != 1) {
                     newMsg.reply_to.reply_to_top_id = replyToTopMsg.getId();
                     newMsg.reply_to.flags |= 2;
@@ -5298,7 +5298,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                     }
                 }
                 boolean anotherTopic = false;
-                if (replyToMsg != null) {
+                if (replyToTopMsg != null) {
                     boolean isForum = false;
                     if (!isForum) {
                         TLRPC.Chat chat = getMessagesController().getChat(-DialogObject.getPeerDialogId(newMsg.peer_id));

@@ -215,6 +215,30 @@ if (project.findProperty("enableComposeCompilerReports") == "true") {
     }
 }
 
+// AGP 9.5 looks for .git/HEAD. In a linked worktree .git is a file, and Git resolves the shared refs.
+if (rootProject.file('.git').isFile()) {
+    def worktreeHead = providers.exec {
+        workingDir rootProject.projectDir
+        commandLine 'git', 'rev-parse', '--verify', 'HEAD'
+    }.standardOutput.asText.map { it.trim() }
+    tasks.withType(com.android.build.gradle.internal.tasks.ExtractVersionControlInfoTask).configureEach {
+        inputs.property('worktreeHead', worktreeHead)
+        doLast { task ->
+            def stamp = task.vcInfoFile.get().asFile
+            if (stamp.getText('UTF-8').trim() == 'generate_error_reason: NO_VALID_GIT_FOUND') {
+                def revision = worktreeHead.get()
+                if (!(revision ==~ /[0-9a-f]{40}/)) throw new GradleException('Invalid Git HEAD')
+                stamp.setText("""repositories {
+  system: GIT
+  local_root_path: "\$PROJECT_DIR"
+  revision: "${revision}"
+}
+""", 'UTF-8')
+            }
+        }
+    }
+}
+
 // Version code digit by flavor and the variant filter are in TelegramBuildAppPlugin.
 telegramApp {
     apkName = "app.apk"

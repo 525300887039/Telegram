@@ -50,9 +50,12 @@ internal fun ReadOnlyDialogsCheck.checkStability(first: Activity) {
                 check(host.hasWindowFocus())
                 checkNotNull(composeView(host.window.decorView)).also { view ->
                     view.setContent {
-                        MaterialExpressiveTheme { Column(Modifier.fillMaxSize().systemBarsPadding()) {
-                            ExpressiveExoVideo(round % 2, row, active = true, modifier = Modifier.width(380.dp))
-                        } }
+                        // A fresh key per round avoids restoring begun=true saved by round 5 into the recreated host's SavedStateRegistry.
+                        androidx.compose.runtime.key(round) {
+                            MaterialExpressiveTheme { Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                                ExpressiveExoVideo(round % 2, row, active = true, modifier = Modifier.width(380.dp))
+                            } }
+                        }
                     }
                 }
             }

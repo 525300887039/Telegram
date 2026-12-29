@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -51,7 +52,9 @@ internal fun ReadOnlyDialogsCheck.checkCompactOperations(activity: Activity) {
                 LocalReducedMotion provides true
             ) {
                 val font = LocalDensity.current.fontScale
-                Column(Modifier.width(width.dp).fillMaxHeight().onGloballyPositioned {
+                // Production chat pages host ChatBarTools/TakeBar through LocalChatBar in the page bar (ExpressiveRoot).
+                val chatBar = remember { ChatBarSlot() }
+                Column(Modifier.width(width.dp).fillMaxHeight().imePadding().onGloballyPositioned {
                     val bounds = it.boundsInWindow()
                     val origin = IntArray(2)
                     val decor = activity.window.decorView
@@ -62,8 +65,13 @@ internal fun ReadOnlyDialogsCheck.checkCompactOperations(activity: Activity) {
                     pane.offset(origin[0], origin[1])
                     scale = font
                 }) {
-                    CachedChatBody(chat, if (failed) failure else rows, store, messageActions = actions,
-                        onRetry = { retries++; failed = false }, onRefresh = {})
+                    CompositionLocalProvider(LocalChatBar provides chatBar) {
+                        BarRow(leading = {
+                            if (chatBar.back.isNotEmpty()) BarButton(ExpressiveIcons.Back, "返回") { chatBar.back.lastOrNull()?.invoke() }
+                        }, title = chatBar.title, tools = chatBar.shownTools)
+                        CachedChatBody(chat, if (failed) failure else rows, store, messageActions = actions,
+                            onRetry = { retries++; failed = false }, onRefresh = {})
+                    }
                 }
             }
         }
@@ -73,7 +81,9 @@ internal fun ReadOnlyDialogsCheck.checkCompactOperations(activity: Activity) {
             settle()
             val layout = "$step $host Compose限宽=$pane 字号=$scale"
             check(scale == 2f && pane.width() == (dp * metrics.density).roundToInt()) { layout }
-            fun visible(name: String, button: Boolean = false, matches: (AccessibilityNodeInfo) -> Boolean = {
+            // Message ActionMenu uses BasicAlertDialog in its own window, outside the simulated pane.
+            var mainWindowId = -1
+            fun visible(name: String, button: Boolean = false, separateWindow: Boolean = false, matches: (AccessibilityNodeInfo) -> Boolean = {
                 it.text?.toString() == name || it.contentDescription?.toString() == name
             }): AccessibilityNodeInfo {
                 var found: AccessibilityNodeInfo? = null
@@ -85,10 +95,20 @@ internal fun ReadOnlyDialogsCheck.checkCompactOperations(activity: Activity) {
                         .firstOrNull { it.isClickable } else label
                     val screen = Rect()
                     runOnMainSync { activity.window.decorView.getWindowVisibleDisplayFrame(screen) }
-                    if (node != null) rejected = "bounds=${node.screenBounds()} enabled=${node.isEnabled} visible=${node.isVisibleToUser} screen=$screen"
+                    val winBounds = Rect()
+                    val ownerWindow = if (node != null && separateWindow) {
+                        uiAutomation.windows.firstOrNull { w ->
+                            w.id == node.windowId && w.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION &&
+                                w.root?.packageName?.toString() == targetContext.packageName
+                        }?.also { it.getBoundsInScreen(winBounds) }
+                    } else null
+                    if (node != null) rejected = "bounds=${node.screenBounds()} enabled=${node.isEnabled} visible=${node.isVisibleToUser} screen=$screen window=$winBounds"
                     found = node?.takeIf {
                         val bounds = it.screenBounds()
-                        it.isVisibleToUser && it.isEnabled && !bounds.isEmpty && pane.contains(bounds) && screen.contains(bounds)
+                        val inPane = if (separateWindow) {
+                            ownerWindow != null && it.windowId != mainWindowId && winBounds.contains(bounds)
+                        } else pane.contains(bounds)
+                        it.isVisibleToUser && it.isEnabled && !bounds.isEmpty && inPane && screen.contains(bounds)
                     }
                     found != null
                 } } catch (failure: IllegalStateException) {
@@ -96,8 +116,8 @@ internal fun ReadOnlyDialogsCheck.checkCompactOperations(activity: Activity) {
                 }
                 return checkNotNull(found)
             }
-            fun click(name: String) {
-                check(visible(name, button = true).performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "$step 无法点击$name" }
+            fun click(name: String, separateWindow: Boolean = false) {
+                check(visible(name, button = true, separateWindow = separateWindow).performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "$step 无法点击$name" }
                 settle()
             }
             fun draft(reply: Boolean) {
@@ -116,8 +136,9 @@ internal fun ReadOnlyDialogsCheck.checkCompactOperations(activity: Activity) {
                 check(reply.performAction(action.id)) { "$step 无法执行读屏回复" }
                 settle()
             } else {
+                mainWindowId = visible(message.text).windowId
                 click(message.text)
-                click("回复")
+                click("回复", separateWindow = true)
             }
             draft(true)
 

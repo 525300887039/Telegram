@@ -675,6 +675,41 @@ private class ChatBodyInputs(
     val onRefresh: () -> Unit
 )
 
+internal var onChatContentComposed: ((ChatDraftHolder) -> Unit)? = null
+internal var chatComposerFieldForTest: (@Composable (value: String, onValueChange: (String) -> Unit, enabled: Boolean) -> Unit)? = null
+
+/** Owns the local draft state for a single chat so per-keystroke edits stay scoped to the composer and sync effects. */
+@Stable
+internal class ChatDraftHolder(
+    private val target: ChatKey,
+    private val store: ChatDraftStore,
+    initial: LocalChatDraft,
+    var business: ChatBusiness? = null
+) {
+    var draft by mutableStateOf(initial)
+
+    fun save(next: LocalChatDraft) {
+        val current = draft
+        var saved = runCatching { store.read(target) }.getOrNull()?.let { composerEdit(it, next) } ?: next
+        if (current.submission.isEmpty() && (saved.text != current.text || saved.replyId != current.replyId)) {
+            saved = saved.copy(synced = false)
+        }
+        business?.draftChanged(current, saved)
+        store.write(target, saved)
+        draft = saved
+    }
+
+    fun markSynced() {
+        val current = draft
+        if (current.synced || current.submission.isNotEmpty() || current.text.isEmpty() && current.replyId == 0) return
+        if (business?.let { it.syncNativeDraft != null && it.matchesCloud(current) } != true) return
+        if (runCatching { store.read(target) }.getOrNull() != current) return // Another text was put in here just now.
+        val updated = current.copy(synced = true)
+        draft = updated
+        store.write(target, updated)
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
@@ -684,7 +719,9 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         return
     }
     val screen = remember(target) { ChatScreenState() }
-    var draft by remember(target) { mutableStateOf(restored.getOrThrow()) }
+    val draftHolder = remember(target) { ChatDraftHolder(target, store, restored.getOrThrow(), business) }
+    SideEffect { draftHolder.business = business }
+    onChatContentComposed?.invoke(draftHolder)
     var viewer by remember(target) { mutableStateOf<Int?>(null) }
     val scope = rememberCoroutineScope()
     var searchOpen by rememberSaveable(target) { mutableStateOf(autoOpenSearch) }
@@ -723,19 +760,13 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     val openUrl = onOpenUrl?.let { open -> { url: String -> leaveSearch(); open(url) } }
     if (commentPost != null) CommentPostHeader(commentPost, openPeer)
     val composeContext = LocalContext.current
-    fun save(next: LocalChatDraft) {
-        var saved = runCatching { store.read(target) }.getOrNull()?.let { composerEdit(it, next) } ?: next
-        if (draft.submission.isEmpty() && (saved.text != draft.text || saved.replyId != draft.replyId)) saved = saved.copy(synced = false)
-        business?.draftChanged(draft, saved)
-        store.write(target, saved)
-        draft = saved
-    }
     /** A bot keyboard button sends its own text; whatever is typed or attached in the composer stays there. */
     fun sendKeyboardButton(keyboard: ActiveReplyKeyboard, text: String) {
         val sender = business ?: return
-        if (screen.keyboardSending || draft.submission.isNotEmpty()) return
+        val current = draftHolder.draft
+        if (screen.keyboardSending || current.submission.isNotEmpty()) return
         screen.keyboardSending = true
-        val replyId = draft.replyId
+        val replyId = current.replyId
         scope.launch {
             try {
                 submitReplyKeyboardText(sender, text, replyId)
@@ -755,32 +786,8 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     LaunchedEffect(draftReloadNonce) {
         if (draftReloadNonce > 0) {
             val reloaded = runCatching { store.read(target) }.getOrNull() ?: return@LaunchedEffect
-            draft = reloaded
+            draftHolder.draft = reloaded
             composerCursor.pendingSelection = TextRange(reloaded.text.length)
-        }
-    }
-
-    // A scroll, restore or close must never upload a cached draft from an earlier visit.
-    val latestBusiness by rememberUpdatedState(business)
-    fun markSynced() {
-        if (draft.synced || draft.submission.isNotEmpty() || draft.text.isEmpty() && draft.replyId == 0) return
-        if (latestBusiness?.let { it.syncNativeDraft != null && it.matchesCloud(draft) } != true) return
-        if (runCatching { store.read(target) }.getOrNull() != draft) return // Another text was put in here just now.
-        draft = draft.copy(synced = true)
-        store.write(target, draft)
-    }
-    LaunchedEffect(draft.text, draft.replyId, draft.submission, business, screen.sendReviewActive) {
-        if (business?.syncNativeDraft != null && draft.submission.isEmpty() && !screen.sendReviewActive) {
-            delay(1500)
-            business.syncEditedDraft(draft)
-            markSynced()
-        }
-    }
-    DisposableEffect(target) {
-        onDispose {
-            latestBusiness?.syncEditedDraft(draft)
-            markSynced()
-            store.flush()
         }
     }
 
@@ -798,42 +805,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         onDispose { onRegisterBackHandler(null) }
     }
 
-    val typingCallback by rememberUpdatedState(onTypingActivity)
-    fun cancelTyping() {
-        if (screen.lastTypingSentMs != 0L) {
-            screen.lastTypingSentMs = 0L
-            typingCallback?.invoke(false)
-        }
-    }
-    // Only actual input should advertise typing, not restoration, importing a draft or returning to the app.
     val hostActive = LocalChatMediaActive.current
-    // What was written on another device goes on here, unless something else is in the composer.
-    LaunchedEffect(target, business, hostActive, screen.cloudDraftNonce) {
-        if (!hostActive || screen.sendReviewActive) return@LaunchedEffect
-        val newer = business?.newerDraft(draft) ?: return@LaunchedEffect
-        composerCursor.pendingSelection = TextRange(newer.text.length)
-        store.write(target, newer)
-        draft = newer
-    }
-    LaunchedEffect(screen.textEditRevision, draft.submission, hostActive, bottomBarMode) {
-        if (!hostActive || draft.submission.isNotEmpty() || bottomBarMode != ChatBottomBarMode.Normal) {
-            screen.textEditRevision = 0
-        }
-        if (screen.textEditRevision == 0 || draft.text.isBlank()) {
-            cancelTyping()
-            return@LaunchedEffect
-        }
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (typingDelayBeforeNextSend(now, screen.lastTypingSentMs) == 0L) {
-            screen.lastTypingSentMs = now
-            typingCallback?.invoke(true)
-        }
-        delay(6_000L)
-        cancelTyping()
-    }
-    DisposableEffect(target) {
-        onDispose { cancelTyping() }
-    }
 
     LaunchedEffect(screen.highlightMessageId) {
         if (screen.highlightMessageId != null) {
@@ -852,7 +824,6 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     val visibleMessages = rememberVisibleChatMessages(target, messages)
     val displayItems = remember(visibleMessages) { buildChatDisplayItems(visibleMessages) }
     val activeReplyKeyboard = remember(visibleMessages) { resolveActiveReplyKeyboard(visibleMessages) }
-    ReplyKeyboardEffect(screen, activeReplyKeyboard, writing = draft.composerText.isNotEmpty())
 
     var positionRestored by remember(target, initialAnchorId) { mutableStateOf(false) }
     val returningToLatest = screen.jump?.id == 0
@@ -936,7 +907,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     val isOpeningOrigin by rememberUpdatedState(originPending)
     fun mayFollowSend() = !isOpeningOrigin() && screen.jump == null && !searchOpen && viewer == null && screen.selectedIds.isEmpty()
     DisposableEffect(target, center) {
-        var observed = DraftHandoff(draft)
+        var observed = DraftHandoff(draftHolder.draft)
         val observer = NotificationCenter.NotificationCenterDelegate { event, slot, args ->
             if (slot != target.account.slot) return@NotificationCenterDelegate
             if (event == NotificationCenter.messageReceivedByServer) {
@@ -951,9 +922,10 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                 if (args.firstOrNull() == target.dialogId) screen.cloudDraftNonce++
                 return@NotificationCenterDelegate
             }
-            val token = draft.submission
+            val currentDraft = draftHolder.draft
+            val token = currentDraft.submission
             if (token.isEmpty()) return@NotificationCenterDelegate
-            if (observed.token != token) observed = DraftHandoff(draft)
+            if (observed.token != token) observed = DraftHandoff(currentDraft)
             observed.observe(event, args, target)
             if (event == NotificationCenter.didReceiveNewMessages && args.firstOrNull() == target.dialogId && args.getOrNull(2) == true &&
                 observed.complete) screen.scheduledRefreshNonce++
@@ -966,24 +938,21 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         events.forEach { center?.addObserver(observer, it) }
         onDispose { events.forEach { center?.removeObserver(observer, it) } }
     }
-    LaunchedEffect(messages, draft.submission, business, handoffRevision, ChatDraftStore.submissionsEnded) {
-        val token = draft.submission
-        if (business == null || token.isEmpty()) return@LaunchedEffect
-        runCatching {
-            if (store.read(target).submission == token) {
-                val proof = handoff?.takeIf { it.token == token && it.complete } ?: draft.cachedHandoff(messages).also {
-                    // Restoring a checkpoint only proves that an item was attempted.
-                    if (it.seen) store.noteHandoff(target, token)
-                    if (!it.complete) it.restore(store.recovery(target, token).entries)
-                }
-                if (!proof.complete || !business.verifyHandoff(target, proof) || !proof.complete) return@LaunchedEffect
-                finishSubmission(target, token, store, business)
-            }
-            val next = store.read(target)
-            if (next.composerText != draft.composerText) composerCursor.pendingSelection = TextRange(next.composerText.length)
-            draft = next
-        }.onFailure { screen.actionError = "未能核对本机提交记录。请保留原稿并查看会话。" }
-    }
+    ChatDraftSyncEffects(
+        target = target,
+        store = store,
+        screen = screen,
+        draftHolder = draftHolder,
+        business = business,
+        composerCursor = composerCursor,
+        hostActive = hostActive,
+        bottomBarMode = bottomBarMode,
+        onTypingActivity = onTypingActivity,
+        activeReplyKeyboard = activeReplyKeyboard,
+        messages = messages,
+        handoff = handoff,
+        handoffRevision = handoffRevision
+    )
 
     val jump = screen.jump
     val reducedMotion = LocalReducedMotion.current
@@ -1078,10 +1047,11 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                 searchQuery = click.tag
             }
             is MessageEntityClick.BotCommand -> {
-                val nextText = draft.composerText.let { if (it.isBlank()) click.command else "${it.trimEnd()} ${click.command}" }
-                if (nextText.length <= composerTextLimit(target.account.slot, draft.hasAttachments && draft.submission.isEmpty())) {
+                val current = draftHolder.draft
+                val nextText = current.composerText.let { if (it.isBlank()) click.command else "${it.trimEnd()} ${click.command}" }
+                if (nextText.length <= composerTextLimit(target.account.slot, current.hasAttachments && current.submission.isEmpty())) {
                     composerCursor.pendingSelection = TextRange(nextText.length)
-                    save(draft.withComposerText(nextText))
+                    draftHolder.save(current.withComposerText(nextText))
                 }
             }
             is MessageEntityClick.Username -> {
@@ -1229,7 +1199,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             val unread = if (explicit || !opening.atUnread) -1 else opening.unreadAfter?.let { firstUnreadRow(displayItems, it, secretDialog) } ?: -1
             if (unread >= 0) position.showFromTop(unread)
             else {
-                val place = opening.readingPlace(target, draft)
+                val place = opening.readingPlace(target, draftHolder.draft)
                 val anchorId = if (explicit) initialAnchorId else place.messageId
                 val index = adAwareAnchorIndex(anchorId, messages, displayItems)
                 if (explicit) position.showInMiddle(index) else position.scrollToItem(index.coerceAtLeast(0), if (index < 0) 0 else place.offset)
@@ -1257,8 +1227,9 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             if (id is Int) {
                 val current = runCatching { store.read(target) }.getOrNull() ?: return@collectLatest
                 if (current.anchor != id || current.offset != offset) {
-                    draft = current.copy(anchor = id, offset = offset)
-                    store.write(target, draft)
+                    val updated = current.copy(anchor = id, offset = offset)
+                    draftHolder.draft = updated
+                    store.write(target, updated)
                 }
             }
         }
@@ -1287,14 +1258,14 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     screen.inlineQuery?.let { request ->
         InlineQueryReplacement(request, target, store, business, onApplyHere = {
             composerCursor.pendingSelection = TextRange(it.text.length)
-            save(it)
+            draftHolder.save(it)
         }, onOpen = onOpenDialogWithDraft?.let { open -> { selection -> leaveSearch(); open(selection) } }, onClose = {
             screen.inlineQuery = null
             if (it != null) screen.feedback = it
         })
     }
     InlineTargetDialog(screen, messageActions)
-    KeyboardConfirmDialog(screen, business, { draft.replyId }, ::sendKeyboardButton)
+    KeyboardConfirmDialog(screen, business, { draftHolder.draft.replyId }, ::sendKeyboardButton)
     screen.botCallbackAlert?.let { alertMsg ->
         AlertDialog(
             onDismissRequest = { screen.botCallbackAlert = null },
@@ -1306,15 +1277,15 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     // Posting rights or membership may change while the poll is being edited or reviewed.
     if (screen.pollOpen && business != null) {
         CreatePollDialog(
-            key = target, replyToId = draft.replyId, business = business,
+            key = target, replyToId = draftHolder.draft.replyId, business = business,
             confirmTarget = if (confirmBeforeSend) business.destination else null,
             onSent = { message -> screen.pollOpen = false; screen.feedback = message; onRefresh() },
             onDismiss = { screen.pollOpen = false }
         )
     }
     if (screen.unsentOpen && business != null) UnsentDialog(
-        target, draft, store, business,
-        onDraft = { composerCursor.pendingSelection = TextRange(it.text.length); save(it) },
+        target, draftHolder.draft, store, business,
+        onDraft = { composerCursor.pendingSelection = TextRange(it.text.length); draftHolder.save(it) },
         onDismiss = { screen.unsentOpen = false }
     )
     if (!secretDialog && screen.scheduledQueueOpen && scheduledProvider != null) {
@@ -1351,7 +1322,8 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         }
     }
     // Where one cannot write, there is no answer to begin.
-    val canAnswer = bottomBarMode == ChatBottomBarMode.Normal && !isReadOnlyChannel && draft.submission.isEmpty()
+    val hasSubmission by remember(draftHolder) { derivedStateOf { draftHolder.draft.submission.isNotEmpty() } }
+    val canAnswer = bottomBarMode == ChatBottomBarMode.Normal && !isReadOnlyChannel && !hasSubmission
     if (messageActions != null) {
         val mediaCaptionLimit = serverCaptionLimit(target.account.slot)
         val actionRow = screen.actionTarget?.let { chosen -> displayItems.firstOrNull { it.containsMessage(chosen.id) }?.messages ?: listOf(chosen) }.orEmpty()
@@ -1360,13 +1332,13 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             selectedMessage = screen.actionTarget,
             actions = messageActions,
             canReply = canAnswer,
-            onReply = { save(draft.withReply(it.id)) },
+            onReply = { draftHolder.save(draftHolder.draft.withReply(it.id)) },
             onFeedback = { screen.feedback = it; screen.actionError = null },
             onRefresh = onRefresh,
             onDismiss = { screen.actionTarget = null },
             pinnedMessageId = pinnedMessageId,
             onQuoteReply = { msg, start, end ->
-                save(draft.copy(replyId = msg.id, quoteReplyId = msg.id, quoteStart = start, quoteEnd = end))
+                draftHolder.save(draftHolder.draft.copy(replyId = msg.id, quoteReplyId = msg.id, quoteStart = start, quoteEnd = end))
             },
             mediaCaptionLimit = mediaCaptionLimit,
             row = actionRow,
@@ -1417,7 +1389,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             onPins = if (pinnedMessageId > 0 && !secretDialog && onJumpToMessage != null) ::showPins else null,
             onReactions = onOpenReactionRank?.let { open -> { leaveSearch(); open() } },
             onSecretInfo = if (secretDialog) ({ screen.secretInfoOpen = true }) else null,
-            unsent = { business != null && (business.draftElsewhere(draft) != null || store.submittedCopies(target).isNotEmpty()) },
+            unsent = { business != null && (business.draftElsewhere(draftHolder.draft) != null || store.submittedCopies(target).isNotEmpty()) },
             onUnsent = { screen.unsentOpen = true },
             onReload = { onRefresh(); onLoadCloudLatest?.invoke() }
         )
@@ -1427,8 +1399,13 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         onJump = { jumpToMessage(pinnedMessageId) },
         onShowAll = if (!secretDialog && onJumpToMessage != null) ::showPins else null
     )
-    val collapseReadOnlyComposer = isReadOnlyChannel &&
-        draft.text.isEmpty() && draft.replyId == 0 && !draft.hasAttachments && draft.submission.isEmpty()
+    val collapseReadOnlyComposer by remember(draftHolder, isReadOnlyChannel) {
+        derivedStateOf {
+            isReadOnlyChannel && draftHolder.draft.let {
+                it.text.isEmpty() && it.replyId == 0 && !it.hasAttachments && it.submission.isEmpty()
+            }
+        }
+    }
     // Where there is no composer, its place for errors is missing too.
     val composerShown = screen.selectedIds.isEmpty() && !searchOpen && bottomBarMode == ChatBottomBarMode.Normal && !collapseReadOnlyComposer
     val failure = screen.actionError.takeIf { !composerShown }
@@ -1521,8 +1498,9 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                         enabled = canReply, consumeOnly = multiSelectMode && selectable,
                         key = message.id,
                         onReply = {
-                            if (draft.submission.isEmpty() && screen.selectedIds.isEmpty() && !screen.sendReviewActive) {
-                                save(draft.withReply(message.id))
+                            val current = draftHolder.draft
+                            if (current.submission.isEmpty() && screen.selectedIds.isEmpty() && !screen.sendReviewActive) {
+                                draftHolder.save(current.withReply(message.id))
                             }
                         }
                     ),
@@ -1550,7 +1528,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                         buildList {
                             if (canReply) {
                                 add(CustomAccessibilityAction("回复此消息") {
-                                    save(draft.withReply(message.id))
+                                    draftHolder.save(draftHolder.draft.withReply(message.id))
                                     true
                                 })
                             }
@@ -1855,7 +1833,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         ChatSelectionBar(
             screen, selectedMessages, messageActions, chosen,
             onReply = if (canAnswer && chosen?.replyable == true) ({
-                save(draft.withReply(chosen.id)); screen.selectedIds = emptySet()
+                draftHolder.save(draftHolder.draft.withReply(chosen.id)); screen.selectedIds = emptySet()
             }) else null
         )
     } else if (searchOpen) {
@@ -1868,8 +1846,142 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     } else if (bottomBarMode != ChatBottomBarMode.Normal) {
         ChatMembershipBar(screen, bottomBarMode, scope, onJoinChannel, onBotStart)
     } else {
-    // Whoever only reads a channel has the whole page for it.
-    if (!collapseReadOnlyComposer) {
+        // Whoever only reads a channel has the whole page for it.
+        if (!collapseReadOnlyComposer) {
+            ChatComposerBar(
+                target = target,
+                screen = screen,
+                draftHolder = draftHolder,
+                store = store,
+                business = business,
+                messages = messages,
+                composerCursor = composerCursor,
+                confirmBeforeSend = confirmBeforeSend,
+                stickerProvider = stickerProvider,
+                activeReplyKeyboard = activeReplyKeyboard,
+                searchOpen = searchOpen,
+                viewerOpen = viewer != null,
+                onCloseSearch = ::closeSearch,
+                onSendKeyboardButton = ::sendKeyboardButton,
+                onRefresh = onRefresh
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatDraftSyncEffects(
+    target: ChatKey,
+    store: ChatDraftStore,
+    screen: ChatScreenState,
+    draftHolder: ChatDraftHolder,
+    business: ChatBusiness?,
+    composerCursor: ComposerCursorState,
+    hostActive: Boolean,
+    bottomBarMode: ChatBottomBarMode,
+    onTypingActivity: ((Boolean) -> Unit)?,
+    activeReplyKeyboard: ActiveReplyKeyboard?,
+    messages: List<CachedMessage>,
+    handoff: DraftHandoff?,
+    handoffRevision: Int
+) {
+    val draft = draftHolder.draft
+    val isWriting by remember(draftHolder) { derivedStateOf { draftHolder.draft.composerText.isNotEmpty() } }
+    ReplyKeyboardEffect(screen, activeReplyKeyboard, writing = isWriting)
+
+    // A scroll, restore or close must never upload a cached draft from an earlier visit.
+    LaunchedEffect(draft.text, draft.replyId, draft.submission, business, screen.sendReviewActive) {
+        if (business?.syncNativeDraft != null && draft.submission.isEmpty() && !screen.sendReviewActive) {
+            delay(1500)
+            business.syncEditedDraft(draftHolder.draft)
+            draftHolder.markSynced()
+        }
+    }
+    DisposableEffect(target) {
+        onDispose {
+            draftHolder.business?.syncEditedDraft(draftHolder.draft)
+            draftHolder.markSynced()
+            store.flush()
+        }
+    }
+
+    val typingCallback by rememberUpdatedState(onTypingActivity)
+    fun cancelTyping() {
+        if (screen.lastTypingSentMs != 0L) {
+            screen.lastTypingSentMs = 0L
+            typingCallback?.invoke(false)
+        }
+    }
+    // Only actual input should advertise typing, not restoration, importing a draft or returning to the app.
+    // What was written on another device goes on here, unless something else is in the composer.
+    LaunchedEffect(target, business, hostActive, screen.cloudDraftNonce) {
+        if (!hostActive || screen.sendReviewActive) return@LaunchedEffect
+        val newer = business?.newerDraft(draftHolder.draft) ?: return@LaunchedEffect
+        composerCursor.pendingSelection = TextRange(newer.text.length)
+        store.write(target, newer)
+        draftHolder.draft = newer
+    }
+    LaunchedEffect(screen.textEditRevision, draft.submission, hostActive, bottomBarMode) {
+        val current = draftHolder.draft
+        if (!hostActive || current.submission.isNotEmpty() || bottomBarMode != ChatBottomBarMode.Normal) {
+            screen.textEditRevision = 0
+        }
+        if (screen.textEditRevision == 0 || current.text.isBlank()) {
+            cancelTyping()
+            return@LaunchedEffect
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (typingDelayBeforeNextSend(now, screen.lastTypingSentMs) == 0L) {
+            screen.lastTypingSentMs = now
+            typingCallback?.invoke(true)
+        }
+        delay(6_000L)
+        cancelTyping()
+    }
+    DisposableEffect(target) {
+        onDispose { cancelTyping() }
+    }
+
+    LaunchedEffect(messages, draft.submission, business, handoffRevision, ChatDraftStore.submissionsEnded) {
+        val current = draftHolder.draft
+        val token = current.submission
+        if (business == null || token.isEmpty()) return@LaunchedEffect
+        runCatching {
+            if (store.read(target).submission == token) {
+                val proof = handoff?.takeIf { it.token == token && it.complete } ?: current.cachedHandoff(messages).also {
+                    // Restoring a checkpoint only proves that an item was attempted.
+                    if (it.seen) store.noteHandoff(target, token)
+                    if (!it.complete) it.restore(store.recovery(target, token).entries)
+                }
+                if (!proof.complete || !business.verifyHandoff(target, proof) || !proof.complete) return@LaunchedEffect
+                finishSubmission(target, token, store, business)
+            }
+            val next = store.read(target)
+            if (next.composerText != draftHolder.draft.composerText) composerCursor.pendingSelection = TextRange(next.composerText.length)
+            draftHolder.draft = next
+        }.onFailure { screen.actionError = "未能核对本机提交记录。请保留原稿并查看会话。" }
+    }
+}
+
+@Composable
+private fun ChatComposerBar(
+    target: ChatKey,
+    screen: ChatScreenState,
+    draftHolder: ChatDraftHolder,
+    store: ChatDraftStore,
+    business: ChatBusiness?,
+    messages: List<CachedMessage>,
+    composerCursor: ComposerCursorState,
+    confirmBeforeSend: Boolean,
+    stickerProvider: StickerPanelProvider?,
+    activeReplyKeyboard: ActiveReplyKeyboard?,
+    searchOpen: Boolean,
+    viewerOpen: Boolean,
+    onCloseSearch: () -> Unit,
+    onSendKeyboardButton: (ActiveReplyKeyboard, String) -> Unit,
+    onRefresh: () -> Unit
+) {
+    val draft = draftHolder.draft
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -1885,14 +1997,15 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                             keyEvent.key == Key.Escape -> {
                                 when {
                                     screen.panel != null -> { screen.panel = null; true }
-                                    searchOpen -> { closeSearch(); true }
+                                    searchOpen -> { onCloseSearch(); true }
                                     screen.selectedIds.isNotEmpty() -> { screen.selectedIds = emptySet(); true }
                                     else -> false
                                 }
                             }
                             keyEvent.key == Key.Enter && keyEvent.isCtrlPressed -> {
-                                if (business != null && draft.submission.isEmpty() && (draft.text.isNotBlank() || draft.hasAttachments)) {
-                                    screen.externalDraftToSend = draft
+                                val current = draftHolder.draft
+                                if (business != null && current.submission.isEmpty() && (current.text.isNotBlank() || current.hasAttachments)) {
+                                    screen.externalDraftToSend = current
                                     screen.externalSendNonce++
                                     true
                                 } else false
@@ -1926,7 +2039,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
-                        IconButton(onClick = { save(draft.withReply(0)) }, Modifier.size(32.dp)) { Icon(ExpressiveIcons.Close, contentDescription = "取消回复", modifier = Modifier.size(16.dp)) }
+                        IconButton(onClick = { draftHolder.save(draftHolder.draft.withReply(0)) }, Modifier.size(32.dp)) { Icon(ExpressiveIcons.Close, contentDescription = "取消回复", modifier = Modifier.size(16.dp)) }
                     }
                 }
             }
@@ -1950,41 +2063,48 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     confirmBeforeSend = confirmBeforeSend,
                     hasStickers = stickerProvider != null,
                     replyKeyboard = activeReplyKeyboard,
-                    onDraft = ::save,
+                    onDraft = draftHolder::save,
                     onRefresh = onRefresh
                 )
             } else {
                 Text("本机草稿 · 不发送或同步", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                OutlinedTextField(
-                    value = draft.text,
-                    onValueChange = { screen.tooLong = it.length > 4096; if (!screen.tooLong) save(draft.copy(text = it)) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    placeholder = { Text(if (draft.hasAttachments) "添加媒体说明…" else "写点什么…") },
-                    enabled = draft.submission.isEmpty(),
-                    maxLines = 3,
-                    shape = RoundedCornerShape(26.dp),
-                    isError = screen.tooLong,
-                    leadingIcon = if (stickerProvider != null) ({
-                        PanelButton(
-                            screen, ComposerPanel.Emoji, draft.submission.isEmpty(), ExpressiveIcons.Emoji,
-                            open = "打开表情与贴纸面板", close = "收起表情面板"
+                val onDraftTextChange: (String) -> Unit = {
+                    screen.tooLong = it.length > 4096
+                    if (!screen.tooLong) draftHolder.save(draftHolder.draft.copy(text = it))
+                }
+                val testField = chatComposerFieldForTest
+                if (testField != null) {
+                    testField(draft.text, onDraftTextChange, draft.submission.isEmpty())
+                } else {
+                    OutlinedTextField(
+                        value = draft.text,
+                        onValueChange = onDraftTextChange,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        placeholder = { Text(if (draft.hasAttachments) "添加媒体说明…" else "写点什么…") },
+                        enabled = draft.submission.isEmpty(),
+                        maxLines = 3,
+                        shape = RoundedCornerShape(26.dp),
+                        isError = screen.tooLong,
+                        leadingIcon = if (stickerProvider != null) ({
+                            PanelButton(
+                                screen, ComposerPanel.Emoji, draft.submission.isEmpty(), ExpressiveIcons.Emoji,
+                                open = "打开表情与贴纸面板", close = "收起表情面板"
+                            )
+                        }) else null,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = MaterialTheme.colorScheme.surface,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                         )
-                    }) else null,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = MaterialTheme.colorScheme.surface,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                     )
-                )
+                }
             }
             ComposerPanels(
-                target, screen, { draft }, business, stickerProvider, activeReplyKeyboard, composerCursor, confirmBeforeSend, playing = viewer == null,
-                onDraft = ::save, onKeyboardText = ::sendKeyboardButton, onSent = onRefresh
+                target, screen, { draftHolder.draft }, business, stickerProvider, activeReplyKeyboard, composerCursor, confirmBeforeSend, playing = !viewerOpen,
+                onDraft = draftHolder::save, onKeyboardText = onSendKeyboardButton, onSent = onRefresh
             )
         }
-    }
-    }
     }
 }

@@ -828,6 +828,8 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
     }
 }
 
+internal var onCachedRichTextBuilt: (() -> Unit)? = null
+
 /** Telegram entity offsets are UTF-16, just like Kotlin/Compose; malformed ranges remain plain text. */
 internal fun cachedRichText(
     text: String,
@@ -837,7 +839,9 @@ internal fun cachedRichText(
     revealSpoilers: Boolean = false,
     /** A tap on what is covered up. */
     onReveal: (() -> Unit)? = null
-): AnnotatedString = buildAnnotatedString {
+): AnnotatedString {
+    onCachedRichTextBuilt?.invoke()
+    return buildAnnotatedString {
     append(text)
     for (entity in entities) {
         if (!isValidEntityRange(text, entity.offset, entity.length)) continue
@@ -915,5 +919,6 @@ internal fun cachedRichText(
     // Last, so that they are on top of the links that they cover.
     if (onReveal != null) entities.filter { it is TLRPC.TL_messageEntitySpoiler && isValidEntityRange(text, it.offset, it.length) }.forEach {
         addLink(LinkAnnotation.Clickable("spoiler:${it.offset}") { onReveal() }, it.offset, it.offset + it.length)
+    }
     }
 }

@@ -73,7 +73,7 @@ internal suspend fun sendTimedExpressiveRpc(
 
 /**
  * RPC bridge for screens bound to one account identity: fails fast with [staleMessage] when [isValid] is false,
- * cancels silently if it turns false while waiting, and reports failures as "[failLabel]（ERROR），请重试。".
+ * cancels silently if it turns false while waiting, and reports failures through [formatExpressiveRpcError].
  */
 internal suspend fun sendGuardedRpc(
     slot: Int,
@@ -97,8 +97,9 @@ internal suspend fun sendGuardedRpc(
                         if (!isValid()) {
                             continuation.cancel()
                         } else if (error != null || response == null) {
-                            val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                            continuation.resumeWithException(IllegalStateException("$failLabel$detail，请重试。"))
+                            val rpcError = ExpressiveRpcException(error?.code ?: -1, error?.text.orEmpty())
+                            val message = formatExpressiveRpcError(rpcError, "$failLabel，请重试。")
+                            continuation.resumeWithException(IllegalStateException(message))
                         } else {
                             continuation.resume(response)
                         }
@@ -110,10 +111,20 @@ internal suspend fun sendGuardedRpc(
     }
 }
 
+private fun logUnmappedRpcError(code: Int, raw: String) {
+    runCatching { FileLog.w("ExpressiveRPC unmapped error ($code): $raw") }
+}
+
 /** The server's reason in words. Whoever catches just any error asks [failureText]. */
 internal fun formatExpressiveRpcError(error: ExpressiveRpcException, fallback: String): String {
     val raw = error.rpcText
     return when {
+        raw.contains("PHONE_NUMBER_INVALID") -> "手机号格式无效，请检查国家区号与号码。"
+        // A code from a letter is refused by another name than one from a text message.
+        raw.contains("CODE_INVALID") -> "验证码不正确，请重新输入。"
+        raw.contains("CODE_EXPIRED") || raw.contains("EMAIL_VERIFY_EXPIRED") -> "验证码已过期，请重新获取。"
+        raw.contains("PASSWORD_HASH_INVALID") -> "两步验证密码错误，请重试。"
+        raw.contains("API_ID_PUBLISHED_FLOOD") -> "当前请求过于频繁，请稍后再试或检查网络连接。"
         raw.contains("USERNAME_NOT_OCCUPIED") -> "未找到该用户名对应的用户、群组或频道。"
         raw.contains("USERNAME_OCCUPIED") -> "这个用户名已被占用。"
         raw.contains("USERNAME_PURCHASE_AVAILABLE") -> "这个用户名要购买才能使用。"
@@ -125,7 +136,10 @@ internal fun formatExpressiveRpcError(error: ExpressiveRpcException, fallback: S
         raw.contains("USER_PRIVACY_RESTRICTED") -> "对方隐私设置限制，暂无法邀请或添加。"
         raw.contains("FRESH_RESET_AUTHORISATION_FORBIDDEN") -> "本设备登录不足 24 小时，暂时不能终止其他会话，请用登录更久的设备操作。"
         waitAskedFor(raw) != null -> tooOftenText(waitAskedFor(raw)!!)
-        raw.isNotBlank() -> "$fallback（$raw）"
+        raw.isNotBlank() -> {
+            logUnmappedRpcError(error.code, raw)
+            if (fallback.endsWith('。')) fallback else "$fallback，请重试。"
+        }
         else -> fallback
     }
 }

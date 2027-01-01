@@ -1,6 +1,5 @@
 package org.telegram.ui.expressive
 
-import android.net.Uri
 import android.os.SystemClock
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -203,9 +202,11 @@ private fun ProxyLine(address: String, about: String, used: Boolean, onUse: () -
 )
 
 @Composable
-private fun ExpressiveProxyEditorDialog(
+internal fun ExpressiveProxyEditorDialog(
     existing: SharedConfig.ProxyInfo?,
     onDismiss: () -> Unit,
+    onDisable: (() -> Unit)? = null,
+    showLinkPaste: Boolean = existing == null,
     onSave: (host: String, port: Int, username: String, password: String, secret: String, activate: Boolean) -> Unit
 ) {
     var isMtproto by rememberSaveable { mutableStateOf(existing?.secret?.isNotEmpty() == true) }
@@ -230,30 +231,21 @@ private fun ExpressiveProxyEditorDialog(
     /** Fills in the fields from a proxy link as they are shared. */
     fun readLink(raw: String) {
         linkPaste = raw
-        val trimmed = raw.trim()
-        if (!trimmed.startsWith("tg://") && !trimmed.startsWith("https://t.me/") && !trimmed.startsWith("http://t.me/")) return
-        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return
-        val server = parsed.getQueryParameter("server")?.trim()
-        if (server.isNullOrEmpty()) return
-        host = server
-        parsed.getQueryParameter("port")?.filter(Char::isDigit)?.take(5)?.takeIf { it.isNotEmpty() }?.let { portText = it }
-        val linkSecret = parsed.getQueryParameter("secret")?.trim().orEmpty()
-        isMtproto = linkSecret.isNotEmpty()
-        if (isMtproto) secret = linkSecret
-        else {
-            username = parsed.getQueryParameter("user").orEmpty()
-            password = parsed.getQueryParameter("pass").orEmpty()
+        val parsed = parseProxyLink(raw) ?: return
+        host = parsed.host
+        parsed.portText?.let { portText = it }
+        isMtproto = parsed.isMtproto
+        if (parsed.isMtproto) {
+            secret = parsed.secret
+        } else {
+            username = parsed.username
+            password = parsed.password
         }
     }
 
     fun save() {
+        error = validateProxyInput(host, portText, isMtproto, secret)
         val port = portText.toIntOrNull()
-        error = when {
-            host.isBlank() -> "请输入服务器地址。"
-            port == null || port !in 1..65535 -> "端口须在 1 至 65535 之间。"
-            isMtproto && secret.isBlank() -> "MTProto 代理必须填写 Secret 密钥。"
-            else -> null
-        }
         if (error == null && port != null) onSave(
             host.trim(), port, if (isMtproto) "" else username.trim(), if (isMtproto) "" else password, if (isMtproto) secret.trim() else "", activateOnSave
         )
@@ -264,10 +256,10 @@ private fun ExpressiveProxyEditorDialog(
         title = { Text(if (existing == null) "添加代理" else "编辑代理") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (existing == null) Field(linkPaste, "粘贴代理链接快速填充（可选）", onChange = ::readLink)
+                if (showLinkPaste) Field(linkPaste, "粘贴代理链接快速填充（可选）", onChange = ::readLink)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChoiceChip("SOCKS5", !isMtproto) { isMtproto = false }
-                    ChoiceChip("MTProto", isMtproto) { isMtproto = true }
+                    ChoiceChip("SOCKS5", !isMtproto) { isMtproto = false; error = null }
+                    ChoiceChip("MTProto", isMtproto) { isMtproto = true; error = null }
                 }
                 Field(host, "服务器地址") { host = it.trim() }
                 Field(portText, "端口", KeyboardType.Number) { portText = it.filter(Char::isDigit).take(5) }
@@ -281,7 +273,14 @@ private fun ExpressiveProxyEditorDialog(
             }
         },
         confirmButton = { TextButton(::save) { Text(Ex.save) } },
-        dismissButton = { TextButton(leave) { Text(Ex.cancel) } }
+        dismissButton = {
+            Row {
+                if (onDisable != null) {
+                    TextButton(onClick = onDisable) { Text("关闭代理") }
+                }
+                TextButton(leave) { Text(Ex.cancel) }
+            }
+        }
     )
 }
 

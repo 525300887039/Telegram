@@ -549,7 +549,7 @@ internal fun LocalPlayback(
     val bars = remember(file, waveform) { decodeTelegramWaveform(waveform, file.name.hashCode()) }
 
     fun applySpeed(mp: MediaPlayer?, targetSpeed: Float) {
-        if (mp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        if (mp != null) {
             runCatching {
                 val params = mp.playbackParams
                 params.speed = targetSpeed
@@ -623,7 +623,7 @@ internal fun LocalPlayback(
             },
             title = title,
             time = if (prepared) "${playbackTime(progress)} / ${playbackTime(whole)}" else if (whole > 0) playbackTime(whole) else "",
-            speed = if (prepared && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) formatPlaybackSpeed(speed) else null,
+            speed = if (prepared) formatPlaybackSpeed(speed) else null,
             onSpeed = {
                 speed = nextPlaybackSpeed(speed)
                 if (playing) applySpeed(player, speed)

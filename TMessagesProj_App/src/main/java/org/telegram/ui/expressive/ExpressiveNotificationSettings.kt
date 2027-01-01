@@ -65,8 +65,7 @@ private class NotifyReach(context: Context, slot: Int) {
     private val registered = UserConfig.getInstance(slot).isRegisteredForPush
 
     val restricted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && context.getSystemService(ActivityManager::class.java).isBackgroundRestricted
-    val batterySaved = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-        !context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
+    val batterySaved = !context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
     val fullScreenCalls = Build.VERSION.SDK_INT < 34 || context.getSystemService(NotificationManager::class.java).canUseFullScreenIntent()
     val keepAlive = ApplicationLoader.isPushServiceEnabled()
     val connected = ConnectionsManager.getInstance(slot).isPushConnectionEnabled

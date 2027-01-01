@@ -41,8 +41,7 @@ import kotlin.math.sqrt
 internal val LocalAudioPermissionRequester = staticCompositionLocalOf<(suspend () -> Boolean)?> { null }
 
 internal fun hasRecordAudioPermission(context: Context): Boolean =
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
-        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
 /**
  * P0-5: audio.c keeps the Opus encoder / Ogg stream in process-wide statics. Only one native session may

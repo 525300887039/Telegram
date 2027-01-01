@@ -1,6 +1,5 @@
 package org.telegram.messenger.video;
 
-import android.annotation.TargetApi;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaExtractor;
@@ -63,7 +62,6 @@ public class MediaCodecVideoConvertor {
         return endPresentationTime;
     }
 
-    @TargetApi(18)
     private boolean convertVideoInternal(
         ConvertVideoParams convertVideoParams,
         boolean increaseTimeout,
@@ -489,13 +487,6 @@ public class MediaCodecVideoConvertor {
                                 if ((colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084 || colorTransfer == MediaFormat.COLOR_TRANSFER_HLG) && colorStandard == MediaFormat.COLOR_STANDARD_BT2020) {
                                     hasHDR = true;
                                 }
-                            }
-
-                            if (Build.VERSION.SDK_INT < 23 && Math.min(h, w) <= 480 && !isAvatar) {
-                                if (bitrate > 921600) {
-                                    bitrate = 921600;
-                                }
-                                outputFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
                             }
 
                             selectedEncoderName = encoder.getName();

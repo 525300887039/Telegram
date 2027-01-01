@@ -2,7 +2,6 @@ package org.telegram.messenger.video;
 
 import android.media.MediaCodec;
 import android.media.MediaFormat;
-import android.os.Build;
 import android.util.Log;
 
 import org.telegram.messenger.FileLog;
@@ -90,12 +89,7 @@ public class AudioRecoder {
             int encoderBufferIndex = encoder.dequeueInputBuffer(TIMEOUT_USEC);
             if (encoderBufferIndex >= 0) {
                 if (isInputAvailable()) {
-                    ShortBuffer encoderBuffer;
-                    if (Build.VERSION.SDK_INT >= 21) {
-                        encoderBuffer = encoder.getInputBuffer(encoderBufferIndex).asShortBuffer();
-                    } else {
-                        encoderBuffer = encoder.getInputBuffers()[encoderBufferIndex].asShortBuffer();
-                    }
+                    ShortBuffer encoderBuffer = encoder.getInputBuffer(encoderBufferIndex).asShortBuffer();
                     // mix the audios and add to encoder input buffer
                     mix(encoderBuffer);
 

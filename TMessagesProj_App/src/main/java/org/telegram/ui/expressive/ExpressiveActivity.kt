@@ -236,12 +236,10 @@ class ExpressiveActivity : FragmentActivity() {
         hostScope.launch(kotlinx.coroutines.Dispatchers.IO) { runCatching { chatDrafts.pruneAfterStartup() }.onFailure { FileLog.e(it) } }
         AndroidUtilities.checkDisplaySize(this, resources.configuration)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        if (Build.VERSION.SDK_INT >= 21) {
-            @Suppress("DEPRECATION")
-            window.statusBarColor = Color.TRANSPARENT
-            @Suppress("DEPRECATION")
-            window.navigationBarColor = if (Build.VERSION.SDK_INT < 26) Color.BLACK else Color.TRANSPARENT
-        }
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = if (Build.VERSION.SDK_INT < 26) Color.BLACK else Color.TRANSPARENT
         refreshLockState()
         if (savedInstanceState == null) {
             consumeIncomingIntent(intent)
@@ -525,7 +523,7 @@ class ExpressiveActivity : FragmentActivity() {
 
     internal suspend fun requestPermissions(permissions: Array<String>): Boolean {
         val missing = permissions.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        if (missing.isEmpty()) return true
         return suspendCancellableCoroutine { cont ->
             if (multiPermissionContinuation != null) {
                 cont.resumeWith(Result.success(false))

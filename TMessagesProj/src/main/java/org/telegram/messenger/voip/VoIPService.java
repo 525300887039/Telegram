@@ -915,7 +915,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		}
 
 		if (videoCall) {
-			if (Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+			if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
 				captureDevice[CAPTURE_DEVICE_CAMERA] = NativeInstance.createVideoCapturer(localSink[CAPTURE_DEVICE_CAMERA], isFrontFaceCamera ? 1 : 0);
 				if (chatID != 0) {
 					videoState[CAPTURE_DEVICE_CAMERA] = Instance.VIDEO_STATE_PAUSED;
@@ -1255,7 +1255,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			stopSelf();
 			return;
 		}
-		if (Build.VERSION.SDK_INT >= 19 && XiaomiUtilities.isMIUI() && !XiaomiUtilities.isCustomPermissionGranted(XiaomiUtilities.OP_SHOW_WHEN_LOCKED)) {
+		if (XiaomiUtilities.isMIUI() && !XiaomiUtilities.isCustomPermissionGranted(XiaomiUtilities.OP_SHOW_WHEN_LOCKED)) {
 			if (((KeyguardManager) getSystemService(KEYGUARD_SERVICE)).inKeyguardRestrictedInputMode()) {
 				if (BuildVars.LOGS_ENABLED) {
 					FileLog.e("MIUI: no permission to show when locked but the screen is locked. ¯\\_(ツ)_/¯");
@@ -3657,15 +3657,13 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			nprefs.edit().putStringSet("calls_access_hashes", hashes).apply();
 
 			boolean sysAecAvailable = false, sysNsAvailable = false;
-			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN) {
-				try {
-					sysAecAvailable = AcousticEchoCanceler.isAvailable();
-				} catch (Exception ignored) {
-				}
-				try {
-					sysNsAvailable = NoiseSuppressor.isAvailable();
-				} catch (Exception ignored) {
-				}
+			try {
+				sysAecAvailable = AcousticEchoCanceler.isAvailable();
+			} catch (Exception ignored) {
+			}
+			try {
+				sysNsAvailable = NoiseSuppressor.isAvailable();
+			} catch (Exception ignored) {
 			}
 
 			final SharedPreferences preferences = MessagesController.getGlobalMainSettings();
@@ -3722,7 +3720,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				videoState[CAPTURE_DEVICE_CAMERA] = Instance.VIDEO_STATE_INACTIVE;
 			}
 			if (!isOutgoing) {
-				if (videoCall && (Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)) {
+				if (videoCall && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
 					captureDevice[CAPTURE_DEVICE_CAMERA] = NativeInstance.createVideoCapturer(localSink[CAPTURE_DEVICE_CAMERA], isFrontFaceCamera ? 1 : 0);
 					videoState[CAPTURE_DEVICE_CAMERA] = Instance.VIDEO_STATE_ACTIVE;
 				} else {
@@ -4217,27 +4215,23 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			builder.setSmallIcon(R.drawable.call);
             builder.setOngoing(true);
 		}
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN) {
-			Intent endIntent = new Intent(this, VoIPActionsReceiver.class);
-			endIntent.setAction(getPackageName() + ".END_CALL").putExtra("endCallToken", endCallToken);
-			PendingIntent endAction = PendingIntent.getBroadcast(this, 0, endIntent,
-					PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT);
-			if (isConference()) {
-				builder.addAction(R.drawable.ic_call_end_white_24dp, LocaleController.getString(R.string.VoipConferenceLeave), endAction);
-			} else if (groupCall != null) {
-				builder.addAction(R.drawable.ic_call_end_white_24dp, ChatObject.isChannelOrGiga(chat) ? LocaleController.getString(R.string.VoipChannelLeaveAlertTitle) : LocaleController.getString(R.string.VoipGroupLeaveAlertTitle), endAction);
-			} else {
-				builder.addAction(R.drawable.ic_call_end_white_24dp, LocaleController.getString(R.string.VoipEndCall), endAction);
-			}
-			builder.setPriority(Notification.PRIORITY_MAX);
+		Intent endIntent = new Intent(this, VoIPActionsReceiver.class);
+		endIntent.setAction(getPackageName() + ".END_CALL").putExtra("endCallToken", endCallToken);
+		PendingIntent endAction = PendingIntent.getBroadcast(this, 0, endIntent,
+				PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT);
+		if (isConference()) {
+			builder.addAction(R.drawable.ic_call_end_white_24dp, LocaleController.getString(R.string.VoipConferenceLeave), endAction);
+		} else if (groupCall != null) {
+			builder.addAction(R.drawable.ic_call_end_white_24dp, ChatObject.isChannelOrGiga(chat) ? LocaleController.getString(R.string.VoipChannelLeaveAlertTitle) : LocaleController.getString(R.string.VoipGroupLeaveAlertTitle), endAction);
+		} else {
+			builder.addAction(R.drawable.ic_call_end_white_24dp, LocaleController.getString(R.string.VoipEndCall), endAction);
 		}
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
-			builder.setShowWhen(false);
-		}
+		builder.setPriority(Notification.PRIORITY_MAX);
+		builder.setShowWhen(false);
 		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
 			builder.setColor(0xff282e31);
 			builder.setColorized(true);
-		} else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+		} else {
 			builder.setColor(0xff2ca5e0);
 		}
 		if (Build.VERSION.SDK_INT >= 26) {
@@ -4727,7 +4721,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			FileLog.d("starting ringing for call " + privateCall.id);
 		}
 		dispatchStateChanged(STATE_WAITING_INCOMING);
-		if (!notificationsDisabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+		if (!notificationsDisabled) {
 			showIncomingNotification(ContactsController.formatName(user.first_name, user.last_name), user, privateCall.video, 0);
 			if (BuildVars.LOGS_ENABLED) {
 				FileLog.d("Showing incoming call notification");
@@ -5001,9 +4995,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	private void loadResources() {
-		if (Build.VERSION.SDK_INT >= 21) {
-			CallAudioDevice.setPlayoutUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION);
-		}
+		CallAudioDevice.setPlayoutUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION);
 		Utilities.globalQueue.postRunnable(() -> {
 			soundPool = new SoundPool(1, AudioManager.STREAM_VOICE_CALL, 0);
 			spConnectingId = soundPool.load(this, R.raw.voip_connecting, 1);
@@ -5067,9 +5059,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			FileLog.d("configureDeviceForCall, route to set = " + audioRouteToSet);
 		}
 
-		if (Build.VERSION.SDK_INT >= 21) {
-			CallAudioDevice.setPlayoutUsage(hasRtmpStream() ? AudioAttributes.USAGE_MEDIA : AudioAttributes.USAGE_VOICE_COMMUNICATION);
-		}
+		CallAudioDevice.setPlayoutUsage(hasRtmpStream() ? AudioAttributes.USAGE_MEDIA : AudioAttributes.USAGE_VOICE_COMMUNICATION);
 
 		needPlayEndSound = true;
 		AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
@@ -5475,7 +5465,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				}
 			}
 			builder.setChannelId("incoming_calls4" + chanIndex);
-		} else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+		} else {
 			builder.setSound(null);
 		}
 		Intent endIntent = new Intent(this, VoIPActionsReceiver.class);
@@ -5497,19 +5487,15 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		}
 		PendingIntent answerPendingIntent = PendingIntent.getBroadcast(this, 0, answerIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT);
 		builder.setPriority(Notification.PRIORITY_MAX);
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
-			builder.setShowWhen(false);
-		}
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-			builder.setColor(0xff2ca5e0);
-			builder.setVibrate(new long[0]);
-			builder.setCategory(Notification.CATEGORY_CALL);
-			builder.setFullScreenIntent(PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_MUTABLE), true);
-			if (userOrChat instanceof TLRPC.User) {
-				TLRPC.User user = (TLRPC.User) userOrChat;
-				if (!TextUtils.isEmpty(user.phone)) {
-					builder.addPerson("tel:" + user.phone);
-				}
+		builder.setShowWhen(false);
+		builder.setColor(0xff2ca5e0);
+		builder.setVibrate(new long[0]);
+		builder.setCategory(Notification.CATEGORY_CALL);
+		builder.setFullScreenIntent(PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_MUTABLE), true);
+		if (userOrChat instanceof TLRPC.User) {
+			TLRPC.User user = (TLRPC.User) userOrChat;
+			if (!TextUtils.isEmpty(user.phone)) {
+				builder.addPerson("tel:" + user.phone);
 			}
 		}
 		Notification incomingNotification;
@@ -5527,7 +5513,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 
 			builder.setStyle(notificationStyle);
 			incomingNotification = builder.build();
-		} else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP ) {
+		} else {
 			builder.addAction(R.drawable.ic_call_end_white_24dp, endTitle, endPendingIntent);
 			builder.addAction(R.drawable.call, answerTitle, answerPendingIntent);
 			builder.setContentText(name);
@@ -5551,11 +5537,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 
 			incomingNotification = builder.getNotification();
 			incomingNotification.headsUpContentView = incomingNotification.bigContentView = customView;
-		} else {
-			builder.setContentText(name);
-			builder.addAction(R.drawable.ic_call_end_white_24dp, endTitle, endPendingIntent);
-			builder.addAction(R.drawable.call, answerTitle, answerPendingIntent);
-			incomingNotification = builder.getNotification();
 		}
 		foregroundStarted = true;
 		if (Build.VERSION.SDK_INT >= 33) {
@@ -5832,7 +5813,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	private boolean hasRuntimePermission(String permission) {
-		return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+		return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
 	}
 
 	private static String getVoipLogFilePath(String name) {
@@ -5866,7 +5847,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 
 	private void acceptIncomingCallFromNotification() {
 		showNotification();
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || privateCall.video && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)) {
+		if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || privateCall.video && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
 			try {
 				Intent main = ExpressiveEntryIntent.createCallAnswerIntent(this, currentAccount, getCallID()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 				PendingIntent.getActivity(this, 0, main, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT | PendingIntent.FLAG_ONE_SHOT).send();

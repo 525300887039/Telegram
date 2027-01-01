@@ -1,6 +1,5 @@
 package org.telegram.messenger;
 
-import android.annotation.TargetApi;
 import android.app.AppOpsManager;
 import android.content.Context;
 import android.content.Intent;
@@ -40,7 +39,6 @@ public class XiaomiUtilities {
 	}
 
 	@SuppressWarnings("JavaReflectionMemberAccess")
-	@TargetApi(19)
 	public static boolean isCustomPermissionGranted(int permission) {
 		try {
 			AppOpsManager mgr = (AppOpsManager) ApplicationLoader.applicationContext.getSystemService(Context.APP_OPS_SERVICE);

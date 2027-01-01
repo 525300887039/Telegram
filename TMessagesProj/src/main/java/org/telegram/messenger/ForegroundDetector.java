@@ -2,7 +2,6 @@ package org.telegram.messenger;
 
 import android.app.Activity;
 import android.app.Application;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 
@@ -92,7 +91,7 @@ public class ForegroundDetector implements Application.ActivityLifecycleCallback
     }
 
     public boolean isWasInBackground(boolean reset) {
-        if (reset && Build.VERSION.SDK_INT >= 21 && (SystemClock.elapsedRealtime() - enterBackgroundTime < 200)) {
+        if (reset && (SystemClock.elapsedRealtime() - enterBackgroundTime < 200)) {
             wasInBackground = false;
         }
         return wasInBackground;

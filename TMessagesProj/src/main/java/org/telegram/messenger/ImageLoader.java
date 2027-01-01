@@ -37,7 +37,6 @@ import android.util.Pair;
 import android.util.SparseArray;
 
 import androidx.annotation.Nullable;
-import androidx.annotation.RequiresApi;
 import androidx.core.graphics.ColorUtils;
 
 import org.json.JSONArray;
@@ -2362,7 +2361,6 @@ public class ImageLoader {
         return mediaDirs;
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
     private File getPublicStorageDir() {
         File publicMediaDir = ApplicationLoader.applicationContext.getExternalMediaDirs()[0];
         if (!TextUtils.isEmpty(SharedConfig.storageCacheDir)) {

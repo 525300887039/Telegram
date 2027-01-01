@@ -506,9 +506,7 @@ internal fun ExpressiveRootScreen(
                 val readable = if (windowClass == ExpressiveWindowClass.Medium) Modifier.widthIn(max = READABLE_WIDTH) else Modifier
 
                 Scaffold(
-                    modifier = if (Build.VERSION.SDK_INT < 26) Modifier.background(Color.Black).windowInsetsPadding(
-                        if (Build.VERSION.SDK_INT < 23) WindowInsets.systemBars else WindowInsets.navigationBars
-                    ) else Modifier,
+                    modifier = if (Build.VERSION.SDK_INT < 26) Modifier.background(Color.Black).windowInsetsPadding(WindowInsets.navigationBars) else Modifier,
                     topBar = {
                         // Beside a rail there is nothing for it to say.
                         if (isCompact) PageBar(

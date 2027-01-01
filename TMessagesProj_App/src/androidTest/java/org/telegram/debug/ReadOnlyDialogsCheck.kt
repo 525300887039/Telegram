@@ -55,7 +55,7 @@ class ReadOnlyDialogsCheck : Instrumentation() {
         onlyParts = arguments?.getString("part")
         skipVideoForEmulator = arguments?.getString("video") == "known-api21-gldma-blocker"
         skipImeForEmulator = arguments?.getString("ime") == "known-mumu-no-keyboard-window"
-        check(!skipVideoForEmulator || android.os.Build.VERSION.SDK_INT == 21)
+        check(!skipVideoForEmulator)
         start()
     }
     override fun onStart() {

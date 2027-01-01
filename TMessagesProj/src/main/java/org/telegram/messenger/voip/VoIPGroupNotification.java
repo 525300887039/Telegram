@@ -316,15 +316,11 @@ public class VoIPGroupNotification {
         final PendingIntent answerPendingIntent = PendingIntent.getActivity(context, 1, invite.answerIntent(context), flags);
 
         builder.setPriority(Notification.PRIORITY_MAX);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
-            builder.setShowWhen(false);
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            builder.setColor(0xff2ca5e0);
-            builder.setVibrate(new long[0]);
-            builder.setCategory(Notification.CATEGORY_CALL);
-            builder.setFullScreenIntent(open, true);
-        }
+        builder.setShowWhen(false);
+        builder.setColor(0xff2ca5e0);
+        builder.setVibrate(new long[0]);
+        builder.setCategory(Notification.CATEGORY_CALL);
+        builder.setFullScreenIntent(open, true);
 
         final Intent hideIntent = invite.bind(new Intent(context, VoIPActionsReceiver.class))
                 .setAction(context.getPackageName() + ".HIDE_CALL");

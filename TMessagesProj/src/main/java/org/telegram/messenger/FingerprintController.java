@@ -2,12 +2,9 @@ package org.telegram.messenger;
 
 import android.content.res.Configuration;
 import android.content.res.Resources;
-import android.os.Build;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
-
-import androidx.annotation.RequiresApi;
 
 import org.telegram.messenger.support.fingerprint.FingerprintManagerCompat;
 
@@ -19,7 +16,6 @@ import java.util.Locale;
 
 import javax.crypto.Cipher;
 
-@RequiresApi(api = Build.VERSION_CODES.M)
 public class FingerprintController {
     private final static String KEY_ALIAS = "tmessages_passcode";
 

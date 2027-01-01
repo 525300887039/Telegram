@@ -221,17 +221,13 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
             );
 
         builder.setPriority(Notification.PRIORITY_MAX);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
-            builder.setShowWhen(false);
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            builder.setColor(0xff2ca5e0);
-            builder.setVibrate(new long[0]);
-            builder.setCategory(Notification.CATEGORY_CALL);
-            builder.setFullScreenIntent(PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_MUTABLE), true);
-            if (user != null && !TextUtils.isEmpty(user.phone)) {
-                builder.addPerson("tel:" + user.phone);
-            }
+        builder.setShowWhen(false);
+        builder.setColor(0xff2ca5e0);
+        builder.setVibrate(new long[0]);
+        builder.setCategory(Notification.CATEGORY_CALL);
+        builder.setFullScreenIntent(PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_MUTABLE), true);
+        if (user != null && !TextUtils.isEmpty(user.phone)) {
+            builder.addPerson("tel:" + user.phone);
         }
 
         final Intent hideIntent = new Intent(ApplicationLoader.applicationContext, VoIPActionsReceiver.class);
@@ -419,7 +415,7 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
             dismiss(context, false);
             return;
         }
-        if (Build.VERSION.SDK_INT >= 19 && XiaomiUtilities.isMIUI() && !XiaomiUtilities.isCustomPermissionGranted(XiaomiUtilities.OP_SHOW_WHEN_LOCKED)) {
+        if (XiaomiUtilities.isMIUI() && !XiaomiUtilities.isCustomPermissionGranted(XiaomiUtilities.OP_SHOW_WHEN_LOCKED)) {
             if (((KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE)).inKeyguardRestrictedInputMode()) {
                 if (BuildVars.LOGS_ENABLED) {
                     FileLog.e("MIUI: no permission to show when locked but the screen is locked. ¯\\_(ツ)_/¯");
@@ -492,10 +488,8 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
         } else {
             pendingVoIP.putExtra("openFragment", true);
             if (
-                Build.VERSION.SDK_INT >= 23 && (
-                    context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
-                    !audioOnly && isVideo() && context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
-                )
+                context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
+                !audioOnly && isVideo() && context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
             ) {
                 // Keep currentState so the pending call stays visible; the host requests the missing
                 // permissions for the "voip_answer" action and then answers again.

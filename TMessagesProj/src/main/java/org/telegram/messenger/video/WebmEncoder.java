@@ -11,7 +11,6 @@ import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.RectF;
 import android.graphics.Typeface;
-import android.os.Build;
 import android.text.Layout;
 import android.text.Spannable;
 import android.text.SpannableString;
@@ -24,7 +23,6 @@ import android.view.View;
 import android.view.inputmethod.EditorInfo;
 
 import androidx.annotation.NonNull;
-import androidx.annotation.RequiresApi;
 
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
@@ -284,30 +282,26 @@ public class WebmEncoder {
             }
 
             editText.setGravity(gravity);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
-                int textAlign;
-                switch (entity.textAlign) {
-                    default:
-                    case 0:
-                        textAlign = LocaleController.isRTL ? View.TEXT_ALIGNMENT_TEXT_END : View.TEXT_ALIGNMENT_TEXT_START;
-                        break;
-                    case 1:
-                        textAlign = View.TEXT_ALIGNMENT_CENTER;
-                        break;
-                    case 2:
-                        textAlign = LocaleController.isRTL ? View.TEXT_ALIGNMENT_TEXT_START : View.TEXT_ALIGNMENT_TEXT_END;
-                        break;
-                }
-                editText.setTextAlignment(textAlign);
+            int textAlign;
+            switch (entity.textAlign) {
+                default:
+                case 0:
+                    textAlign = LocaleController.isRTL ? View.TEXT_ALIGNMENT_TEXT_END : View.TEXT_ALIGNMENT_TEXT_START;
+                    break;
+                case 1:
+                    textAlign = View.TEXT_ALIGNMENT_CENTER;
+                    break;
+                case 2:
+                    textAlign = LocaleController.isRTL ? View.TEXT_ALIGNMENT_TEXT_START : View.TEXT_ALIGNMENT_TEXT_END;
+                    break;
             }
+            editText.setTextAlignment(textAlign);
 
             editText.setHorizontallyScrolling(false);
             editText.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
             editText.setFocusableInTouchMode(true);
             editText.setInputType(editText.getInputType() | EditorInfo.TYPE_TEXT_FLAG_CAP_SENTENCES);
-            if (Build.VERSION.SDK_INT >= 23) {
-                setBreakStrategy(editText);
-            }
+            setBreakStrategy(editText);
             if (entity.subType == 0) {
                 editText.setBackgroundColor(entity.color);
                 editText.setTextColor(AndroidUtilities.computePerceivedBrightness(entity.color) >= .721f ? Color.BLACK : Color.WHITE);
@@ -331,7 +325,6 @@ public class WebmEncoder {
             setupMatrix(entity);
         }
 
-        @RequiresApi(api = Build.VERSION_CODES.M)
         public void setBreakStrategy(android.widget.EditText editText) {
             editText.setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE);
         }

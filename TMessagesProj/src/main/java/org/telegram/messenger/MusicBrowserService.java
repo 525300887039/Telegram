@@ -8,9 +8,7 @@
 
 package org.telegram.messenger;
 
-import android.annotation.TargetApi;
 import android.media.browse.MediaBrowser;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
 import android.service.media.MediaBrowserService;
@@ -22,7 +20,6 @@ import java.util.List;
 
 import javax.annotation.Nullable;
 
-@TargetApi(Build.VERSION_CODES.LOLLIPOP)
 public class MusicBrowserService extends MediaBrowserService {
 
     private static final String MEDIA_ID_ROOT = "__ROOT__";

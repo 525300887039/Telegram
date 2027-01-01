@@ -5,7 +5,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import androidx.collection.LongSparseArray
 import org.json.JSONObject
 import org.telegram.SQLite.SQLiteDatabase
@@ -171,7 +170,6 @@ private fun checkForumDrafts(context: Context, messages: MessagesController, dra
 
 /** What becomes of a reply that was written into a notification of an app that is locked by now. */
 internal fun Instrumentation.checkReplyKept(await: (String, () -> Boolean) -> Unit) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return // Nobody can look at the notifications there.
     check(targetContext.packageName == "org.telegram.messenger.beta")
     check((0 until UserConfig.MAX_ACCOUNT_COUNT).all {
         val config = UserConfig.getInstance(it)

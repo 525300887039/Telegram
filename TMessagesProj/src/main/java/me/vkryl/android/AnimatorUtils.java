@@ -19,7 +19,6 @@ package me.vkryl.android;
 
 import android.animation.Animator;
 import android.animation.ValueAnimator;
-import android.os.Build;
 import android.view.View;
 import android.view.animation.AccelerateDecelerateInterpolator;
 import android.view.animation.AccelerateInterpolator;
@@ -50,11 +49,7 @@ public final class AnimatorUtils {
   }
 
   public static float getFraction (ValueAnimator animator) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.HONEYCOMB_MR1) {
-      return animator.getAnimatedFraction();
-    } else {
-      return (Float) animator.getAnimatedValue();
-    }
+    return animator.getAnimatedFraction();
   }
 
   public static void startAnimator (final View view, final Animator animator) {

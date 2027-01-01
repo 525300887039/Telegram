@@ -1,5 +1,13 @@
 package org.telegram.ui.expressive
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -20,8 +28,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
@@ -29,8 +41,13 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import org.telegram.messenger.NotificationCenter
 
 // Parts of NativeChatActions. They are functions of their own because a composable of that size runs into the limit of
@@ -157,13 +174,12 @@ internal fun UnconfirmedSendCard(
 internal fun VoiceRecordButton(key: ChatKey, controller: VoiceRecorderController) {
     val enabled = controller.wanted
     val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
     val lockPx = with(density) { 72.dp.toPx() }
     val cancelPx = with(density) { 96.dp.toPx() }
-    Surface(
-        shape = CircleShape,
-        color = if (controller.recording || controller.holdActive) {
-            MaterialTheme.colorScheme.tertiaryContainer
-        } else Color.Transparent,
+    val activeHold = controller.holdActive && !controller.holdLocked
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
             .size(44.dp)
             .semantics {
@@ -179,6 +195,8 @@ internal fun VoiceRecordButton(key: ChatKey, controller: VoiceRecorderController
                         val downMs = android.os.SystemClock.uptimeMillis()
                         if (!controller.free) return@awaitEachGesture
                         controller.beginHold()
+                        if (!controller.holdActive) return@awaitEachGesture
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         var decided = RecordGesture.None
                         var ended = false
                         try {
@@ -188,10 +206,18 @@ internal fun VoiceRecordButton(key: ChatKey, controller: VoiceRecorderController
                                 val dx = change.position.x - down.position.x
                                 val dy = change.position.y - down.position.y
                                 if (decided == RecordGesture.None) {
+                                    val progress = computeRecordDragProgress(dx, dy, lockPx, cancelPx)
+                                    controller.updateHoldDrag(progress.lockProgress, progress.cancelProgress)
                                     decided = classifyRecordGesture(dx, dy, lockPx, cancelPx)
                                     when (decided) {
-                                        RecordGesture.Lock -> controller.lockHold()
-                                        RecordGesture.Cancel -> controller.cancelHold()
+                                        RecordGesture.Lock -> {
+                                            controller.lockHold()
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        }
+                                        RecordGesture.Cancel -> {
+                                            controller.cancelHold()
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        }
                                         RecordGesture.None -> Unit
                                     }
                                 }
@@ -210,17 +236,137 @@ internal fun VoiceRecordButton(key: ChatKey, controller: VoiceRecorderController
                 }
             )
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                ExpressiveIcons.Mic,
-                contentDescription = null,
-                tint = when {
-                    controller.recording || controller.holdActive -> MaterialTheme.colorScheme.tertiary
-                    enabled -> MaterialTheme.colorScheme.primary
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                modifier = Modifier.size(22.dp)
-            )
+        if (activeHold) VoiceLockPill(controller.lockProgress)
+        VoiceRecordButtonVisual(
+            activeHold = activeHold,
+            recording = controller.recording,
+            enabled = enabled,
+            lockProgress = controller.lockProgress,
+            cancelProgress = controller.cancelProgress
+        )
+    }
+}
+
+@Composable
+private fun VoiceRecordButtonVisual(
+    activeHold: Boolean,
+    recording: Boolean,
+    enabled: Boolean,
+    lockProgress: Float,
+    cancelProgress: Float
+) {
+    val density = LocalDensity.current
+    val scale by animateFloatAsState(if (activeHold) 1.24f else 1f, label = "voiceMicScale")
+    val dragX by animateFloatAsState(if (activeHold) -cancelProgress * with(density) { 44.dp.toPx() } else 0f, label = "voiceMicDragX")
+    val dragY by animateFloatAsState(if (activeHold) -lockProgress * with(density) { 36.dp.toPx() } else 0f, label = "voiceMicDragY")
+    val highlighted = recording || activeHold
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(44.dp)
+            .graphicsLayer {
+                translationX = dragX
+                translationY = dragY
+                scaleX = scale
+                scaleY = scale
+            }
+    ) {
+        if (activeHold) VoiceRecordHalo()
+        Surface(
+            shape = CircleShape,
+            color = if (highlighted) MaterialTheme.colorScheme.tertiaryContainer else Color.Transparent,
+            shadowElevation = if (activeHold) 2.dp else 0.dp,
+            modifier = Modifier.size(44.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    ExpressiveIcons.Mic,
+                    contentDescription = null,
+                    tint = when {
+                        highlighted -> MaterialTheme.colorScheme.tertiary
+                        enabled -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceRecordHalo() {
+    val pulse = rememberInfiniteTransition(label = "voiceHalo")
+    val haloScale by pulse.animateFloat(
+        initialValue = 1.08f,
+        targetValue = 1.28f,
+        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+        label = "voiceHaloScale"
+    )
+    val haloAlpha by pulse.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 0.25f,
+        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+        label = "voiceHaloAlpha"
+    )
+    Box(
+        modifier = Modifier
+            .size(44.dp)
+            .graphicsLayer {
+                scaleX = haloScale
+                scaleY = haloScale
+                alpha = haloAlpha
+            }
+            .background(MaterialTheme.colorScheme.tertiaryContainer, CircleShape)
+    )
+}
+
+@Composable
+private fun VoiceLockPill(lockProgress: Float) {
+    val density = LocalDensity.current
+    val progress = lockProgress.coerceIn(0f, 1f)
+    val fill by animateFloatAsState(progress, label = "voiceLockFill")
+    val liftPx = with(density) { (112.dp + 10.dp * progress).roundToPx() }
+    val iconTint = lerp(MaterialTheme.colorScheme.onSurfaceVariant, MaterialTheme.colorScheme.tertiary, fill)
+    Popup(
+        alignment = Alignment.BottomCenter,
+        offset = IntOffset(0, -liftPx),
+        properties = PopupProperties(focusable = false, clippingEnabled = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+            shadowElevation = 3.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+            modifier = Modifier.width(44.dp).height(104.dp)
+        ) {
+            Box(Modifier.fillMaxSize()) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .fillMaxHeight(fill)
+                        .background(MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f))
+                )
+                Column(
+                    Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(ExpressiveIcons.Lock, contentDescription = null, tint = iconTint, modifier = Modifier.size(18.dp))
+                        Icon(ExpressiveIcons.ArrowUp, contentDescription = null, tint = iconTint.copy(alpha = 0.75f), modifier = Modifier.size(14.dp))
+                    }
+                    Text(
+                        "上滑锁定",
+                        style = MaterialTheme.typography.labelSmall,
+                        lineHeight = 13.sp,
+                        textAlign = TextAlign.Center,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        maxLines = 2
+                    )
+                }
+            }
         }
     }
 }

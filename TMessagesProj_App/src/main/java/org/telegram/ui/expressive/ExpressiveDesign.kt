@@ -875,4 +875,13 @@ internal object ExpressiveIcons {
             )
         }
     }
+    val Lock: ImageVector by lazy {
+        stroke("Lock") {
+            linePath(
+                { moveTo(6f, 11f); lineTo(18f, 11f); lineTo(18f, 20f); lineTo(6f, 20f); close() },
+                { moveTo(8.5f, 11f); lineTo(8.5f, 8f); curveTo(8.5f, 5.5f, 10f, 4f, 12f, 4f); curveTo(14f, 4f, 15.5f, 5.5f, 15.5f, 8f); lineTo(15.5f, 11f) },
+                { moveTo(12f, 14.5f); lineTo(12f, 16.5f) }
+            )
+        }
+    }
 }

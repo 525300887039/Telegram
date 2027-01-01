@@ -6,6 +6,7 @@ import android.app.ActivityManager
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -23,7 +24,10 @@ import androidx.core.app.ActivityCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.tl.TL_account
@@ -90,14 +94,28 @@ private class NotifyReach(context: Context, slot: Int) {
 }
 
 /** Saves for all accounts what goes on in the background, and begins or ends it. Says what went wrong with that. */
-private fun saveBackgroundSetting(key: String, on: Boolean): ActionNote? {
-    val prefs = MessagesController.getGlobalNotificationsSettings()
-    val before = prefs.all[key] as? Boolean
-    if (!prefs.edit().putBoolean(key, on).commit()) {
-        prefs.edit().run { if (before == null) remove(key) else putBoolean(key, before) }.apply()
-        return ActionNote("后台设置保存失败，请重试。", failed = true)
+internal suspend fun saveBackgroundSetting(
+    key: String,
+    on: Boolean,
+    prefs: SharedPreferences = MessagesController.getGlobalNotificationsSettings(),
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    applyEffect: (String) -> Unit = { settingKey ->
+        if (settingKey == KEEP_ALIVE) ApplicationLoader.startPushService()
+        else ConnectionsManager.refreshPushConnections()
     }
-    val begun = runCatching { if (key == KEEP_ALIVE) ApplicationLoader.startPushService() else ConnectionsManager.refreshPushConnections() }
+): ActionNote? {
+    val committed = withContext(ioDispatcher) {
+        val before = prefs.all[key] as? Boolean
+        if (!prefs.edit().putBoolean(key, on).commit()) {
+            prefs.edit().run { if (before == null) remove(key) else putBoolean(key, before) }.apply()
+            false
+        } else {
+            true
+        }
+    }
+    if (!committed) return ActionNote("后台设置保存失败，请重试。", failed = true)
+    val begun = withContext(mainDispatcher) { runCatching { applyEffect(key) } }
     return if (begun.isFailure) ActionNote("已保存，重启应用后生效。", failed = true) else null
 }
 
@@ -200,6 +218,7 @@ private fun TroubleLine(trouble: NotifyTrouble, batterySaved: Boolean, onChange:
     val context = LocalContext.current
     val askSystem = LocalNotificationPermissionRequester.current
     val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
     fun putRight() {
         when (trouble) {
             NotifyTrouble.NotAllowed -> scope.launch {
@@ -211,15 +230,23 @@ private fun TroubleLine(trouble: NotifyTrouble, batterySaved: Boolean, onChange:
             }
             NotifyTrouble.Restricted -> context.openSystemPage(context.appPage())
             NotifyTrouble.NoPush -> {
-                onChange(saveBackgroundSetting(KEEP_ALIVE, true) ?: saveBackgroundSetting(BACKGROUND_CONNECTION, true))
-                if (batterySaved) context.openBatteryPage()
+                if (busy) return
+                busy = true
+                scope.launch {
+                    try {
+                        onChange(saveBackgroundSetting(KEEP_ALIVE, true) ?: saveBackgroundSetting(BACKGROUND_CONNECTION, true))
+                        if (batterySaved) context.openBatteryPage()
+                    } finally {
+                        busy = false
+                    }
+                }
             }
         }
     }
     Surface(Modifier.fillMaxWidth().padding(bottom = 4.dp), RoundedCornerShape(14.dp), MaterialTheme.colorScheme.secondaryContainer) {
         Row(Modifier.padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(trouble.text, Modifier.weight(1f).padding(vertical = 12.dp), style = MaterialTheme.typography.bodyMedium)
-            TextButton(::putRight) { Text(Ex.open) }
+            TextButton(::putRight, enabled = !busy) { Text(Ex.open) }
         }
     }
 }
@@ -285,14 +312,27 @@ private fun ResetLine(slot: Int, onChange: (ActionNote?) -> Unit) {
 @Composable
 private fun DiagnosisLines(reach: NotifyReach, onChange: (ActionNote?) -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var open by rememberSaveable { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    fun saveBackground(key: String, on: Boolean) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                onChange(saveBackgroundSetting(key, on))
+            } finally {
+                busy = false
+            }
+        }
+    }
     SettingsLine("诊断", end = {
         Icon(if (open) ExpressiveIcons.ArrowUp else ExpressiveIcons.ArrowDown, if (open) "收起" else "展开", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }) { open = !open }
     if (!open) return
     SettingsLine("推送通道状态", about = reach.pushState)
-    SwitchLine("后台保活服务", reach.keepAlive, about = "对所有账号生效，系统可能限制运行时间") { onChange(saveBackgroundSetting(KEEP_ALIVE, it)) }
-    SwitchLine("后台网络连接", reach.connected, about = "对所有账号生效，可能增加耗电") { onChange(saveBackgroundSetting(BACKGROUND_CONNECTION, it)) }
+    SwitchLine("后台保活服务", reach.keepAlive, about = "对所有账号生效，系统可能限制运行时间", enabled = !busy) { saveBackground(KEEP_ALIVE, it) }
+    SwitchLine("后台网络连接", reach.connected, about = "对所有账号生效，可能增加耗电", enabled = !busy) { saveBackground(BACKGROUND_CONNECTION, it) }
     if (reach.batterySaved) SettingsLine("电池优化", about = "系统会在省电时推迟通知", value = "去设置") { context.openBatteryPage() }
     if (reach.restricted) SettingsLine("后台运行", about = "被系统限制，通知可能不及时", value = "去设置") { context.openSystemPage(context.appPage()) }
     if (!reach.fullScreenCalls) SettingsLine("全屏来电", about = "系统没有允许，锁屏时来电只显示普通通知", value = "去设置") {

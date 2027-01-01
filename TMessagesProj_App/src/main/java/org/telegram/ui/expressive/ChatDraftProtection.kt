@@ -8,6 +8,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import org.telegram.messenger.MediaDataController
 import org.telegram.messenger.UserConfig
 
@@ -24,6 +26,8 @@ internal fun LockedReplyBanner(
     val sameTopic = first.topicId == key.topicId
     var opened by remember(key, store) { mutableStateOf(false) }
     var error by remember(first) { mutableStateOf<String?>(null) }
+    var saving by remember(first) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     TextButton(onClick = { opened = true }) { Text("有 ${replies.size} 条通知回复未发送，点击查看") }
     if (!opened) return
     fun remove() {
@@ -45,14 +49,24 @@ internal fun LockedReplyBanner(
             }
         },
         confirmButton = {
-            TextButton(enabled = sameTopic && !draft.hasInput, onClick = {
-                runCatching {
-                    check(!store.read(key).hasInput && first in store.lockedReplies(key)) { "草稿或回复已变化，请重新查看。" }
-                    val restored = draft.copy(text = first.text, replyId = first.replyId, synced = false)
-                    onDraft(restored)
-                    check(store.read(key).sameContent(restored) && store.flush()) { "保存失败，通知回复仍在。" }
-                    remove()
-                }.onFailure { error = failureText(it, "没有放进输入框") }
+            TextButton(enabled = sameTopic && !draft.hasInput && !saving, onClick = {
+                if (saving) return@TextButton
+                saving = true
+                scope.launch {
+                    try {
+                        check(!store.read(key).hasInput && first in store.lockedReplies(key)) { "草稿或回复已变化，请重新查看。" }
+                        val restored = draft.copy(text = first.text, replyId = first.replyId, synced = false)
+                        onDraft(restored)
+                        check(store.read(key).sameContent(restored) && store.flushSuspend()) { "保存失败，通知回复仍在。" }
+                        remove()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        error = failureText(failure, "没有放进输入框")
+                    } finally {
+                        saving = false
+                    }
+                }
             }) { Text("放入输入框") }
         },
         dismissButton = { Row {
@@ -85,8 +99,12 @@ internal fun InlineQueryReplacement(
         LaunchedEffect(Unit) { onClose("无法读取目标草稿，未替换。") }
         return
     }
-    fun applyQuery() {
-        runCatching {
+    val scope = rememberCoroutineScope()
+    var applying by remember(source, request) { mutableStateOf(false) }
+    suspend fun applyQuery() {
+        if (applying) return
+        applying = true
+        try {
             check(target.account.isActive()) { "账号或锁定状态已变化。" }
             val current = store.read(target)
             check(current.sameContent(before) && cloud() == native) { "目标草稿已变化，请重新选择。" }
@@ -95,14 +113,21 @@ internal fun InlineQueryReplacement(
                 val destination = checkNotNull(peer)
                 val open = checkNotNull(onOpen)
                 store.write(target, next)
-                if (!store.flush()) {
+                if (!store.flushSuspend()) {
                     store.write(target, current)
                     error("保存失败，已保留原稿。")
                 }
                 open(ChatSelection(source.account, destination.dialogId, destination.name, destination.kind,
                     destination.avatarFile, initialTopicId = destination.topicId))
             }
-        }.fold({ onClose("已填入行内查询内容") }, { onClose(failureText(it, "没有替换草稿")) })
+            onClose("已填入行内查询内容")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            onClose(failureText(failure, "没有替换草稿"))
+        } finally {
+            applying = false
+        }
     }
     if (before.submission.isNotEmpty() || before.nextText.isNotEmpty()) {
         LaunchedEffect(Unit) { onClose("目标有待核对的提交，请先处理。") }
@@ -113,7 +138,7 @@ internal fun InlineQueryReplacement(
             onDismissRequest = { onClose(null) },
             title = { Text("替换已有草稿？") },
             text = { Text("${peer?.name ?: "当前会话"}已有输入。替换后只填入以下查询，原有格式、附件和引用将移除。\n${request.query.take(180)}") },
-            confirmButton = { TextButton(onClick = ::applyQuery) { Text("替换草稿") } },
+            confirmButton = { TextButton(enabled = !applying, onClick = { scope.launch { applyQuery() } }) { Text("替换草稿") } },
             dismissButton = { TextButton(onClick = { onClose(null) }) { Text("保留原稿") } }
         )
     }

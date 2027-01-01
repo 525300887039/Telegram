@@ -797,7 +797,7 @@ private fun watchHandoff(key: ChatKey, pending: LocalChatDraft, store: ChatDraft
 }
 
 /** Telegram has the message. Whoever notices first clears the composer, so a second call does nothing. */
-internal fun finishSubmission(key: ChatKey, submission: String, store: ChatDraftStore, business: ChatBusiness) {
+internal suspend fun finishSubmission(key: ChatKey, submission: String, store: ChatDraftStore, business: ChatBusiness) {
     if (store.endSubmission(key, submission, failed = false)) business.consumeCaption(submission)
 }
 
@@ -864,23 +864,24 @@ internal suspend fun submitChatDraft(
     business.checkDraft(expected) // Another draft in the cloud does not hold the message up. It stays there.
     val pending = current.copy(submission = UUID.randomUUID().toString(),
         noHistory = current.noHistory || isSecretDialog(key.dialogId) || !business.mayKeepCopy())
-    store.beginSubmission(key, pending)
-    onPending(pending)
-    if (!options.keepDraft) business.expectHandoff(pending, expected)
-    val watcher = watchHandoff(key, pending, store, business)
     preparingSubmissions[pending.submission] = true
     try {
-        val dispatch = business.sendWithOptions
-        if (dispatch != null) {
-            dispatch(pending, pending.submission, expected, options.copy(
-                reviewedPhotos = photos, beforeEnqueue = { rows -> store.checkpoint(key, pending.submission, rows) }
-            ))
-        } else business.send(pending, pending.submission, expected)
-    }
-    catch (error: NotSubmitted) {
-        watcher?.cancel()
-        store.endSubmission(key, pending.submission, failed = true)
-        throw error
+        store.beginSubmission(key, pending)
+        onPending(pending)
+        if (!options.keepDraft) business.expectHandoff(pending, expected)
+        val watcher = watchHandoff(key, pending, store, business)
+        try {
+            val dispatch = business.sendWithOptions
+            if (dispatch != null) {
+                dispatch(pending, pending.submission, expected, options.copy(
+                    reviewedPhotos = photos, beforeEnqueue = { rows -> store.checkpoint(key, pending.submission, rows) }
+                ))
+            } else business.send(pending, pending.submission, expected)
+        } catch (error: NotSubmitted) {
+            watcher?.cancel()
+            store.endSubmission(key, pending.submission, failed = true)
+            throw error
+        }
     } finally {
         preparingSubmissions.remove(pending.submission)
     }
@@ -1026,10 +1027,18 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
     }
 
     /** Puts a message back into the field. Only one that was proven never to have been handed over comes back. */
-    fun putBack(): LocalChatDraft? = runCatching { store.restoreUnsubmitted(key, draft.submission); store.read(key) }.onSuccess {
-        cursor.pendingSelection = TextRange(it.composerText.length)
-        onDraft(it)
-    }.onFailure { error = failureText(it, "没有放回输入框") }.getOrNull()
+    suspend fun putBack(): LocalChatDraft? = try {
+        store.restoreUnsubmitted(key, draft.submission)
+        store.read(key).also {
+            cursor.pendingSelection = TextRange(it.composerText.length)
+            onDraft(it)
+        }
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        error = failureText(failure, "没有放回输入框")
+        null
+    }
 
     LaunchedEffect(screen.externalSendNonce) {
         val targetDraft = screen.externalDraftToSend ?: return@LaunchedEffect
@@ -1156,13 +1165,40 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
             key = key, draft = draft, store = store,
             allowCopy = !draft.noHistory && !isSecretDialog(key.dialogId) && business.mayKeepCopy(),
             onArrived = { confirmedDiscard ->
-                runCatching {
-                    store.nextDraft(key, draft.submission, allowHistory = business.mayKeepCopy(), confirmedDiscard = confirmedDiscard)
-                }.onSuccess(onDraft).onFailure { error = failureText(it, "没有开始新的草稿") }
+                if (!busy) {
+                    busy = true
+                    submissionScope.launch {
+                        try {
+                            val next = store.nextDraft(key, draft.submission, allowHistory = business.mayKeepCopy(), confirmedDiscard = confirmedDiscard)
+                            onDraft(next)
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            error = failureText(failure, "没有开始新的草稿")
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }
             },
-            onPutBack = { putBack() },
+            onPutBack = {
+                if (!busy) {
+                    busy = true
+                    submissionScope.launch {
+                        try { putBack() } finally { busy = false }
+                    }
+                }
+            },
             // What was typed since would go along, and a message for tomorrow must not go out today.
-            onSendAgain = if (options == null || draft.nextText.isNotBlank()) null else ({ putBack()?.let { requestSend(it, options) } })
+            onSendAgain = if (options == null || draft.nextText.isNotBlank()) null else ({
+                if (!busy) {
+                    busy = true
+                    submissionScope.launch {
+                        val restored = try { putBack() } finally { busy = false }
+                        restored?.let { requestSend(it, options) }
+                    }
+                }
+            })
         )
     }
     // PermissionStatus already explains an outstanding check or offers a retry.

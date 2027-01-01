@@ -6,9 +6,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Collections
 import org.telegram.tgnet.TLRPC
 
 internal data class ChatSelection(
@@ -218,12 +228,28 @@ internal fun expiredCopyKeys(dates: List<Pair<String, Long>>, now: Long): List<S
 }
 
 /** Editing remains local; submission is a separate explicit action, persisted before handoff. */
-internal class ChatDraftStore(private val prefs: SharedPreferences, private val attachments: File? = null) {
+internal class ChatDraftStore(
+    private val prefs: SharedPreferences,
+    private val attachments: File? = null,
+    private val ioDispatcher: CoroutineDispatcher = sharedIoWriter,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
+) {
+    private val writerScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+
     var writeFailed by mutableStateOf(false)
         private set
-    fun flush(): Boolean {
-        writeFailed = !prefs.edit().commit()
-        return !writeFailed
+
+    fun flushAsync(): Job = writerScope.launch {
+        val ok = runCatching { prefs.edit().commit() }.getOrDefault(false)
+        withContext(mainDispatcher) { writeFailed = !ok }
+    }
+
+    suspend fun flushSuspend(): Boolean {
+        val ok = withContext(ioDispatcher) {
+            runCatching { prefs.edit().commit() }.getOrDefault(false)
+        }
+        withContext(mainDispatcher) { writeFailed = !ok }
+        return ok
     }
 
     fun read(key: ChatKey): LocalChatDraft = decode(prefs.getString(key.storageKey, null))
@@ -274,41 +300,56 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         unconfirmedCaptures.remove(receipt)
     }
 
-    /** Called on the composer thread, without suspending between the final check and commit. */
-    fun commitCapture(key: ChatKey, expected: LocalChatDraft, name: String, imported: DraftAttachment): LocalChatDraft {
+    /** Runs durable commit and rollback on the serialized IO writer while guarding the capture receipt. */
+    suspend fun commitCapture(key: ChatKey, expected: LocalChatDraft, name: String, imported: DraftAttachment): LocalChatDraft {
         val receipt = captureReceipt(key.cameraTarget, name)
-        val previous = prefs.getString(key.storageKey, null)
-        val current = decode(previous)
-        check(current.sameContent(expected) && current.canAddCapture() && !prefs.contains(receipt)) {
-            "草稿已变化，请核对拍摄内容。"
+        check(unconfirmedCaptures.add(receipt)) { "草稿已变化，请核对拍摄内容。" }
+        val result = try {
+            withContext(ioDispatcher) {
+                val previous = prefs.getString(key.storageKey, null)
+                val current = decode(previous)
+                if (!current.sameContent(expected) || !current.canAddCapture() || prefs.contains(receipt)) {
+                    unconfirmedCaptures.remove(receipt)
+                    throw IllegalStateException("草稿已变化，请核对拍摄内容。")
+                }
+                // Preserve scrolling and sync changes that arrived during the copy.
+                val next = current.withAttachments(current.allAttachments + imported)
+                val encoded = encode(next)
+                val committed = try {
+                    prefs.edit().putString(key.storageKey, encoded).putString(receipt, imported.path).commit()
+                } catch (_: Exception) {
+                    false
+                }
+                if (!committed) {
+                    // Even a failed commit can update the in-memory map. Roll back just this attempt,
+                    // never a newer draft written by a listener or another screen.
+                    val receiptGone = runCatching {
+                        val restore = prefs.edit()
+                        if (prefs.getString(key.storageKey, null) == encoded) {
+                            if (previous == null) restore.remove(key.storageKey) else restore.putString(key.storageKey, previous)
+                        }
+                        if (prefs.getString(receipt, null) == imported.path) restore.remove(receipt)
+                        restore.commit()
+                        !prefs.contains(receipt)
+                    }.getOrDefault(false)
+                    // If even restoring memory failed, this process must not trust that receipt.
+                    if (receiptGone) unconfirmedCaptures.remove(receipt)
+                    null
+                } else {
+                    unconfirmedCaptures.remove(receipt)
+                    next
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            if (!prefs.contains(receipt)) unconfirmedCaptures.remove(receipt)
+            throw cancelled
         }
-        // Preserve scrolling and sync changes that arrived during the copy.
-        val next = current.withAttachments(current.allAttachments + imported)
-        val encoded = encode(next)
-        unconfirmedCaptures.add(receipt)
-        val committed = try {
-            prefs.edit().putString(key.storageKey, encoded).putString(receipt, imported.path).commit()
-        } catch (_: Exception) {
-            false
-        }
-        if (!committed) {
-            writeFailed = true
-            // Even a failed commit can update the in-memory map. Roll back just this attempt,
-            // never a newer draft written by a listener or another screen.
-            val receiptGone = runCatching {
-                val restore = prefs.edit()
-                if (prefs.getString(key.storageKey, null) == encoded) restore.putString(key.storageKey, previous)
-                if (prefs.getString(receipt, null) == imported.path) restore.remove(receipt)
-                restore.commit()
-                !prefs.contains(receipt)
-            }.getOrDefault(false)
-            // If even restoring memory failed, this process must not trust that receipt.
-            if (receiptGone) unconfirmedCaptures.remove(receipt)
+        if (result == null) {
+            withContext(mainDispatcher) { writeFailed = true }
             error("草稿保存失败，拍摄原件已保留。请检查存储空间后重试。")
         }
-        unconfirmedCaptures.remove(receipt)
-        writeFailed = false
-        return next
+        withContext(mainDispatcher) { writeFailed = false }
+        return result
     }
 
     private fun encode(draft: LocalChatDraft): String {
@@ -346,27 +387,36 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         JSONObject().put("token", token).put("entries", JSONArray().apply { entries.forEach { put(it.json()) } }).toString()
 
     // commit() can return false after changing the in-memory map. Restore the whole transition together.
-    private fun commitDraft(key: ChatKey, editor: SharedPreferences.Editor, extra: String? = null): Boolean {
+    private fun commitDraftOnIo(key: ChatKey, extra: String? = null, edit: (SharedPreferences.Editor) -> Unit): Boolean {
         val original = listOfNotNull(key.storageKey, dispatchKey(key), handoffKey(key), extra)
             .associateWith { prefs.getString(it, null) }
-        if (editor.commit()) {
-            dispatchRevision++
-            return true
-        }
+        val editor = prefs.edit().apply(edit)
+        if (editor.commit()) return true
         val restore = prefs.edit()
-        original.forEach { (name, value) -> restore.putString(name, value) }
+        original.forEach { (name, value) ->
+            if (value == null) restore.remove(name) else restore.putString(name, value)
+        }
         restore.commit()
-        writeFailed = true
         return false
     }
 
-    fun beginSubmission(key: ChatKey, pending: LocalChatDraft) {
+    suspend fun beginSubmission(key: ChatKey, pending: LocalChatDraft) {
         require(pending.submission.isNotBlank())
         val entries = if (pending.allAttachments.isEmpty()) listOf(DispatchEntry(-1))
         else pending.allAttachments.mapIndexed { index, item -> DispatchEntry(index, item.path, item.name) }
-        val editor = prefs.edit().putString(key.storageKey, encode(pending))
-            .putString(dispatchKey(key), encodeDispatch(pending.submission, entries)).remove(handoffKey(key))
-        check(commitDraft(key, editor)) { "草稿未能落盘，未提交发送。" }
+        val encodedPending = encode(pending)
+        val encodedDispatch = encodeDispatch(pending.submission, entries)
+        val ok = withContext(ioDispatcher) {
+            commitDraftOnIo(key) { editor ->
+                editor.putString(key.storageKey, encodedPending)
+                    .putString(dispatchKey(key), encodedDispatch)
+                    .remove(handoffKey(key))
+            }
+        }
+        withContext(mainDispatcher) {
+            if (ok) dispatchRevision++ else writeFailed = true
+        }
+        check(ok) { "草稿未能落盘，未提交发送。" }
     }
 
     fun dispatchEntries(key: ChatKey, token: String): List<DispatchEntry> {
@@ -404,7 +454,10 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                 entries.any { it.localId == row.id || it.randomId == row.random_id }) return false
             entries[next++] = entry.copy(localId = row.id, randomId = row.random_id)
         }
-        return commitDraft(key, prefs.edit().putString(dispatchKey(key), encodeDispatch(token, entries)))
+        prefs.edit().putString(dispatchKey(key), encodeDispatch(token, entries)).apply()
+        dispatchRevision++
+        flushAsync()
+        return true
     }
 
     fun recordReceipt(key: ChatKey, token: String, args: Array<out Any?>) {
@@ -415,7 +468,9 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         if (entry.serverId != 0) return
         val server = matchingReceipt(key, token, entry.localId, entry.randomId, args) ?: return
         entries[index] = entry.copy(serverId = server)
-        commitDraft(key, prefs.edit().putString(dispatchKey(key), encodeDispatch(token, entries)))
+        prefs.edit().putString(dispatchKey(key), encodeDispatch(token, entries)).apply()
+        dispatchRevision++
+        flushAsync()
     }
 
     fun recovery(key: ChatKey, token: String): SubmissionReview = runCatching {
@@ -428,58 +483,92 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         val marker = handoffKey(key)
         // A conflicting marker is evidence of an inconsistent handoff. Keep it for manual review.
         if (!prefs.contains(marker) && read(key).submission == token) {
-            if (!prefs.edit().putString(marker, token).commit()) writeFailed = true
+            prefs.edit().putString(marker, token).apply()
             dispatchRevision++
+            flushAsync()
         }
     }
 
-    fun restoreUnsubmitted(key: ChatKey, token: String) {
+    suspend fun restoreUnsubmitted(key: ChatKey, token: String) {
         check(token !in preparingSubmissions) { "消息仍在准备，请稍后核对。" }
         check(endSubmission(key, token, failed = true)) { "无法确认消息尚未提交，请核对原消息，避免重复发送。" }
     }
 
     /** Called only by the explicit action on an uncertain handoff. */
-    fun nextDraft(
+    suspend fun nextDraft(
         key: ChatKey, expectedSubmission: String, now: Long = System.currentTimeMillis(), allowHistory: Boolean = true,
         confirmedDiscard: LocalChatDraft? = null
     ): LocalChatDraft {
-        val previous = read(key)
-        check(expectedSubmission.isNotEmpty() && previous.submission == expectedSubmission) { "提交记录已变化，请刷新核对。" }
+        check(expectedSubmission.isNotEmpty()) { "提交记录已变化，请刷新核对。" }
         check(expectedSubmission !in preparingSubmissions) { "消息仍在准备，请稍后核对。" }
-        val review = recovery(key, expectedSubmission)
-        val uncertain = review.needsDiscardConfirmation(previous)
-        check(if (uncertain) confirmedDiscard?.sameContent(previous) == true else confirmedDiscard == null) {
-            "附件提交状态不明或已变化，请重新核对。原稿已保留。"
+        val (ok, next) = withContext(ioDispatcher) {
+            val previous = read(key)
+            check(previous.submission == expectedSubmission) { "提交记录已变化，请刷新核对。" }
+            val review = recovery(key, expectedSubmission)
+            val uncertain = review.needsDiscardConfirmation(previous)
+            check(if (uncertain) confirmedDiscard?.sameContent(previous) == true else confirmedDiscard == null) {
+                "附件提交状态不明或已变化，请重新核对。原稿已保留。"
+            }
+            val nextDraft = if (uncertain) previous.resetAfterSubmission() else previous.afterDispatchReview(review.entries)
+            val copyKey = "${key.storageKey}:sent:$expectedSubmission"
+            val committed = commitDraftOnIo(key, copyKey) { editor ->
+                editor.putString(key.storageKey, encode(nextDraft))
+                    .remove(handoffKey(key))
+                    .remove(dispatchKey(key))
+                if (allowHistory && !previous.noHistory && !isSecretDialog(key.dialogId)) {
+                    val summary = JSONObject().put("created", now).put("text", previous.text)
+                        .put("names", JSONArray(previous.allAttachments.map { it.name }))
+                    editor.putString(copyKey, summary.toString())
+                }
+            }
+            committed to nextDraft
         }
-        val next = if (uncertain) previous.resetAfterSubmission() else previous.afterDispatchReview(review.entries)
-        val editor = submissionEnd(key, next)
-        val copyKey = "${key.storageKey}:sent:$expectedSubmission"
-        if (allowHistory && !previous.noHistory && !isSecretDialog(key.dialogId)) {
-            val summary = JSONObject().put("created", now).put("text", previous.text)
-                .put("names", JSONArray(previous.allAttachments.map { it.name }))
-            editor.putString(copyKey, summary.toString())
+        withContext(mainDispatcher) {
+            if (ok) {
+                dispatchRevision++
+                submissionsEnded++
+            } else {
+                writeFailed = true
+            }
         }
-        check(commitDraft(key, editor, copyKey)) { "新草稿保存失败，原草稿保留。" }
-        submissionsEnded++
+        check(ok) { "新草稿保存失败，原草稿保留。" }
         pruneCopies(now)
         return next
     }
 
     /** [failed]: nothing was sent. Otherwise Telegram has taken the message over. */
-    fun endSubmission(key: ChatKey, submission: String, failed: Boolean): Boolean {
-        val current = read(key)
-        if (submission.isEmpty() || current.submission != submission) return false
-        if (failed && !recovery(key, submission).canRestore) return false
-        val next = if (failed) current.resumeAfterFailure() else current.resetAfterSubmission()
-        val editor = submissionEnd(key, next)
-        check(commitDraft(key, editor)) { "草稿保存失败，原提交仍待核对。" }
-        submissionsEnded++
+    suspend fun endSubmission(key: ChatKey, submission: String, failed: Boolean): Boolean {
+        if (submission.isEmpty()) return false
+        val result = withContext(ioDispatcher) {
+            val current = read(key)
+            if (current.submission != submission) return@withContext null
+            if (failed && !recovery(key, submission).canRestore) return@withContext null
+            val next = if (failed) current.resumeAfterFailure() else current.resetAfterSubmission()
+            commitDraftOnIo(key) { editor ->
+                editor.putString(key.storageKey, encode(next))
+                    .remove(handoffKey(key))
+                    .remove(dispatchKey(key))
+            }
+        }
+        if (result == null) return false
+        withContext(mainDispatcher) {
+            if (result) {
+                dispatchRevision++
+                submissionsEnded++
+            } else {
+                writeFailed = true
+            }
+        }
+        check(result) { "草稿保存失败，原提交仍待核对。" }
         return true
     }
 
     companion object {
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val sharedIoWriter: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
+
         // Multiple stores can share Android's in-memory preferences, including after recreation.
-        private val unconfirmedCaptures = mutableSetOf<String>()
+        private val unconfirmedCaptures: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
         fun open(context: Context) = ChatDraftStore(
             context.getSharedPreferences("expressive_chat_drafts", Context.MODE_PRIVATE),

@@ -23,6 +23,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
@@ -258,7 +260,7 @@ internal fun PlayerRow(
     progress: (@Composable () -> Unit)?
 ) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        FilledIconButton(onToggle, Modifier.size(42.dp), enabled = enabled) {
+        FilledIconButton(onToggle, enabled = enabled) {
             Icon(if (playing) ExpressiveIcons.Pause else ExpressiveIcons.Play, contentDescription = label, modifier = Modifier.size(20.dp))
         }
         Column(Modifier.weight(1f)) {
@@ -266,10 +268,21 @@ internal fun PlayerRow(
             progress?.invoke()
             Text(time, style = MaterialTheme.typography.labelSmall, color = LocalContentColor.current.copy(alpha = SIDE_INK), onTextLayout = words.after(MEDIA_LINE_START))
         }
-        if (speed != null) Text(
-            speed, Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClickLabel = "播放速度", onClick = onSpeed).padding(horizontal = 8.dp, vertical = 6.dp),
-            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary
-        )
+        if (speed != null) Box(
+            modifier = Modifier
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .semantics { contentDescription = "播放速度 $speed" }
+                .clickable(role = Role.Button, onClickLabel = "播放速度", onClick = onSpeed),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                speed,
+                Modifier.padding(horizontal = 8.dp, vertical = 6.dp).clearAndSetSemantics {},
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
     }
 }
 

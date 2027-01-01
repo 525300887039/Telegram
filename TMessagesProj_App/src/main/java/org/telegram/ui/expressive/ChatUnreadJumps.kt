@@ -201,30 +201,35 @@ internal fun UnreadJumpButtons(
 @Composable
 private fun UnreadJumpButton(kind: UnreadJump, count: Int, onClick: () -> Unit, onClear: () -> Unit) {
     var menuOpen by remember { mutableStateOf(false) }
-    BadgedBox(badge = { Badge { Text(badgeCount(count)) } }) {
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            shadowElevation = 3.dp,
-            modifier = Modifier
-                .size(40.dp)
-                .combinedClickable(
-                    role = Role.Button,
-                    onLongClickLabel = "全部标为已读",
-                    onLongClick = { menuOpen = true },
-                    onClick = onClick
-                )
-                .semantics { contentDescription = "跳到${kind.title}，还有 $count 条" }
-        ) {
-            Box(contentAlignment = Alignment.Center) { Text(kind.sign, fontWeight = FontWeight.Bold) }
-        }
-        PageMenu(menuOpen, { menuOpen = false }) {
-            DropdownMenuItem(
-                text = { Text("全部标为已读") },
-                leadingIcon = { Icon(ExpressiveIcons.DoneAll, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                onClick = { menuOpen = false; onClear() }
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .combinedClickable(
+                role = Role.Button,
+                onLongClickLabel = "全部标为已读",
+                onLongClick = { menuOpen = true },
+                onClick = onClick
             )
+            .semantics { contentDescription = "跳到${kind.title}，还有 $count 条" },
+        contentAlignment = Alignment.Center
+    ) {
+        BadgedBox(badge = { Badge { Text(badgeCount(count)) } }) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                shadowElevation = 3.dp,
+                modifier = Modifier.size(40.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) { Text(kind.sign, fontWeight = FontWeight.Bold) }
+            }
+            PageMenu(menuOpen, { menuOpen = false }) {
+                DropdownMenuItem(
+                    text = { Text("全部标为已读") },
+                    leadingIcon = { Icon(ExpressiveIcons.DoneAll, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    onClick = { menuOpen = false; onClear() }
+                )
+            }
         }
     }
 }

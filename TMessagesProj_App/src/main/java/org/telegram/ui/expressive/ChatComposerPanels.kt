@@ -89,7 +89,7 @@ internal fun Modifier.panelHeight(typing: Boolean = false): Modifier {
 @Composable
 internal fun PanelButton(screen: ChatScreenState, panel: ComposerPanel, enabled: Boolean, icon: ImageVector, open: String, close: String) {
     val shown = screen.panel == panel
-    IconButton(onClick = { screen.panel = if (shown) null else panel }, Modifier.size(44.dp), enabled = enabled) {
+    IconButton(onClick = { screen.panel = if (shown) null else panel }, enabled = enabled) {
         Icon(
             icon, contentDescription = if (shown) close else open, Modifier.size(22.dp),
             tint = if (shown) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant

@@ -15,13 +15,8 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeout
 import org.telegram.messenger.*
-import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLRPC
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 internal data class DiscussionAnchor(
     val discussionDialogId: Long,
@@ -43,29 +38,14 @@ internal fun nativeChannelCommentsLoader(): ChannelCommentsLoader = ChannelComme
         this.msg_id = channelMessageId
     }
     val response = try {
-        withTimeout(20_000) {
-            suspendCancellableCoroutine<TLRPC.TL_messages_discussionMessage> { continuation ->
-                if (!permissionIdentityValid(key)) {
-                    continuation.cancel()
-                    return@suspendCancellableCoroutine
-                }
-                val manager = ConnectionsManager.getInstance(selection.account.slot)
-                val reqId = manager.sendRequest(req, { res, err ->
-                    AndroidUtilities.runOnUIThread {
-                        if (continuation.isActive) {
-                            if (!permissionIdentityValid(key)) continuation.cancel()
-                            else if (err != null || res !is TLRPC.TL_messages_discussionMessage) {
-                                val detail = err?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                                continuation.resumeWithException(IllegalStateException("评论区加载失败$detail，请重试。"))
-                            } else {
-                                continuation.resume(res)
-                            }
-                        }
-                    }
-                })
-                continuation.invokeOnCancellation { manager.cancelRequest(reqId, true) }
-            }
-        }
+        sendGuardedRpc(
+            slot = selection.account.slot,
+            request = req,
+            failLabel = "评论区加载失败",
+            staleMessage = null,
+            isValid = { permissionIdentityValid(key) },
+            timeoutMillis = 20_000
+        ) as? TLRPC.TL_messages_discussionMessage ?: error("评论区加载失败，请重试。")
     } catch (_: TimeoutCancellationException) {
         error("评论区加载超时，请重试。")
     } catch (c: CancellationException) { throw c }

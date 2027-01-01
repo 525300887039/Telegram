@@ -30,8 +30,6 @@ import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 import java.io.File
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 internal data class ForwardTarget(
     val dialogId: Long,
@@ -189,24 +187,14 @@ private suspend fun sendMessageUpdateRequest(
     checkActiveAccount: () -> Unit
 ) {
     val controller = MessagesController.getInstance(key.account.slot)
-    val updates = suspendCancellableCoroutine<TLRPC.Updates> { continuation ->
-        if (!permissionIdentityValid(key)) { continuation.cancel(); return@suspendCancellableCoroutine }
-        val manager = ConnectionsManager.getInstance(key.account.slot)
-        val reqId = manager.sendRequest(req, { response, error ->
-            AndroidUtilities.runOnUIThread {
-                if (continuation.isActive) {
-                    if (!permissionIdentityValid(key)) continuation.cancel()
-                    else if (error != null || response !is TLRPC.Updates) {
-                        val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                        continuation.resumeWithException(IllegalStateException("$errorPrefix$detail，请重试。"))
-                    } else {
-                        continuation.resume(response)
-                    }
-                }
-            }
-        })
-        continuation.invokeOnCancellation { manager.cancelRequest(reqId, true) }
-    }
+    val updates = sendGuardedRpc(
+        slot = key.account.slot,
+        request = req,
+        failLabel = errorPrefix,
+        staleMessage = null,
+        isValid = { permissionIdentityValid(key) },
+        timeoutMillis = null
+    ) as? TLRPC.Updates ?: error("$errorPrefix，请重试。")
     currentCoroutineContext().ensureActive()
     checkActiveAccount()
     controller.processUpdates(updates, false)

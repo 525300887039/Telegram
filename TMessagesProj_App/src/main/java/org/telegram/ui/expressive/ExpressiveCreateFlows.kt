@@ -72,42 +72,57 @@ internal suspend fun sendTimedExpressiveRpc(
 ): TLObject = withTimeoutOrNull(timeoutMillis) { sendExpressiveRpc(accountSlot, request) } ?: error(timeoutMessage)
 
 /**
- * RPC bridge for screens bound to one account identity: fails fast with [staleMessage] when [isValid] is false,
- * cancels silently if it turns false while waiting, and reports failures as "[failLabel]（ERROR），请重试。".
+ * RPC bridge for screens bound to one account identity: optionally fails fast with [staleMessage] when [isValid] is
+ * false, cancels silently if it turns false before or while waiting, optionally bounds execution with [timeoutMillis],
+ * and formats failures with [formatError] (defaulting to "[failLabel]（ERROR），请重试。").
  */
 internal suspend fun sendGuardedRpc(
     slot: Int,
     request: TLObject,
-    failLabel: String,
-    staleMessage: String,
+    failLabel: String = "",
+    staleMessage: String? = null,
     isValid: () -> Boolean,
-    timeoutMillis: Long = 20_000
+    timeoutMillis: Long? = 20_000,
+    formatError: (TLRPC.TL_error?) -> String = { error ->
+        val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+        "$failLabel$detail，请重试。"
+    },
+    sendRequest: (TLObject, (TLObject?, TLRPC.TL_error?) -> Unit) -> Int = { req, cb ->
+        ConnectionsManager.getInstance(slot).sendRequest(req) { response, error -> cb(response, error) }
+    },
+    cancelRequest: (Int) -> Unit = { reqId ->
+        ConnectionsManager.getInstance(slot).cancelRequest(reqId, true)
+    },
+    runOnUi: (() -> Unit) -> Unit = { block ->
+        AndroidUtilities.runOnUIThread(block)
+    }
 ): TLObject {
-    check(isValid()) { staleMessage }
-    return withTimeout(timeoutMillis) {
+    if (staleMessage != null) {
+        check(isValid()) { staleMessage }
+    }
+    val invoke: suspend () -> TLObject = {
         suspendCancellableCoroutine { continuation ->
             if (!isValid()) {
                 continuation.cancel()
                 return@suspendCancellableCoroutine
             }
-            val manager = ConnectionsManager.getInstance(slot)
-            val reqId = manager.sendRequest(request, { response, error ->
-                AndroidUtilities.runOnUIThread {
+            val reqId = sendRequest(request) { response, error ->
+                runOnUi {
                     if (continuation.isActive) {
                         if (!isValid()) {
                             continuation.cancel()
                         } else if (error != null || response == null) {
-                            val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                            continuation.resumeWithException(IllegalStateException("$failLabel$detail，请重试。"))
+                            continuation.resumeWithException(IllegalStateException(formatError(error)))
                         } else {
                             continuation.resume(response)
                         }
                     }
                 }
-            })
-            continuation.invokeOnCancellation { manager.cancelRequest(reqId, true) }
+            }
+            continuation.invokeOnCancellation { cancelRequest(reqId) }
         }
     }
+    return if (timeoutMillis != null) withTimeout(timeoutMillis) { invoke() } else invoke()
 }
 
 /** The server's reason in words. Whoever catches just any error asks [failureText]. */

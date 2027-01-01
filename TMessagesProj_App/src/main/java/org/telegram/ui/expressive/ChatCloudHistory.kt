@@ -16,7 +16,6 @@ import org.telegram.tgnet.NativeByteBuffer
 import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 internal data class CloudFetchPage(val fetchedCount: Int, val reachedEnd: Boolean)
 
@@ -175,28 +174,14 @@ internal suspend fun fetchNativeCloudHistory(key: ChatKey, from: Int = 0, limit:
             this.limit = limit
         }
     }
-    val response = suspendCancellableCoroutine<TLRPC.messages_Messages> { continuation ->
-        if (!permissionIdentityValid(key)) {
-            continuation.cancel()
-            return@suspendCancellableCoroutine
-        }
-        val manager = ConnectionsManager.getInstance(key.account.slot)
-        val reqId = manager.sendRequest(request, { res, err ->
-            AndroidUtilities.runOnUIThread {
-                if (continuation.isActive) {
-                    if (!permissionIdentityValid(key)) {
-                        continuation.cancel()
-                    } else if (err != null || res !is TLRPC.messages_Messages) {
-                        val detail = err?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                        continuation.resumeWithException(IllegalStateException("云端历史拉取失败$detail，请重试。"))
-                    } else {
-                        continuation.resume(res)
-                    }
-                }
-            }
-        })
-        continuation.invokeOnCancellation { manager.cancelRequest(reqId, true) }
-    }
+    val response = sendGuardedRpc(
+        slot = key.account.slot,
+        request = request,
+        failLabel = "云端历史拉取失败",
+        staleMessage = null,
+        isValid = { permissionIdentityValid(key) },
+        timeoutMillis = null
+    ) as? TLRPC.messages_Messages ?: error("云端历史拉取失败，请重试。")
     currentCoroutineContext().ensureActive()
     checkCurrent()
     controller.putUsers(response.users, false)

@@ -3252,16 +3252,45 @@ public class MessagesStorage extends BaseController {
     }
 
     public void updateTopicsWithReadMessages(HashMap<TopicKey, Integer> topicsReadOutbox) {
-        storageQueue.postRunnable(() -> {
-            for (TopicKey topicKey : topicsReadOutbox.keySet()) {
-                int value = topicsReadOutbox.get(topicKey);
-                try {
-                    database.executeFast(String.format(Locale.US, "UPDATE topics SET read_outbox = max((SELECT read_outbox FROM topics WHERE did = %d AND topic_id = %d), %d) WHERE did = %d AND topic_id = %d", topicKey.dialogId, topicKey.topicId, value, topicKey.dialogId, topicKey.topicId)).stepThis().dispose();
-                } catch (SQLiteException e) {
-                   checkSQLException(e);
-                }
+        if (topicsReadOutbox == null || topicsReadOutbox.isEmpty()) {
+            return;
+        }
+        storageQueue.postRunnable(() -> updateTopicsWithReadMessagesInternal(topicsReadOutbox));
+    }
+
+    void updateTopicsWithReadMessagesInternal(HashMap<TopicKey, Integer> topicsReadOutbox) {
+        if (topicsReadOutbox == null || topicsReadOutbox.isEmpty()) {
+            return;
+        }
+        boolean startedTransaction = false;
+        SQLitePreparedStatement state = null;
+        try {
+            startedTransaction = !database.isInTransaction();
+            if (startedTransaction) {
+                database.beginTransaction();
             }
-        });
+            state = database.executeFast("UPDATE topics SET read_outbox = max((SELECT read_outbox FROM topics WHERE did = ? AND topic_id = ?), ?) WHERE did = ? AND topic_id = ?");
+            for (Map.Entry<TopicKey, Integer> entry : topicsReadOutbox.entrySet()) {
+                TopicKey topicKey = entry.getKey();
+                int value = entry.getValue();
+                state.requery();
+                state.bindLong(1, topicKey.dialogId);
+                state.bindLong(2, topicKey.topicId);
+                state.bindInteger(3, value);
+                state.bindLong(4, topicKey.dialogId);
+                state.bindLong(5, topicKey.topicId);
+                state.step();
+            }
+        } catch (SQLiteException e) {
+            checkSQLException(e);
+        } finally {
+            if (state != null) {
+                state.dispose();
+            }
+            if (startedTransaction) {
+                database.commitTransaction();
+            }
+        }
     }
 
     public void setDialogTtl(long did, int ttl) {
@@ -7910,180 +7939,201 @@ public class MessagesStorage extends BaseController {
     }
 
 
-    private void updateDialogsWithReadMessagesInternal(ArrayList<Integer> messages, LongSparseIntArray inbox, LongSparseIntArray outbox, LongSparseArray<ArrayList<Integer>> mentions, LongSparseIntArray stillUnreadMessagesCount) {
+    void updateDialogsWithReadMessagesInternal(ArrayList<Integer> messages, LongSparseIntArray inbox, LongSparseIntArray outbox, LongSparseArray<ArrayList<Integer>> mentions, LongSparseIntArray stillUnreadMessagesCount) {
         try {
             LongSparseIntArray dialogsToUpdate = new LongSparseIntArray();
             LongSparseIntArray dialogsToUpdateMentions = new LongSparseIntArray();
             ArrayList<Long> channelMentionsToReload = new ArrayList<>();
 
-            if (!isEmpty(messages)) {
-                String ids = TextUtils.join(",", messages);
-                SQLiteCursor cursor = database.queryFinalized(String.format(Locale.US, "SELECT uid, read_state, out FROM messages_v2 WHERE mid IN(%s) AND is_channel = 0", ids));
-                while (cursor.next()) {
-                    int out = cursor.intValue(2);
-                    if (out != 0) {
-                        continue;
-                    }
-                    int read_state = cursor.intValue(1);
-                    if (read_state != 0) {
-                        continue;
-                    }
-                    long uid = cursor.longValue(0);
-                    int currentCount = dialogsToUpdate.get(uid);
-                    if (currentCount == 0) {
-                        dialogsToUpdate.put(uid, 1);
-                    } else {
-                        dialogsToUpdate.put(uid, currentCount + 1);
-                    }
+            boolean startedTransaction = false;
+            SQLitePreparedStatement inboxState = null;
+            SQLitePreparedStatement outboxState = null;
+            SQLitePreparedStatement unreadState = null;
+            SQLitePreparedStatement mentionsState = null;
+            try {
+                startedTransaction = !database.isInTransaction();
+                if (startedTransaction) {
+                    database.beginTransaction();
                 }
-                cursor.dispose();
-            } else {
-                if (!isEmpty(inbox)) {
-                    for (int b = 0; b < inbox.size(); b++) {
-                        long key = inbox.keyAt(b);
-                        int messageId = inbox.get(key);
-                        int stillUnread = stillUnreadMessagesCount == null ? -1 : stillUnreadMessagesCount.get(key, -1);
-                        int oldMaxId = 0;
-                        int oldUnread = 0;
-                        SQLiteCursor cursor = database.queryFinalized("SELECT inbox_max, unread_count FROM dialogs WHERE did = " + key);
-                        if (cursor.next()) {
-                            oldMaxId = cursor.intValue(0);
-                            oldUnread = cursor.intValue(1);
+                if (!isEmpty(messages)) {
+                    String ids = TextUtils.join(",", messages);
+                    SQLiteCursor cursor = database.queryFinalized(String.format(Locale.US, "SELECT uid, read_state, out FROM messages_v2 WHERE mid IN(%s) AND is_channel = 0", ids));
+                    while (cursor.next()) {
+                        int out = cursor.intValue(2);
+                        if (out != 0) {
+                            continue;
                         }
-                        cursor.dispose();
-                        if (messageId < oldMaxId) continue;
-
-                        // A count is a snapshot at the time of the read. Messages already received above
-                        // this boundary are a lower bound, including when a late snapshot says zero.
-                        int newer = database.executeInt("SELECT COUNT(*) FROM messages_v2" + unreadIndexedBy +
-                                " WHERE uid = ? AND mid > ? AND read_state IN(0,2) AND out = 0", key, messageId);
-                        if (stillUnread >= 0) {
-                            dialogsToUpdate.put(key, Math.max(stillUnread, newer));
-                        } else if (database.executeInt("SELECT 1 FROM messages_holes WHERE uid = ? AND end > ? LIMIT 1", key, messageId) == null) {
-                            dialogsToUpdate.put(key, newer);
+                        int read_state = cursor.intValue(1);
+                        if (read_state != 0) {
+                            continue;
+                        }
+                        long uid = cursor.longValue(0);
+                        int currentCount = dialogsToUpdate.get(uid);
+                        if (currentCount == 0) {
+                            dialogsToUpdate.put(uid, 1);
                         } else {
-                            // An incomplete cache can prove which rows changed, but not that nothing is left.
-                            int changed = database.executeInt("SELECT COUNT(*) FROM messages_v2" + unreadIndexedBy +
-                                    " WHERE uid = ? AND mid > ? AND mid <= ? AND read_state IN(0,2) AND out = 0", key, oldMaxId, messageId);
-                            dialogsToUpdate.put(key, Math.max(newer, oldUnread - changed));
-                        }
-
-                        FileLog.d(key + " set inbox max " + messageId);
-                        SQLitePreparedStatement state = database.executeFast("UPDATE dialogs SET inbox_max = max((SELECT inbox_max FROM dialogs WHERE did = ?), ?) WHERE did = ?");
-                        state.requery();
-                        state.bindLong(1, key);
-                        state.bindInteger(2, messageId);
-                        state.bindLong(3, key);
-                        state.step();
-                        state.dispose();
-
-                        if (isForum(key, FORUM_TYPE_DIRECT | FORUM_TYPE_CHAT_TABS | FORUM_TYPE_BOT)) {
-                            updateTopicsWithReadFromAllInternal(key, oldMaxId, messageId);
+                            dialogsToUpdate.put(uid, currentCount + 1);
                         }
                     }
-                }
-                if (!isEmpty(mentions)) {
-                    for (int b = 0, N = mentions.size(); b < N; b++) {
-                        ArrayList<Integer> arrayList = mentions.valueAt(b);
-                        ArrayList<Integer> notFoundMentions = new ArrayList<>(arrayList);
-                        String ids = TextUtils.join(",", arrayList);
-                        long channelId = 0;
-                        long scope = mentions.keyAt(b);
-                        SQLiteCursor cursor = contentReceiptRows(scope, ids);
-                        while (cursor.next()) {
-                            long did = cursor.longValue(0);
-                            notFoundMentions.remove((Integer) cursor.intValue(4));
-                            if (cursor.intValue(1) < 2 && cursor.intValue(2) == 0 && cursor.intValue(3) == 1) {
-                                int unread_count = dialogsToUpdateMentions.get(did, -1);
-                                if (unread_count < 0) {
-                                    SQLiteCursor cursor2 = database.queryFinalized("SELECT unread_count_i FROM dialogs WHERE did = " + did);
-                                    int old_mentions_count = 0;
-                                    if (cursor2.next()) {
-                                        old_mentions_count = cursor2.intValue(0);
+                    cursor.dispose();
+                } else {
+                    if (!isEmpty(inbox)) {
+                        inboxState = database.executeFast("UPDATE dialogs SET inbox_max = max((SELECT inbox_max FROM dialogs WHERE did = ?), ?) WHERE did = ?");
+                        for (int b = 0; b < inbox.size(); b++) {
+                            long key = inbox.keyAt(b);
+                            int messageId = inbox.get(key);
+                            int stillUnread = stillUnreadMessagesCount == null ? -1 : stillUnreadMessagesCount.get(key, -1);
+                            int oldMaxId = 0;
+                            int oldUnread = 0;
+                            SQLiteCursor cursor = database.queryFinalized("SELECT inbox_max, unread_count FROM dialogs WHERE did = " + key);
+                            if (cursor.next()) {
+                                oldMaxId = cursor.intValue(0);
+                                oldUnread = cursor.intValue(1);
+                            }
+                            cursor.dispose();
+                            if (messageId < oldMaxId) continue;
+
+                            // A count is a snapshot at the time of the read. Messages already received above
+                            // this boundary are a lower bound, including when a late snapshot says zero.
+                            int newer = database.executeInt("SELECT COUNT(*) FROM messages_v2" + unreadIndexedBy +
+                                    " WHERE uid = ? AND mid > ? AND read_state IN(0,2) AND out = 0", key, messageId);
+                            if (stillUnread >= 0) {
+                                dialogsToUpdate.put(key, Math.max(stillUnread, newer));
+                            } else if (database.executeInt("SELECT 1 FROM messages_holes WHERE uid = ? AND end > ? LIMIT 1", key, messageId) == null) {
+                                dialogsToUpdate.put(key, newer);
+                            } else {
+                                // An incomplete cache can prove which rows changed, but not that nothing is left.
+                                int changed = database.executeInt("SELECT COUNT(*) FROM messages_v2" + unreadIndexedBy +
+                                        " WHERE uid = ? AND mid > ? AND mid <= ? AND read_state IN(0,2) AND out = 0", key, oldMaxId, messageId);
+                                dialogsToUpdate.put(key, Math.max(newer, oldUnread - changed));
+                            }
+
+                            FileLog.d(key + " set inbox max " + messageId);
+                            inboxState.requery();
+                            inboxState.bindLong(1, key);
+                            inboxState.bindInteger(2, messageId);
+                            inboxState.bindLong(3, key);
+                            inboxState.step();
+
+                            if (isForum(key, FORUM_TYPE_DIRECT | FORUM_TYPE_CHAT_TABS | FORUM_TYPE_BOT)) {
+                                updateTopicsWithReadFromAllInternal(key, oldMaxId, messageId);
+                            }
+                        }
+                    }
+                    if (!isEmpty(mentions)) {
+                        for (int b = 0, N = mentions.size(); b < N; b++) {
+                            ArrayList<Integer> arrayList = mentions.valueAt(b);
+                            ArrayList<Integer> notFoundMentions = new ArrayList<>(arrayList);
+                            String ids = TextUtils.join(",", arrayList);
+                            long channelId = 0;
+                            long scope = mentions.keyAt(b);
+                            SQLiteCursor cursor = contentReceiptRows(scope, ids);
+                            while (cursor.next()) {
+                                long did = cursor.longValue(0);
+                                notFoundMentions.remove((Integer) cursor.intValue(4));
+                                if (cursor.intValue(1) < 2 && cursor.intValue(2) == 0 && cursor.intValue(3) == 1) {
+                                    int unread_count = dialogsToUpdateMentions.get(did, -1);
+                                    if (unread_count < 0) {
+                                        SQLiteCursor cursor2 = database.queryFinalized("SELECT unread_count_i FROM dialogs WHERE did = " + did);
+                                        int old_mentions_count = 0;
+                                        if (cursor2.next()) {
+                                            old_mentions_count = cursor2.intValue(0);
+                                        }
+                                        cursor2.dispose();
+                                        dialogsToUpdateMentions.put(did, Math.max(0, old_mentions_count - 1));
+                                    } else {
+                                        dialogsToUpdateMentions.put(did, Math.max(0, unread_count - 1));
                                     }
-                                    cursor2.dispose();
-                                    dialogsToUpdateMentions.put(did, Math.max(0, old_mentions_count - 1));
-                                } else {
-                                    dialogsToUpdateMentions.put(did, Math.max(0, unread_count - 1));
+                                }
+                                channelId = cursor.longValue(5);
+                            }
+                            cursor.dispose();
+                            if (!notFoundMentions.isEmpty() && channelId != 0) {
+                                if (!channelMentionsToReload.contains(channelId)) {
+                                    channelMentionsToReload.add(channelId);
                                 }
                             }
-                            channelId = cursor.longValue(5);
                         }
-                        cursor.dispose();
-                        if (!notFoundMentions.isEmpty() && channelId != 0) {
-                            if (!channelMentionsToReload.contains(channelId)) {
-                                channelMentionsToReload.add(channelId);
+                    }
+                    if (!isEmpty(outbox)) {
+                        outboxState = database.executeFast("UPDATE dialogs SET outbox_max = max((SELECT outbox_max FROM dialogs WHERE did = ?), ?) WHERE did = ?");
+                        for (int b = 0; b < outbox.size(); b++) {
+                            long key = outbox.keyAt(b);
+                            int messageId = outbox.get(key);
+                            outboxState.requery();
+                            outboxState.bindLong(1, key);
+                            outboxState.bindInteger(2, messageId);
+                            outboxState.bindLong(3, key);
+                            outboxState.step();
+                        }
+                    }
+                }
+
+                if (dialogsToUpdate.size() > 0 || dialogsToUpdateMentions.size() > 0) {
+                    if (dialogsToUpdate.size() > 0) {
+                        ArrayList<Long> dids = new ArrayList<>();
+                        unreadState = database.executeFast("UPDATE dialogs SET unread_count = ? WHERE did = ?");
+                        for (int a = 0; a < dialogsToUpdate.size(); a++) {
+                            long did = dialogsToUpdate.keyAt(a);
+                            if (isForum(did, FORUM_TYPE_CHAT | FORUM_TYPE_BOT | FORUM_TYPE_DIRECT)) {
+                                dialogsToUpdate.removeAt(a);
+                                a--;
+                                continue;
                             }
-                        }
-                    }
-                }
-                if (!isEmpty(outbox)) {
-                    for (int b = 0; b < outbox.size(); b++) {
-                        long key = outbox.keyAt(b);
-                        int messageId = outbox.get(key);
-                        SQLitePreparedStatement state = database.executeFast("UPDATE dialogs SET outbox_max = max((SELECT outbox_max FROM dialogs WHERE did = ?), ?) WHERE did = ?");
-                        state.requery();
-                        state.bindLong(1, key);
-                        state.bindInteger(2, messageId);
-                        state.bindLong(3, key);
-                        state.step();
-                        state.dispose();
-                    }
-                }
-            }
+                            int prevUnreadCount = 0;
+                            int newCount = dialogsToUpdate.valueAt(a);
+                            SQLiteCursor cursor = database.queryFinalized("SELECT unread_count FROM dialogs WHERE did = " + did);
+                            if (cursor.next()) {
+                                prevUnreadCount = cursor.intValue(0);
+                            }
+                            cursor.dispose();
+                            if (prevUnreadCount == newCount) {
+                                dialogsToUpdate.removeAt(a);
+                                a--;
+                                continue;
+                            }
 
-            if (dialogsToUpdate.size() > 0 || dialogsToUpdateMentions.size() > 0) {
-                database.beginTransaction();
-                if (dialogsToUpdate.size() > 0) {
-                    ArrayList<Long> dids = new ArrayList<>();
-                    SQLitePreparedStatement state = database.executeFast("UPDATE dialogs SET unread_count = ? WHERE did = ?");
-                    for (int a = 0; a < dialogsToUpdate.size(); a++) {
-                        long did = dialogsToUpdate.keyAt(a);
-                        if (isForum(did, FORUM_TYPE_CHAT | FORUM_TYPE_BOT | FORUM_TYPE_DIRECT)) {
-                            dialogsToUpdate.removeAt(a);
-                            a--;
-                            continue;
+                            unreadState.requery();
+                            unreadState.bindInteger(1, newCount);
+                            unreadState.bindLong(2, did);
+                            unreadState.step();
+                            dids.add(did);
                         }
-                        int prevUnreadCount = 0;
-                        int newCount = dialogsToUpdate.valueAt(a);
-                        SQLiteCursor cursor = database.queryFinalized("SELECT unread_count FROM dialogs WHERE did = " + did);
-                        if (cursor.next()) {
-                            prevUnreadCount = cursor.intValue(0);
-                        }
-                        cursor.dispose();
-                        if (prevUnreadCount == newCount) {
-                            dialogsToUpdate.removeAt(a);
-                            a--;
-                            continue;
-                        }
-
-                        state.requery();
-                        state.bindInteger(1, newCount);
-                        state.bindLong(2, did);
-                        state.step();
-                        dids.add(did);
+                        updateWidgets(dids);
                     }
-                    state.dispose();
-                    updateWidgets(dids);
-                }
-                if (dialogsToUpdateMentions.size() > 0) {
-                    SQLitePreparedStatement state = database.executeFast("UPDATE dialogs SET unread_count_i = ? WHERE did = ?");
-                    for (int a = 0; a < dialogsToUpdateMentions.size(); a++) {
-                        long did = dialogsToUpdateMentions.keyAt(a);
-                        // Bot forums still expose the dialog's aggregate mention count in the chat list.
-                        if (isForum(did, FORUM_TYPE_CHAT | FORUM_TYPE_DIRECT)) {
-                            dialogsToUpdateMentions.removeAt(a);
-                            a--;
-                            continue;
+                    if (dialogsToUpdateMentions.size() > 0) {
+                        mentionsState = database.executeFast("UPDATE dialogs SET unread_count_i = ? WHERE did = ?");
+                        for (int a = 0; a < dialogsToUpdateMentions.size(); a++) {
+                            long did = dialogsToUpdateMentions.keyAt(a);
+                            // Bot forums still expose the dialog's aggregate mention count in the chat list.
+                            if (isForum(did, FORUM_TYPE_CHAT | FORUM_TYPE_DIRECT)) {
+                                dialogsToUpdateMentions.removeAt(a);
+                                a--;
+                                continue;
+                            }
+                            mentionsState.requery();
+                            mentionsState.bindInteger(1, dialogsToUpdateMentions.valueAt(a));
+                            mentionsState.bindLong(2, did);
+                            mentionsState.step();
                         }
-                        state.requery();
-                        state.bindInteger(1, dialogsToUpdateMentions.valueAt(a));
-                        state.bindLong(2, did);
-                        state.step();
                     }
-                    state.dispose();
                 }
-                database.commitTransaction();
+            } finally {
+                if (inboxState != null) {
+                    inboxState.dispose();
+                }
+                if (outboxState != null) {
+                    outboxState.dispose();
+                }
+                if (unreadState != null) {
+                    unreadState.dispose();
+                }
+                if (mentionsState != null) {
+                    mentionsState.dispose();
+                }
+                if (startedTransaction) {
+                    database.commitTransaction();
+                }
             }
             updateFiltersReadCounter(dialogsToUpdate, dialogsToUpdateMentions, true);
 
@@ -15691,42 +15741,67 @@ public class MessagesStorage extends BaseController {
         }
     }
 
-    private void markMessagesAsReadInternal(LongSparseIntArray inbox, LongSparseIntArray outbox, SparseIntArray encryptedMessages) {
-        SQLitePreparedStatement state = null;
+    void markMessagesAsReadInternal(LongSparseIntArray inbox, LongSparseIntArray outbox, SparseIntArray encryptedMessages) {
+        if (isEmpty(inbox) && isEmpty(outbox) && isEmpty(encryptedMessages)) {
+            return;
+        }
+        boolean startedTransaction = false;
+        SQLitePreparedStatement inboxState = null;
+        SQLitePreparedStatement outboxState = null;
+        SQLitePreparedStatement encryptedState = null;
         try {
+            startedTransaction = !database.isInTransaction();
+            if (startedTransaction) {
+                database.beginTransaction();
+            }
             if (!isEmpty(inbox)) {
+                inboxState = database.executeFast("UPDATE messages_v2" + unreadIndexedBy + " SET read_state = read_state | 1 WHERE uid = ? AND mid > 0 AND mid <= ? AND read_state IN(0,2) AND out = 0");
                 for (int b = 0; b < inbox.size(); b++) {
                     long key = inbox.keyAt(b);
                     int messageId = inbox.get(key);
-                    database.executeFast(String.format(Locale.US, "UPDATE messages_v2" + unreadIndexedBy + " SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND read_state IN(0,2) AND out = 0", key, messageId)).stepThis().dispose();
+                    inboxState.requery();
+                    inboxState.bindLong(1, key);
+                    inboxState.bindInteger(2, messageId);
+                    inboxState.step();
                     deleteReadPreviews(key, 0, messageId);
                 }
             }
             if (!isEmpty(outbox)) {
+                outboxState = database.executeFast("UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = ? AND mid > 0 AND mid <= ? AND read_state IN(0,2) AND out = 1");
                 for (int b = 0; b < outbox.size(); b++) {
                     long key = outbox.keyAt(b);
                     int messageId = outbox.get(key);
-                    database.executeFast(String.format(Locale.US, "UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND read_state IN(0,2) AND out = 1", key, messageId)).stepThis().dispose();
+                    outboxState.requery();
+                    outboxState.bindLong(1, key);
+                    outboxState.bindInteger(2, messageId);
+                    outboxState.step();
                 }
             }
             if (encryptedMessages != null && !isEmpty(encryptedMessages)) {
+                encryptedState = database.executeFast("UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = ? AND date <= ? AND read_state IN(0,2) AND out = 1");
                 for (int a = 0; a < encryptedMessages.size(); a++) {
                     long dialogId = DialogObject.makeEncryptedDialogId(encryptedMessages.keyAt(a));
                     int max_date = encryptedMessages.valueAt(a);
-                    state = database.executeFast("UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = ? AND date <= ? AND read_state IN(0,2) AND out = 1");
-                    state.requery();
-                    state.bindLong(1, dialogId);
-                    state.bindInteger(2, max_date);
-                    state.step();
-                    state.dispose();
-                    state = null;
+                    encryptedState.requery();
+                    encryptedState.bindLong(1, dialogId);
+                    encryptedState.bindInteger(2, max_date);
+                    encryptedState.step();
                 }
             }
         } catch (Exception e) {
             checkSQLException(e);
         } finally {
-            if (state != null) {
-                state.dispose();
+            if (inboxState != null) {
+                inboxState.dispose();
+            }
+            if (outboxState != null) {
+                outboxState.dispose();
+            }
+            if (encryptedState != null) {
+                encryptedState.dispose();
+            }
+            if (startedTransaction) {
+                database.commitTransaction();
             }
         }
     }

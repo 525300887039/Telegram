@@ -32,10 +32,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.text.TextUtils;
-import android.view.View;
 import android.widget.RemoteViews;
-
-import androidx.core.app.NotificationCompat;
 
 import androidx.media3.common.C;
 
@@ -61,9 +58,8 @@ public class MusicPlayerService extends Service implements NotificationCenter.No
     private RemoteControlClient remoteControlClient;
     private AudioManager audioManager;
 
-    private static boolean supportBigNotifications = Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN;
     // legacy RemoteControlClient registers one more media session on every play, on HyperOS that pauses other players and mutes the stream
-    private static boolean supportLockScreenControls = Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !TextUtils.isEmpty(AndroidUtilities.getSystemProperty("ro.miui.ui.version.code"));
+    private static boolean supportLockScreenControls = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !TextUtils.isEmpty(AndroidUtilities.getSystemProperty("ro.miui.ui.version.code"));
 
     // kept across service restarts: a new session on every voice/round message play (HyperOS) pauses other players and mutes the stream
     private static MediaSessionCompat mediaSession;
@@ -109,120 +105,118 @@ public class MusicPlayerService extends Service implements NotificationCenter.No
             }
         });
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            if (mediaSession == null) {
-                mediaSession = new MediaSessionCompat(getApplicationContext(), "telegramAudioPlayer");
+        if (mediaSession == null) {
+            mediaSession = new MediaSessionCompat(getApplicationContext(), "telegramAudioPlayer");
+        }
+        playbackState = new PlaybackStateCompat.Builder();
+        albumArtPlaceholder = Bitmap.createBitmap(AndroidUtilities.dp(102), AndroidUtilities.dp(102), Bitmap.Config.ARGB_8888);
+        Drawable placeholder = getResources().getDrawable(R.drawable.nocover_big);
+        placeholder.setBounds(0, 0, albumArtPlaceholder.getWidth(), albumArtPlaceholder.getHeight());
+        placeholder.draw(new Canvas(albumArtPlaceholder));
+        mediaSession.setCallback(new MediaSessionCompat.Callback() {
+            @Override
+            public void onPlay() {
+                MediaController.getInstance().playMessage(MediaController.getInstance().getPlayingMessageObject());
             }
-            playbackState = new PlaybackStateCompat.Builder();
-            albumArtPlaceholder = Bitmap.createBitmap(AndroidUtilities.dp(102), AndroidUtilities.dp(102), Bitmap.Config.ARGB_8888);
-            Drawable placeholder = getResources().getDrawable(R.drawable.nocover_big);
-            placeholder.setBounds(0, 0, albumArtPlaceholder.getWidth(), albumArtPlaceholder.getHeight());
-            placeholder.draw(new Canvas(albumArtPlaceholder));
-            mediaSession.setCallback(new MediaSessionCompat.Callback() {
-                @Override
-                public void onPlay() {
-                    MediaController.getInstance().playMessage(MediaController.getInstance().getPlayingMessageObject());
-                }
 
-                @Override
-                public void onPause() {
-                    MediaController.getInstance().pauseMessage(MediaController.getInstance().getPlayingMessageObject());
-                }
+            @Override
+            public void onPause() {
+                MediaController.getInstance().pauseMessage(MediaController.getInstance().getPlayingMessageObject());
+            }
 
-                @Override
-                public void onSkipToNext() {
-                    MessageObject playingMessageObject = MediaController.getInstance().getPlayingMessageObject();
-                    if (playingMessageObject != null && playingMessageObject.isMusic()) {
-                        MediaController.getInstance().playNextMessage();
+            @Override
+            public void onSkipToNext() {
+                MessageObject playingMessageObject = MediaController.getInstance().getPlayingMessageObject();
+                if (playingMessageObject != null && playingMessageObject.isMusic()) {
+                    MediaController.getInstance().playNextMessage();
+                }
+            }
+
+            @Override
+            public void onSkipToPrevious() {
+                MessageObject playingMessageObject = MediaController.getInstance().getPlayingMessageObject();
+                if (playingMessageObject != null && playingMessageObject.isMusic()) {
+                    MediaController.getInstance().playPreviousMessage();
+                }
+            }
+
+            @Override
+            public void onSeekTo(long pos) {
+                MessageObject object = MediaController.getInstance().getPlayingMessageObject();
+                if (object != null) {
+                    MediaController.getInstance().seekToProgress(object, pos / 1000 / (float) object.getDuration());
+                    updatePlaybackState(pos);
+                }
+            }
+
+            @Override
+            public void onSetRepeatMode(int repeatMode) {
+                int newMode;
+                switch (repeatMode) {
+                    case PlaybackStateCompat.REPEAT_MODE_ONE:
+                        newMode = 2;
+                        break;
+                    case PlaybackStateCompat.REPEAT_MODE_ALL:
+                    case PlaybackStateCompat.REPEAT_MODE_GROUP:
+                        newMode = 1;
+                        break;
+                    default:
+                        newMode = 0;
+                        break;
+                }
+                SharedConfig.setRepeatMode(newMode);
+                updateRepeatMode();
+                MessageObject messageObject = MediaController.getInstance().getPlayingMessageObject();
+                if (messageObject != null) {
+                    createNotification(messageObject, false);
+                }
+            }
+
+            @Override
+            public void onSetShuffleMode(int shuffleMode) {
+                if (shuffleMode == PlaybackStateCompat.SHUFFLE_MODE_ALL || shuffleMode == PlaybackStateCompat.SHUFFLE_MODE_GROUP) {
+                    if (!SharedConfig.shuffleMusic) {
+                        MediaController.getInstance().setPlaybackOrderType(2);
+                    }
+                } else {
+                    if (SharedConfig.shuffleMusic) {
+                        MediaController.getInstance().setPlaybackOrderType(0);
                     }
                 }
-
-                @Override
-                public void onSkipToPrevious() {
-                    MessageObject playingMessageObject = MediaController.getInstance().getPlayingMessageObject();
-                    if (playingMessageObject != null && playingMessageObject.isMusic()) {
-                        MediaController.getInstance().playPreviousMessage();
-                    }
+                updateShuffleMode();
+                MessageObject messageObject = MediaController.getInstance().getPlayingMessageObject();
+                if (messageObject != null) {
+                    createNotification(messageObject, false);
                 }
+            }
 
-                @Override
-                public void onSeekTo(long pos) {
-                    MessageObject object = MediaController.getInstance().getPlayingMessageObject();
-                    if (object != null) {
-                        MediaController.getInstance().seekToProgress(object, pos / 1000 / (float) object.getDuration());
-                        updatePlaybackState(pos);
-                    }
-                }
-
-                @Override
-                public void onSetRepeatMode(int repeatMode) {
-                    int newMode;
-                    switch (repeatMode) {
-                        case PlaybackStateCompat.REPEAT_MODE_ONE:
-                            newMode = 2;
-                            break;
-                        case PlaybackStateCompat.REPEAT_MODE_ALL:
-                        case PlaybackStateCompat.REPEAT_MODE_GROUP:
-                            newMode = 1;
-                            break;
-                        default:
-                            newMode = 0;
-                            break;
-                    }
-                    SharedConfig.setRepeatMode(newMode);
+            @Override
+            public void onCustomAction(String action, android.os.Bundle extras) {
+                if (NOTIFY_REPEAT.equals(action)) {
+                    SharedConfig.setRepeatMode((SharedConfig.repeatMode + 1) % 3);
                     updateRepeatMode();
-                    MessageObject messageObject = MediaController.getInstance().getPlayingMessageObject();
-                    if (messageObject != null) {
-                        createNotification(messageObject, false);
-                    }
-                }
-
-                @Override
-                public void onSetShuffleMode(int shuffleMode) {
-                    if (shuffleMode == PlaybackStateCompat.SHUFFLE_MODE_ALL || shuffleMode == PlaybackStateCompat.SHUFFLE_MODE_GROUP) {
-                        if (!SharedConfig.shuffleMusic) {
-                            MediaController.getInstance().setPlaybackOrderType(2);
-                        }
+                } else if (NOTIFY_SHUFFLE.equals(action)) {
+                    if (SharedConfig.shuffleMusic) {
+                        MediaController.getInstance().setPlaybackOrderType(0);
                     } else {
-                        if (SharedConfig.shuffleMusic) {
-                            MediaController.getInstance().setPlaybackOrderType(0);
-                        }
+                        MediaController.getInstance().setPlaybackOrderType(2);
                     }
                     updateShuffleMode();
-                    MessageObject messageObject = MediaController.getInstance().getPlayingMessageObject();
-                    if (messageObject != null) {
-                        createNotification(messageObject, false);
-                    }
                 }
+                MessageObject messageObject = MediaController.getInstance().getPlayingMessageObject();
+                if (messageObject != null) {
+                    createNotification(messageObject, false);
+                }
+            }
 
-                @Override
-                public void onCustomAction(String action, android.os.Bundle extras) {
-                    if (NOTIFY_REPEAT.equals(action)) {
-                        SharedConfig.setRepeatMode((SharedConfig.repeatMode + 1) % 3);
-                        updateRepeatMode();
-                    } else if (NOTIFY_SHUFFLE.equals(action)) {
-                        if (SharedConfig.shuffleMusic) {
-                            MediaController.getInstance().setPlaybackOrderType(0);
-                        } else {
-                            MediaController.getInstance().setPlaybackOrderType(2);
-                        }
-                        updateShuffleMode();
-                    }
-                    MessageObject messageObject = MediaController.getInstance().getPlayingMessageObject();
-                    if (messageObject != null) {
-                        createNotification(messageObject, false);
-                    }
-                }
-
-                @Override
-                public void onStop() {
-                    //stopSelf();
-                }
-            });
-            mediaSession.setActive(true);
-            updateRepeatMode();
-            updateShuffleMode();
-        }
+            @Override
+            public void onStop() {
+                //stopSelf();
+            }
+        });
+        mediaSession.setActive(true);
+        updateRepeatMode();
+        updateShuffleMode();
 
         registerReceiver(headsetPlugReceiver, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
 
@@ -414,232 +408,136 @@ public class MusicPlayerService extends Service implements NotificationCenter.No
                 contentText = LocaleController.getString(R.string.AttachRound);
             }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            boolean isPlaying = !MediaController.getInstance().isMessagePaused();
+        boolean isPlaying = !MediaController.getInstance().isMessagePaused();
 
-            PendingIntent pendingPrev = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(NOTIFY_PREVIOUS).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
-            //PendingIntent pendingStop = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(NOTIFY_CLOSE).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), PendingIntent.FLAG_CANCEL_CURRENT);
-            PendingIntent pendingStop = PendingIntent.getService(getApplicationContext(), 0, new Intent(this, getClass()).setAction(getPackageName() + ".STOP_PLAYER"), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
-            PendingIntent pendingPlaypause = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(isPlaying ? NOTIFY_PAUSE : NOTIFY_PLAY).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
-            PendingIntent pendingNext = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(NOTIFY_NEXT).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
-            PendingIntent pendingSeek = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(NOTIFY_SEEK).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
-            PendingIntent pendingRepeat = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(NOTIFY_REPEAT).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
-            PendingIntent pendingShuffle = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(NOTIFY_SHUFFLE).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
+        PendingIntent pendingPrev = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(NOTIFY_PREVIOUS).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
+        //PendingIntent pendingStop = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(NOTIFY_CLOSE).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), PendingIntent.FLAG_CANCEL_CURRENT);
+        PendingIntent pendingStop = PendingIntent.getService(getApplicationContext(), 0, new Intent(this, getClass()).setAction(getPackageName() + ".STOP_PLAYER"), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
+        PendingIntent pendingPlaypause = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(isPlaying ? NOTIFY_PAUSE : NOTIFY_PLAY).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
+        PendingIntent pendingNext = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(NOTIFY_NEXT).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
+        PendingIntent pendingSeek = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(NOTIFY_SEEK).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
+        PendingIntent pendingRepeat = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(NOTIFY_REPEAT).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
+        PendingIntent pendingShuffle = PendingIntent.getBroadcast(getApplicationContext(), 0, new Intent(NOTIFY_SHUFFLE).setComponent(new ComponentName(this, MusicPlayerReceiver.class)), fixIntentFlags(PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT));
 
-            Notification.MediaStyle mediaStyle = new Notification.MediaStyle().setMediaSession((android.media.session.MediaSession.Token) mediaSession.getSessionToken().getToken());
-            if (messageObject.isMusic()) {
-                mediaStyle.setShowActionsInCompactView(0, 1, 2, 3, 4);
-            } else if (messageObject.isVoice() || messageObject.isRoundVideo()) {
-                mediaStyle.setShowActionsInCompactView(0);
-            }
-            Notification.Builder bldr = new Notification.Builder(this);
-            bldr.setSmallIcon(R.drawable.player)
-                    .setOngoing(isPlaying)
-                    .setContentTitle(contentTitle)
-                    .setContentText(contentText)
-                    .setSubText(audioInfo != null && messageObject.isMusic() ? audioInfo.getAlbum() : null)
-                    .setContentIntent(contentIntent)
-                    .setDeleteIntent(pendingStop)
-                    .setShowWhen(false)
-                    .setCategory(Notification.CATEGORY_TRANSPORT)
-                    .setPriority(Notification.PRIORITY_MAX)
-                    .setStyle(mediaStyle);
-            if (Build.VERSION.SDK_INT >= 26) {
-                NotificationsController.checkOtherNotificationsChannel();
-                bldr.setChannelId(NotificationsController.OTHER_NOTIFICATIONS_CHANNEL);
-            }
-            if (albumArt != null) {
-                bldr.setLargeIcon(albumArt);
-            } else {
-                bldr.setLargeIcon(albumArtPlaceholder);
-            }
-
-            final String nextDescription = LocaleController.getString(R.string.Next);
-            final String previousDescription = LocaleController.getString(R.string.AccDescrPrevious);
-
-            playbackState = new PlaybackStateCompat.Builder();
-            if (MediaController.getInstance().isDownloadingCurrentMessage()) {
-                playbackState.setState(PlaybackStateCompat.STATE_BUFFERING, 0, 1).setActions(0);
-                if (messageObject.isMusic()) {
-                    bldr.addAction(new Notification.Action.Builder(R.drawable.ic_action_previous, previousDescription, pendingPrev).build());
-                }
-                bldr.addAction(new Notification.Action.Builder(R.drawable.loading_animation2, LocaleController.getString(R.string.Loading), null).build());
-                if (messageObject.isMusic()) {
-                    bldr.addAction(new Notification.Action.Builder(R.drawable.ic_action_next, nextDescription, pendingNext).build());
-                }
-            } else {
-                long actions = PlaybackStateCompat.ACTION_PLAY_PAUSE | PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_PAUSE | PlaybackStateCompat.ACTION_SEEK_TO | PlaybackStateCompat.ACTION_SET_REPEAT_MODE | PlaybackStateCompat.ACTION_SET_SHUFFLE_MODE;
-                if (messageObject.isMusic()) {
-                    actions |= PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS | PlaybackStateCompat.ACTION_SKIP_TO_NEXT;
-                }
-                if (messageObject.isMusic()) {
-                    int shuffleIcon = SharedConfig.shuffleMusic ? R.drawable.player_new_shuffle : R.drawable.player_new_shuffle_off;
-                    playbackState.addCustomAction(new PlaybackStateCompat.CustomAction.Builder(
-                            NOTIFY_SHUFFLE, LocaleController.getString(R.string.ShuffleList), shuffleIcon).build());
-                }
-                playbackState.setState(isPlaying ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED,
-                                MediaController.getInstance().getPlayingMessageObject().audioProgressSec * 1000L,
-                                getPlaybackSpeed(isPlaying, messageObject))
-                        .setActions(actions);
-                if (messageObject.isMusic()) {
-                    int repeatIcon;
-                    switch (SharedConfig.repeatMode) {
-                        case 1: repeatIcon = R.drawable.player_new_repeatall; break;
-                        case 2: repeatIcon = R.drawable.player_new_repeatone; break;
-                        default: repeatIcon = R.drawable.player_new_repeat_off; break;
-                    }
-                    playbackState.addCustomAction(new PlaybackStateCompat.CustomAction.Builder(
-                            NOTIFY_REPEAT, LocaleController.getString(R.string.RepeatSong), repeatIcon).build());
-                }
-                final String playPauseTitle = isPlaying ? LocaleController.getString(R.string.AccActionPause) : LocaleController.getString(R.string.AccActionPlay);
-                if (messageObject.isMusic()) {
-                    int shuffleIcon = SharedConfig.shuffleMusic ? R.drawable.player_new_shuffle : R.drawable.player_new_shuffle_off;
-                    bldr.addAction(new Notification.Action.Builder(shuffleIcon, LocaleController.getString(R.string.ShuffleList), pendingShuffle).build());
-                    bldr.addAction(new Notification.Action.Builder(R.drawable.ic_action_previous, previousDescription, pendingPrev).build());
-                }
-                bldr.addAction(new Notification.Action.Builder(isPlaying ? R.drawable.ic_action_pause : R.drawable.ic_action_play, playPauseTitle, pendingPlaypause).build());
-                if (messageObject.isMusic()) {
-                    bldr.addAction(new Notification.Action.Builder(R.drawable.ic_action_next, nextDescription, pendingNext).build());
-                    int repeatIcon;
-                    switch (SharedConfig.repeatMode) {
-                        case 1: repeatIcon = R.drawable.player_new_repeatall; break;
-                        case 2: repeatIcon = R.drawable.player_new_repeatone; break;
-                        default: repeatIcon = R.drawable.player_new_repeat_off; break;
-                    }
-                    bldr.addAction(new Notification.Action.Builder(repeatIcon, LocaleController.getString(R.string.RepeatSong), pendingRepeat).build());
-                }
-            }
-
-            mediaSession.setPlaybackState(playbackState.build());
-            updateRepeatMode();
-            updateShuffleMode();
-            MediaMetadataCompat.Builder meta = new MediaMetadataCompat.Builder()
-                    .putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ARTIST, contentText)
-                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, contentText)
-                    .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duration)
-                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, contentTitle)
-                    .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, audioInfo != null && messageObject.isMusic() ? audioInfo.getAlbum() : null);
-            if (fullAlbumArt != null && !fullAlbumArt.isRecycled()) {
-                meta.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, fullAlbumArt);
-            }
-
-            mediaSession.setMetadata(meta.build());
-
-            bldr.setVisibility(Notification.VISIBILITY_PUBLIC);
-
-            notification = bldr.build();
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (!foregroundServiceIsStarted) {
-                    foregroundServiceIsStarted = true;
-                    startForeground(ID_NOTIFICATION, notification);
-                } else {
-                    NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                    nm.notify(ID_NOTIFICATION, notification);
-                }
-            } else {
-                if (isPlaying) {
-                    startForeground(ID_NOTIFICATION, notification);
-                } else {
-                    stopForeground(false);
-                    NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                    nm.notify(ID_NOTIFICATION, notification);
-                }
-            }
-
+        Notification.MediaStyle mediaStyle = new Notification.MediaStyle().setMediaSession((android.media.session.MediaSession.Token) mediaSession.getSessionToken().getToken());
+        if (messageObject.isMusic()) {
+            mediaStyle.setShowActionsInCompactView(0, 1, 2, 3, 4);
+        } else if (messageObject.isVoice() || messageObject.isRoundVideo()) {
+            mediaStyle.setShowActionsInCompactView(0);
+        }
+        Notification.Builder bldr = new Notification.Builder(this);
+        bldr.setSmallIcon(R.drawable.player)
+                .setOngoing(isPlaying)
+                .setContentTitle(contentTitle)
+                .setContentText(contentText)
+                .setSubText(audioInfo != null && messageObject.isMusic() ? audioInfo.getAlbum() : null)
+                .setContentIntent(contentIntent)
+                .setDeleteIntent(pendingStop)
+                .setShowWhen(false)
+                .setCategory(Notification.CATEGORY_TRANSPORT)
+                .setPriority(Notification.PRIORITY_MAX)
+                .setStyle(mediaStyle);
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationsController.checkOtherNotificationsChannel();
+            bldr.setChannelId(NotificationsController.OTHER_NOTIFICATIONS_CHANNEL);
+        }
+        if (albumArt != null) {
+            bldr.setLargeIcon(albumArt);
         } else {
-            RemoteViews simpleContentView = new RemoteViews(getApplicationContext().getPackageName(), R.layout.player_small_notification);
-            RemoteViews expandedView = null;
-            if (supportBigNotifications) {
-                expandedView = new RemoteViews(getApplicationContext().getPackageName(), R.layout.player_big_notification);
+            bldr.setLargeIcon(albumArtPlaceholder);
+        }
+
+        final String nextDescription = LocaleController.getString(R.string.Next);
+        final String previousDescription = LocaleController.getString(R.string.AccDescrPrevious);
+
+        playbackState = new PlaybackStateCompat.Builder();
+        if (MediaController.getInstance().isDownloadingCurrentMessage()) {
+            playbackState.setState(PlaybackStateCompat.STATE_BUFFERING, 0, 1).setActions(0);
+            if (messageObject.isMusic()) {
+                bldr.addAction(new Notification.Action.Builder(R.drawable.ic_action_previous, previousDescription, pendingPrev).build());
             }
-
-            notification = new NotificationCompat.Builder(getApplicationContext())
-                    .setSmallIcon(R.drawable.player)
-                    .setContentIntent(contentIntent)
-                    .setChannelId(NotificationsController.OTHER_NOTIFICATIONS_CHANNEL)
-                    .setContentTitle(contentTitle).build();
-
-            notification.contentView = simpleContentView;
-            if (supportBigNotifications) {
-                notification.bigContentView = expandedView;
+            bldr.addAction(new Notification.Action.Builder(R.drawable.loading_animation2, LocaleController.getString(R.string.Loading), null).build());
+            if (messageObject.isMusic()) {
+                bldr.addAction(new Notification.Action.Builder(R.drawable.ic_action_next, nextDescription, pendingNext).build());
             }
-
-            setListeners(simpleContentView);
-            if (supportBigNotifications) {
-                setListeners(expandedView);
+        } else {
+            long actions = PlaybackStateCompat.ACTION_PLAY_PAUSE | PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_PAUSE | PlaybackStateCompat.ACTION_SEEK_TO | PlaybackStateCompat.ACTION_SET_REPEAT_MODE | PlaybackStateCompat.ACTION_SET_SHUFFLE_MODE;
+            if (messageObject.isMusic()) {
+                actions |= PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS | PlaybackStateCompat.ACTION_SKIP_TO_NEXT;
             }
-
-            if (albumArt != null) {
-                notification.contentView.setImageViewBitmap(R.id.player_album_art, albumArt);
-                if (supportBigNotifications) {
-                    notification.bigContentView.setImageViewBitmap(R.id.player_album_art, albumArt);
+            if (messageObject.isMusic()) {
+                int shuffleIcon = SharedConfig.shuffleMusic ? R.drawable.player_new_shuffle : R.drawable.player_new_shuffle_off;
+                playbackState.addCustomAction(new PlaybackStateCompat.CustomAction.Builder(
+                        NOTIFY_SHUFFLE, LocaleController.getString(R.string.ShuffleList), shuffleIcon).build());
+            }
+            playbackState.setState(isPlaying ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED,
+                            MediaController.getInstance().getPlayingMessageObject().audioProgressSec * 1000L,
+                            getPlaybackSpeed(isPlaying, messageObject))
+                    .setActions(actions);
+            if (messageObject.isMusic()) {
+                int repeatIcon;
+                switch (SharedConfig.repeatMode) {
+                    case 1: repeatIcon = R.drawable.player_new_repeatall; break;
+                    case 2: repeatIcon = R.drawable.player_new_repeatone; break;
+                    default: repeatIcon = R.drawable.player_new_repeat_off; break;
                 }
+                playbackState.addCustomAction(new PlaybackStateCompat.CustomAction.Builder(
+                        NOTIFY_REPEAT, LocaleController.getString(R.string.RepeatSong), repeatIcon).build());
+            }
+            final String playPauseTitle = isPlaying ? LocaleController.getString(R.string.AccActionPause) : LocaleController.getString(R.string.AccActionPlay);
+            if (messageObject.isMusic()) {
+                int shuffleIcon = SharedConfig.shuffleMusic ? R.drawable.player_new_shuffle : R.drawable.player_new_shuffle_off;
+                bldr.addAction(new Notification.Action.Builder(shuffleIcon, LocaleController.getString(R.string.ShuffleList), pendingShuffle).build());
+                bldr.addAction(new Notification.Action.Builder(R.drawable.ic_action_previous, previousDescription, pendingPrev).build());
+            }
+            bldr.addAction(new Notification.Action.Builder(isPlaying ? R.drawable.ic_action_pause : R.drawable.ic_action_play, playPauseTitle, pendingPlaypause).build());
+            if (messageObject.isMusic()) {
+                bldr.addAction(new Notification.Action.Builder(R.drawable.ic_action_next, nextDescription, pendingNext).build());
+                int repeatIcon;
+                switch (SharedConfig.repeatMode) {
+                    case 1: repeatIcon = R.drawable.player_new_repeatall; break;
+                    case 2: repeatIcon = R.drawable.player_new_repeatone; break;
+                    default: repeatIcon = R.drawable.player_new_repeat_off; break;
+                }
+                bldr.addAction(new Notification.Action.Builder(repeatIcon, LocaleController.getString(R.string.RepeatSong), pendingRepeat).build());
+            }
+        }
+
+        mediaSession.setPlaybackState(playbackState.build());
+        updateRepeatMode();
+        updateShuffleMode();
+        MediaMetadataCompat.Builder meta = new MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ARTIST, contentText)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, contentText)
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duration)
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, contentTitle)
+                .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, audioInfo != null && messageObject.isMusic() ? audioInfo.getAlbum() : null);
+        if (fullAlbumArt != null && !fullAlbumArt.isRecycled()) {
+            meta.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, fullAlbumArt);
+        }
+
+        mediaSession.setMetadata(meta.build());
+
+        bldr.setVisibility(Notification.VISIBILITY_PUBLIC);
+
+        notification = bldr.build();
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (!foregroundServiceIsStarted) {
+                foregroundServiceIsStarted = true;
+                startForeground(ID_NOTIFICATION, notification);
             } else {
-                notification.contentView.setImageViewResource(R.id.player_album_art, R.drawable.nocover_small);
-                if (supportBigNotifications) {
-                    notification.bigContentView.setImageViewResource(R.id.player_album_art, R.drawable.nocover_big);
-                }
+                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                nm.notify(ID_NOTIFICATION, notification);
             }
-            if (MediaController.getInstance().isDownloadingCurrentMessage()) {
-                notification.contentView.setViewVisibility(R.id.player_pause, View.GONE);
-                notification.contentView.setViewVisibility(R.id.player_play, View.GONE);
-                notification.contentView.setViewVisibility(R.id.player_next, View.GONE);
-                notification.contentView.setViewVisibility(R.id.player_previous, View.GONE);
-                notification.contentView.setViewVisibility(R.id.player_progress_bar, View.VISIBLE);
-                if (supportBigNotifications) {
-                    notification.bigContentView.setViewVisibility(R.id.player_pause, View.GONE);
-                    notification.bigContentView.setViewVisibility(R.id.player_play, View.GONE);
-                    notification.bigContentView.setViewVisibility(R.id.player_next, View.GONE);
-                    notification.bigContentView.setViewVisibility(R.id.player_previous, View.GONE);
-                    notification.bigContentView.setViewVisibility(R.id.player_progress_bar, View.VISIBLE);
-                }
+        } else {
+            if (isPlaying) {
+                startForeground(ID_NOTIFICATION, notification);
             } else {
-                notification.contentView.setViewVisibility(R.id.player_progress_bar, View.GONE);
-                if (messageObject.isMusic()) {
-                    notification.contentView.setViewVisibility(R.id.player_next, View.VISIBLE);
-                    notification.contentView.setViewVisibility(R.id.player_previous, View.VISIBLE);
-                } else {
-                    notification.bigContentView.setViewVisibility(R.id.player_next, View.GONE);
-                    notification.bigContentView.setViewVisibility(R.id.player_previous, View.GONE);
-                }
-                if (supportBigNotifications) {
-                    if (messageObject.isMusic()) {
-                        notification.bigContentView.setViewVisibility(R.id.player_next, View.VISIBLE);
-                        notification.bigContentView.setViewVisibility(R.id.player_previous, View.VISIBLE);
-                    } else {
-                        notification.bigContentView.setViewVisibility(R.id.player_next, View.GONE);
-                        notification.bigContentView.setViewVisibility(R.id.player_previous, View.GONE);
-                    }
-                    notification.bigContentView.setViewVisibility(R.id.player_progress_bar, View.GONE);
-                }
-
-                if (MediaController.getInstance().isMessagePaused()) {
-                    notification.contentView.setViewVisibility(R.id.player_pause, View.GONE);
-                    notification.contentView.setViewVisibility(R.id.player_play, View.VISIBLE);
-                    if (supportBigNotifications) {
-                        notification.bigContentView.setViewVisibility(R.id.player_pause, View.GONE);
-                        notification.bigContentView.setViewVisibility(R.id.player_play, View.VISIBLE);
-                    }
-                } else {
-                    notification.contentView.setViewVisibility(R.id.player_pause, View.VISIBLE);
-                    notification.contentView.setViewVisibility(R.id.player_play, View.GONE);
-                    if (supportBigNotifications) {
-                        notification.bigContentView.setViewVisibility(R.id.player_pause, View.VISIBLE);
-                        notification.bigContentView.setViewVisibility(R.id.player_play, View.GONE);
-                    }
-                }
+                stopForeground(false);
+                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                nm.notify(ID_NOTIFICATION, notification);
             }
-
-            notification.contentView.setTextViewText(R.id.player_song_name, contentTitle);
-            notification.contentView.setTextViewText(R.id.player_author_name, contentText);
-            if (supportBigNotifications) {
-                notification.bigContentView.setTextViewText(R.id.player_song_name, contentTitle);
-                notification.bigContentView.setTextViewText(R.id.player_author_name, contentText);
-                notification.bigContentView.setTextViewText(R.id.player_album_title, audioInfo != null && !TextUtils.isEmpty(audioInfo.getAlbum()) ? audioInfo.getAlbum() : "");
-            }
-            notification.flags |= Notification.FLAG_ONGOING_EVENT;
-            startForeground(ID_NOTIFICATION, notification);
         }
 
         if (remoteControlClient != null) {
@@ -674,13 +572,9 @@ public class MusicPlayerService extends Service implements NotificationCenter.No
                         RemoteControlClient.MetadataEditor metadataEditor = remoteControlClient.editMetadata(false);
                         metadataEditor.putLong(MediaMetadataRetriever.METADATA_KEY_DURATION, MediaController.getInstance().getPlayingMessageObject().audioPlayerDuration * 1000L);
                         metadataEditor.apply();
-                        if (Build.VERSION.SDK_INT >= 18) {
-                            remoteControlClient.setPlaybackState(MediaController.getInstance().isMessagePaused() ? RemoteControlClient.PLAYSTATE_PAUSED : RemoteControlClient.PLAYSTATE_PLAYING,
-                                    Math.max(MediaController.getInstance().getPlayingMessageObject().audioProgressSec * 1000L, 100),
-                                    MediaController.getInstance().isMessagePaused() ? 0f : 1f);
-                        } else {
-                            remoteControlClient.setPlaybackState(MediaController.getInstance().isMessagePaused() ? RemoteControlClient.PLAYSTATE_PAUSED : RemoteControlClient.PLAYSTATE_PLAYING);
-                        }
+                        remoteControlClient.setPlaybackState(MediaController.getInstance().isMessagePaused() ? RemoteControlClient.PLAYSTATE_PAUSED : RemoteControlClient.PLAYSTATE_PLAYING,
+                                Math.max(MediaController.getInstance().getPlayingMessageObject().audioProgressSec * 1000L, 100),
+                                MediaController.getInstance().isMessagePaused() ? 0f : 1f);
                     }
                 }, 1000);
             }
@@ -690,21 +584,14 @@ public class MusicPlayerService extends Service implements NotificationCenter.No
                 RemoteControlClient.MetadataEditor metadataEditor = remoteControlClient.editMetadata(false);
                 metadataEditor.putLong(MediaMetadataRetriever.METADATA_KEY_DURATION, MediaController.getInstance().getPlayingMessageObject().audioPlayerDuration * 1000L);
                 metadataEditor.apply();
-                if (Build.VERSION.SDK_INT >= 18) {
-                    remoteControlClient.setPlaybackState(MediaController.getInstance().isMessagePaused() ? RemoteControlClient.PLAYSTATE_PAUSED : RemoteControlClient.PLAYSTATE_PLAYING,
-                            Math.max(MediaController.getInstance().getPlayingMessageObject().audioProgressSec * 1000L, 100),
-                            MediaController.getInstance().isMessagePaused() ? 0f : 1f);
-                } else {
-                    remoteControlClient.setPlaybackState(MediaController.getInstance().isMessagePaused() ? RemoteControlClient.PLAYSTATE_PAUSED : RemoteControlClient.PLAYSTATE_PLAYING);
-                }
+                remoteControlClient.setPlaybackState(MediaController.getInstance().isMessagePaused() ? RemoteControlClient.PLAYSTATE_PAUSED : RemoteControlClient.PLAYSTATE_PLAYING,
+                        Math.max(MediaController.getInstance().getPlayingMessageObject().audioProgressSec * 1000L, 100),
+                        MediaController.getInstance().isMessagePaused() ? 0f : 1f);
             }
         }
     }
 
     private void updatePlaybackState(long seekTo) {
-        if (Build.VERSION.SDK_INT < 21) {
-            return;
-        }
         playbackState = new PlaybackStateCompat.Builder();
         boolean isPlaying = !MediaController.getInstance().isMessagePaused();
         if (MediaController.getInstance().isDownloadingCurrentMessage()) {
@@ -834,7 +721,7 @@ public class MusicPlayerService extends Service implements NotificationCenter.No
             }
             long progress = Math.round(messageObject.audioPlayerDuration * (float) args[1]) * 1000L;
             updatePlaybackState(progress);
-            if (remoteControlClient != null && Build.VERSION.SDK_INT >= 18) {
+            if (remoteControlClient != null) {
                 remoteControlClient.setPlaybackState(MediaController.getInstance().isMessagePaused() ? RemoteControlClient.PLAYSTATE_PAUSED : RemoteControlClient.PLAYSTATE_PLAYING,
                         progress,
                         MediaController.getInstance().isMessagePaused() ? 0f : 1f);

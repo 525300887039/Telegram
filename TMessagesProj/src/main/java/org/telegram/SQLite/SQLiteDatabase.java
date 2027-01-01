@@ -115,6 +115,10 @@ public class SQLiteDatabase {
         commitTransaction(sqliteHandle);
     }
 
+    public boolean isInTransaction() {
+        return inTransaction;
+    }
+
     /**
      * Stops the statement currently running on this connection: it fails with an interrupt error and its
      * changes are rolled back. Safe to call from any thread; does nothing if no statement is running.

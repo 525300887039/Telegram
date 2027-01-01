@@ -5,6 +5,7 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -23,6 +24,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
@@ -39,6 +41,12 @@ internal class ListBarSlot {
     var chosen by mutableStateOf<BarContent?>(null)
     /** Opens the search. */
     var onSearch by mutableStateOf<(() -> Unit)?>(null)
+    /** Toggles the filter strip below the bar. */
+    var onFilter by mutableStateOf<(() -> Unit)?>(null)
+    /** Whether the filter strip is currently expanded. */
+    var filterOpen by mutableStateOf(false)
+    /** Whether any dialog filter (unread or archive) is active. */
+    var filterActive by mutableStateOf(false)
     /** The list is there for one thing now, and nothing else is offered beside it. */
     val taken: BarContent? get() = chosen ?: search
 }
@@ -47,19 +55,81 @@ internal val LocalListBar = staticCompositionLocalOf<ListBarSlot?> { null }
 
 /** Hands these to the page around the list. Where there is none they stand above the list. */
 @Composable
-internal fun ListBar(tabs: (@Composable () -> Unit)?, search: BarContent?, chosen: BarContent?, onSearch: () -> Unit) {
+internal fun ListBar(
+    tabs: (@Composable () -> Unit)?,
+    search: BarContent?,
+    chosen: BarContent?,
+    onSearch: () -> Unit,
+    onFilter: (() -> Unit)? = null,
+    filterOpen: Boolean = false,
+    filterActive: Boolean = false
+) {
     val slot = LocalListBar.current
     if (slot == null) {
         val taken = chosen ?: search
-        BarRow(taken?.leading, taken?.title ?: tabs, if (taken != null) taken.tools else ({ SearchButton(onSearch) }))
+        BarRow(taken?.leading, taken?.title ?: tabs, if (taken != null) taken.tools else ({
+            if (onFilter != null) FilterButton(filterOpen, filterActive, onFilter)
+            SearchButton(onSearch)
+        }))
         return
     }
-    SideEffect { slot.tabs = tabs; slot.search = search; slot.chosen = chosen; slot.onSearch = onSearch }
-    DisposableEffect(slot) { onDispose { slot.tabs = null; slot.search = null; slot.chosen = null; slot.onSearch = null } }
+    SideEffect {
+        slot.tabs = tabs
+        slot.search = search
+        slot.chosen = chosen
+        slot.onSearch = onSearch
+        slot.onFilter = onFilter
+        slot.filterOpen = filterOpen
+        slot.filterActive = filterActive
+    }
+    DisposableEffect(slot) {
+        onDispose {
+            slot.tabs = null
+            slot.search = null
+            slot.chosen = null
+            slot.onSearch = null
+            slot.onFilter = null
+            slot.filterOpen = false
+            slot.filterActive = false
+        }
+    }
 }
 
 @Composable
 private fun SearchButton(onSearch: () -> Unit) = BarButton(ExpressiveIcons.Search, "搜索", onClick = onSearch)
+
+/** Toggles the filter strip and highlights whenever the strip is expanded or a filter is active. */
+@Composable
+internal fun FilterButton(open: Boolean, active: Boolean, onClick: () -> Unit) {
+    val highlighted = open || active
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.semantics {
+            stateDescription = when {
+                active -> "已启用"
+                open -> "已展开"
+                else -> "已收起"
+            }
+        },
+        colors = if (highlighted) IconButtonDefaults.filledTonalIconButtonColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+        ) else IconButtonDefaults.iconButtonColors()
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(ExpressiveIcons.Filter, contentDescription = "筛选", modifier = Modifier.size(22.dp))
+            if (active) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 2.dp, y = (-2).dp)
+                        .size(8.dp)
+                        .background(MaterialTheme.colorScheme.primary, CircleShape)
+                )
+            }
+        }
+    }
+}
 
 /** The bar above a page that has the window for itself. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -75,6 +145,7 @@ internal fun PageBar(list: ListBarSlot, title: @Composable () -> Unit, leading: 
         navigationIcon = { if (taken != null) taken.leading() else leading() },
         actions = {
             if (taken != null) taken.tools?.invoke() else {
+                list.onFilter?.let { FilterButton(list.filterOpen, list.filterActive, it) }
                 list.onSearch?.let { SearchButton(it) }
                 tools()
             }
@@ -82,12 +153,16 @@ internal fun PageBar(list: ListBarSlot, title: @Composable () -> Unit, leading: 
     )
 }
 
-/** Beside a rail, which says what page it is and has the search, a bar is there for folders or to type in only. */
+/** Beside a rail, which says what page it is and has the search, a bar hosts folders, search, and the filter toggle. */
 @Composable
 internal fun PaneBar(list: ListBarSlot) {
     val search = list.search
     val tabs = list.tabs
-    if (search != null) BarRow(search.leading, search.title, search.tools) else if (tabs != null) BarRow(null, tabs, null)
+    val onFilter = list.onFilter
+    when {
+        search != null -> BarRow(search.leading, search.title, search.tools)
+        tabs != null || onFilter != null -> BarRow(null, tabs, onFilter?.let { { FilterButton(list.filterOpen, list.filterActive, it) } })
+    }
 }
 
 /** What can be done with the chosen chats, beside a rail. It is over the end of the list, which would have to move for a bar. */

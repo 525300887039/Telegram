@@ -25,6 +25,8 @@ internal class DialogListView(
     /** The bar above the list is there to type in. */
     var searching by mutableStateOf(query.isNotEmpty())
     var unread by mutableStateOf(unread)
+    /** Whether the filter strip above the list is expanded. */
+    var filtersOpen by mutableStateOf(false)
     var searchTab by mutableStateOf(searchTab)
     var selectedIds by mutableStateOf<Set<Long>>(emptySet())
 
@@ -47,6 +49,7 @@ internal class DialogListView(
 
     fun search() {
         selectedIds = emptySet()
+        filtersOpen = false
         searching = true
         asked++
     }
@@ -56,12 +59,13 @@ internal class DialogListView(
         query = ""
     }
 
-    /** Undoes what the list was narrowed down to: a search, then the filter, then the folder. False if nothing is left to undo. */
+    /** Undoes what the list was narrowed down to: a search, then the filter, then the folder, then an open filter strip. False if nothing is left to undo. */
     fun stepBack(): Boolean {
         when {
             searching -> stopSearch()
             unread -> unread = false
             folderId != 0 -> folderId = 0
+            filtersOpen -> filtersOpen = false
             else -> return false
         }
         return true

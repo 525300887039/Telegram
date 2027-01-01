@@ -875,4 +875,19 @@ internal object ExpressiveIcons {
             )
         }
     }
+    val Filter: ImageVector by lazy {
+        stroke("Filter") {
+            linePath(
+                { moveTo(4f, 6f); lineTo(13f, 6f) },
+                { moveTo(17f, 6f); lineTo(20f, 6f) },
+                { moveTo(15f, 4f); lineTo(15f, 8f) },
+                { moveTo(4f, 12f); lineTo(7f, 12f) },
+                { moveTo(11f, 12f); lineTo(20f, 12f) },
+                { moveTo(9f, 10f); lineTo(9f, 14f) },
+                { moveTo(4f, 18f); lineTo(13f, 18f) },
+                { moveTo(17f, 18f); lineTo(20f, 18f) },
+                { moveTo(15f, 16f); lineTo(15f, 20f) }
+            )
+        }
+    }
 }

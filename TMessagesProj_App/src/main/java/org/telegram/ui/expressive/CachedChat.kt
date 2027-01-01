@@ -84,7 +84,11 @@ private class FollowState {
 ) {
     val account = selection.account
     var mediaRevision by remember(selection) { mutableIntStateOf(0) }
-    var generation by rememberChatNotificationGeneration(account, selection.dialogId) { mediaRevision++ }
+    val pendingMedia = remember(selection) { PendingMediaRemap() }
+    var generation by rememberChatNotificationGeneration(account, selection.dialogId) { files ->
+        pendingMedia.add(files)
+        mediaRevision++
+    }
     var topicId by rememberSaveable(selection) { mutableLongStateOf(visit.topicFor(selection)) }
     val active = remember(generation, account) { account.isCurrent() }
     if (!active) { LaunchedEffect(Unit) { onAccountGone() }; return }
@@ -156,7 +160,10 @@ private class FollowState {
         }
         LaunchedEffect(mediaRevision) {
             // P2-A1: downloads only re-resolve local media paths, never re-query SQLite.
-            if (mediaRevision > 0 && history.initialized) history.remapMedia(account.slot)
+            if (mediaRevision > 0 && history.initialized) {
+                val (hasWork, files) = pendingMedia.drain()
+                if (hasWork) history.remapMedia(account.slot, files)
+            }
         }
         val livePrefs = rememberExpressivePreferences()
         val secretChat = isSecretDialog(target.dialogId)
@@ -269,6 +276,7 @@ private class FollowState {
             onCancelPendingOrigin = onCancelPendingOrigin,
             originPending = originPending,
             onOpenDialogWithDraft = onOpenDialogWithDraft,
+            onViewportChanged = history::updateViewport,
             onRefresh = { pinReads++; generation++ }
         )
         }
@@ -290,8 +298,71 @@ private class FollowState {
 
 // Keep these independent effects and controls out of CachedChatBody to stay below the DEX register limit.
 @Composable
+private fun HistoryViewportEffect(
+    target: ChatKey,
+    position: LazyListState,
+    displayItems: List<ChatDisplayItem>,
+    positionSettled: Boolean,
+    hasNewer: Boolean,
+    pinnedAnchorId: Int,
+    onViewportChanged: ((HistoryViewport) -> Unit)?
+) {
+    val latestItems by rememberUpdatedState(displayItems)
+    val latestPinned by rememberUpdatedState(pinnedAnchorId)
+    val latestOnViewport by rememberUpdatedState(onViewportChanged)
+    var lastAnchor by remember(target) { mutableStateOf<Pair<Any?, Int>>(null to 0) }
+    var lastFirstKey by remember(target) { mutableStateOf<Any?>(null) }
+
+    LaunchedEffect(position, target, positionSettled) {
+        if (!positionSettled) return@LaunchedEffect
+        snapshotFlow {
+            val items = latestItems
+            val layout = position.layoutInfo
+            val visible = layout.visibleItemsInfo
+            val firstRow = visible.firstOrNull { it.index == position.firstVisibleItemIndex }
+            val anchorKey = firstRow?.key
+            val anchorOffset = position.firstVisibleItemScrollOffset
+            val visibleIds = HashSet<Int>(visible.size)
+            for (info in visible) {
+                val item = items.getOrNull(info.index)?.takeIf { it.key == info.key } ?: continue
+                visibleIds.addAll(item.allIds)
+            }
+            val anchorId = (anchorKey as? Int) ?: items.getOrNull(position.firstVisibleItemIndex)?.lead?.id ?: 0
+            Triple(anchorKey to anchorOffset, items.firstOrNull()?.key, HistoryViewport(anchorId, visibleIds, latestPinned))
+        }.collect { (anchor, firstKey, viewport) ->
+            if (anchor.first != null) lastAnchor = anchor
+            lastFirstKey = firstKey
+            latestOnViewport?.invoke(viewport)
+        }
+    }
+
+    LaunchedEffect(pinnedAnchorId) {
+        if (!positionSettled) return@LaunchedEffect
+        val items = latestItems
+        val anchorId = (position.readingPlace().first as? Int) ?: items.getOrNull(position.firstVisibleItemIndex)?.lead?.id ?: 0
+        val visibleIds = position.layoutInfo.visibleItemsInfo.flatMapTo(HashSet()) { info ->
+            items.getOrNull(info.index)?.takeIf { it.key == info.key }?.allIds.orEmpty()
+        }
+        latestOnViewport?.invoke(HistoryViewport(anchorId, visibleIds, pinnedAnchorId))
+    }
+
+    LaunchedEffect(displayItems.firstOrNull()?.key, positionSettled) {
+        val newFirstKey = displayItems.firstOrNull()?.key
+        val prevFirstKey = lastFirstKey
+        val (anchorKey, anchorOffset) = lastAnchor
+        if (!positionSettled || prevFirstKey == null || newFirstKey == null || newFirstKey == prevFirstKey) return@LaunchedEffect
+        if (anchorKey == null || position.isScrollInProgress) return@LaunchedEffect
+        if (!hasNewer && anchorKey == prevFirstKey && anchorOffset == 0) return@LaunchedEffect
+        if (position.readingPlace().first != anchorKey) {
+            val newIdx = displayItems.indexOfFirst { it.key == anchorKey }
+            if (newIdx >= 0) position.scrollToItem(newIdx, anchorOffset)
+        }
+    }
+}
+
+@Composable
 private fun HistoryPrefetchEffect(
-    target: ChatKey, position: LazyListState, messageCount: Int, shownCount: Int, positionSettled: Boolean,
+    target: ChatKey, position: LazyListState, newestId: Int?, oldestId: Int?, shownCount: Int, positionSettled: Boolean,
     hasOlder: Boolean, hasNewer: Boolean, loading: Boolean, filling: HistoryPage?,
     onOlder: () -> Unit, onNewer: () -> Unit
 ) {
@@ -302,27 +373,26 @@ private fun HistoryPrefetchEffect(
         derivedStateOf { position.layoutInfo.run { (visibleItemsInfo.lastOrNull()?.index ?: 0) + PREFETCH_ROWS >= totalItemsCount } }
     }
     val nearNewer by remember(position) { derivedStateOf { position.firstVisibleItemIndex < PREFETCH_ROWS } }
-    var olderAskedAt by remember(target) { mutableIntStateOf(-1) }
-    var newerAskedAt by remember(target) { mutableIntStateOf(-1) }
+    val tracker = remember(target) { HistoryPrefetchTracker() }
+    var retryNonce by remember(target) { mutableIntStateOf(0) }
     val hidden = remember(target) { HiddenPages() }
-    LaunchedEffect(nearOlder, nearNewer, hasOlder, hasNewer, messageCount, shownCount, positionSettled, loading, filling, olderAskedAt, newerAskedAt) {
-        if (!positionSettled || loading || filling != null || messageCount == 0) return@LaunchedEffect
+    val boundaryKey = ((newestId ?: 0).toLong() shl 32) xor ((oldestId ?: 0).toLong() and 0xffffffffL)
+    LaunchedEffect(nearOlder, nearNewer, hasOlder, hasNewer, newestId, oldestId, shownCount, positionSettled, loading, filling, retryNonce) {
+        if (!positionSettled || loading || filling != null || newestId == null || oldestId == null) return@LaunchedEffect
         val newer = nearNewer && hasNewer
         val older = nearOlder && hasOlder
-        if ((newer || older) && !hidden.goOn(messageCount, shownCount)) {
+        if ((newer || older) && !hidden.goOn(boundaryKey, shownCount)) {
             snapshotFlow { position.isScrollInProgress }.first { it }
             hidden.askedForMore()
         }
-        if (newer && newerAskedAt != messageCount) {
-            newerAskedAt = messageCount
+        if (newer && tracker.shouldAskNewer(newestId)) {
             requestNewer()
-        } else if (older && olderAskedAt != messageCount) {
-            olderAskedAt = messageCount
+        } else if (older && tracker.shouldAskOlder(oldestId)) {
             requestOlder()
         } else if (newer || older) {
             delay(PAGE_RETRY_MS)
-            newerAskedAt = -1
-            olderAskedAt = -1
+            tracker.reset()
+            retryNonce++
         }
     }
 }
@@ -562,6 +632,7 @@ private fun ChatCacheFailure(onRetry: () -> Unit) {
     /** Goes to a person or a chat that a message names, or to a message there. */
     onOpenPeer: ((dialogId: Long, messageId: Int) -> Unit)? = null,
     onOpenDialogWithDraft: ((ChatSelection) -> Unit)? = null,
+    onViewportChanged: ((HistoryViewport) -> Unit)? = null,
     onRefresh: () -> Unit
 ) {
     ChatBodyInputs(
@@ -615,6 +686,7 @@ private fun ChatCacheFailure(onRetry: () -> Unit) {
         onBotCallback = onBotCallback,
         onOpenPeer = onOpenPeer,
         onOpenDialogWithDraft = onOpenDialogWithDraft,
+        onViewportChanged = onViewportChanged,
         onRefresh = onRefresh
     ).ChatContent(Modifier.weight(1f))
 }
@@ -672,6 +744,7 @@ private class ChatBodyInputs(
     val onBotCallback: (suspend (CachedMessage, ByteArray) -> BotCallbackResult)?,
     val onOpenPeer: ((dialogId: Long, messageId: Int) -> Unit)?,
     val onOpenDialogWithDraft: ((ChatSelection) -> Unit)?,
+    val onViewportChanged: ((HistoryViewport) -> Unit)?,
     val onRefresh: () -> Unit
 )
 
@@ -1263,8 +1336,9 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             }
         }
     }
+    HistoryViewportEffect(target, position, displayItems, positionSettled, hasNewer, screen.jump?.id ?: focusedMatchId ?: 0, onViewportChanged)
     // Where all that is loaded is hidden, there is no row to settle on.
-    HistoryPrefetchEffect(target, position, messages.size, visibleMessages.size,
+    HistoryPrefetchEffect(target, position, messages.firstOrNull()?.id, messages.lastOrNull()?.id, visibleMessages.size,
         if (visibleMessages.isEmpty()) result?.isSuccess == true && screen.jump == null else positionSettled,
         hasOlder, hasNewer, loading, filling, onOlder, onNewer)
     viewer?.let {

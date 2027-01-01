@@ -145,7 +145,11 @@ internal fun ColumnScope.ChannelCommentsScreen(
     val metadata = remember(target) { PermissionMetadata() }
     val permissions = rememberChatPermissions(target, metadata)
     var mediaRevision by remember(target) { mutableIntStateOf(0) }
-    var generation by rememberChatNotificationGeneration(target.account, target.dialogId) { mediaRevision++ }
+    val pendingMedia = remember(target) { PendingMediaRemap() }
+    var generation by rememberChatNotificationGeneration(target.account, target.dialogId) { files ->
+        pendingMedia.add(files)
+        mediaRevision++
+    }
     val active = remember(generation, destination.selection.account) { destination.selection.account.isCurrent() }
     if (!active) { LaunchedEffect(Unit) { onAccountGone() }; return }
     val mediaActive = LocalChatMediaActive.current
@@ -159,7 +163,10 @@ internal fun ColumnScope.ChannelCommentsScreen(
         if (generation > 0 && history.initialized) history.refresh()
     }
     LaunchedEffect(mediaRevision) {
-        if (mediaRevision > 0 && history.initialized) history.remapMedia(target.account.slot)
+        if (mediaRevision > 0 && history.initialized) {
+            val (hasWork, files) = pendingMedia.drain()
+            if (hasWork) history.remapMedia(target.account.slot, files)
+        }
     }
     SyncHistoryEffect(target, history, position, mediaActive, opening)
     PermissionStatus(permissions)
@@ -204,6 +211,7 @@ internal fun ColumnScope.ChannelCommentsScreen(
         confirmBeforeSend = livePrefs.confirmBeforeSend,
         autoMarkReadEnabled = livePrefs.autoMarkRead,
         onContentSeen = seenContent::report,
+        onViewportChanged = history::updateViewport,
         onRefresh = { generation++ }
     )
 }

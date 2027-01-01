@@ -137,20 +137,49 @@ internal val CHAT_OBSERVED_EVENTS: IntArray get() = intArrayOf(
     NotificationCenter.didUpdatePollResults, NotificationCenter.didLoadPinnedMessages, NotificationCenter.pinnedInfoDidLoad
 )
 
+/** Extracts the loaded/failed file identifier from NotificationCenter.fileLoaded / fileLoadFailed args. */
+internal fun mediaEventFileName(id: Int, args: Array<out Any?>): String? {
+    if (id != NotificationCenter.fileLoaded && id != NotificationCenter.fileLoadFailed) return null
+    val first = (args.getOrNull(0) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    if (first != null) return first.substringAfterLast('/')
+    val file = args.getOrNull(1) as? java.io.File
+    return file?.name?.takeIf { it.isNotEmpty() }
+}
+
+/** Coalesces media file identifiers across debounce ticks without losing events while a remap is in flight. */
+internal class PendingMediaRemap {
+    private val lock = Any()
+    private val files = LinkedHashSet<String>()
+    private var wildcard = false
+
+    fun add(batch: Set<String>?) = synchronized(lock) {
+        if (batch.isNullOrEmpty()) wildcard = true else files.addAll(batch)
+    }
+
+    fun drain(): Pair<Boolean, Set<String>?> = synchronized(lock) {
+        if (!wildcard && files.isEmpty()) return false to null
+        val result = if (wildcard) null else HashSet(files)
+        files.clear()
+        wildcard = false
+        true to result
+    }
+}
+
 /**
  * P0-6: shared NotificationCenter observer for normal chats and channel comment threads. Returns the
- * generation counter (callers may also bump it); media-only events go to [onMediaChanged] instead of
- * triggering a full SQLite reload.
+ * generation counter (callers may also bump it); media-only events go to [onMediaChanged] with the
+ * coalesced file identifiers (or null for a wildcard fallback) instead of triggering a full SQLite reload.
  */
 @Composable
 internal fun rememberChatNotificationGeneration(
     account: DialogAccount,
     dialogId: Long,
-    onMediaChanged: (() -> Unit)? = null
+    onMediaChanged: ((Set<String>?) -> Unit)? = null
 ): MutableIntState {
     val generation = remember(account, dialogId) { mutableIntStateOf(0) }
     val pulse = remember(account, dialogId) { Channel<Unit>(Channel.CONFLATED) }
     val mediaPulse = remember(account, dialogId) { Channel<Unit>(Channel.CONFLATED) }
+    val pendingMedia = remember(account, dialogId) { PendingMediaRemap() }
     val latestMedia by rememberUpdatedState(onMediaChanged)
     LaunchedEffect(pulse) {
         for (ignored in pulse) {
@@ -161,8 +190,10 @@ internal fun rememberChatNotificationGeneration(
     LaunchedEffect(mediaPulse) {
         for (ignored in mediaPulse) {
             delay(250)
+            val (hasWork, changedFiles) = pendingMedia.drain()
+            if (!hasWork) continue
             val handler = latestMedia
-            if (handler != null) handler() else generation.intValue++
+            if (handler != null) handler(changedFiles) else generation.intValue++
         }
     }
     DisposableEffect(account, dialogId) {
@@ -171,7 +202,11 @@ internal fun rememberChatNotificationGeneration(
         val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
             when (classifyChatEvent(id, args, dialogId)) {
                 ChatEventKind.Reload -> pulse.trySend(Unit)
-                ChatEventKind.Media -> mediaPulse.trySend(Unit)
+                ChatEventKind.Media -> {
+                    val fileName = mediaEventFileName(id, args)
+                    pendingMedia.add(fileName?.let(::setOf))
+                    mediaPulse.trySend(Unit)
+                }
                 ChatEventKind.Ignore -> Unit
             }
         }

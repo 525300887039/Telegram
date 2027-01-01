@@ -102,7 +102,7 @@ private fun mediaPage(size: Int, editedId: Int): ReadingPage {
     })
 }
 
-private suspend fun SQLiteDatabase.writeRows(key: ChatKey, count: Int, change: Change) {
+private suspend fun SQLiteDatabase.writeRows(key: ChatKey, count: Int, change: Change, editedId: Int = count / 2) {
     if (change == Change.Mount) {
         executeFast("CREATE TABLE messages_v2(mid INTEGER PRIMARY KEY, uid INTEGER, date INTEGER, out INTEGER, " +
             "ttl INTEGER DEFAULT 0, data BLOB, send_state INTEGER DEFAULT 0)").stepThis().dispose()
@@ -112,7 +112,7 @@ private suspend fun SQLiteDatabase.writeRows(key: ChatKey, count: Int, change: C
     }
     val range = when (change) {
         Change.Mount -> 1..count
-        Change.Refresh -> (count / 2)..(count / 2)
+        Change.Refresh -> editedId..editedId
         Change.Insert -> (count + 1)..(count + 1)
     }
     val insert = executeFast("REPLACE INTO messages_v2(mid, uid, date, out, data) VALUES(?, ?, ?, ?, ?)")
@@ -139,18 +139,34 @@ private suspend fun SQLiteDatabase.writeRows(key: ChatKey, count: Int, change: C
     } finally { insert.dispose() }
 }
 
-private suspend fun CachedHistory.readPage(size: Int, change: Change): ReadingPage {
+private suspend fun CachedHistory.readPage(count: Int, change: Change): ReadingPage {
+    val windowCap = minOf(count, HISTORY_MAX_WINDOW)
     if (change == Change.Mount) {
+        // Traverse the full history to verify bounded sliding-window eviction with no duplicates.
         open()
-        repeat(size / 100 - 1) {
+        repeat(count / HISTORY_PAGE_SIZE - 1) {
             currentCoroutineContext().ensureActive()
             failure?.let { throw it }
             check(hasOlder)
             older()
+            check(messages.size <= HISTORY_MAX_WINDOW && messages.zipWithNext().all { (a, b) -> a.id == b.id + 1 })
+        }
+        failure?.let { throw it }
+        check(!hasOlder && hasNewer == (count > HISTORY_MAX_WINDOW) && messages.size == windowCap && messages.last().id == 1)
+        if (count > HISTORY_MAX_WINDOW) {
+            // Return to the newest capped window so Mount/Refresh/Insert measure bounded steady-state performance.
+            open()
+            repeat((windowCap / HISTORY_PAGE_SIZE) - 1) {
+                currentCoroutineContext().ensureActive()
+                older()
+            }
         }
     } else refresh()
     failure?.let { throw it }
-    check(!hasOlder && !hasNewer && messages.size == size && messages.indices.all { messages[it].id == size - it })
+    val newestId = if (change == Change.Insert) count + 1 else count
+    val expectedSize = minOf(newestId, HISTORY_MAX_WINDOW)
+    check(hasOlder == (newestId > HISTORY_MAX_WINDOW) && !hasNewer && messages.size == expectedSize &&
+        messages.indices.all { messages[it].id == newestId - it })
     return ReadingPage(messages)
 }
 
@@ -296,14 +312,16 @@ private suspend fun ReadOnlyDialogsCheck.readWindow(activity: Activity, view: Co
         // Only the instrumentation thread owns the synthetic database. The UI observes immutable page
         // snapshots, never the in-progress CachedHistory mutations, so preparation and rendering do not overlap.
         val history = db?.let { database -> CachedHistory(read = { readCachedMessages(database, target, it) }) }
+        val windowSize = if (media) count else minOf(count, HISTORY_MAX_WINDOW)
+        val editedId = if (media) count / 2 else count - windowSize / 2
         for (change in Change.entries) {
             val mount = change == Change.Mount
-            val size = if (change == Change.Insert) count + 1 else count
+            val size = if (media) { if (change == Change.Insert) count + 1 else count } else minOf(if (change == Change.Insert) count + 1 else count, HISTORY_MAX_WINDOW)
             val before = if (mount) null else withContext(Dispatchers.Main) { position.point() }
             val start = now()
-            db?.writeRows(target, count, change)
+            db?.writeRows(target, count, change, editedId)
             val prepared = now()
-            val page = history?.readPage(size, change) ?: mediaPage(size, if (mount) 0 else count / 2)
+            val page = history?.readPage(count, change) ?: mediaPage(size, if (mount) 0 else editedId)
             val ready = now()
             var layoutObserved = 0L
             val after = withContext(Dispatchers.Main.immediate) {
@@ -316,7 +334,7 @@ private suspend fun ReadOnlyDialogsCheck.readWindow(activity: Activity, view: Co
                                 ExpressiveProfileScreen(profile, actions, checkNotNull(shown.repository), visit = visit)
                             } else {
                                 CachedChatBody(target, Result.success(shown.messages), checkNotNull(store),
-                                    position = chat, onRefresh = {})
+                                    position = chat, onViewportChanged = history?.let { it::updateViewport }, onRefresh = {})
                                 SideEffect { shown.applied = true }
                             }
                         }
@@ -346,14 +364,15 @@ private suspend fun ReadOnlyDialogsCheck.readWindow(activity: Activity, view: Co
             if (mount) {
                 check(after == Point(keyOf(count), 0, headers)) { "$label 初始位置异常 $after" }
                 verifyVisible(count, false)
+                val centerIndex = headers + windowSize / 2
                 val center = withContext(Dispatchers.Main.immediate) {
-                    position.scrollToItem(headers + count / 2, OFFSET_PX)
+                    position.scrollToItem(centerIndex, OFFSET_PX)
                     nextTick()
                     nextTick()
                     position.point()
                 }
-                check(center == Point(keyOf(count / 2), OFFSET_PX, headers + count / 2)) { "$label 定位失败 $center" }
-                verifyVisible(count / 2, false)
+                check(center == Point(keyOf(editedId), OFFSET_PX, centerIndex)) { "$label 定位失败 $center" }
+                verifyVisible(editedId, false)
                 record("phase=beforeScroll anchor=$center")
                 val (turn, stats, sampled) = position.measureMotion(activity.window, stepPx)
                 complete = sampled
@@ -364,7 +383,7 @@ private suspend fun ReadOnlyDialogsCheck.readWindow(activity: Activity, view: Co
                 val expected = checkNotNull(before)
                 val shift = if (change == Change.Insert) 1 else 0
                 check(after == expected.copy(index = expected.index + shift)) { "$label $change 阅读位置变化 $before -> $after" }
-                verifyVisible(count / 2, true)
+                verifyVisible(editedId, true)
             }
         }
         withContext(Dispatchers.Main.immediate) {

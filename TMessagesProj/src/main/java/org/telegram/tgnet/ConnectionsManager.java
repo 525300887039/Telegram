@@ -6,7 +6,6 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.InstallSourceInfo;
 import android.content.pm.PackageInfo;
-import android.os.AsyncTask;
 import android.os.Build;
 import android.os.SystemClock;
 import android.text.TextUtils;
@@ -71,10 +70,13 @@ import java.util.TimeZone;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.net.ssl.SSLException;
@@ -136,11 +138,12 @@ public class ConnectionsManager extends BaseController {
     private AtomicInteger lastRequestToken = new AtomicInteger(1);
     private int appResumeCount;
 
-    private static AsyncTask currentTask;
+    private static Future<?> currentTask;
 
     private static HashMap<String, ResolveHostByNameTask> resolvingHostnameTasks = new HashMap<>();
 
     public static final Executor DNS_THREAD_POOL_EXECUTOR;
+    private static final ExecutorService DNS_EXECUTOR_SERVICE;
     public static final int CPU_COUNT = Runtime.getRuntime().availableProcessors();
     private static final int CORE_POOL_SIZE = Math.max(2, Math.min(CPU_COUNT - 1, 4));
     private static final int MAXIMUM_POOL_SIZE = CPU_COUNT * 2 + 1;
@@ -150,7 +153,7 @@ public class ConnectionsManager extends BaseController {
         private final AtomicInteger mCount = new AtomicInteger(1);
 
         public Thread newThread(Runnable r) {
-            return new Thread(r, "DnsAsyncTask #" + mCount.getAndIncrement());
+            return new Thread(r, "DnsTask #" + mCount.getAndIncrement());
         }
     };
 
@@ -159,6 +162,7 @@ public class ConnectionsManager extends BaseController {
     static {
         ThreadPoolExecutor threadPoolExecutor = new ThreadPoolExecutor(CORE_POOL_SIZE, MAXIMUM_POOL_SIZE, KEEP_ALIVE_SECONDS, TimeUnit.SECONDS, sPoolWorkQueue, sThreadFactory);
         threadPoolExecutor.allowCoreThreadTimeOut(true);
+        DNS_EXECUTOR_SERVICE = threadPoolExecutor;
         DNS_THREAD_POOL_EXECUTOR = threadPoolExecutor;
     }
 
@@ -939,17 +943,17 @@ public class ConnectionsManager extends BaseController {
                         FileLog.d("start mozilla txt task");
                     }
                     MozillaDnsLoadTask task = new MozillaDnsLoadTask(currentAccount);
-                    task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
+                    Future<?> future = task.execute(DNS_EXECUTOR_SERVICE);
                     FileLog.d("9. currentTask = mozilla");
-                    currentTask = task;
+                    currentTask = future;
                 } else {
                     if (BuildVars.LOGS_ENABLED) {
                         FileLog.d("start google txt task");
                     }
                     GoogleDnsLoadTask task = new GoogleDnsLoadTask(currentAccount);
-                    task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
+                    Future<?> future = task.execute(DNS_EXECUTOR_SERVICE);
                     FileLog.d("11. currentTask = dnstxt");
-                    currentTask = task;
+                    currentTask = future;
                 }
             });
         });
@@ -969,7 +973,7 @@ public class ConnectionsManager extends BaseController {
                 if (task == null) {
                     task = new ResolveHostByNameTask(hostName);
                     try {
-                        task.executeOnExecutor(DNS_THREAD_POOL_EXECUTOR, null, null, null);
+                        task.execute(DNS_THREAD_POOL_EXECUTOR);
                     } catch (Throwable e) {
                         FileLog.e(e);
                         native_onHostNameResolved(hostName, address, "");
@@ -1197,13 +1201,12 @@ public class ConnectionsManager extends BaseController {
         return USE_IPV4_ONLY;
     }
 
-    private static class ResolveHostByNameTask extends AsyncTask<Void, Void, ResolvedDomain> {
+    private static class ResolveHostByNameTask {
 
         private ArrayList<Long> addresses = new ArrayList<>();
         private String currentHostName;
 
         public ResolveHostByNameTask(String hostName) {
-            super();
             currentHostName = hostName;
         }
 
@@ -1214,7 +1217,19 @@ public class ConnectionsManager extends BaseController {
             addresses.add(address);
         }
 
-        protected ResolvedDomain doInBackground(Void... voids) {
+        public void execute(Executor executor) {
+            executor.execute(() -> {
+                ResolvedDomain result = null;
+                try {
+                    result = doInBackground();
+                } finally {
+                    final ResolvedDomain finalResult = result;
+                    AndroidUtilities.runOnUIThread(() -> onPostExecute(finalResult));
+                }
+            });
+        }
+
+        protected ResolvedDomain doInBackground() {
             ByteArrayOutputStream outbuf = null;
             InputStream httpConnectionStream = null;
             boolean done = false;
@@ -1286,7 +1301,6 @@ public class ConnectionsManager extends BaseController {
             return null;
         }
 
-        @Override
         protected void onPostExecute(final ResolvedDomain result) {
             if (result != null) {
                 dnsCache.put(currentHostName, result);
@@ -1302,17 +1316,35 @@ public class ConnectionsManager extends BaseController {
         }
     }
 
-    private static class GoogleDnsLoadTask extends AsyncTask<Void, Void, NativeByteBuffer> {
+    private static class GoogleDnsLoadTask {
 
         private int currentAccount;
         private int responseDate;
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
 
         public GoogleDnsLoadTask(int instance) {
-            super();
             currentAccount = instance;
         }
 
-        protected NativeByteBuffer doInBackground(Void... voids) {
+        public Future<?> execute(ExecutorService executor) {
+            return executor.submit(() -> {
+                NativeByteBuffer result = null;
+                try {
+                    if (!isCancelled()) {
+                        result = doInBackground();
+                    }
+                } finally {
+                    final NativeByteBuffer finalResult = result;
+                    Utilities.stageQueue.postRunnable(() -> onComplete(finalResult));
+                }
+            });
+        }
+
+        protected boolean isCancelled() {
+            return cancelled.get() || Thread.currentThread().isInterrupted();
+        }
+
+        protected NativeByteBuffer doInBackground() {
             ByteArrayOutputStream outbuf = null;
             InputStream httpConnectionStream = null;
             try {
@@ -1401,38 +1433,53 @@ public class ConnectionsManager extends BaseController {
             return null;
         }
 
-        @Override
-        protected void onPostExecute(final NativeByteBuffer result) {
-            Utilities.stageQueue.postRunnable(() -> {
-                FileLog.d("3. currentTask = null, result = " + result);
-                currentTask = null;
-                if (result != null) {
-                    native_applyDnsConfig(currentAccount, result.address, AccountInstance.getInstance(currentAccount).getUserConfig().getClientPhone(), responseDate);
-                } else {
-                    if (BuildVars.LOGS_ENABLED) {
-                        FileLog.d("failed to get google result");
-                        FileLog.d("start mozilla task");
-                    }
-                    MozillaDnsLoadTask task = new MozillaDnsLoadTask(currentAccount);
-                    task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
-                    FileLog.d("4. currentTask = mozilla");
-                    currentTask = task;
+        private void onComplete(final NativeByteBuffer result) {
+            FileLog.d("3. currentTask = null, result = " + result);
+            currentTask = null;
+            if (result != null) {
+                native_applyDnsConfig(currentAccount, result.address, AccountInstance.getInstance(currentAccount).getUserConfig().getClientPhone(), responseDate);
+            } else {
+                if (BuildVars.LOGS_ENABLED) {
+                    FileLog.d("failed to get google result");
+                    FileLog.d("start mozilla task");
                 }
-            });
+                MozillaDnsLoadTask task = new MozillaDnsLoadTask(currentAccount);
+                Future<?> future = task.execute(DNS_EXECUTOR_SERVICE);
+                FileLog.d("4. currentTask = mozilla");
+                currentTask = future;
+            }
         }
     }
 
-    private static class MozillaDnsLoadTask extends AsyncTask<Void, Void, NativeByteBuffer> {
+    private static class MozillaDnsLoadTask {
 
         private int currentAccount;
         private int responseDate;
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
 
         public MozillaDnsLoadTask(int instance) {
-            super();
             currentAccount = instance;
         }
 
-        protected NativeByteBuffer doInBackground(Void... voids) {
+        public Future<?> execute(ExecutorService executor) {
+            return executor.submit(() -> {
+                NativeByteBuffer result = null;
+                try {
+                    if (!isCancelled()) {
+                        result = doInBackground();
+                    }
+                } finally {
+                    final NativeByteBuffer finalResult = result;
+                    Utilities.stageQueue.postRunnable(() -> onComplete(finalResult));
+                }
+            });
+        }
+
+        protected boolean isCancelled() {
+            return cancelled.get() || Thread.currentThread().isInterrupted();
+        }
+
+        protected NativeByteBuffer doInBackground() {
             ByteArrayOutputStream outbuf = null;
             InputStream httpConnectionStream = null;
             try {
@@ -1522,19 +1569,16 @@ public class ConnectionsManager extends BaseController {
             return null;
         }
 
-        @Override
-        protected void onPostExecute(final NativeByteBuffer result) {
-            Utilities.stageQueue.postRunnable(() -> {
-                FileLog.d("5. currentTask = null");
-                currentTask = null;
-                if (result != null) {
-                    native_applyDnsConfig(currentAccount, result.address, AccountInstance.getInstance(currentAccount).getUserConfig().getClientPhone(), responseDate);
-                } else {
-                    if (BuildVars.LOGS_ENABLED) {
-                        FileLog.d("failed to get mozilla txt result");
-                    }
+        private void onComplete(final NativeByteBuffer result) {
+            FileLog.d("5. currentTask = null");
+            currentTask = null;
+            if (result != null) {
+                native_applyDnsConfig(currentAccount, result.address, AccountInstance.getInstance(currentAccount).getUserConfig().getClientPhone(), responseDate);
+            } else {
+                if (BuildVars.LOGS_ENABLED) {
+                    FileLog.d("failed to get mozilla txt result");
                 }
-            });
+            }
         }
     }
 

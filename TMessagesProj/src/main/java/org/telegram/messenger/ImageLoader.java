@@ -27,7 +27,6 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
-import android.os.AsyncTask;
 import android.os.Build;
 import android.os.Environment;
 import android.os.SystemClock;
@@ -79,6 +78,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import java.util.zip.GZIPInputStream;
 
@@ -102,6 +109,31 @@ public class ImageLoader {
     public static final int CACHE_TYPE_ENCRYPTED = 2;
 
     private static final boolean DEBUG_MODE = false;
+
+    private static final int HTTP_CORE_POOL_SIZE = 10;
+    private static final int HTTP_MAXIMUM_POOL_SIZE = 10;
+    private static final int HTTP_KEEP_ALIVE_SECONDS = 30;
+    private static final ThreadPoolExecutor HTTP_THREAD_POOL_EXECUTOR;
+
+    static {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                HTTP_CORE_POOL_SIZE,
+                HTTP_MAXIMUM_POOL_SIZE,
+                HTTP_KEEP_ALIVE_SECONDS,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(128),
+                new ThreadFactory() {
+                    private final AtomicInteger count = new AtomicInteger(1);
+
+                    @Override
+                    public Thread newThread(Runnable r) {
+                        return new Thread(r, "ImageLoaderHttp #" + count.getAndIncrement());
+                    }
+                }
+        );
+        executor.allowCoreThreadTimeOut(true);
+        HTTP_THREAD_POOL_EXECUTOR = executor;
+    }
 
     private HashMap<String, Integer> bitmapUseCounts = new HashMap<>();
     private LruCache<BitmapDrawable> smallImagesMemCache;
@@ -213,7 +245,93 @@ public class ImageLoader {
         private boolean big;
     }
 
-    private class HttpFileTask extends AsyncTask<Void, Void, Boolean> {
+    static abstract class HttpTask<Result> {
+        private static final int STATE_PENDING = 0;
+        private static final int STATE_SUBMITTED = 1;
+        private static final int STATE_RUNNING = 2;
+        private static final int STATE_CANCELLED = 3;
+
+        private final AtomicInteger state = new AtomicInteger(STATE_PENDING);
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        private final AtomicBoolean callbackDispatched = new AtomicBoolean(false);
+        private volatile boolean mayInterrupt;
+        private volatile Future<?> future;
+
+        protected abstract Result doInBackground();
+
+        protected void onPostExecute(Result result) {
+        }
+
+        protected void onCancelled() {
+        }
+
+        protected void postCallback(Runnable runnable) {
+            AndroidUtilities.runOnUIThread(runnable);
+        }
+
+        public final boolean isCancelled() {
+            return cancelled.get();
+        }
+
+        public final void execute(ExecutorService executor) {
+            if (!state.compareAndSet(STATE_PENDING, STATE_SUBMITTED)) {
+                dispatchCompletionOnce(true, null);
+                return;
+            }
+            Future<?> submitted;
+            try {
+                submitted = executor.submit(() -> {
+                    if (!state.compareAndSet(STATE_SUBMITTED, STATE_RUNNING)) {
+                        return;
+                    }
+                    Result result = null;
+                    try {
+                        if (!isCancelled()) {
+                            result = doInBackground();
+                        }
+                    } finally {
+                        final Result finalResult = result;
+                        final boolean wasCancelled = isCancelled();
+                        dispatchCompletionOnce(wasCancelled, finalResult);
+                    }
+                });
+            } catch (Throwable e) {
+                state.set(STATE_PENDING);
+                throw e;
+            }
+            future = submitted;
+            if (cancelled.get()) {
+                submitted.cancel(mayInterrupt);
+            }
+        }
+
+        public final boolean cancel(boolean mayInterruptIfRunning) {
+            mayInterrupt = mayInterrupt || mayInterruptIfRunning;
+            cancelled.set(true);
+            Future<?> f = future;
+            boolean result = f != null && f.cancel(mayInterruptIfRunning);
+            if (state.compareAndSet(STATE_SUBMITTED, STATE_CANCELLED)) {
+                dispatchCompletionOnce(true, null);
+            } else {
+                state.compareAndSet(STATE_PENDING, STATE_CANCELLED);
+            }
+            return result;
+        }
+
+        private void dispatchCompletionOnce(boolean wasCancelled, Result result) {
+            if (callbackDispatched.compareAndSet(false, true)) {
+                postCallback(() -> {
+                    if (wasCancelled) {
+                        onCancelled();
+                    } else {
+                        onPostExecute(result);
+                    }
+                });
+            }
+        }
+    }
+
+    private class HttpFileTask extends HttpTask<Boolean> {
 
         private String url;
         private File tempFile;
@@ -242,7 +360,8 @@ public class ImageLoader {
             }
         }
 
-        protected Boolean doInBackground(Void... voids) {
+        @Override
+        protected Boolean doInBackground() {
             InputStream httpConnectionStream = null;
             boolean done = false;
 
@@ -406,7 +525,7 @@ public class ImageLoader {
 
         @Override
         protected void onPostExecute(Boolean result) {
-            runHttpFileLoadTasks(this, result ? 2 : 1);
+            runHttpFileLoadTasks(this, Boolean.TRUE.equals(result) ? 2 : 1);
         }
 
         @Override
@@ -415,7 +534,7 @@ public class ImageLoader {
         }
     }
 
-    private class ArtworkLoadTask extends AsyncTask<Void, Void, String> {
+    private class ArtworkLoadTask extends HttpTask<String> {
 
         private CacheImage cacheImage;
         private boolean canRetry = true;
@@ -429,7 +548,8 @@ public class ImageLoader {
             small = uri.getQueryParameter("s") != null;
         }
 
-        protected String doInBackground(Void... voids) {
+        @Override
+        protected String doInBackground() {
             ByteArrayOutputStream outbuf = null;
             InputStream httpConnectionStream = null;
             try {
@@ -541,7 +661,7 @@ public class ImageLoader {
         }
     }
 
-    private class HttpImageTask extends AsyncTask<Void, Void, Boolean> {
+    private class HttpImageTask extends HttpTask<Boolean> {
 
         private CacheImage cacheImage;
         private RandomAccessFile fileOutputStream;
@@ -573,7 +693,8 @@ public class ImageLoader {
             }
         }
 
-        protected Boolean doInBackground(Void... voids) {
+        @Override
+        protected Boolean doInBackground() {
             InputStream httpConnectionStream = null;
             boolean done = false;
 
@@ -732,7 +853,8 @@ public class ImageLoader {
 
         @Override
         protected void onPostExecute(final Boolean result) {
-            if (result || !canRetry) {
+            final boolean success = Boolean.TRUE.equals(result);
+            if (success || !canRetry) {
                 fileDidLoaded(cacheImage.url, cacheImage.finalFilePath, FileLoader.MEDIA_DIR_IMAGE);
             } else {
                 httpFileLoadError(cacheImage.url);
@@ -740,7 +862,7 @@ public class ImageLoader {
             Utilities.stageQueue.postRunnable(() -> {
                 fileProgresses.remove(cacheImage.url);
                 AndroidUtilities.runOnUIThread(() -> {
-                    if (result) {
+                    if (success) {
                         NotificationCenter.getInstance(cacheImage.currentAccount).postNotificationName(NotificationCenter.fileLoaded, cacheImage.url, cacheImage.finalFilePath);
                     } else {
                         NotificationCenter.getInstance(cacheImage.currentAccount).postNotificationName(NotificationCenter.fileLoadFailed, cacheImage.url, 2);
@@ -3519,7 +3641,7 @@ public class ImageLoader {
         while (currentHttpTasksCount < 4 && !httpTasks.isEmpty()) {
             HttpImageTask task = httpTasks.poll();
             if (task != null) {
-                task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
+                task.execute(HTTP_THREAD_POOL_EXECUTOR);
                 currentHttpTasksCount++;
             }
         }
@@ -3532,7 +3654,7 @@ public class ImageLoader {
         while (currentArtworkTasksCount < 4 && !artworkTasks.isEmpty()) {
             try {
                 ArtworkLoadTask task = artworkTasks.poll();
-                task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
+                task.execute(HTTP_THREAD_POOL_EXECUTOR);
                 currentArtworkTasksCount++;
             } catch (Throwable ignore) {
                 runArtworkTasks(false);
@@ -3659,7 +3781,7 @@ public class ImageLoader {
             }
             while (currentHttpFileLoadTasksCount < 2 && !httpFileLoadTasks.isEmpty()) {
                 HttpFileTask task = httpFileLoadTasks.poll();
-                task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
+                task.execute(HTTP_THREAD_POOL_EXECUTOR);
                 currentHttpFileLoadTasksCount++;
             }
         });

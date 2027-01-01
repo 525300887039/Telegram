@@ -8,7 +8,7 @@ internal fun checkDatabaseMigration(cache: File) {
     // Reconstruct the 12.10.1 schema (ed2ae15ae) by removing the tables and indexes added through v186.
     val tables = listOf("widget_state", "widget_heights", "onchain_offer_intents", "news_feed_messages", "news_feed_state", "dialog_filter_cache")
     val indexes = listOf("folder_pinned_date_idx_dialogs", "stickersets2_short_name", "folder_users_date_idx_dialogs")
-    val deferred = listOf("unread_idx_messages_v2", "unread_idx_messages_topics", "unsent_idx_messages_v2", "uid_type_date_mid_idx_media_topics_v2")
+    val deferred = listOf("unread_idx_messages_v2", "unread_idx_messages_topics", "unsent_idx_messages_v2", "uid_type_date_mid_idx_media_topics_v2", "mid_idx_tag_message_id")
     for (created in 0..2) {
         val file = File.createTempFile("expressive-migration-", ".db", cache)
         var db = SQLiteDatabase(file.path)
@@ -70,16 +70,19 @@ private fun checkDeferredIndexes(file: File, db: SQLiteDatabase, names: List<Str
     check(names.none(::exists))
     val legacy = "uid_type_date_mid_idx_media_topics"
     sql("CREATE INDEX $legacy ON media_topics(uid,topic_id,type,date DESC,mid DESC)")
+    val mediaTopicsIndex = names.indexOf("uid_type_date_mid_idx_media_topics_v2")
+    val mediaTopicsName = names[mediaTopicsIndex]
     // Fail CREATE after DROP, then prove reopening or retrying never needs a database reset.
-    sql("CREATE TABLE ${names.last()}(dummy INTEGER)")
-    val error = runCatching { MessagesStorage.buildDeferredIndex(db, names.lastIndex, null) }.exceptionOrNull()
+    sql("CREATE TABLE $mediaTopicsName(dummy INTEGER)")
+    val error = runCatching { MessagesStorage.buildDeferredIndex(db, mediaTopicsIndex, null) }.exceptionOrNull()
     check(error is SQLiteException && exists(legacy)) { "Failed replacement lost the previous media index: $error" }
     check(db.tryTransactionState() == 0)
-    sql("DROP TABLE ${names.last()}")
+    sql("DROP TABLE $mediaTopicsName")
     sql("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000) " +
         "INSERT INTO messages_v2(mid,uid,read_state,date,out,data) SELECT i,-77,i%4,i,0,zeroblob(128) FROM n")
     sql("INSERT INTO messages_topics(mid,uid,topic_id,date,out,read_state) SELECT mid,uid,7,date,out,read_state FROM messages_v2 WHERE mid%5=0 AND mid>0")
     sql("INSERT INTO media_topics(mid,uid,topic_id,date,type) SELECT mid,uid,topic_id,date,1 FROM messages_topics")
+    sql("INSERT INTO tag_message_id(mid,topic_id,tag,text) VALUES(42, 7, 100, 'alpha'), (42, 7, 200, 'alpha')")
     val builder = SQLiteDatabase(file.path)
     try {
         sql("BEGIN IMMEDIATE")
@@ -103,4 +106,5 @@ private fun checkDeferredIndexes(file: File, db: SQLiteDatabase, names: List<Str
     check(db.executeInt("SELECT COUNT(*) FROM messages_topics INDEXED BY unread_idx_messages_topics WHERE topic_id=7 AND out=0 AND read_state IN(0,2)") == 5000)
     check(db.executeInt("SELECT COUNT(*) FROM messages_v2 INDEXED BY unsent_idx_messages_v2 WHERE send_state IN(1,3)") == 1)
     check(db.executeInt("SELECT COUNT(*) FROM media_topics INDEXED BY uid_type_date_mid_idx_media_topics_v2 WHERE type IS NOT NULL") == 10000)
+    check(db.executeInt("SELECT COUNT(*) FROM tag_message_id INDEXED BY mid_idx_tag_message_id WHERE mid = 42") == 2)
 }

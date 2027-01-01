@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import java.io.File
 
@@ -65,11 +66,11 @@ internal fun ReadOnlyDialogsCheck.checkDailyExperience(activity: Activity) {
         DraftAttachment("/tmp/img_$i.jpg", "img_$i.jpg", "image/jpeg", MediaKind.Photo, i * 512L)
     }
     store.write(key, LocalChatDraft(text = "十图相册", submission = "sub-1").withAttachments(many))
-    check(store.flush())
+    check(runBlocking { store.flushSuspend() })
     val readMany = store.read(key)
     check(readMany.allAttachments.size == MAX_DRAFT_ATTACHMENTS && readMany.attachment == many.first() && readMany.submission == "sub-1")
-    check(runCatching { store.nextDraft(key, readMany.submission) }.isFailure && store.read(key) == readMany)
-    val cleared = store.nextDraft(key, readMany.submission, confirmedDiscard = readMany)
+    check(runCatching { runBlocking { store.nextDraft(key, readMany.submission) } }.isFailure && store.read(key) == readMany)
+    val cleared = runBlocking { store.nextDraft(key, readMany.submission, confirmedDiscard = readMany) }
     check(cleared.allAttachments.isEmpty() && cleared.attachment == null && cleared.submission.isEmpty())
     check(store.submittedCopies(key).any { it.contains("img_1.jpg") && it.contains("img_10.jpg") })
     prefs.edit().clear().commit()

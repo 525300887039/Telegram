@@ -220,7 +220,7 @@ internal fun ReadOnlyDialogsCheck.checkCachedChat(activity: Activity, restore: B
     await("body disposed") { !has("本机草稿 · 不发送或同步") }
     store.write(topic, persistent)
     store.write(root, LocalChatDraft("main draft"))
-    check(store.flush()) { "Final draft flush failed" }
+    check(runBlocking { store.flushSuspend() }) { "Final draft flush failed" }
     check(store.read(topic) == persistent)
     check(!prefs.contains(other.copy(account = DialogAccount(1, 303)).storageKey))
     progress("fixture-only state saved for fresh-process restore check")

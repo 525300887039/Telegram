@@ -11,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.runBlocking
 import org.telegram.ui.expressive.*
 import java.io.File
 
@@ -142,7 +143,7 @@ internal fun ReadOnlyDialogsCheck.checkAdaptivePerf(activity: Activity) {
     runOnMainSync { activeSelection = ChatSelection(account, 1L, longGroup, PeerKind.Group) }
     await("expanded dual-pane shows chat and keeps rail") { has("写点什么…") && has("消息") }
     store.write(chatKey, LocalChatDraft(text = "跨断点草稿保留"))
-    store.flush()
+    runBlocking { store.flushSuspend() }
     capture("expanded-chat")
 
     // Collapse to Compact -> chat detail remains active and draft is preserved

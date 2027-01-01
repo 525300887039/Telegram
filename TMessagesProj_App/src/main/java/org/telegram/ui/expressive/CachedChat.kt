@@ -780,7 +780,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         onDispose {
             latestBusiness?.syncEditedDraft(draft)
             markSynced()
-            store.flush()
+            store.flushAsync()
         }
     }
 
@@ -1930,7 +1930,24 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     }
                 }
             }
-            if (store.writeFailed) TextButton(onClick = { store.flush() }, modifier = Modifier.padding(horizontal = 12.dp)) { Text("草稿保存失败，点此重试") }
+            if (store.writeFailed) {
+                var retryingFlush by remember { mutableStateOf(false) }
+                TextButton(
+                    enabled = !retryingFlush,
+                    onClick = {
+                        if (retryingFlush) return@TextButton
+                        retryingFlush = true
+                        scope.launch {
+                            try {
+                                store.flushSuspend()
+                            } finally {
+                                retryingFlush = false
+                            }
+                        }
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                ) { Text("草稿保存失败，点此重试") }
+            }
             if (screen.tooLong) {
                 val activeLimit = composerTextLimit(target.account.slot, draft.hasAttachments)
                 Text("草稿最多 $activeLimit 字符，原内容已保留", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)

@@ -230,7 +230,9 @@ class ExpressiveActivity : FragmentActivity() {
         // The debug-study entry (also used by instrumentation) never reaches the healthy home screen,
         // so counting it would trip the breaker falsely.
         if (intent?.action != "org.telegram.messenger.DEBUG_EXPRESSIVE") {
-            runCatching { ExpressiveLauncher.guardFor(this).beginLaunch() }
+            hostScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { ExpressiveLauncher.guardFor(this@ExpressiveActivity).beginLaunch() }
+            }
         }
         ApplicationLoader.postInitApplication()
         hostScope.launch(kotlinx.coroutines.Dispatchers.IO) { runCatching { chatDrafts.pruneAfterStartup() }.onFailure { FileLog.e(it) } }
@@ -457,7 +459,7 @@ class ExpressiveActivity : FragmentActivity() {
 
     override fun onPause() {
         mediaActive = false
-        chatDrafts.flush()
+        chatDrafts.flushAsync()
         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.stopAllHeavyOperations, 4096)
         ApplicationLoader.mainInterfacePaused = true
         val current = UserConfig.selectedAccount
@@ -504,7 +506,7 @@ class ExpressiveActivity : FragmentActivity() {
         multiPermissionContinuation?.cancel(); multiPermissionContinuation = null
         hostScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
         chatBackHandler = null
-        chatDrafts.flush()
+        chatDrafts.flushAsync()
         rootComposeView = null
         super.onDestroy()
     }

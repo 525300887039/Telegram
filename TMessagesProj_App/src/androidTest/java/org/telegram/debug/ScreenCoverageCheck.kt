@@ -486,7 +486,7 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
         val disk = ChatDraftStore(prefs)
         check(prefs.edit().clear().commit())
         disk.write(cameraKey, originalDraft)
-        check(disk.flush())
+        check(runBlocking { disk.flushSuspend() })
         var updates = 0
         fun mount(owner: Activity, capture: RecoveredCameraCapture, store: ChatDraftStore) {
             var draft by mutableStateOf(store.read(cameraKey))
@@ -539,7 +539,7 @@ internal fun ReadOnlyDialogsCheck.checkScreenCoverage(activity: Activity) {
         // Only the activity's own store gets the deletion callback. The isolated receipt models
         // a duplicate delivery between the commit and that callback.
         check(reopened.hasCaptureReceipt(target, file.name))
-        check(runCatching { reopened.commitCapture(cameraKey, saved, file.name, copy) }.isFailure)
+        check(runCatching { runBlocking { reopened.commitCapture(cameraKey, saved, file.name, copy) } }.isFailure)
         check(reopened.read(cameraKey) == saved && newCopies() == listOf(File(copy.path)))
         check(captureOf(recreate(fourth)) == null) { "Consumed camera result replayed" }
     } finally {

@@ -289,7 +289,7 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
         val saved = store.read(key)
         check(saved.anchor != 0)
         runOnMainSync { mounted = false; checkNotNull(composeView(activity.window.decorView)).setContent { Text("重新打开缓存") } }
-        check(store.flush())
+        check(runBlocking { store.flushSuspend() })
         val restored = CachedHistory(read, exists = exists)
         runBlocking { restored.open(saved.anchor) }
         check(restored.messages.size <= 100 && restored.messages.first().id == saved.anchor)
@@ -339,7 +339,7 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
         progress("PASS: bounded pages, updates/deletes, position, rich text, media and draft preserved")
     } finally {
         runOnMainSync { checkNotNull(composeView(activity.window.decorView)).setContent { Text("检查完成") } }
-        store.flush(); prefs.edit().clear().commit()
+        runBlocking { store.flushSuspend() }; prefs.edit().clear().commit()
         db.close(); dbFile.delete(); picture.delete(); voice.delete()
     }
 }

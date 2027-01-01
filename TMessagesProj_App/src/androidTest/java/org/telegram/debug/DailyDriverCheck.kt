@@ -54,11 +54,11 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
         store.pruneUnreferencedAttachments(now + COPY_LIFETIME_MS, 0)
         check(store.read(key) == pending && store.keptRecording(key)?.file == voice.file && file.isFile)
         check(store.submittedCopies(key).isEmpty())
-        check(store.endSubmission(key, "token", failed = false))
+        check(runBlocking { store.endSubmission(key, "token", failed = false) })
         check(store.read(key).text == "下一条" && store.submittedCopies(key).isEmpty())
         for (target in listOf(secret, other, key)) {
             store.write(target, pending.copy(noHistory = target == other))
-            check(store.nextDraft(target, "token", now, confirmedDiscard = store.read(target)).text == "下一条")
+            check(runBlocking { store.nextDraft(target, "token", now, confirmedDiscard = store.read(target)) }.text == "下一条")
             check(store.submittedCopies(target, now).isEmpty() == (target != key))
         }
         val copy = checkNotNull(prefs.getString("${key.storageKey}:sent:token", null))
@@ -66,7 +66,7 @@ internal fun ReadOnlyDialogsCheck.checkDailyDriver(activity: Activity) {
         store.write(key, pending)
         check(store.submittedCopies(key, now + COPY_LIFETIME_MS).isEmpty())
         store.write(other, pending)
-        store.nextDraft(other, "token", confirmedDiscard = pending)
+        runBlocking { store.nextDraft(other, "token", confirmedDiscard = pending) }
         store.clearSubmittedCopies(key)
         check(store.submittedCopies(other).isNotEmpty())
         store.clearSubmittedCopies(key, allTopics = true)
@@ -368,7 +368,7 @@ private fun checkDraftRecovery(key: ChatKey, store: ChatDraftStore, file: DraftA
     val second = file.copy(name = "B.png", kind = MediaKind.Photo)
     val original = LocalChatDraft("相册说明", replyId = 7, entitySpans = listOf(ComposerEntitySpan(0, 2, ComposerFormatStyle.Bold)))
         .withAttachments(listOf(first, second))
-    fun begin(token: String) = store.beginSubmission(key, original.copy(submission = token, nextText = "下一条"))
+    fun begin(token: String) = runBlocking { store.beginSubmission(key, original.copy(submission = token, nextText = "下一条")) }
     fun row(token: String, index: Int) = TLRPC.TL_message().apply {
         id = -44 - index
         dialog_id = key.dialogId
@@ -380,18 +380,18 @@ private fun checkDraftRecovery(key: ChatKey, store: ChatDraftStore, file: DraftA
         val pending = store.read(key)
         val review = store.recovery(key, token)
         check(!review.canRestore && review.hint()?.contains("重试") != true)
-        check(runCatching { store.restoreUnsubmitted(key, token) }.isFailure)
-        check(!store.endSubmission(key, token, failed = true) && store.read(key) == pending)
+        check(runCatching { runBlocking { store.restoreUnsubmitted(key, token) } }.isFailure)
+        check(!runBlocking { store.endSubmission(key, token, failed = true) } && store.read(key) == pending)
     }
     begin("before")
     check(store.recovery(key, "before").canRestore)
     locked("stale")
-    store.restoreUnsubmitted(key, "before")
+    runBlocking { store.restoreUnsubmitted(key, "before") }
     check(store.read(key) == original.copy(text = "相册说明\n下一条"))
     fun keepPending(token: String) {
         val previous = store.read(key)
         val before = prefs.all.toMap()
-        check(runCatching { store.nextDraft(key, token) }.isFailure && prefs.all == before &&
+        check(runCatching { runBlocking { store.nextDraft(key, token) } }.isFailure && prefs.all == before &&
             ChatDraftStore(prefs).read(key) == previous && previous.allAttachments == original.allAttachments) {
             "Uncertain $token lost its submission lock or attachments without explicit confirmation"
         }
@@ -402,16 +402,16 @@ private fun checkDraftRecovery(key: ChatKey, store: ChatDraftStore, file: DraftA
     locked("stale-marker")
     keepPending("stale-marker")
     val snapshot = store.read(key)
-    check(runCatching { store.nextDraft(key, "stale-marker", confirmedDiscard = snapshot.copy(nextText = "过期")) }.isFailure)
+    check(runCatching { runBlocking { store.nextDraft(key, "stale-marker", confirmedDiscard = snapshot.copy(nextText = "过期")) } }.isFailure)
     check(store.read(key) == snapshot)
     check(prefs.edit().remove("${key.storageKey}:handoff").commit())
-    check(runCatching { store.nextDraft(key, "stale-marker", confirmedDiscard = snapshot) }.isFailure)
-    check(store.nextDraft(key, "stale-marker") == LocalChatDraft("下一条", attachment = second))
+    check(runCatching { runBlocking { store.nextDraft(key, "stale-marker", confirmedDiscard = snapshot) } }.isFailure)
+    check(runBlocking { store.nextDraft(key, "stale-marker") } == LocalChatDraft("下一条", attachment = second))
     begin("observed")
     store.noteHandoff(key, "observed")
     locked("observed")
     keepPending("observed")
-    check(store.nextDraft(key, "observed", confirmedDiscard = store.read(key)) == LocalChatDraft("下一条"))
+    check(runBlocking { store.nextDraft(key, "observed", confirmedDiscard = store.read(key)) } == LocalChatDraft("下一条"))
 
     begin("damaged")
     val journal = "${key.storageKey}:dispatch"
@@ -435,16 +435,16 @@ private fun checkDraftRecovery(key: ChatKey, store: ChatDraftStore, file: DraftA
         if (ack) store.recordReceipt(key, token, arrayOf(-44, 31, a, key.dialogId, 0L, 0, false))
         locked(token)
         check(store.recovery(key, token).attempted == 1)
-        val remaining = store.nextDraft(key, token)
+        val remaining = runBlocking { store.nextDraft(key, token) }
         check(remaining == LocalChatDraft("下一条", attachment = second) && store.read(key) == remaining) { "Only B and the next text should survive" }
     }
     begin("entire")
     check(store.checkpoint(key, "entire", listOf(row("entire", 0), row("entire", 1))))
-    check(store.nextDraft(key, "entire") == LocalChatDraft("下一条"))
+    check(runBlocking { store.nextDraft(key, "entire") } == LocalChatDraft("下一条"))
     begin("invalid")
     check(!store.checkpoint(key, "invalid", listOf(row("invalid", 0), row("other", 1))))
     check(store.dispatchEntries(key, "invalid").none { it.localId != 0 })
-    store.restoreUnsubmitted(key, "invalid")
+    runBlocking { store.restoreUnsubmitted(key, "invalid") }
 }
 
 private fun checkSubmissionRows(folder: File, key: ChatKey, store: ChatDraftStore) {
@@ -528,12 +528,12 @@ private fun checkSubmissionRows(folder: File, key: ChatKey, store: ChatDraftStor
         check(!hasStoredSubmission(db, key, "one", -44, 3, 1234L, 31))
         val partial = DraftAttachment(paths[0].path, paths[0].name, "audio/ogg", MediaKind.Voice, paths[0].length())
         val pending = LocalChatDraft("部分相册", submission = "partial", attachment = partial)
-        store.beginSubmission(key, pending)
+        runBlocking { store.beginSubmission(key, pending) }
         val queuedRow = TLRPC.TL_message().apply { id = -44; random_id = 44; out = true; dialog_id = key.dialogId; params = hashMapOf("expressive_submission" to "partial", "expressive_album_index" to "0") }
         check(store.checkpoint(key, "partial", listOf(queuedRow)))
-        check(!store.endSubmission(key, "partial", failed = true) && store.read(key).submission == "partial")
-        check(runCatching { store.restoreUnsubmitted(key, "partial") }.isFailure)
-        store.nextDraft(key, "partial")
+        check(!runBlocking { store.endSubmission(key, "partial", failed = true) } && store.read(key).submission == "partial")
+        check(runCatching { runBlocking { store.restoreUnsubmitted(key, "partial") } }.isFailure)
+        runBlocking { store.nextDraft(key, "partial") }
         check(store.read(key).submission.isEmpty())
         val secret = ChatKey(key.account, DialogObject.makeEncryptedDialogId(9412))
         val text = TLRPC.TL_message_secret().apply {
@@ -565,7 +565,7 @@ private fun checkSubmissionRows(folder: File, key: ChatKey, store: ChatDraftStor
         check(!hasStoredSubmission(db, secret, "other", -51, null, 785L, 0))
         db.executeFast("INSERT INTO randoms_v2 VALUES(785, -51, ${secret.dialogId})").stepThis().dispose()
         val secretDraft = LocalChatDraft(text.message, submission = "secret", noHistory = true)
-        store.beginSubmission(secret, secretDraft)
+        runBlocking { store.beginSubmission(secret, secretDraft) }
         check(store.checkpoint(secret, "secret", listOf(text)))
         val entry = store.dispatchEntries(secret, "secret").single()
         db.executeFast("UPDATE messages_v2 SET send_state = 2 WHERE mid = -51").stepThis().dispose()
@@ -578,7 +578,7 @@ private fun checkSubmissionRows(folder: File, key: ChatKey, store: ChatDraftStor
         check(store.dispatchEntries(secret, "secret").single().serverId == -51)
         check(hasStoredSubmission(db, secret, "secret", -51, -1, 785L, -51))
         check(!hasStoredSubmission(db, secret, "secret", -51, -1, 786L, -51))
-        check(store.endSubmission(secret, "secret", failed = false))
+        check(runBlocking { store.endSubmission(secret, "secret", failed = false) })
         val uploads = queuedAttachmentPaths(db, key.account.userId)
         check(uploads == paths.take(3).map { it.path }.toSet())
         store.pruneUnreferencedAttachments(System.currentTimeMillis() + COPY_LIFETIME_MS, nativePaths = uploads + File(folder, "draft.txt").absolutePath)

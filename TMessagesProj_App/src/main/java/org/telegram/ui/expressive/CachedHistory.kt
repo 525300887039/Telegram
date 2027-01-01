@@ -252,34 +252,33 @@ internal fun hasCachedMessages(database: SQLiteDatabase, key: ChatKey, query: Ca
     return database.hasRow("SELECT 1 FROM ${spec.table} WHERE $where LIMIT 1", args)
 }
 
-/** All SQL is confined to the selected account's storage queue and dialog/topic. */
-internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: CacheQuery = CacheQuery()): List<CachedMessage> {
-    require(isSupportedDialogId(key.dialogId))
-    require(key.topicId >= 0 && (key.topicId == 0L || DialogObject.isChatDialog(key.dialogId)))
-    require(query.limit == null || query.limit in 1..101)
-    val spec = cachedMessagesSqlSpec(key)
+private fun readOutboxMax(database: SQLiteDatabase, key: ChatKey): Int = runCatching {
+    if (!key.isCommentThread && key.topicId > 0L) {
+        val c = database.queryFinalized("SELECT read_outbox FROM topics WHERE did = ? AND topic_id = ?", key.dialogId, key.topicId)
+        try { if (c.next()) c.intValue(0) else 0 } finally { c.dispose() }
+    } else 0
+}.getOrDefault(0).let { topicOutbox ->
+    if (topicOutbox > 0) topicOutbox else runCatching {
+        val c = database.queryFinalized("SELECT outbox_max FROM dialogs WHERE did = ?", key.dialogId)
+        try { if (c.next()) c.intValue(0) else 0 } finally { c.dispose() }
+    }.getOrDefault(0)
+}
+
+private fun readMessageRows(
+    database: SQLiteDatabase,
+    key: ChatKey,
+    spec: CachedMessagesSqlSpec,
+    where: String,
+    args: List<Any>,
+    orderLimit: String,
+    ignoredRestrictions: Set<String>
+): ArrayList<CachedMessage> {
     val table = spec.table
-    val scope = spec.scope
-    val (where, args) = boundedRows(database, spec, query)
-    val order = if (query.ascending) "ASC" else "DESC"
-    val midOrder = if (spec.encrypted) (if (query.ascending) "DESC" else "ASC") else order
-    val limit = if (query.limit != null) { args.add(query.limit); " LIMIT ?" } else ""
-    val outboxMax = runCatching {
-        if (!key.isCommentThread && key.topicId > 0L) {
-            val c = database.queryFinalized("SELECT read_outbox FROM topics WHERE did = ? AND topic_id = ?", key.dialogId, key.topicId)
-            try { if (c.next()) c.intValue(0) else 0 } finally { c.dispose() }
-        } else 0
-    }.getOrDefault(0).let { topicOutbox ->
-        if (topicOutbox > 0) topicOutbox else runCatching {
-            val c = database.queryFinalized("SELECT outbox_max FROM dialogs WHERE did = ?", key.dialogId)
-            try { if (c.next()) c.intValue(0) else 0 } finally { c.dispose() }
-        }.getOrDefault(0)
-    }
+    val outboxMax = readOutboxMax(database, key)
     fun column(name: String, other: String = "0") = if (hasTableColumn(database, table, name)) name else other
     val cursor = database.queryFinalized(
         "SELECT mid, data, date, out, ttl, send_state, ${column("read_state")}, ${column("media")}, ${column("forwards")}, ${column("replies_data", "NULL")} " +
-            "FROM $table WHERE $where ORDER BY date $order, mid $midOrder$limit", *args.toTypedArray())
-    val ignoredRestrictions = ignoredRestrictionReasonsForAccount(key.account.slot)
+            "FROM $table WHERE $where$orderLimit", *args.toTypedArray())
     val messages = ArrayList<CachedMessage>()
     try {
         while (cursor.next()) {
@@ -313,6 +312,51 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
             messages.add(if (unread) row.copy(unread = true) else row)
         }
     } finally { cursor.dispose() }
+    return messages
+}
+
+private fun attachReplyPreviews(
+    database: SQLiteDatabase,
+    key: ChatKey,
+    spec: CachedMessagesSqlSpec,
+    messages: List<CachedMessage>,
+    gaps: Set<Int>,
+    ignoredRestrictions: Set<String>
+): List<CachedMessage> {
+    // Look up each referenced message once.
+    val notHere = QuotedMessage("", 0L)
+    val originals = HashMap<PeerLink, QuotedMessage>()
+    return messages.map { original ->
+        val row = if (original.id in gaps) original.copy(olderGap = true) else original
+        val header = row.source?.reply_to
+        val replied = row.replied(key.dialogId)
+        if (header == null || replied == null || isThreadRootOnly(header, key)) return@map row
+        val quoted = header.reply_to_scheduled || !header.quote_text.isNullOrBlank()
+        val found = if (header.reply_to_scheduled) null else
+            originals.getOrPut(replied) { repliedMessage(database, key, spec, replied, ignoredRestrictions) ?: notHere }.takeIf { it !== notHere }
+                ?: fetchedMessage(database, spec, row.id, replied.messageId, ignoredRestrictions)
+        row.copy(
+            replyPreview = formatSpecialReplyPreview(header, replied.messageId, if (quoted) null else found?.text),
+            replySenderId = found?.senderId ?: 0L,
+            replyMissing = found == null && !quoted && !header.reply_to_ephemeral
+        )
+    }
+}
+
+/** All SQL is confined to the selected account's storage queue and dialog/topic. */
+internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: CacheQuery = CacheQuery()): List<CachedMessage> {
+    require(isSupportedDialogId(key.dialogId))
+    require(key.topicId >= 0 && (key.topicId == 0L || DialogObject.isChatDialog(key.dialogId)))
+    require(query.limit == null || query.limit in 1..101)
+    val spec = cachedMessagesSqlSpec(key)
+    val table = spec.table
+    val scope = spec.scope
+    val (where, args) = boundedRows(database, spec, query)
+    val order = if (query.ascending) "ASC" else "DESC"
+    val midOrder = if (spec.encrypted) (if (query.ascending) "DESC" else "ASC") else order
+    val limit = if (query.limit != null) { args.add(query.limit); " LIMIT ?" } else ""
+    val ignoredRestrictions = ignoredRestrictionReasonsForAccount(key.account.slot)
+    val messages = readMessageRows(database, key, spec, where, args, " ORDER BY date $order, mid $midOrder$limit", ignoredRestrictions)
     val holesTable = spec.holesTable
     val holesCursor = database.queryFinalized("SELECT start, end FROM $holesTable WHERE ${spec.holesScope} AND end > start + 1", *spec.holesArgs.toTypedArray())
     val holes = ArrayList<Pair<Int, Int>>()
@@ -331,23 +375,48 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
         val olderId = ordered.getOrNull(index + 1)?.id ?: next
         row.id.takeIf { olderId != null && row.id > olderId && missingBetween(olderId, row.id) }
     }.toSet()
-    // Look up each referenced message once.
-    val notHere = QuotedMessage("", 0L)
-    val originals = HashMap<PeerLink, QuotedMessage>()
-    return messages.map { original ->
-        val row = original.copy(olderGap = original.id in gaps)
-        val header = row.source?.reply_to
-        val replied = row.replied(key.dialogId)
-        if (header == null || replied == null || isThreadRootOnly(header, key)) return@map row
-        val quoted = header.reply_to_scheduled || !header.quote_text.isNullOrBlank()
-        val found = if (header.reply_to_scheduled) null else
-            originals.getOrPut(replied) { repliedMessage(database, key, spec, replied, ignoredRestrictions) ?: notHere }.takeIf { it !== notHere }
-                ?: fetchedMessage(database, spec, row.id, replied.messageId, ignoredRestrictions)
-        row.copy(
-            replyPreview = formatSpecialReplyPreview(header, replied.messageId, if (quoted) null else found?.text),
-            replySenderId = found?.senderId ?: 0L,
-            replyMissing = found == null && !quoted && !header.reply_to_ephemeral
-        )
+    return attachReplyPreviews(database, key, spec, messages, gaps, ignoredRestrictions)
+}
+
+/** Reads only the specific [ids] from SQLite for incremental patching. Storage queue only. */
+internal fun readCachedMessagesByIds(database: SQLiteDatabase, key: ChatKey, ids: Set<Int>): List<CachedMessage> {
+    if (ids.isEmpty()) return emptyList()
+    require(isSupportedDialogId(key.dialogId))
+    require(key.topicId >= 0 && (key.topicId == 0L || DialogObject.isChatDialog(key.dialogId)))
+    val spec = cachedMessagesSqlSpec(key)
+    val ignoredRestrictions = ignoredRestrictionReasonsForAccount(key.account.slot)
+    val result = ArrayList<CachedMessage>(ids.size)
+    for (chunk in ids.chunked(500)) {
+        val placeholders = chunk.joinToString(",") { "?" }
+        val args = ArrayList<Any>(spec.args.size + chunk.size).apply {
+            addAll(spec.args)
+            addAll(chunk)
+        }
+        val rows = readMessageRows(database, key, spec, "${spec.scope} AND mid IN ($placeholders)", args, "", ignoredRestrictions)
+        result.addAll(attachReplyPreviews(database, key, spec, rows, emptySet(), ignoredRestrictions))
+    }
+    return result
+}
+
+/** Re-reads only [ids] on `storageQueue`, resolving media and peers only for those rows. */
+internal suspend fun loadCachedMessagesByIds(key: ChatKey, ids: Set<Int>): List<CachedMessage> {
+    if (ids.isEmpty()) return emptyList()
+    return suspendCancellableCoroutine { continuation ->
+        val storage = MessagesStorage.getInstance(key.account.slot)
+        storage.storageQueue.postRunnable {
+            if (!continuation.isActive) return@postRunnable
+            val result = runCatching {
+                check(key.account.isCurrent()) { "Account changed" }
+                val rows = readCachedMessagesByIds(storage.database, key, ids)
+                    .map { row -> row.copy(media = row.source?.let { cachedMedia(it, key.account.slot) }) }
+                runCatching { loadCachedPeers(key.account.slot, rows) }.onFailure { FileLog.e(it) }
+                rows.map { row -> enrichCachedMessage(row, key.account.slot) }
+            }
+            AndroidUtilities.runOnUIThread {
+                if (continuation.isActive) continuation.resumeWith(if (key.account.isCurrent()) result
+                else Result.failure(IllegalStateException("Account changed")))
+            }
+        }
     }
 }
 
@@ -487,7 +556,13 @@ internal class CachedHistory(
     private val read: suspend (CacheQuery) -> List<CachedMessage>,
     private val fill: (suspend (from: Int, page: HistoryPage) -> Boolean)? = null,
     /** Whether [read] finds anything. Asked where only that matters, since it can be answered without reading. */
-    private val exists: suspend (CacheQuery) -> Boolean = { read(it).isNotEmpty() }
+    private val exists: suspend (CacheQuery) -> Boolean = { read(it).isNotEmpty() },
+    /** Targeted read for specific message IDs (O(K) instead of O(N) full window). */
+    private val readByIds: (suspend (Set<Int>) -> List<CachedMessage>)? = null,
+    private val resolveMedia: (TLRPC.Message, Int) -> CachedMedia? = ::cachedMedia,
+    private val enrichMessage: (CachedMessage, Int) -> CachedMessage = ::enrichCachedMessage,
+    private val encrypted: Boolean = false,
+    private val topicId: Long = 0L
 ) {
     /** Whether messages are missing right after what [query] bounds: the next newer one is not here, or a gap comes before it. */
     private suspend fun gapAfter(query: CacheQuery): Boolean = read(query.copy(ascending = true, limit = 1)).firstOrNull()?.olderGap != false
@@ -652,20 +727,365 @@ internal class CachedHistory(
     }
     suspend fun retry() { retryAction?.let { if (!loading) update(windowGeneration, it) } }
 
-    /** P2-A1: re-resolves downloaded media for the loaded window on a background thread (no SQL). */
-    suspend fun remapMedia(account: Int) {
+    /** Poll IDs currently loaded in this window. */
+    fun activePollIds(): Set<Long> {
+        val snapshot = messages
+        if (snapshot.isEmpty()) return emptySet()
+        val ids = LinkedHashSet<Long>()
+        for (row in snapshot) {
+            val pollId = (row.source?.media as? TLRPC.TL_messageMediaPoll)?.poll?.id
+            if (pollId != null && pollId != 0L) ids.add(pollId)
+        }
+        return ids
+    }
+
+    /** Attachment filenames referenced by messages currently loaded in this window. */
+    fun activeMediaFileNames(): Set<String> {
+        val snapshot = messages
+        if (snapshot.isEmpty()) return emptySet()
+        val names = LinkedHashSet<String>()
+        for (row in snapshot) {
+            val source = row.source ?: continue
+            names.addAll(messageMediaFileNames(source))
+        }
+        return names
+    }
+
+    /**
+     * Re-resolves downloaded media on a background thread (no SQL). When [fileNames] is provided, only
+     * messages whose attachment filenames intersect [fileNames] are checked; all untouched rows keep
+     * their exact [CachedMessage] instance (`===`).
+     */
+    suspend fun remapMedia(account: Int, fileNames: Set<String>? = null) {
+        if (loading) return
+        if (fileNames != null && fileNames.isEmpty()) return
+        mutex.withLock {
+            val snapshot = messages
+            if (snapshot.isEmpty()) return@withLock
+            val targetIndices = if (fileNames == null) null else {
+                val matched = HashSet<Int>()
+                snapshot.forEachIndexed { index, row ->
+                    val source = row.source ?: return@forEachIndexed
+                    if (messageMediaFileNames(source).any { it in fileNames }) matched.add(index)
+                }
+                if (matched.isEmpty()) return@withLock
+                matched
+            }
+            val mapped = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                var changed = false
+                val out = ArrayList<CachedMessage>(snapshot.size)
+                snapshot.forEachIndexed { index, row ->
+                    if (targetIndices != null && index !in targetIndices) {
+                        out.add(row)
+                        return@forEachIndexed
+                    }
+                    val source = row.source
+                    val media = if (source != null) runCatching { resolveMedia(source, account) }.getOrNull() else null
+                    if (media == null || media == row.media) {
+                        out.add(row)
+                    } else {
+                        changed = true
+                        out.add(row.copy(media = media))
+                    }
+                }
+                if (changed) out else null
+            }
+            if (mapped != null && messages === snapshot) messages = mapped
+        }
+    }
+
+    private suspend fun patchMessagesByIdsLocked(targetIds: Set<Int>) {
+        val snapshot = messages
+        if (snapshot.isEmpty() || targetIds.isEmpty()) return
+        val matchingIds = LinkedHashSet<Int>()
+        for (row in snapshot) {
+            if (row.id in targetIds) matchingIds.add(row.id)
+        }
+        if (matchingIds.isEmpty()) return
+        val refreshed = try {
+            if (readByIds != null) {
+                readByIds.invoke(matchingIds)
+            } else {
+                matchingIds.mapNotNull { id -> read(CacheQuery(anchorId = id, limit = 1)).firstOrNull { it.id == id } }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return
+        }
+        if (refreshed.isEmpty() || messages !== snapshot) return
+        val byId = HashMap<Int, CachedMessage>(refreshed.size)
+        for (fresh in refreshed) byId[fresh.id] = fresh
+        var changed = false
+        val out = ArrayList<CachedMessage>(snapshot.size)
+        for (row in snapshot) {
+            val fresh = byId[row.id]
+            if (fresh == null) {
+                out.add(row)
+            } else {
+                val merged = fresh.copy(olderGap = row.olderGap, antiDeleted = row.antiDeleted || fresh.antiDeleted)
+                changed = true
+                out.add(merged)
+            }
+        }
+        if (changed) messages = out
+    }
+
+    /** Incremental patch for [NotificationCenter.didUpdateReactions] (0 SQLite reads). */
+    suspend fun patchReactions(messageId: Int, reactions: TLRPC.TL_messageReactions?) {
+        mutex.withLock {
+            val snapshot = messages
+            val index = snapshot.indexOfFirst { it.id == messageId }
+            if (index < 0) return@withLock
+            val row = snapshot[index]
+            if (row.service || row.gone) return@withLock
+            row.source?.reactions = reactions
+            val chips = extractReactions(reactions)
+            if (chips == row.reactions) return@withLock
+            val out = ArrayList(snapshot)
+            out[index] = row.copy(reactions = chips)
+            messages = out
+        }
+    }
+
+    /** Incremental patch for [NotificationCenter.didUpdateMessagesViews] (0 SQLite reads). */
+    suspend fun patchMessageViews(
+        views: Map<Int, Int>,
+        forwards: Map<Int, Int>,
+        replies: Map<Int, TLRPC.MessageReplies>
+    ) {
+        if (views.isEmpty() && forwards.isEmpty() && replies.isEmpty()) return
+        mutex.withLock {
+            val snapshot = messages
+            if (snapshot.isEmpty()) return@withLock
+            var changed = false
+            val out = ArrayList<CachedMessage>(snapshot.size)
+            for (row in snapshot) {
+                val v = views[row.id]
+                val f = forwards[row.id]
+                val r = replies[row.id]
+                if ((v == null && f == null && r == null) || row.service || row.gone) {
+                    out.add(row)
+                    continue
+                }
+                val source = row.source
+                val allowViews = source == null || (source.flags and TLRPC.MESSAGE_FLAG_HAS_VIEWS) != 0
+                val newViews = if (v != null && allowViews) maxOf(row.views, v) else row.views
+                if (source != null && allowViews) {
+                    if (v != null) source.views = maxOf(source.views, v)
+                    if (f != null) source.forwards = maxOf(source.forwards, f)
+                }
+                var hasComments = row.hasComments
+                var commentsCount = row.commentsCount
+                var commentsChannelId = row.commentsChannelId
+                if (r != null) {
+                    source?.replies = r
+                    hasComments = r.comments && r.channel_id != 0L
+                    commentsCount = if (hasComments) r.replies else 0
+                    commentsChannelId = if (hasComments) -r.channel_id else 0L
+                }
+                if (newViews != row.views || hasComments != row.hasComments ||
+                    commentsCount != row.commentsCount || commentsChannelId != row.commentsChannelId
+                ) {
+                    changed = true
+                    out.add(
+                        row.copy(
+                            views = newViews,
+                            hasComments = hasComments,
+                            commentsCount = commentsCount,
+                            commentsChannelId = commentsChannelId
+                        )
+                    )
+                } else {
+                    out.add(row)
+                }
+            }
+            if (changed) messages = out
+        }
+    }
+
+    /** Incremental patch for [NotificationCenter.didUpdatePollResults] (0 SQLite reads when payload is present). */
+    suspend fun patchPollResults(pollId: Long, poll: TLRPC.Poll?, results: TLRPC.PollResults?) {
+        mutex.withLock {
+            val snapshot = messages
+            if (snapshot.isEmpty()) return@withLock
+            val matchingIds = LinkedHashSet<Int>()
+            for (row in snapshot) {
+                val media = row.source?.media as? TLRPC.TL_messageMediaPoll ?: continue
+                if (media.poll?.id == pollId) matchingIds.add(row.id)
+            }
+            if (matchingIds.isEmpty()) return@withLock
+            if (poll == null && results == null) {
+                patchMessagesByIdsLocked(matchingIds)
+                return@withLock
+            }
+            var changed = false
+            val out = ArrayList<CachedMessage>(snapshot.size)
+            for (row in snapshot) {
+                if (row.id !in matchingIds) {
+                    out.add(row)
+                    continue
+                }
+                val media = row.source?.media as? TLRPC.TL_messageMediaPoll
+                if (media == null) {
+                    out.add(row)
+                    continue
+                }
+                if (poll != null) media.poll = poll
+                if (results != null) {
+                    val existing = media.results
+                    if (existing != null) {
+                        if ((results.flags and 2) != 0) {
+                            if (results.min) {
+                                val chosenBefore = existing.results.orEmpty().filter { it.chosen }
+                                for (voter in results.results.orEmpty()) {
+                                    if (chosenBefore.any { it.option != null && voter.option != null && it.option.contentEquals(voter.option) }) {
+                                        voter.chosen = true
+                                    }
+                                }
+                            }
+                            existing.results = results.results
+                        }
+                        if ((results.flags and 4) != 0) existing.total_voters = results.total_voters
+                        if (!results.solution.isNullOrEmpty()) existing.solution = results.solution
+                        existing.flags = existing.flags or results.flags
+                    } else {
+                        media.results = results
+                    }
+                }
+                val rebuilt = buildPollMedia(media)
+                if (rebuilt != null && rebuilt != row.media) {
+                    changed = true
+                    out.add(row.copy(media = rebuilt))
+                } else {
+                    out.add(row)
+                }
+            }
+            if (changed) messages = out
+        }
+    }
+
+    /** Incremental patch for [NotificationCenter.messagesRead] (0 SQLite reads). */
+    suspend fun patchMessagesRead(outboxMaxId: Int) {
+        if (outboxMaxId <= 0) return
+        mutex.withLock {
+            val snapshot = messages
+            if (snapshot.isEmpty()) return@withLock
+            var changed = false
+            val out = ArrayList<CachedMessage>(snapshot.size)
+            for (row in snapshot) {
+                val nowRead = row.mine && row.unread && if (encrypted) {
+                    row.id < 0 && row.sendState == 0 && row.date <= outboxMaxId
+                } else {
+                    row.id > 0 && row.id <= outboxMaxId
+                }
+                if (nowRead) {
+                    changed = true
+                    out.add(row.copy(unread = false))
+                } else {
+                    out.add(row)
+                }
+            }
+            if (changed) messages = out
+        }
+    }
+
+    /** Incremental patch for [NotificationCenter.threadMessagesRead] (0 SQLite reads). */
+    suspend fun patchThreadMessagesRead(topMsgId: Int, readOutboxMaxId: Int) {
+        if (topicId != 0L && topMsgId.toLong() != topicId) return
+        if (readOutboxMaxId <= 0) return
+        patchMessagesRead(readOutboxMaxId)
+    }
+
+    /** Incremental patch for [NotificationCenter.messagesReadContent] (reads only matching loaded IDs). */
+    suspend fun patchMessagesReadContent(messageIds: Set<Int>) {
+        if (messageIds.isEmpty()) return
+        mutex.withLock {
+            if (readByIds != null) {
+                patchMessagesByIdsLocked(messageIds)
+            } else {
+                val snapshot = messages
+                if (snapshot.isEmpty()) return@withLock
+                for (row in snapshot) {
+                    if (row.id in messageIds) row.source?.media_unread = false
+                }
+            }
+        }
+    }
+
+    /** Incremental patch for [NotificationCenter.replaceMessagesObjects] (reads only matching loaded IDs). */
+    suspend fun patchReplacedMessages(messageIds: Set<Int>) {
+        if (messageIds.isEmpty()) return
+        mutex.withLock { patchMessagesByIdsLocked(messageIds) }
+    }
+
+    /** Incremental patch for [NotificationCenter.updateMessageMedia] (reads/remaps only the target message). */
+    suspend fun patchMessageMedia(message: TLRPC.Message, account: Int) {
+        if (message.id == 0) return
+        mutex.withLock {
+            val snapshot = messages
+            val index = snapshot.indexOfFirst { it.id == message.id }
+            if (index < 0) return@withLock
+            if (readByIds != null) {
+                patchMessagesByIdsLocked(setOf(message.id))
+            } else {
+                val row = snapshot[index]
+                val source = row.source ?: return@withLock
+                source.media = message.media
+                val media = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { resolveMedia(source, account) }.getOrNull()
+                }
+                if (messages === snapshot && media != row.media) {
+                    val out = ArrayList(snapshot)
+                    out[index] = row.copy(media = media)
+                    messages = out
+                }
+            }
+        }
+    }
+
+    /** Incremental patch for [NotificationCenter.didReceivedWebpages] (reads only matching loaded IDs). */
+    suspend fun patchWebpages(messageIds: Set<Int>) {
+        if (messageIds.isEmpty()) return
+        mutex.withLock { patchMessagesByIdsLocked(messageIds) }
+    }
+
+    /** In-memory peer-name refresh for [NotificationCenter.updateInterfaces] peer updates (0 SQLite reads). */
+    suspend fun refreshPeers(account: Int) {
         if (loading) return
         mutex.withLock {
             val snapshot = messages
             if (snapshot.isEmpty()) return@withLock
-            val mapped = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                snapshot.map { row ->
-                    val source = row.source ?: return@map row
-                    val media = runCatching { cachedMedia(source, account) }.getOrNull() ?: return@map row
-                    if (media == row.media) row else row.copy(media = media)
+            var changed = false
+            val out = ArrayList<CachedMessage>(snapshot.size)
+            for (row in snapshot) {
+                val enriched = runCatching { enrichMessage(row, account) }.getOrDefault(row)
+                if (enriched.sender != row.sender || enriched.forwarded != row.forwarded ||
+                    enriched.replySender != row.replySender || enriched.text != row.text
+                ) {
+                    changed = true
+                    out.add(enriched)
+                } else {
+                    out.add(row)
                 }
             }
-            if (messages === snapshot) messages = mapped
+            if (changed) messages = out
+        }
+    }
+
+    /** Dispatches a [ChatEventPatch] to the corresponding incremental patch method. */
+    suspend fun applyPatch(patch: ChatEventPatch, account: Int) {
+        when (patch) {
+            is ChatEventPatch.Reactions -> patchReactions(patch.messageId, patch.reactions)
+            is ChatEventPatch.Views -> patchMessageViews(patch.views, patch.forwards, patch.replies)
+            is ChatEventPatch.PollResults -> patchPollResults(patch.pollId, patch.poll, patch.results)
+            is ChatEventPatch.MessagesRead -> patchMessagesRead(patch.outboxMaxId)
+            is ChatEventPatch.ThreadMessagesRead -> patchThreadMessagesRead(patch.topMsgId, patch.readOutboxMaxId)
+            is ChatEventPatch.MessagesReadContent -> patchMessagesReadContent(patch.messageIds)
+            is ChatEventPatch.ReplacedMessages -> patchReplacedMessages(patch.messageIds)
+            is ChatEventPatch.UpdatedMedia -> patchMessageMedia(patch.message, account)
+            is ChatEventPatch.Webpages -> patchWebpages(patch.messageIds)
+            ChatEventPatch.PeersChanged -> refreshPeers(account)
         }
     }
 }

@@ -12,6 +12,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -144,8 +145,16 @@ internal fun ColumnScope.ChannelCommentsScreen(
     val position = remember(target) { LazyListState() }
     val metadata = remember(target) { PermissionMetadata() }
     val permissions = rememberChatPermissions(target, metadata)
-    var mediaRevision by remember(target) { mutableIntStateOf(0) }
-    var generation by rememberChatNotificationGeneration(target.account, target.dialogId) { mediaRevision++ }
+    val patchQueue = remember(target) { Channel<ChatEventPatch>(Channel.UNLIMITED) }
+    val mediaQueue = remember(target) { Channel<Set<String>?>(Channel.UNLIMITED) }
+    var generation by rememberChatNotificationGeneration(
+        account = target.account,
+        dialogId = target.dialogId,
+        activePollIds = history::activePollIds,
+        activeMediaFileNames = history::activeMediaFileNames,
+        onPatch = { patchQueue.trySend(it) },
+        onMediaChanged = { mediaQueue.trySend(it) }
+    )
     val active = remember(generation, destination.selection.account) { destination.selection.account.isCurrent() }
     if (!active) { LaunchedEffect(Unit) { onAccountGone() }; return }
     val mediaActive = LocalChatMediaActive.current
@@ -158,8 +167,15 @@ internal fun ColumnScope.ChannelCommentsScreen(
     LaunchedEffect(generation) {
         if (generation > 0 && history.initialized) history.refresh()
     }
-    LaunchedEffect(mediaRevision) {
-        if (mediaRevision > 0 && history.initialized) history.remapMedia(target.account.slot)
+    LaunchedEffect(history, patchQueue) {
+        for (patch in patchQueue) {
+            if (history.initialized) history.applyPatch(patch, target.account.slot)
+        }
+    }
+    LaunchedEffect(history, mediaQueue) {
+        for (fileNames in mediaQueue) {
+            if (history.initialized) history.remapMedia(target.account.slot, fileNames)
+        }
     }
     SyncHistoryEffect(target, history, position, mediaActive, opening)
     PermissionStatus(permissions)

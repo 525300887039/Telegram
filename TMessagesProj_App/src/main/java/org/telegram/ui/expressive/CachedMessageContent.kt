@@ -265,12 +265,15 @@ internal data class CachedMedia(val kind: MediaKind, val title: String, val deta
     val transferOnPicture: Boolean get() = secretTtlSeconds == 0 && (isPicture || isGif)
 }
 
-internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip> =
-    message.reactions?.results.orEmpty().mapNotNull { rc ->
+internal fun extractReactions(reactions: TLRPC.TL_messageReactions?): List<MessageReactionChip> =
+    reactions?.results.orEmpty().mapNotNull { rc ->
         if (rc.count <= 0) return@mapNotNull null
         if (rc.reaction is TLRPC.TL_reactionPaid) return@mapNotNull MessageReactionChip(PAID_REACTION, rc.count, rc.chosen, paid = true)
         ReactionOption.fromTl(rc.reaction)?.let { MessageReactionChip(it.emoji, rc.count, rc.chosen, customDocumentId = it.documentId) }
     }
+
+internal fun extractReactions(message: TLRPC.Message): List<MessageReactionChip> =
+    extractReactions(message.reactions)
 
 internal fun ignoredRestrictionReasonsForAccount(account: Int): Set<String> {
     if (account < 0 || ApplicationLoader.applicationContext == null) return emptySet()
@@ -625,6 +628,76 @@ private val PICTURE_TYPES = setOfNotNull(
     "image/heic".takeIf { Build.VERSION.SDK_INT >= Build.VERSION_CODES.P }, "image/heif".takeIf { Build.VERSION.SDK_INT >= Build.VERSION_CODES.P }
 )
 
+/** Attachment filenames (as reported by [NotificationCenter.fileLoaded] / [NotificationCenter.fileLoadFailed]) referenced by [message]. */
+internal fun messageMediaFileNames(message: TLRPC.Message): Set<String> {
+    val media = message.media ?: return emptySet()
+    val names = LinkedHashSet<String>(4)
+    fun addAttach(obj: TLObject?) {
+        if (obj == null || obj is TLRPC.TL_photoStrippedSize || obj is TLRPC.TL_photoPathSize) return
+        val name = runCatching { FileLoader.getAttachFileName(obj) }.getOrNull()
+        if (!name.isNullOrBlank()) names.add(name)
+    }
+    fun addSizes(sizes: List<TLRPC.PhotoSize>?) {
+        sizes?.forEach(::addAttach)
+    }
+    when (media) {
+        is TLRPC.TL_messageMediaPhoto -> addSizes(media.photo?.sizes)
+        is TLRPC.TL_messageMediaDocument -> {
+            val doc = media.document
+            addAttach(doc)
+            addSizes(doc?.thumbs)
+        }
+        is TLRPC.TL_messageMediaWebPage -> {
+            val page = media.webpage
+            addSizes(page?.photo?.sizes)
+            addAttach(page?.document)
+            addSizes(page?.document?.thumbs)
+        }
+    }
+    message.attachPath?.takeIf { it.isNotBlank() }?.let { path ->
+        val base = File(path).name
+        if (base.isNotBlank()) names.add(base)
+    }
+    return names
+}
+
+/** Pure poll [CachedMedia] builder with no disk or FileLoader access. */
+internal fun buildPollMedia(media: TLRPC.TL_messageMediaPoll): CachedMedia? {
+    val poll = media.poll ?: return null
+    val res = media.results
+    val voterList = res?.results.orEmpty()
+    val options = poll.answers.orEmpty().map { ans ->
+        val stat = voterList.firstOrNull { it.option != null && ans.option != null && it.option.contentEquals(ans.option) }
+        CachedPollOption(
+            text = ans.text?.text.orEmpty(),
+            optionBytes = ans.option ?: ByteArray(0),
+            voters = stat?.voters ?: 0,
+            chosen = stat?.chosen == true,
+            correct = stat?.correct == true
+        )
+    }
+    val model = CachedPoll(
+        question = poll.question?.text.orEmpty().ifBlank { "投票" },
+        isQuiz = poll.quiz,
+        closed = poll.closed,
+        multipleChoice = poll.multiple_choice,
+        revotingDisabled = poll.revoting_disabled,
+        totalVoters = res?.total_voters ?: options.sumOf { it.voters },
+        options = options,
+        solution = res?.solution.orEmpty()
+    )
+    return CachedMedia(
+        kind = MediaKind.Poll,
+        title = model.question,
+        detail = listOfNotNull(
+            if (model.isQuiz) "测验" else "投票",
+            if (model.closed) "已截止" else null,
+            "${model.totalVoters} 票"
+        ).joinToString(" · "),
+        poll = model
+    )
+}
+
 internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
     val media = message.media ?: return null
     if (isExpiredSecretMedia(media)) {
@@ -731,41 +804,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
         is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaVenue ->
             CachedMedia(MediaKind.Location, media.title?.takeIf { it.isNotBlank() } ?: "位置", media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
         is TLRPC.TL_messageMediaWebPage -> media.webpage?.let { linkPreview(media, it, account) }
-        is TLRPC.TL_messageMediaPoll -> {
-            val poll = media.poll ?: return null
-            val res = media.results
-            val voterList = res?.results.orEmpty()
-            val options = poll.answers.orEmpty().map { ans ->
-                val stat = voterList.firstOrNull { it.option != null && ans.option != null && it.option.contentEquals(ans.option) }
-                CachedPollOption(
-                    text = ans.text?.text.orEmpty(),
-                    optionBytes = ans.option ?: ByteArray(0),
-                    voters = stat?.voters ?: 0,
-                    chosen = stat?.chosen == true,
-                    correct = stat?.correct == true
-                )
-            }
-            val model = CachedPoll(
-                question = poll.question?.text.orEmpty().ifBlank { "投票" },
-                isQuiz = poll.quiz,
-                closed = poll.closed,
-                multipleChoice = poll.multiple_choice,
-                revotingDisabled = poll.revoting_disabled,
-                totalVoters = res?.total_voters ?: options.sumOf { it.voters },
-                options = options,
-                solution = res?.solution.orEmpty()
-            )
-            CachedMedia(
-                kind = MediaKind.Poll,
-                title = model.question,
-                detail = listOfNotNull(
-                    if (model.isQuiz) "测验" else "投票",
-                    if (model.closed) "已截止" else null,
-                    "${model.totalVoters} 票"
-                ).joinToString(" · "),
-                poll = model
-            )
-        }
+        is TLRPC.TL_messageMediaPoll -> buildPollMedia(media)
         is TLRPC.TL_messageMediaDice -> {
             val emoji = media.emoticon?.takeIf { it.isNotBlank() } ?: "🎲"
             CachedMedia(MediaKind.Dice, if (media.value > 0) "$emoji 掷出 ${media.value}" else "$emoji 动态表情")

@@ -291,23 +291,18 @@ internal fun ChatPermissionEffect(
 ) {
     val scope = rememberCoroutineScope()
     val currentState by rememberUpdatedState(connectionState)
+    fun update() {
+        if (permissions.onConnection(active, permissionConnectionReady(currentState()))) {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) { permissions.load() }
+        }
+    }
+    // A disconnect and reconnect can arrive before the next composition. Invalidate immediately.
+    ObserveNotificationCenter(center, NotificationCenter.didUpdateConnectionState) { _, account, _ ->
+        if (account == key.account.slot) update()
+    }
     DisposableEffect(key, permissions, active, center, permissions.refreshRequest) {
-        val slot = key.account.slot
-        fun update() {
-            if (permissions.onConnection(active, permissionConnectionReady(currentState()))) {
-                scope.launch(start = CoroutineStart.UNDISPATCHED) { permissions.load() }
-            }
-        }
-        // A disconnect and reconnect can arrive before the next composition. Invalidate immediately.
-        val observer = NotificationCenter.NotificationCenterDelegate { _, account, _ ->
-            if (account == slot) update()
-        }
-        center.addObserver(observer, NotificationCenter.didUpdateConnectionState)
         update()
-        onDispose {
-            center.removeObserver(observer, NotificationCenter.didUpdateConnectionState)
-            permissions.pause()
-        }
+        onDispose { permissions.pause() }
     }
 }
 

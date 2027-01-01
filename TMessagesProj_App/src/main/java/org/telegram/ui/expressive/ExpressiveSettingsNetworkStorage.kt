@@ -97,16 +97,16 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
         SharedConfig.loadProxyList()
         revision++
         pingAll(force = false)
-        val global = NotificationCenter.getGlobalInstance()
-        val accCenter = NotificationCenter.getInstance(accountSlot)
-        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> revision++ }
-        global.addObserver(obs, NotificationCenter.proxySettingsChanged)
-        accCenter.addObserver(obs, NotificationCenter.didUpdateConnectionState)
-        onDispose {
-            global.removeObserver(obs, NotificationCenter.proxySettingsChanged)
-            accCenter.removeObserver(obs, NotificationCenter.didUpdateConnectionState)
-        }
+        onDispose {}
     }
+    ObserveNotificationCenter(
+        NotificationCenter.getGlobalInstance(),
+        NotificationCenter.proxySettingsChanged
+    ) { _, _, _ -> revision++ }
+    ObserveNotificationCenter(
+        NotificationCenter.getInstance(accountSlot),
+        NotificationCenter.didUpdateConnectionState
+    ) { _, _, _ -> revision++ }
 
     // The proxies change in place, so that each change is counted.
     val proxies = remember(revision) { SharedConfig.proxyList.toList() }

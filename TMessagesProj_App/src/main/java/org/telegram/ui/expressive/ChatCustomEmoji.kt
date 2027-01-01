@@ -160,11 +160,12 @@ private object EmojiPictures {
 private fun rememberEmojiPicture(emoji: String): ImageBitmap? {
     if (!remember(emoji) { EmojiPictures.needed(emoji) }) return null
     var picture by remember(emoji) { mutableStateOf(EmojiPictures.get(emoji)) }
-    if (picture == null) DisposableEffect(emoji) {
-        val center = NotificationCenter.getGlobalInstance()
-        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> picture = EmojiPictures.get(emoji) }
-        center.addObserver(observer, NotificationCenter.emojiLoaded)
-        onDispose { center.removeObserver(observer, NotificationCenter.emojiLoaded) }
+    ObserveNotificationCenter(
+        NotificationCenter.getGlobalInstance(),
+        NotificationCenter.emojiLoaded,
+        enabled = picture == null
+    ) { _, _, _ ->
+        picture = EmojiPictures.get(emoji)
     }
     return picture
 }

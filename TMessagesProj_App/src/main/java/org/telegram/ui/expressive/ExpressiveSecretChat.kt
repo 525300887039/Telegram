@@ -83,18 +83,15 @@ internal fun applySecretChatTtl(slot: Int, chat: TLRPC.EncryptedChat, seconds: I
  */
 @Composable
 internal fun rememberSecretChatStarter(slot: Int, onCreated: (Long) -> Unit): (android.content.Context, Long) -> Unit {
-    val latest by rememberUpdatedState(onCreated)
     var waiting by remember(slot) { mutableStateOf(false) }
-    DisposableEffect(slot, waiting) {
-        if (!waiting) return@DisposableEffect onDispose { }
-        val center = NotificationCenter.getInstance(slot)
-        val observer = NotificationCenter.NotificationCenterDelegate { _, _, args ->
-            val chat = args.firstOrNull() as? TLRPC.EncryptedChat ?: return@NotificationCenterDelegate
-            waiting = false
-            latest(DialogObject.makeEncryptedDialogId(chat.id.toLong()))
-        }
-        center.addObserver(observer, NotificationCenter.encryptedChatCreated)
-        onDispose { center.removeObserver(observer, NotificationCenter.encryptedChatCreated) }
+    ObserveNotificationCenter(
+        NotificationCenter.getInstance(slot),
+        NotificationCenter.encryptedChatCreated,
+        enabled = waiting
+    ) { _, _, args ->
+        val chat = args.firstOrNull() as? TLRPC.EncryptedChat ?: return@ObserveNotificationCenter
+        waiting = false
+        onCreated(DialogObject.makeEncryptedDialogId(chat.id.toLong()))
     }
     return remember(slot) {
         { context, userId ->
@@ -113,11 +110,8 @@ internal fun rememberSecretChatStarter(slot: Int, onCreated: (Long) -> Unit): (a
 @Composable
 internal fun SecretChatInfoDialog(slot: Int, dialogId: Long, onFeedback: (String) -> Unit, onDismiss: () -> Unit) {
     var revision by remember { mutableIntStateOf(0) }
-    DisposableEffect(slot, dialogId) {
-        val center = NotificationCenter.getInstance(slot)
-        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> revision++ }
-        center.addObserver(observer, NotificationCenter.encryptedChatUpdated)
-        onDispose { center.removeObserver(observer, NotificationCenter.encryptedChatUpdated) }
+    ObserveNotificationCenter(NotificationCenter.getInstance(slot), NotificationCenter.encryptedChatUpdated) { _, _, _ ->
+        revision++
     }
     val chat = remember(revision) { secretChatOf(slot, dialogId) }
     val state = secretChatState(chat)

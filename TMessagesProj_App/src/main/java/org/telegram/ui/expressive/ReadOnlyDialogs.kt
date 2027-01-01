@@ -122,35 +122,31 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             generation++
         }
     }
-    DisposableEffect(Unit) {
-        val observer = NotificationCenter.NotificationCenterDelegate { id, slot, args ->
-            if (invalidatesOfflineDialogs(id, slot, UserConfig.selectedAccount, args) ||
-                id == NotificationCenter.adFilterChanged || id == NotificationCenter.adFreeSettingsChanged) searchRevision++
-            if (id == NotificationCenter.appDidLogout || id == NotificationCenter.onDatabaseReset) {
-                bootstrappedDialogAccounts.clear()
-                ChatAutoDownloadCoordinator.clear()
-                DialogPreviewFallbackStore.clear()
-            }
-            if (id == NotificationCenter.fileLoaded || id == NotificationCenter.mainUserInfoChanged || isInterfaceUpdate(id, args, AVATAR_UPDATE_MASK)) {
-                avatarDirty.set(true)
-            }
-            pulse.trySend(id)
-        }
-        val events = OFFLINE_DIALOG_EVENTS + intArrayOf(
+    val accountCenters = remember { (0 until UserConfig.MAX_ACCOUNT_COUNT).map { NotificationCenter.getInstance(it) } }
+    val dialogEvents = remember {
+        OFFLINE_DIALOG_EVENTS + intArrayOf(
             NotificationCenter.adFilterChanged, NotificationCenter.adFreeSettingsChanged,
             NotificationCenter.updateInterfaces,
             NotificationCenter.mainUserInfoChanged,
             NotificationCenter.fileLoaded,
             NotificationCenter.newDraftReceived
         )
-        for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) for (e in events) NotificationCenter.getInstance(a).addObserver(observer, e)
-        val global = NotificationCenter.getGlobalInstance()
-        global.addObserver(observer, NotificationCenter.activeAccountChanged)
-        onDispose {
-            for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) for (e in events) NotificationCenter.getInstance(a).removeObserver(observer, e)
-            global.removeObserver(observer, NotificationCenter.activeAccountChanged)
-        }
     }
+    val onDialogEvent: (Int, Int, Array<out Any?>) -> Unit = { id, slot, args ->
+        if (invalidatesOfflineDialogs(id, slot, UserConfig.selectedAccount, args) ||
+            id == NotificationCenter.adFilterChanged || id == NotificationCenter.adFreeSettingsChanged) searchRevision++
+        if (id == NotificationCenter.appDidLogout || id == NotificationCenter.onDatabaseReset) {
+            bootstrappedDialogAccounts.clear()
+            ChatAutoDownloadCoordinator.clear()
+            DialogPreviewFallbackStore.clear()
+        }
+        if (id == NotificationCenter.fileLoaded || id == NotificationCenter.mainUserInfoChanged || isInterfaceUpdate(id, args, AVATAR_UPDATE_MASK)) {
+            avatarDirty.set(true)
+        }
+        pulse.trySend(id)
+    }
+    ObserveNotificationCenters(accountCenters, *dialogEvents, onEvent = onDialogEvent)
+    ObserveNotificationCenter(NotificationCenter.getGlobalInstance(), NotificationCenter.activeAccountChanged, onEvent = onDialogEvent)
     val accounts = remember(generation) {
         (0 until UserConfig.MAX_ACCOUNT_COUNT).mapNotNull { slot ->
             UserConfig.getInstance(slot).let { config -> config.currentUser?.let { DialogAccount(slot, it.id, config.loginTime) } }

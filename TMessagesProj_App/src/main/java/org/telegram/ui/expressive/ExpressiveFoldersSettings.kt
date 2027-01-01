@@ -197,10 +197,10 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
 
     DisposableEffect(accountSlot) {
         controller.loadRemoteFilters(false)
-        val nc = NotificationCenter.getInstance(accountSlot)
-        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> revision++ }
-        nc.addObserver(obs, NotificationCenter.dialogFiltersUpdated)
-        onDispose { nc.removeObserver(obs, NotificationCenter.dialogFiltersUpdated) }
+        onDispose {}
+    }
+    ObserveNotificationCenter(NotificationCenter.getInstance(accountSlot), NotificationCenter.dialogFiltersUpdated) { _, _, _ ->
+        revision++
     }
 
     val customFilters = remember(accountSlot, revision) { controller.dialogFilters.filter { !it.isDefault() }.sortedBy { it.order } }

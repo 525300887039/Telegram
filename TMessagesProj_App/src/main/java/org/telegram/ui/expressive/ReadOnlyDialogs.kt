@@ -32,14 +32,191 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.telegram.messenger.*
+import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 import java.io.File
 
 private val bootstrappedDialogAccounts = HashSet<String>()
+
+/** updateInterfaces masks that can change a row in the dialog list. */
+internal val DIALOG_LIST_UPDATE_MASK: Int
+    get() = PEER_INFO_UPDATE_MASK or
+        MessagesController.UPDATE_MASK_STATUS or
+        MessagesController.UPDATE_MASK_USER_PRINT or
+        MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE or
+        MessagesController.UPDATE_MASK_NEW_MESSAGE or
+        MessagesController.UPDATE_MASK_SEND_STATE or
+        MessagesController.UPDATE_MASK_CHAT_MEMBERS or
+        MessagesController.UPDATE_MASK_MESSAGE_TEXT or
+        MessagesController.UPDATE_MASK_REORDER or
+        MessagesController.UPDATE_MASK_REACTIONS_READ
+
+/** Cross-account events that must remain observed regardless of which account slot is active. */
+private val CROSS_ACCOUNT_DIALOG_EVENTS = intArrayOf(
+    NotificationCenter.appDidLogout,
+    NotificationCenter.onDatabaseReset
+)
+
+/**
+ * Pure notification filter for [ReadOnlyDialogs].
+ * Cross-account lifecycle events pass on any account; per-account events must match [activeAccountSlot];
+ * [NotificationCenter.updateInterfaces] must intersect [DIALOG_LIST_UPDATE_MASK]; [NotificationCenter.fileLoaded]
+ * is handled via targeted avatar invalidation rather than a full dialog list pulse.
+ */
+internal fun shouldHandleDialogNotification(
+    id: Int,
+    slot: Int,
+    activeAccountSlot: Int,
+    args: Array<out Any?>
+): Boolean {
+    if (id == NotificationCenter.activeAccountChanged ||
+        id == NotificationCenter.appDidLogout ||
+        id == NotificationCenter.onDatabaseReset) {
+        return true
+    }
+    if (slot != activeAccountSlot) return false
+    if (id == NotificationCenter.fileLoaded) return false
+    if (id == NotificationCenter.updateInterfaces) {
+        return isInterfaceUpdate(id, args, DIALOG_LIST_UPDATE_MASK)
+    }
+    return true
+}
+
+/**
+ * Tracks dialog avatar attachment filenames and cached [File] results so a [NotificationCenter.fileLoaded]
+ * event invalidates only the matching dialog(s) and ignores unrelated downloads.
+ */
+internal class DialogAvatarTracker {
+    private data class Entry(val fileName: String?, val file: File?)
+
+    private val lock = Any()
+    private val entries = HashMap<Long, Entry>()
+    private val byFileName = HashMap<String, HashSet<Long>>()
+    private val revisions = mutableStateMapOf<Long, Int>()
+
+    fun track(dialogId: Long, fileName: String?) {
+        var changed = false
+        synchronized(lock) {
+            val current = entries[dialogId]
+            if (current != null && current.fileName == fileName) return
+            current?.fileName?.let { oldName ->
+                byFileName[oldName]?.let { ids ->
+                    ids.remove(dialogId)
+                    if (ids.isEmpty()) byFileName.remove(oldName)
+                }
+            }
+            if (fileName.isNullOrBlank()) {
+                entries.remove(dialogId)
+            } else {
+                entries[dialogId] = Entry(fileName, null)
+                byFileName.getOrPut(fileName) { HashSet() }.add(dialogId)
+            }
+            changed = current != null
+        }
+        if (changed) bumpRevision(dialogId)
+    }
+
+    fun get(dialogId: Long, expectedFileName: String? = null): File? = synchronized(lock) {
+        val entry = entries[dialogId] ?: return null
+        if (expectedFileName != null && entry.fileName != expectedFileName) return null
+        entry.file
+    }
+
+    fun putResolved(dialogId: Long, fileName: String?, file: File?) {
+        if (fileName.isNullOrBlank()) return
+        synchronized(lock) {
+            val current = entries[dialogId]
+            if (current != null && current.fileName == fileName) {
+                entries[dialogId] = Entry(fileName, file)
+            }
+        }
+    }
+
+    fun onFileLoaded(fileName: String?, file: File? = null): Set<Long> {
+        if (fileName.isNullOrBlank()) return emptySet()
+        val affected = synchronized(lock) {
+            val ids = byFileName[fileName]?.toSet().orEmpty()
+            for (id in ids) {
+                val current = entries[id]
+                if (current != null && current.fileName == fileName) {
+                    entries[id] = Entry(fileName, file)
+                }
+            }
+            ids
+        }
+        for (id in affected) bumpRevision(id)
+        return affected
+    }
+
+    fun revisionFor(dialogId: Long): Int = revisions[dialogId] ?: 0
+
+    fun invalidateAll() {
+        val affected = synchronized(lock) {
+            val ids = entries.keys.toSet()
+            for (id in ids) {
+                val current = entries[id]
+                if (current != null) entries[id] = Entry(current.fileName, null)
+            }
+            ids
+        }
+        for (id in affected) bumpRevision(id)
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            entries.clear()
+            byFileName.clear()
+        }
+        revisions.clear()
+    }
+
+    private fun bumpRevision(dialogId: Long) {
+        revisions[dialogId] = (revisions[dialogId] ?: 0) + 1
+    }
+}
+
+/** Lightweight eager dialog entry used for ordering, unread filtering, multi-select, and lazy row formatting. */
+@Immutable
+internal data class DialogListEntry(
+    val id: Long,
+    val hasUnread: Boolean,
+    val pinned: Boolean = false,
+    val archived: Boolean = false,
+    val pendingForum: Boolean = false,
+    val version: Int = 0,
+    val preformatted: DialogRow? = null
+) {
+    companion object {
+        fun fromRow(row: DialogRow, version: Int = 0): DialogListEntry = DialogListEntry(
+            id = row.id,
+            hasUnread = row.hasUnread,
+            pinned = row.pinned,
+            archived = row.archived,
+            pendingForum = row.pendingForum,
+            version = version,
+            preformatted = row
+        )
+    }
+}
+
+internal fun matchingDialogEntries(
+    entries: List<DialogListEntry>,
+    stored: List<DialogRow>,
+    query: String,
+    unread: Boolean,
+    selecting: Boolean,
+    formatRow: (DialogListEntry) -> DialogRow
+): List<DialogListEntry> {
+    if (query.isEmpty()) return if (unread) entries.filter { it.hasUnread } else entries
+    val formatted = entries.map { it.preformatted ?: formatRow(it) }
+    return matchingDialogRows(formatted, stored, query, unread, selecting).map { DialogListEntry.fromRow(it) }
+}
 
 internal fun shouldLoadMoreDialogs(
     totalCount: Int,
@@ -110,45 +287,67 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
     onOpen: ((DialogAccount, DialogRow) -> Unit)? = null
 ) {
     var generation by remember { mutableIntStateOf(0) }
-    var avatarEpoch by remember { mutableIntStateOf(0) }
     var searchRevision by remember { mutableIntStateOf(0) }
     val pulse = remember { Channel<Int>(Channel.CONFLATED) }
-    val avatarDirty = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val avatarTracker = remember(activeAccountSlot) { DialogAvatarTracker() }
+    val latestAvatarTracker by rememberUpdatedState(avatarTracker)
     LaunchedEffect(pulse) {
         for (ev in pulse) {
             delay(120)
-            // Avatar cache is only dropped for avatar changes, not for every typing / online pulse.
-            if (avatarDirty.getAndSet(false)) avatarEpoch++
             generation++
         }
     }
     DisposableEffect(Unit) {
-        val observer = NotificationCenter.NotificationCenterDelegate { id, slot, args ->
-            if (invalidatesOfflineDialogs(id, slot, UserConfig.selectedAccount, args) ||
-                id == NotificationCenter.adFilterChanged || id == NotificationCenter.adFreeSettingsChanged) searchRevision++
+        val globalObserver = NotificationCenter.NotificationCenterDelegate { id, slot, args ->
             if (id == NotificationCenter.appDidLogout || id == NotificationCenter.onDatabaseReset) {
                 bootstrappedDialogAccounts.clear()
                 ChatAutoDownloadCoordinator.clear()
                 DialogPreviewFallbackStore.clear()
+                latestAvatarTracker.clear()
             }
-            if (id == NotificationCenter.fileLoaded || id == NotificationCenter.mainUserInfoChanged || isInterfaceUpdate(id, args, AVATAR_UPDATE_MASK)) {
-                avatarDirty.set(true)
+            if (invalidatesOfflineDialogs(id, slot, UserConfig.selectedAccount, args)) searchRevision++
+            pulse.trySend(id)
+        }
+        for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) {
+            for (e in CROSS_ACCOUNT_DIALOG_EVENTS) NotificationCenter.getInstance(a).addObserver(globalObserver, e)
+        }
+        val global = NotificationCenter.getGlobalInstance()
+        global.addObserver(globalObserver, NotificationCenter.activeAccountChanged)
+        onDispose {
+            for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) {
+                for (e in CROSS_ACCOUNT_DIALOG_EVENTS) NotificationCenter.getInstance(a).removeObserver(globalObserver, e)
+            }
+            global.removeObserver(globalObserver, NotificationCenter.activeAccountChanged)
+        }
+    }
+    DisposableEffect(activeAccountSlot, avatarTracker) {
+        if (!UserConfig.isValidAccount(activeAccountSlot)) return@DisposableEffect onDispose {}
+        val observer = NotificationCenter.NotificationCenterDelegate { id, slot, args ->
+            if (id == NotificationCenter.fileLoaded) {
+                if (slot == activeAccountSlot) {
+                    avatarTracker.onFileLoaded(args.getOrNull(0) as? String)
+                }
+                return@NotificationCenterDelegate
+            }
+            if (!shouldHandleDialogNotification(id, slot, activeAccountSlot, args)) return@NotificationCenterDelegate
+            if (invalidatesOfflineDialogs(id, slot, activeAccountSlot, args) ||
+                id == NotificationCenter.adFilterChanged || id == NotificationCenter.adFreeSettingsChanged) searchRevision++
+            if (id == NotificationCenter.mainUserInfoChanged) {
+                avatarTracker.invalidateAll()
             }
             pulse.trySend(id)
         }
-        val events = OFFLINE_DIALOG_EVENTS + intArrayOf(
+        val events = OFFLINE_DIALOG_EVENTS.filterNot { it in CROSS_ACCOUNT_DIALOG_EVENTS }.toIntArray() + intArrayOf(
             NotificationCenter.adFilterChanged, NotificationCenter.adFreeSettingsChanged,
             NotificationCenter.updateInterfaces,
             NotificationCenter.mainUserInfoChanged,
             NotificationCenter.fileLoaded,
             NotificationCenter.newDraftReceived
         )
-        for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) for (e in events) NotificationCenter.getInstance(a).addObserver(observer, e)
-        val global = NotificationCenter.getGlobalInstance()
-        global.addObserver(observer, NotificationCenter.activeAccountChanged)
+        val center = NotificationCenter.getInstance(activeAccountSlot)
+        for (e in events) center.addObserver(observer, e)
         onDispose {
-            for (a in 0 until UserConfig.MAX_ACCOUNT_COUNT) for (e in events) NotificationCenter.getInstance(a).removeObserver(observer, e)
-            global.removeObserver(observer, NotificationCenter.activeAccountChanged)
+            for (e in events) center.removeObserver(observer, e)
         }
     }
     val accounts = remember(generation) {
@@ -223,7 +422,6 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
         SideEffect { if (activeFolderId != view.folderId && controller.dialogFiltersLoaded) view.folderId = activeFolderId }
         // A search is for every chat, whatever folder it is started from.
         val listedFolderId = if (view.query.isBlank()) activeFolderId else EVERY_FOLDER_ID
-        val avatarCache = remember(selected, avatarEpoch) { HashMap<Long, File?>() }
         val activeFilter = remember(selected, generation, listedFolderId) {
             if (listedFolderId > 0) controller.dialogFilters.firstOrNull { !it.isDefault() && it.id == listedFolderId } else null
         }
@@ -231,8 +429,8 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             val sp = activeFilter?.pinnedDialogs
             if (sp == null) emptyMap() else (0 until sp.size()).associate { sp.keyAt(it) to sp.valueAt(it) }
         }
-        val rows = remember(selected, generation, listedFolderId, avatarEpoch, listBadges, DialogPreviewFallbackStore.revision) {
-            val sourceDialogs = when (listedFolderId) {
+        val sourceDialogs = remember(selected, generation, listedFolderId, listBadges, activeFilter, folderPinnedRank) {
+            when (listedFolderId) {
                 0 -> mainDialogs
                 ARCHIVE_FOLDER_ID -> archivedDialogs
                 EVERY_FOLDER_ID -> (mainDialogs + archivedDialogs).distinctBy { it.id }.sortedByDescending { it.last_message_date }
@@ -247,70 +445,47 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                     }
                 }
             }
-            val ignoredRestrictions = ignoredRestrictionReasonsForAccount(selected.slot)
+        }
+        val dialogById = remember(sourceDialogs) { sourceDialogs.associateBy { it.id } }
+        val previewRevision = DialogPreviewFallbackStore.revision
+        val entries = remember(sourceDialogs, generation, previewRevision, listBadges, activeFilter, folderPinnedRank) {
             sourceDialogs.map { d ->
-                val secret = isSecretDialog(d.id)
-                val user = if (DialogObject.isUserDialog(d.id)) controller.getUser(d.id) else if (secret) secretChatUser(selected.slot, d.id) else null
-                val chat = if (user == null && d.id < 0) controller.getChat(-d.id) else null
-                val peer = user ?: chat
-                val kind = when {
-                    d.id == selected.userId -> PeerKind.Self
-                    chat != null && ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
-                    chat != null -> PeerKind.Group
-                    else -> PeerKind.User
-                }
-                val title = when {
-                    kind == PeerKind.Self -> "收藏消息"
-                    secret -> secretChatTitle(selected.slot, d.id)
-                    else -> DialogObject.getDialogTitle(peer).ifBlank { "未加载名称" }
-                }
-                val latestGroup = controller.dialogMessage.get(d.id)
-                val fallback = DialogPreviewFallbackStore.lookup(selected, d.id, latestGroup, ignoredRestrictions)
-                val latestObject = latestGroup?.firstOrNull()?.takeIf { fallback == null }
-                val latest = latestObject?.messageOwner
-                val preview = fallback?.text ?: currentDialogPreview(selected.slot, latestObject, ignoredRestrictions)
-                val previewDate = fallback?.date ?: latest?.date ?: d.last_message_date
-                val badges = listBadges.badges(d, chat)
-                // P2-B7: draft, typing, mentions / reactions, sender name, ticks and online dot.
-                val draft = runCatching { MediaDataController.getInstance(selected.slot).getDraft(d.id, 0) }.getOrNull()
-                    .let { shownDraft(it, previewDate, badges.unread, chat) }
-                val time = formatDialogTime(draft?.date ?: previewDate)
-                val muted = runCatching { controller.isDialogMuted(d.id, 0) }.getOrDefault(false)
-                val avatar = if (kind == PeerKind.Self) null else {
-                    val cached = avatarCache[d.id]?.takeIf { it.isFile && it.length() > 0 }
-                    val resolved = cached ?: localAvatarFile(selected.slot, peer)?.also { avatarCache[d.id] = it }
-                    if (resolved == null) {
-                        ChatAutoDownloadCoordinator.requestAvatarAutoDownload(selected.slot, peer)
-                    }
-                    resolved
-                }
                 val pinnedHere = if (activeFilter != null) folderPinnedRank.containsKey(d.id) else d.pinned
-                val typing = runCatching { controller.getPrintingString(d.id, 0, true)?.toString() }.getOrNull().orEmpty()
-                val senderPrefix = if (latest == null || chat == null || ChatObject.isChannelAndNotMegaGroup(chat) || latest.action != null) "" else if (latest.out) Ex.you else {
-                    val fromId = MessageObject.getPeerId(latest.from_id)
-                    if (fromId > 0) controller.getUser(fromId)?.let { UserObject.getFirstName(it) }.orEmpty() else ""
-                }
-                val outState = if (latest == null || draft != null || kind == PeerKind.Self || kind == PeerKind.Channel) DialogOutState.None
-                    else resolveDialogOutState(latest.out, latest.id, latest.send_state, d.read_outbox_max_id, encrypted = secret)
-                val online = user != null && !user.bot && kind != PeerKind.Self &&
-                    (user.status?.expires ?: 0) > ConnectionsManager.getInstance(selected.slot).currentTime
-                DialogRow(
-                    d.id, title, badges.unread, d.unread_mark, preview, time, pinnedHere, muted, kind, avatar, archived = d.folder_id == 1,
-                    draft = draft?.message.orEmpty(),
-                    typing = typing,
-                    mentions = badges.mentions,
-                    unreadReactions = badges.reactions,
-                    senderPrefix = fallback?.senderPrefix ?: senderPrefix,
-                    outState = outState,
-                    online = online,
-                    badgeUnit = badges.unit
+                DialogListEntry(
+                    id = d.id,
+                    hasUnread = listBadges.isUnread(d),
+                    pinned = pinnedHere,
+                    archived = d.folder_id == 1,
+                    pendingForum = listBadges.isPendingForum(d),
+                    version = generation
                 )
+            }
+        }
+        val ignoredRestrictions = remember(selected, generation) { ignoredRestrictionReasonsForAccount(selected.slot) }
+        val resolveRow = remember(selected, generation, previewRevision, dialogById, listBadges, activeFilter, folderPinnedRank, ignoredRestrictions, avatarTracker) {
+            { entry: DialogListEntry ->
+                entry.preformatted ?: run {
+                    val d = dialogById[entry.id]
+                    if (d == null) {
+                        DialogRow(entry.id, "未加载名称", 0, false, pinned = entry.pinned, archived = entry.archived)
+                    } else {
+                        formatDialogRow(
+                            selected = selected,
+                            controller = controller,
+                            dialog = d,
+                            listBadges = listBadges,
+                            pinnedHere = entry.pinned,
+                            ignoredRestrictions = ignoredRestrictions,
+                            avatarFile = avatarTracker.get(d.id)
+                        )
+                    }
+                }
             }
         }
         val dialogActions = remember(selected, listedFolderId) { nativeDialogListActions(selected, listedFolderId) }
         val position = listPositions.getOrPut("${selected.key}/$listedFolderId") { LazyListState() }
-        val pendingForums by rememberUpdatedState(remember(rows) {
-            rows.mapNotNullTo(HashSet<Long>()) { row -> row.id.takeIf { row.pendingForum } }
+        val pendingForums by rememberUpdatedState(remember(entries) {
+            entries.mapNotNullTo(HashSet<Long>()) { entry -> entry.id.takeIf { entry.pendingForum } }
         })
         val waitingForNetwork = rememberWaitingForNetwork(selected.slot)
         LaunchedEffect(selected, position, waitingForNetwork) {
@@ -375,7 +550,13 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
         LanguageCard(selected.slot)
         // Whoever is looked for need not have a chat yet.
         val contacts = if (view.query.isBlank()) null else rememberContacts(selected)
-        ReadOnlyDialogRows(
+        ReadOnlyDialogEntries(
+            entries = entries,
+            resolveRow = resolveRow,
+            accountSlot = selected.slot,
+            resolveAvatar = { row ->
+                rememberTrackedDialogAvatar(selected.slot, controller, avatarTracker, row.id, row.kind, generation)
+            },
             contacts = contacts.orEmpty(),
             onPullRefresh = {
                 val folder = if (activeFolderId == ARCHIVE_FOLDER_ID) 1 else 0
@@ -388,7 +569,6 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                 while (waited < 10_000 && controller.isLoadingDialogs(folder)) { delay(300); waited += 300 }
                 generation++
             },
-            rows = rows,
             position = position,
             view = view,
             folders = folders,
@@ -453,6 +633,107 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
     holder.SaveableStateProvider(selected.key) { content(selected) }
 }
 
+private fun formatDialogRow(
+    selected: DialogAccount,
+    controller: MessagesController,
+    dialog: TLRPC.Dialog,
+    listBadges: DialogListBadges,
+    pinnedHere: Boolean,
+    ignoredRestrictions: Set<String>,
+    avatarFile: File?
+): DialogRow {
+    val secret = isSecretDialog(dialog.id)
+    val user = if (DialogObject.isUserDialog(dialog.id)) controller.getUser(dialog.id) else if (secret) secretChatUser(selected.slot, dialog.id) else null
+    val chat = if (user == null && dialog.id < 0) controller.getChat(-dialog.id) else null
+    val peer = user ?: chat
+    val kind = when {
+        dialog.id == selected.userId -> PeerKind.Self
+        chat != null && ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
+        chat != null -> PeerKind.Group
+        else -> PeerKind.User
+    }
+    val title = when {
+        kind == PeerKind.Self -> "收藏消息"
+        secret -> secretChatTitle(selected.slot, dialog.id)
+        else -> DialogObject.getDialogTitle(peer).ifBlank { "未加载名称" }
+    }
+    val latestGroup = controller.dialogMessage.get(dialog.id)
+    val fallback = DialogPreviewFallbackStore.lookup(selected, dialog.id, latestGroup, ignoredRestrictions)
+    val latestObject = latestGroup?.firstOrNull()?.takeIf { fallback == null }
+    val latest = latestObject?.messageOwner
+    val preview = fallback?.text ?: currentDialogPreview(selected.slot, latestObject, ignoredRestrictions)
+    val previewDate = fallback?.date ?: latest?.date ?: dialog.last_message_date
+    val badges = listBadges.badges(dialog, chat)
+    // P2-B7: draft, typing, mentions / reactions, sender name, ticks and online dot.
+    val draft = runCatching { MediaDataController.getInstance(selected.slot).getDraft(dialog.id, 0) }.getOrNull()
+        .let { shownDraft(it, previewDate, badges.unread, chat) }
+    val time = formatDialogTime(draft?.date ?: previewDate)
+    val muted = runCatching { controller.isDialogMuted(dialog.id, 0) }.getOrDefault(false)
+    val typing = runCatching { controller.getPrintingString(dialog.id, 0, true)?.toString() }.getOrNull().orEmpty()
+    val senderPrefix = if (latest == null || chat == null || ChatObject.isChannelAndNotMegaGroup(chat) || latest.action != null) "" else if (latest.out) Ex.you else {
+        val fromId = MessageObject.getPeerId(latest.from_id)
+        if (fromId > 0) controller.getUser(fromId)?.let { UserObject.getFirstName(it) }.orEmpty() else ""
+    }
+    val outState = if (latest == null || draft != null || kind == PeerKind.Self || kind == PeerKind.Channel) DialogOutState.None
+        else resolveDialogOutState(latest.out, latest.id, latest.send_state, dialog.read_outbox_max_id, encrypted = secret)
+    val online = user != null && !user.bot && kind != PeerKind.Self &&
+        (user.status?.expires ?: 0) > ConnectionsManager.getInstance(selected.slot).currentTime
+    return DialogRow(
+        dialog.id, title, badges.unread, dialog.unread_mark, preview, time, pinnedHere, muted, kind, avatarFile, archived = dialog.folder_id == 1,
+        draft = draft?.message.orEmpty(),
+        typing = typing,
+        mentions = badges.mentions,
+        unreadReactions = badges.reactions,
+        senderPrefix = fallback?.senderPrefix ?: senderPrefix,
+        outState = outState,
+        online = online,
+        badgeUnit = badges.unit
+    )
+}
+
+@Composable
+private fun rememberTrackedDialogAvatar(
+    accountSlot: Int,
+    controller: MessagesController,
+    tracker: DialogAvatarTracker,
+    dialogId: Long,
+    kind: PeerKind,
+    generation: Int
+): File? {
+    if (kind == PeerKind.Self) return null
+    val peer: TLObject? = remember(dialogId, accountSlot, generation) {
+        if (isSecretDialog(dialogId)) secretChatUser(accountSlot, dialogId)
+        else if (DialogObject.isUserDialog(dialogId)) controller.getUser(dialogId)
+        else if (dialogId < 0) controller.getChat(-dialogId)
+        else null
+    }
+    val fileName = remember(peer) { avatarPhotoFileName(peer) }
+    SideEffect { tracker.track(dialogId, fileName) }
+    val avatarRev = tracker.revisionFor(dialogId)
+    val cached = tracker.get(dialogId, fileName)
+    val file by produceState(cached, accountSlot, dialogId, fileName, avatarRev) {
+        if (fileName == null || peer == null) {
+            value = null
+            return@produceState
+        }
+        val current = tracker.get(dialogId, fileName)
+        if (current != null) {
+            value = current
+            return@produceState
+        }
+        val resolved = withContext(Dispatchers.IO) {
+            localAvatarFile(accountSlot, peer).also { found ->
+                if (found == null) {
+                    ChatAutoDownloadCoordinator.requestAvatarAutoDownload(accountSlot, peer, skipLocalCheck = true)
+                }
+            }
+        }
+        tracker.putResolved(dialogId, fileName, resolved)
+        value = resolved
+    }
+    return file
+}
+
 internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRestrictions: Set<String>): String =
     when (val latest = message?.messageOwner) {
         null -> ""
@@ -477,9 +758,58 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun ReadOnlyDialogRows(
     rows: List<DialogRow>,
+    position: LazyListState = rememberLazyListState(),
+    view: DialogListView = rememberSaveable(saver = dialogListViewSaver) { DialogListView() },
+    onOpen: ((DialogRow) -> Unit)? = null,
+    folders: List<DialogFolder> = emptyList(),
+    selectedFolderId: Int = 0,
+    onSelectFolder: (Int) -> Unit = {},
+    actions: DialogListActions? = null,
+    globalSearch: GlobalSearchProvider? = null,
+    onOpenGlobalMessage: ((DialogRow, Int) -> Unit)? = null,
+    activeDialogId: Long? = null,
+    onRefresh: () -> Unit = {},
+    isLoading: Boolean = false,
+    hasMore: Boolean = false,
+    onLoadMore: () -> Unit = {},
+    offlineSearch: OfflineDialogSearch? = null,
+    /** A search goes through them as well. */
+    contacts: List<ContactRow> = emptyList(),
+    /** P2-B7: pull-to-refresh reloads the first dialog page from the server. */
+    onPullRefresh: (suspend () -> Unit)? = null
+) {
+    val entries = remember(rows) { rows.map { DialogListEntry.fromRow(it) } }
+    ReadOnlyDialogEntries(
+        entries = entries,
+        resolveRow = { it.preformatted!! },
+        position = position,
+        view = view,
+        onOpen = onOpen,
+        folders = folders,
+        selectedFolderId = selectedFolderId,
+        onSelectFolder = onSelectFolder,
+        actions = actions,
+        globalSearch = globalSearch,
+        onOpenGlobalMessage = onOpenGlobalMessage,
+        activeDialogId = activeDialogId,
+        onRefresh = onRefresh,
+        isLoading = isLoading,
+        hasMore = hasMore,
+        onLoadMore = onLoadMore,
+        offlineSearch = offlineSearch,
+        contacts = contacts,
+        onPullRefresh = onPullRefresh
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable internal fun ReadOnlyDialogEntries(
+    entries: List<DialogListEntry>,
+    resolveRow: (DialogListEntry) -> DialogRow,
+    accountSlot: Int = UserConfig.selectedAccount,
+    resolveAvatar: (@Composable (DialogRow) -> File?)? = null,
     position: LazyListState = rememberLazyListState(),
     view: DialogListView = rememberSaveable(saver = dialogListViewSaver) { DialogListView() },
     onOpen: ((DialogRow) -> Unit)? = null,
@@ -518,15 +848,17 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
     LaunchedEffect(selectedFolderId) {
         selectedIds = emptySet()
     }
-    LaunchedEffect(rows) {
+    LaunchedEffect(entries) {
         if (selectedIds.isNotEmpty()) {
-            val valid = rows.map { it.id }.toSet()
+            val valid = entries.mapTo(HashSet()) { it.id }
             selectedIds = selectedIds.intersect(valid)
         }
     }
 
     fun say(note: String) = Toast.makeText(context, note, Toast.LENGTH_SHORT).show()
-    val selectedRows = remember(rows, selectedIds) { rows.filter { it.id in selectedIds } }
+    val selectedRows = remember(entries, selectedIds, resolveRow) {
+        if (selectedIds.isEmpty()) emptyList() else entries.filter { it.id in selectedIds }.map(resolveRow)
+    }
     val multiSelectMode = actions != null && selectedRows.isNotEmpty()
     /** Does it with the chosen chats. Only what cannot be seen in the list afterwards needs a [note]. */
     fun act(note: String? = null, run: suspend DialogListActions.() -> Unit) {
@@ -664,8 +996,8 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
         }
     }
 
-    val loadedIds = remember(rows, trimmedQuery.isNotEmpty()) {
-        if (trimmedQuery.isEmpty()) emptySet<Long>() else rows.mapTo(HashSet()) { it.id }
+    val loadedIds = remember(entries, trimmedQuery.isNotEmpty()) {
+        if (trimmedQuery.isEmpty()) emptySet<Long>() else entries.mapTo(HashSet()) { it.id }
     }
     val offline = rememberOfflineDialogs(offlineSearch, view, loadedIds)
     val latestOffline by rememberUpdatedState(offline)
@@ -682,8 +1014,8 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
             }
         }
     }
-    val filtered = remember(rows, unread, trimmedQuery, offline.rows, multiSelectMode) {
-        matchingDialogRows(rows, offline.rows, trimmedQuery, unread, multiSelectMode)
+    val filtered = remember(entries, unread, trimmedQuery, offline.rows, multiSelectMode, resolveRow) {
+        matchingDialogEntries(entries, offline.rows, trimmedQuery, unread, multiSelectMode, resolveRow)
     }
     val known = remember(contacts, filtered, trimmedQuery) {
         val listed = filtered.mapTo(HashSet()) { it.id }
@@ -768,7 +1100,7 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                     val all = "全部 ${filtered.size}${if (offline.next != null) "+" else ""} 个"
                     ListSection("会话", all.takeIf { listed.size < filtered.size }) { view.allChatsFor = trimmedQuery }
                 }
-                val waiting = offline.loading || offline.failed || rows.isEmpty() && isLoading
+                val waiting = offline.loading || offline.failed || entries.isEmpty() && isLoading
                 if (filtered.isEmpty() && known.isEmpty() && !showGlobalSection && !waiting) item("empty") {
                     Column(
                         Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 32.dp),
@@ -776,7 +1108,7 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
-                            if (unread && rows.isNotEmpty()) ExpressiveIcons.Check else ExpressiveIcons.Chat,
+                            if (unread && entries.isNotEmpty()) ExpressiveIcons.Check else ExpressiveIcons.Chat,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(36.dp)
@@ -784,7 +1116,7 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                         Text(
                             when {
                                 trimmedQuery.isNotEmpty() -> "没有匹配会话"
-                                unread && rows.isNotEmpty() -> "没有未读会话"
+                                unread && entries.isNotEmpty() -> "没有未读会话"
                                 selectedFolderId != 0 -> "这里还没有会话"
                                 else -> "暂无会话，点击右下角开始聊天"
                             },
@@ -793,7 +1125,10 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                         )
                     }
                 }
-                items(listed, key = { it.id }, contentType = { "dialog" }) { row ->
+                items(listed, key = { it.id }, contentType = { "dialog" }) { entry ->
+                    val baseRow = remember(entry, resolveRow) { entry.preformatted ?: resolveRow(entry) }
+                    val resolvedAvatar = resolveAvatar?.invoke(baseRow) ?: baseRow.avatarFile
+                    val row = if (resolvedAvatar === baseRow.avatarFile) baseRow else baseRow.copy(avatarFile = resolvedAvatar)
                     val storedOnly = trimmedQuery.isNotEmpty() && row.id !in loadedIds
                     val chosen = row.id in selectedIds
                     fun choose() { selectedIds = if (chosen) selectedIds - row.id else selectedIds + row.id }
@@ -820,7 +1155,14 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                         onOpen != null -> Modifier.clickable(onClickLabel = "打开会话") { openRow(row) }
                         else -> Modifier
                     }
-                    DialogListRow(row, chosen, open = activeDialogId == row.id && !multiSelectMode, Modifier.semantics { if (offered.isNotEmpty()) customActions = offered }.then(press))
+                    DialogListRow(
+                        row = row,
+                        selected = chosen,
+                        open = activeDialogId == row.id && !multiSelectMode,
+                        modifier = Modifier.semantics { if (offered.isNotEmpty()) customActions = offered }.then(press),
+                        account = accountSlot,
+                        autoLoadAvatar = resolveAvatar == null
+                    )
                 }
                 if (listed.size == filtered.size && !multiSelectMode && (offline.loading || offline.failed || offline.next != null)) {
                     item("offline-search-more") {

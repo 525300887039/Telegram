@@ -167,6 +167,9 @@ internal class DialogListBadges(
         return dialog.unread_mark || badges.unread > 0 || badges.mentions > 0 || badges.reactions > 0
     }
 
+    fun isPendingForum(dialog: TLRPC.Dialog): Boolean =
+        forum(dialog)?.unit == DialogBadgeUnit.UnknownTopics
+
     fun count(dialogs: List<TLRPC.Dialog>, filter: MessagesController.DialogFilter? = null): Int =
         unreadFolderCount(dialogs) { dialog ->
             isUnread(dialog) && (filter == null || runCatching { includes(filter, dialog) }.getOrDefault(false))

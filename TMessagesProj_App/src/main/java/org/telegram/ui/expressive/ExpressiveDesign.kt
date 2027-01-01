@@ -227,12 +227,25 @@ internal fun localAvatarFile(account: Int, peer: TLObject?): File? {
 /** P2-A2: formatters are reused per thread instead of being created for every row / bubble. */
 private val dialogTimeFormats = ThreadLocal<HashMap<String, SimpleDateFormat>>()
 
-internal fun cachedDateFormat(pattern: String): SimpleDateFormat {
+internal fun cachedDateFormat(pattern: String, timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()): SimpleDateFormat {
     val map = dialogTimeFormats.get() ?: HashMap<String, SimpleDateFormat>().also { dialogTimeFormats.set(it) }
     val locale = dateLocale()
     val key = "$pattern|$locale"
-    return map.getOrPut(key) { SimpleDateFormat(pattern, locale) }
+    val format = map.getOrPut(key) { SimpleDateFormat(pattern, locale) }
+    if (format.timeZone != timeZone) format.timeZone = timeZone
+    return format
 }
+
+private class DialogTimeCalendars(
+    val target: Calendar = Calendar.getInstance(),
+    val reference: Calendar = Calendar.getInstance(),
+    val date: Date = Date()
+)
+
+private val dialogTimeCalendars = ThreadLocal<DialogTimeCalendars>()
+
+internal fun currentThreadDialogTimeCalendarsForTest(): Pair<Calendar, Calendar>? =
+    dialogTimeCalendars.get()?.let { it.target to it.reference }
 
 private val bubbleDateTimeFormat = ThreadLocal<Pair<Locale, java.text.DateFormat>>()
 
@@ -247,37 +260,63 @@ internal fun formatBubbleDateTime(epochSeconds: Int): String {
 /** The time of a message. The day stands above the first one of it. */
 internal fun formatMessageTime(epochSeconds: Int): String = cachedDateFormat("HH:mm").format(Date(epochSeconds * 1000L))
 
-internal fun formatDialogTime(epochSeconds: Int): String {
+internal fun formatDialogTime(
+    epochSeconds: Int,
+    nowMillis: Long = System.currentTimeMillis(),
+    timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+): String {
     if (epochSeconds <= 0) return ""
-    val target = Calendar.getInstance().apply { timeInMillis = epochSeconds * 1000L }
-    val now = Calendar.getInstance()
-    val sameYear = target.get(Calendar.YEAR) == now.get(Calendar.YEAR)
-    val sameDay = sameYear && target.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR)
-    if (sameDay) return cachedDateFormat("HH:mm").format(Date(epochSeconds * 1000L))
-    val yesterday = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
-    if (target.get(Calendar.YEAR) == yesterday.get(Calendar.YEAR) &&
-        target.get(Calendar.DAY_OF_YEAR) == yesterday.get(Calendar.DAY_OF_YEAR)) return Ex.yesterday
-    return cachedDateFormat(if (sameYear) Ex.dateMonthDay else Ex.dateFull).format(Date(epochSeconds * 1000L))
+    val calendars = dialogTimeCalendars.get() ?: DialogTimeCalendars().also { dialogTimeCalendars.set(it) }
+    val target = calendars.target
+    val reference = calendars.reference
+    if (target.timeZone != timeZone) target.timeZone = timeZone
+    if (reference.timeZone != timeZone) reference.timeZone = timeZone
+
+    val targetMillis = epochSeconds * 1000L
+    target.timeInMillis = targetMillis
+    reference.timeInMillis = nowMillis
+
+    val targetYear = target.get(Calendar.YEAR)
+    val targetDay = target.get(Calendar.DAY_OF_YEAR)
+    val nowYear = reference.get(Calendar.YEAR)
+    val nowDay = reference.get(Calendar.DAY_OF_YEAR)
+    val sameYear = targetYear == nowYear
+    if (sameYear && targetDay == nowDay) {
+        calendars.date.time = targetMillis
+        return cachedDateFormat("HH:mm", timeZone).format(calendars.date)
+    }
+    reference.add(Calendar.DAY_OF_YEAR, -1)
+    if (targetYear == reference.get(Calendar.YEAR) && targetDay == reference.get(Calendar.DAY_OF_YEAR)) {
+        return Ex.yesterday
+    }
+    calendars.date.time = targetMillis
+    return cachedDateFormat(if (sameYear) Ex.dateMonthDay else Ex.dateFull, timeZone).format(calendars.date)
 }
+
+internal fun avatarPhotoFileName(peer: TLObject?): String? = when (peer) {
+    is TLRPC.User -> peer.photo?.photo_small
+    is TLRPC.Chat -> peer.photo?.photo_small
+    else -> null
+}?.let { FileLoader.getAttachFileName(it) }?.takeIf { it.isNotBlank() }
 
 /** The picture of a person or chat, loaded when it comes into view. Null until then, and for those without one. */
 @Composable
 private fun loadedAvatar(dialogId: Long, account: Int): File? {
     val peer: TLObject? = remember(dialogId, account) {
         if (dialogId == 0L || !UserConfig.isValidAccount(account) || !UserConfig.getInstance(account).isClientActivated) null
+        else if (isSecretDialog(dialogId)) secretChatUser(account, dialogId)
         else MessagesController.getInstance(account).getUserOrChat(dialogId)
     }
-    val name = remember(peer) {
-        when (peer) {
-            is TLRPC.User -> peer.photo?.photo_small
-            is TLRPC.Chat -> peer.photo?.photo_small
-            else -> null
-        }?.let { FileLoader.getAttachFileName(it) }
-    } ?: return null
+    val name = remember(peer) { avatarPhotoFileName(peer) } ?: return null
     val loaded = rememberNotificationRevision(account, NotificationCenter.fileLoaded) { _, args -> args.firstOrNull() == name }
     val file by produceState<File?>(null, name, loaded) {
-        value = withContext(Dispatchers.IO) { localAvatarFile(account, peer) }
-        if (value == null) ChatAutoDownloadCoordinator.requestAvatarAutoDownload(account, peer)
+        value = withContext(Dispatchers.IO) {
+            localAvatarFile(account, peer).also { resolved ->
+                if (resolved == null) {
+                    ChatAutoDownloadCoordinator.requestAvatarAutoDownload(account, peer, skipLocalCheck = true)
+                }
+            }
+        }
     }
     return file
 }
@@ -289,10 +328,11 @@ internal fun ExpressiveAvatar(
     kind: PeerKind = PeerKind.User,
     avatarFile: File? = null,
     size: Dp = 46.dp,
-    account: Int = UserConfig.selectedAccount
+    account: Int = UserConfig.selectedAccount,
+    autoLoadAvatar: Boolean = true
 ) {
     // Whoever shows up here for the first time has no picture on this device yet.
-    val avatarFile = avatarFile ?: if (kind == PeerKind.Self) null else loadedAvatar(dialogId, account)
+    val avatarFile = avatarFile ?: if (!autoLoadAvatar || kind == PeerKind.Self) null else loadedAvatar(dialogId, account)
     val shape = when (kind) {
         PeerKind.Channel -> RoundedCornerShape(topStart = 18.dp, topEnd = 10.dp, bottomEnd = 18.dp, bottomStart = 10.dp)
         PeerKind.Group -> RoundedCornerShape(16.dp)

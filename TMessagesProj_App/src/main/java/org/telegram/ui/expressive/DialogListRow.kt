@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import org.telegram.messenger.UserConfig
 import java.io.File
 
 private val AVATAR = 48.dp
@@ -64,10 +65,18 @@ internal fun ChatRow(
 /** The picture of somebody in a list, with a mark on it if they are [chosen] or [online]. */
 @Composable
 internal fun BoxScope.RowAvatar(
-    name: String, dialogId: Long, kind: PeerKind, file: File?, chosen: Boolean = false, online: Boolean = false, behind: Color = Color.Unspecified
+    name: String,
+    dialogId: Long,
+    kind: PeerKind,
+    file: File?,
+    chosen: Boolean = false,
+    online: Boolean = false,
+    behind: Color = Color.Unspecified,
+    account: Int = UserConfig.selectedAccount,
+    autoLoadAvatar: Boolean = true
 ) {
     val colors = MaterialTheme.colorScheme
-    ExpressiveAvatar(name, dialogId, kind, file, size = AVATAR)
+    ExpressiveAvatar(name, dialogId, kind, file, size = AVATAR, account = account, autoLoadAvatar = autoLoadAvatar)
     val edge = BorderStroke(2.dp, behind.takeOrElse { colors.background })
     if (chosen) Surface(Modifier.size(20.dp).align(Alignment.BottomEnd), CircleShape, colors.primary, border = edge) {
         Icon(ExpressiveIcons.Check, contentDescription = "已选中", Modifier.padding(4.dp), tint = colors.onPrimary)
@@ -78,7 +87,14 @@ internal fun BoxScope.RowAvatar(
 
 /** A chat in the list. What waits to be read stands at the end of its second line, so that the times are in one column. */
 @Composable
-internal fun DialogListRow(row: DialogRow, selected: Boolean, open: Boolean, modifier: Modifier = Modifier) {
+internal fun DialogListRow(
+    row: DialogRow,
+    selected: Boolean,
+    open: Boolean,
+    modifier: Modifier = Modifier,
+    account: Int = UserConfig.selectedAccount,
+    autoLoadAvatar: Boolean = true
+) {
     val colors = MaterialTheme.colorScheme
     // A surface, so that every colour in the row can be read on it with any palette of the system.
     val behind = if (selected || open) colors.surfaceContainerHighest else Color.Unspecified
@@ -87,7 +103,7 @@ internal fun DialogListRow(row: DialogRow, selected: Boolean, open: Boolean, mod
         time = row.time,
         modifier = modifier,
         behind = behind,
-        avatar = { RowAvatar(row.name, row.id, row.kind, row.avatarFile, selected, row.online, behind) },
+        avatar = { RowAvatar(row.name, row.id, row.kind, row.avatarFile, selected, row.online, behind, account = account, autoLoadAvatar = autoLoadAvatar) },
         afterName = { if (row.muted) RowMark(ExpressiveIcons.Mute, "已静音") },
         beforeTime = {
             when (row.outState) {

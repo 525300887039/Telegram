@@ -321,6 +321,7 @@ private:
     friend class Config;
     friend class FileLog;
     friend class Handshake;
+    friend struct ConnectionsManagerGuidTestAccess;
 };
 
 #ifdef ANDROID

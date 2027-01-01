@@ -2151,14 +2151,12 @@ void ConnectionsManager::switchBackend(bool restart) {
 void ConnectionsManager::removeRequestFromGuid(int32_t requestToken) {
     auto iter2 = guidsByRequests.find(requestToken);
     if (iter2 != guidsByRequests.end()) {
-        auto iter = requestsByGuids.find(iter2->first);
+        auto iter = requestsByGuids.find(iter2->second);
         if (iter != requestsByGuids.end()) {
-            auto iter3 = std::find(iter->second.begin(), iter->second.end(), iter->first);
-            if (iter3 != iter->second.end()) {
-                iter->second.erase(iter3);
-                if (iter->second.empty()) {
-                    requestsByGuids.erase(iter);
-                }
+            auto &requests = iter->second;
+            requests.erase(std::remove(requests.begin(), requests.end(), requestToken), requests.end());
+            if (requests.empty()) {
+                requestsByGuids.erase(iter);
             }
         }
         guidsByRequests.erase(iter2);

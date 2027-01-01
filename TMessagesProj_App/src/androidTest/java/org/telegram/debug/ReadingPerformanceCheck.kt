@@ -393,6 +393,67 @@ private suspend fun ReadOnlyDialogsCheck.readWindow(activity: Activity, view: Co
     return complete
 }
 
+/** Measures full refresh vs incremental single-message patch latency and SQLite row reads on a 500-message window. */
+private suspend fun ReadOnlyDialogsCheck.measureIncrementalPatch(count: Int = 500) {
+    val target = ChatKey(DialogAccount(0, 101), -77L)
+    val db = SQLiteDatabase(":memory:")
+    try {
+        db.writeRows(target, count, Change.Mount)
+        var fullRowsRead = 0
+        var patchRowsRead = 0
+        val history = CachedHistory(
+            read = { query ->
+                readCachedMessages(db, target, query).also { fullRowsRead += it.size }
+            },
+            readByIds = { ids ->
+                readCachedMessagesByIds(db, target, ids).also { patchRowsRead += it.size }
+            }
+        )
+        history.open()
+        repeat(count / 100 - 1) {
+            currentCoroutineContext().ensureActive()
+            history.older()
+        }
+        check(history.messages.size == count)
+
+        val targetId = count / 2
+        db.writeRows(target, count, Change.Refresh)
+
+        fullRowsRead = 0
+        val refreshStart = now()
+        history.refresh()
+        val refreshNs = now() - refreshStart
+        val baselineRows = fullRowsRead
+
+        val beforePatch = history.messages
+        fullRowsRead = 0
+        patchRowsRead = 0
+        val replaceStart = now()
+        history.patchReplacedMessages(setOf(targetId))
+        val replaceNs = now() - replaceStart
+        val untouchedPreserved = history.messages.indices.all { i ->
+            beforePatch[i].id == targetId || history.messages[i] === beforePatch[i]
+        }
+        check(fullRowsRead == 0 && patchRowsRead == 1 && untouchedPreserved) {
+            "增量单条替换异常 fullRows=$fullRowsRead patchRows=$patchRowsRead preserved=$untouchedPreserved"
+        }
+
+        val beforeViews = history.messages
+        val viewStart = now()
+        history.patchMessageViews(mapOf(targetId to 42), emptyMap(), emptyMap())
+        val viewNs = now() - viewStart
+        check(fullRowsRead == 0 && patchRowsRead == 1 &&
+            history.messages.indices.all { i -> beforeViews[i].id == targetId || history.messages[i] === beforeViews[i] })
+
+        reportReading(
+            "phase=incrementalPatch count=$count baselineRefreshMs=${ms(refreshNs)} baselineRows=$baselineRows " +
+                "patchReplaceMs=${ms(replaceNs)} patchReplaceRows=$patchRowsRead patchViewsMs=${ms(viewNs)} patchViewsRows=0"
+        )
+    } finally {
+        db.close()
+    }
+}
+
 /** Invoked via chat=reading-perf on the signed-out instrumentation host. No account storage or network loaders. */
 internal fun ReadOnlyDialogsCheck.checkReadingPerformance(activity: Activity) {
     check(Build.VERSION.SDK_INT >= 24) { "阅读帧测量需要 API 24 及以上" }
@@ -408,6 +469,7 @@ internal fun ReadOnlyDialogsCheck.checkReadingPerformance(activity: Activity) {
         reportReading("$device chat=memorySQLite+CachedHistory media=inlinePNG48+SharedMediaRepository " +
             "dataMs=historyReadOrMediaBuild jankAboveNs=$JANK_NS " +
             "anchor=key@scrollOffsetPx[index] ui=applied+layout+2vsync frame=TOTAL_DURATION rank=nearest")
+        measureIncrementalPatch(500)
         val incomplete = mutableListOf<String>()
         for (media in listOf(false, true)) for (count in listOf(100, 1_000, 5_000)) {
             withContext(Dispatchers.Main) {

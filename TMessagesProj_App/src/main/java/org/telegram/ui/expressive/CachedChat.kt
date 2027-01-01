@@ -83,8 +83,17 @@ private class FollowState {
     onAccountGone: () -> Unit
 ) {
     val account = selection.account
-    var mediaRevision by remember(selection) { mutableIntStateOf(0) }
-    var generation by rememberChatNotificationGeneration(account, selection.dialogId) { mediaRevision++ }
+    val activeHistoryRef = remember(selection) { object { var value: CachedHistory? = null } }
+    val patchQueue = remember(selection) { Channel<ChatEventPatch>(Channel.UNLIMITED) }
+    val mediaQueue = remember(selection) { Channel<Set<String>?>(Channel.UNLIMITED) }
+    var generation by rememberChatNotificationGeneration(
+        account = account,
+        dialogId = selection.dialogId,
+        activePollIds = { activeHistoryRef.value?.activePollIds() ?: emptySet() },
+        activeMediaFileNames = { activeHistoryRef.value?.activeMediaFileNames() ?: emptySet() },
+        onPatch = { patchQueue.trySend(it) },
+        onMediaChanged = { mediaQueue.trySend(it) }
+    )
     var topicId by rememberSaveable(selection) { mutableLongStateOf(visit.topicFor(selection)) }
     val active = remember(generation, account) { account.isCurrent() }
     if (!active) { LaunchedEffect(Unit) { onAccountGone() }; return }
@@ -115,6 +124,10 @@ private class FollowState {
             CloudHistoryLoader({ permissionIdentityValid(target) }) { from, limit, page -> fetchNativeCloudHistory(target, from, limit, page) }
         }
         val history = remember(target) { nativeCachedHistory(target, cloudHistory) }
+        DisposableEffect(history) {
+            activeHistoryRef.value = history
+            onDispose { if (activeHistoryRef.value === history) activeHistoryRef.value = null }
+        }
         val position = remember(target) { LazyListState() }
         val scope = rememberCoroutineScope()
         val metadata = remember(target) { PermissionMetadata() }
@@ -154,9 +167,16 @@ private class FollowState {
                 if (cloudHistory.retry()) history.refresh()
             }
         }
-        LaunchedEffect(mediaRevision) {
-            // P2-A1: downloads only re-resolve local media paths, never re-query SQLite.
-            if (mediaRevision > 0 && history.initialized) history.remapMedia(account.slot)
+        LaunchedEffect(history, patchQueue) {
+            for (patch in patchQueue) {
+                if (history.initialized) history.applyPatch(patch, account.slot)
+            }
+        }
+        LaunchedEffect(history, mediaQueue) {
+            // P2-A1: downloads only re-resolve local media paths for matching filenames, never re-query SQLite.
+            for (fileNames in mediaQueue) {
+                if (history.initialized) history.remapMedia(account.slot, fileNames)
+            }
         }
         val livePrefs = rememberExpressivePreferences()
         val secretChat = isSecretDialog(target.dialogId)

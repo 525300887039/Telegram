@@ -920,8 +920,19 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
     hasStickers: Boolean,
     replyKeyboard: ActiveReplyKeyboard?,
     onDraft: (LocalChatDraft) -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    onSaveEdit: (() -> Unit)? = null
 ) {
+    if (screen.isEditing && onSaveEdit != null) {
+        InlineEditComposer(
+            key = key,
+            screen = screen,
+            cursor = cursor,
+            hasStickers = hasStickers,
+            onSaveEdit = onSaveEdit
+        )
+        return
+    }
     var confirm by remember(key) { mutableStateOf<SendReview?>(null) }
     var error by remember(key) { mutableStateOf<String?>(null) }
     var busy by remember(key) { mutableStateOf(false) }

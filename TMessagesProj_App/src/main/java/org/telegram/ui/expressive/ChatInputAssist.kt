@@ -272,6 +272,76 @@ internal fun buildTlMessageEntities(
     return out
 }
 
+internal fun tlEntitiesToComposerSpans(entities: List<TLRPC.MessageEntity>): List<ComposerEntitySpan> =
+    entities.mapNotNull { entity ->
+        if (entity.offset < 0 || entity.length <= 0) return@mapNotNull null
+        val start = entity.offset
+        val end = entity.offset + entity.length
+        when (entity) {
+            is TLRPC.TL_messageEntityBold -> ComposerEntitySpan(start, end, ComposerFormatStyle.Bold)
+            is TLRPC.TL_messageEntityItalic -> ComposerEntitySpan(start, end, ComposerFormatStyle.Italic)
+            is TLRPC.TL_messageEntityUnderline -> ComposerEntitySpan(start, end, ComposerFormatStyle.Underline)
+            is TLRPC.TL_messageEntityStrike -> ComposerEntitySpan(start, end, ComposerFormatStyle.Strike)
+            is TLRPC.TL_messageEntityCode -> ComposerEntitySpan(start, end, ComposerFormatStyle.Code)
+            is TLRPC.TL_messageEntitySpoiler -> ComposerEntitySpan(start, end, ComposerFormatStyle.Spoiler)
+            is TLRPC.TL_messageEntityBlockquote -> ComposerEntitySpan(start, end, ComposerFormatStyle.Quote)
+            is TLRPC.TL_messageEntityTextUrl -> entity.url?.takeIf { it.isNotBlank() }?.let {
+                ComposerEntitySpan(start, end, ComposerFormatStyle.Link, url = it)
+            }
+            is TLRPC.TL_messageEntityMentionName -> if (entity.user_id > 0L) {
+                ComposerEntitySpan(start, end, ComposerFormatStyle.MentionName, userId = entity.user_id)
+            } else null
+            is TLRPC.TL_inputMessageEntityMentionName -> entity.user_id?.user_id?.takeIf { it > 0L }?.let {
+                ComposerEntitySpan(start, end, ComposerFormatStyle.MentionName, userId = it)
+            }
+            else -> null
+        }
+    }
+
+internal fun shiftComposerEntitySpans(
+    spans: List<ComposerEntitySpan>,
+    delta: Int,
+    maxLength: Int
+): List<ComposerEntitySpan> {
+    if (spans.isEmpty() || maxLength <= 0) return emptyList()
+    return spans.mapNotNull { span ->
+        val s = (span.start + delta).coerceIn(0, maxLength)
+        val e = (span.end + delta).coerceIn(0, maxLength)
+        if (e <= s) null else span.copy(start = s, end = e)
+    }
+}
+
+internal fun resolveEditEntities(
+    originalText: String,
+    newText: String,
+    originalEntities: List<TLRPC.MessageEntity>,
+    editedSpans: List<ComposerEntitySpan>?,
+    resolveInputUser: ((Long) -> TLRPC.InputUser?)? = null
+): List<TLRPC.MessageEntity> {
+    val trimmed = newText.trim()
+    if (editedSpans == null) {
+        return adjustMessageEntitiesForEdit(originalText, trimmed, originalEntities)
+    }
+    val trimLeading = newText.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+    val shifted = shiftComposerEntitySpans(editedSpans, -trimLeading, trimmed.length)
+    return buildTlMessageEntities(trimmed, shifted, resolveInputUser)
+}
+
+internal fun messageEntitiesEqual(a: List<TLRPC.MessageEntity>, b: List<TLRPC.MessageEntity>): Boolean {
+    if (a.size != b.size) return false
+    fun key(e: TLRPC.MessageEntity): String = buildString {
+        append(e.javaClass.name).append(':').append(e.offset).append(':').append(e.length)
+        when (e) {
+            is TLRPC.TL_messageEntityTextUrl -> append(':').append(e.url.orEmpty())
+            is TLRPC.TL_messageEntityMentionName -> append(':').append(e.user_id)
+            is TLRPC.TL_inputMessageEntityMentionName -> append(':').append(e.user_id?.user_id ?: 0L)
+            is TLRPC.TL_messageEntityPre -> append(':').append(e.language.orEmpty())
+            is TLRPC.TL_messageEntityCustomEmoji -> append(':').append(e.document_id)
+        }
+    }
+    return a.map(::key).sorted() == b.map(::key).sorted()
+}
+
 internal fun buildComposerAnnotatedString(
     text: String,
     spans: List<ComposerEntitySpan>,

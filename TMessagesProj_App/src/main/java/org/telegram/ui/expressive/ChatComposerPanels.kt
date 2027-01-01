@@ -139,6 +139,18 @@ internal fun ComposerPanels(
     val waiting = draft().submission.isNotEmpty()
     /** Changes what is in the field right now: a second tap can come before the first one is on the screen. */
     fun put(edit: (String, TextRange) -> Pair<String, TextRange>) {
+        if (screen.isEditing) {
+            if (screen.editBusy) return
+            val text = screen.editText
+            val (next, caret) = edit(text, cursor.pendingSelection ?: cursor.selection)
+            if (next == text) return
+            val limit = composerTextLimit(key.account.slot, screen.editingHasMedia)
+            screen.tooLong = next.length > limit
+            if (screen.tooLong && next.length > text.length) return
+            cursor.pendingSelection = caret
+            screen.updateEditText(next)
+            return
+        }
         val now = draft()
         val text = now.composerText
         // Without a chat to send to, the field is a plain one, which does not tell where its cursor is.

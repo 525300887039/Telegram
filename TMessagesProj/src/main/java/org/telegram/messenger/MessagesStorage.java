@@ -20039,6 +20039,73 @@ public class MessagesStorage extends BaseController {
         return chat[0];
     }
 
+    public void getUserAsync(long userId, Utilities.Callback<TLRPC.User> callback) {
+        if (callback == null) {
+            return;
+        }
+        storageQueue.postRunnable(() -> {
+            TLRPC.User user = getUser(userId);
+            callback.run(user);
+        });
+    }
+
+    public void getChatAsync(long chatId, Utilities.Callback<TLRPC.Chat> callback) {
+        if (callback == null) {
+            return;
+        }
+        storageQueue.postRunnable(() -> {
+            TLRPC.Chat chat = getChat(chatId);
+            callback.run(chat);
+        });
+    }
+
+    public void prefetchUpdateData(UpdatePrefetchHelper.UpdatePrefetchRequest request,
+                                   Utilities.Callback<UpdatePrefetchHelper.UpdatePrefetchResult> callback) {
+        if (callback == null) {
+            return;
+        }
+        if (request == null || request.isEmpty()) {
+            callback.run(request == null ? null : new UpdatePrefetchHelper.UpdatePrefetchResult(request));
+            return;
+        }
+        storageQueue.postRunnable(() -> {
+            UpdatePrefetchHelper.UpdatePrefetchResult result = new UpdatePrefetchHelper.UpdatePrefetchResult(request);
+            try {
+                if (!request.userIds.isEmpty()) {
+                    result.users.addAll(getUsers(new ArrayList<>(request.userIds)));
+                }
+                if (!request.chatIds.isEmpty()) {
+                    result.chats.addAll(getChats(new ArrayList<>(request.chatIds)));
+                }
+                String dialogsQuery = UpdatePrefetchHelper.buildDialogsPrefetchQuery(request);
+                if (dialogsQuery != null) {
+                    SQLiteCursor cursor = null;
+                    try {
+                        cursor = database.queryFinalized(dialogsQuery);
+                        while (cursor.next()) {
+                            long did = cursor.longValue(0);
+                            int pts = cursor.intValue(1);
+                            int outboxMax = cursor.intValue(2);
+                            int lastMid = cursor.intValue(3);
+                            int inboxMax = cursor.intValue(4);
+                            UpdatePrefetchHelper.applyDialogRow(request, result, did, pts, outboxMax, lastMid, inboxMax);
+                        }
+                    } catch (Exception e) {
+                        checkSQLException(e);
+                    } finally {
+                        if (cursor != null) {
+                            cursor.dispose();
+                        }
+                    }
+                    UpdatePrefetchHelper.fillMissingDialogDefaults(request, result);
+                }
+            } catch (Exception e) {
+                checkSQLException(e);
+            }
+            callback.run(result);
+        });
+    }
+
     public TLRPC.User getUser(long userId) {
         TLRPC.User user = null;
         try {

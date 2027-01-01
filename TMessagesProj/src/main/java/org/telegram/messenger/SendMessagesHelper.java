@@ -4213,6 +4213,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
 
     public void sendNotificationCallback(long dialogId, int msgId, byte[] data) {
         AndroidUtilities.runOnUIThread(() -> {
+            final UserConfig.Login login = getUserConfig().captureLogin();
             final String key = dialogId + "_" + msgId + "_" + Utilities.bytesToHex(data) + "_" + 0;
             waitingForCallback.put(key, true);
 
@@ -4222,38 +4223,76 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             }
             keys.add(key);
 
-            if (DialogObject.isUserDialog(dialogId)) {
-                TLRPC.User user = getMessagesController().getUser(dialogId);
-                if (user == null) {
-                    user = getMessagesStorage().getUserSync(dialogId);
-                    if (user != null) {
-                        getMessagesController().putUser(user, true);
-                    }
+            final List<String> finalKeys = keys;
+            UpdatePrefetchHelper.performNotificationCallbackAsync(dialogId, new UpdatePrefetchHelper.NotificationCallbackHost() {
+                @Override
+                public boolean isLoginCurrent() {
+                    return login.isCurrent();
                 }
-            } else {
-                TLRPC.Chat chat = getMessagesController().getChat(-dialogId);
-                if (chat == null) {
-                    chat = getMessagesStorage().getChatSync(-dialogId);
-                    if (chat != null) {
-                        getMessagesController().putChat(chat, true);
-                    }
-                }
-            }
 
-            TLRPC.TL_messages_getBotCallbackAnswer req = new TLRPC.TL_messages_getBotCallbackAnswer();
-            req.peer = getMessagesController().getInputPeer(dialogId);
-            req.msg_id = msgId;
-            req.game = false;
-            if (data != null) {
-                req.flags |= 1;
-                req.data = data;
-            }
-            List<String> finalKeys = keys;
-            getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
-                waitingForCallback.remove(key);
-                finalKeys.remove(key);
-            }), ConnectionsManager.RequestFlagFailOnServerErrors);
-            getMessagesController().markDialogAsRead(dialogId, msgId, msgId, 0, false, 0, 0, true, 0);
+                @Override
+                public boolean isUserDialog(long did) {
+                    return DialogObject.isUserDialog(did);
+                }
+
+                @Override
+                public TLRPC.User getCachedUser(long userId) {
+                    return getMessagesController().getUser(userId);
+                }
+
+                @Override
+                public TLRPC.Chat getCachedChat(long chatId) {
+                    return getMessagesController().getChat(chatId);
+                }
+
+                @Override
+                public void loadUserAsync(long userId, Utilities.Callback<TLRPC.User> callback) {
+                    getMessagesStorage().getUserAsync(userId, callback);
+                }
+
+                @Override
+                public void loadChatAsync(long chatId, Utilities.Callback<TLRPC.Chat> callback) {
+                    getMessagesStorage().getChatAsync(chatId, callback);
+                }
+
+                @Override
+                public void postToUiThread(Runnable runnable) {
+                    AndroidUtilities.runOnUIThread(runnable);
+                }
+
+                @Override
+                public void putUser(TLRPC.User user) {
+                    getMessagesController().putUser(user, true);
+                }
+
+                @Override
+                public void putChat(TLRPC.Chat chat) {
+                    getMessagesController().putChat(chat, true);
+                }
+
+                @Override
+                public void sendCallbackRequest() {
+                    TLRPC.TL_messages_getBotCallbackAnswer req = new TLRPC.TL_messages_getBotCallbackAnswer();
+                    req.peer = getMessagesController().getInputPeer(dialogId);
+                    req.msg_id = msgId;
+                    req.game = false;
+                    if (data != null) {
+                        req.flags |= 1;
+                        req.data = data;
+                    }
+                    getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+                        waitingForCallback.remove(key);
+                        finalKeys.remove(key);
+                    }), ConnectionsManager.RequestFlagFailOnServerErrors);
+                    getMessagesController().markDialogAsRead(dialogId, msgId, msgId, 0, false, 0, 0, true, 0);
+                }
+
+                @Override
+                public void cancelPending() {
+                    waitingForCallback.remove(key);
+                    finalKeys.remove(key);
+                }
+            });
         });
     }
 

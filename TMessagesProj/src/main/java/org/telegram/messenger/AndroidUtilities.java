@@ -856,17 +856,41 @@ public class AndroidUtilities {
                     String contactUri = intent.getStringExtra("com.google.android.voicesearch.extra.RECIPIENT_CONTACT_URI");
                     String id = intent.getStringExtra("com.google.android.voicesearch.extra.RECIPIENT_CONTACT_CHAT_ID");
                     long uid = Long.parseLong(id);
-                    TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(uid);
-                    if (user == null) {
-                        user = MessagesStorage.getInstance(currentAccount).getUserSync(uid);
-                        if (user != null) {
+                    final UserConfig.Login login = UserConfig.getInstance(currentAccount).captureLogin();
+                    UpdatePrefetchHelper.performGoogleVoiceActionAsync(uid, new UpdatePrefetchHelper.VoiceActionHost() {
+                        @Override
+                        public boolean isStillValid() {
+                            return login.isCurrent()
+                                    && !AndroidUtilities.needShowPasscode()
+                                    && !SharedConfig.isWaitingForPasscodeEnter;
+                        }
+
+                        @Override
+                        public TLRPC.User getCachedUser(long userId) {
+                            return MessagesController.getInstance(currentAccount).getUser(userId);
+                        }
+
+                        @Override
+                        public void loadUserAsync(long userId, Utilities.Callback<TLRPC.User> callback) {
+                            MessagesStorage.getInstance(currentAccount).getUserAsync(userId, callback);
+                        }
+
+                        @Override
+                        public void postToUiThread(Runnable runnable) {
+                            AndroidUtilities.runOnUIThread(runnable);
+                        }
+
+                        @Override
+                        public void putUser(TLRPC.User user) {
                             MessagesController.getInstance(currentAccount).putUser(user, true);
                         }
-                    }
-                    if (user != null) {
-                        ContactsController.getInstance(currentAccount).markAsContacted(contactUri);
-                        SendMessagesHelper.getInstance(currentAccount).sendMessage(SendMessagesHelper.SendMessageParams.of(text, user.id, null, null, null, true, null, null, null, true, 0, 0, null, false));
-                    }
+
+                        @Override
+                        public void deliverVoiceMessage(TLRPC.User user) {
+                            ContactsController.getInstance(currentAccount).markAsContacted(contactUri);
+                            SendMessagesHelper.getInstance(currentAccount).sendMessage(SendMessagesHelper.SendMessageParams.of(text, user.id, null, null, null, true, null, null, null, true, 0, 0, null, false));
+                        }
+                    });
                 }
             } catch (Exception e) {
                 FileLog.e(e);

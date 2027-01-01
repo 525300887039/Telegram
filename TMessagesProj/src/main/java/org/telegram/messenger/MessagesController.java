@@ -219,6 +219,7 @@ public class MessagesController extends BaseController implements NotificationCe
     public ArrayList<TLRPC.TL_dialogFilterSuggested> suggestedFilters = new ArrayList<>();
 
     private final LongSparseArray<ArrayList<TLRPC.Updates>> updatesQueueChannels = new LongSparseArray<>();
+    private final UpdatePrefetchHelper.PerAccountUpdateQueue updatePrefetchQueue = new UpdatePrefetchHelper.PerAccountUpdateQueue();
     private LongSparseLongArray updatesStartWaitTimeChannels = new LongSparseLongArray();
     private LongSparseIntArray channelsPts = new LongSparseIntArray();
     private LongSparseArray<Boolean> gettingDifferenceChannels = new LongSparseArray<>();
@@ -4178,6 +4179,7 @@ public class MessagesController extends BaseController implements NotificationCe
         dialogs_read_inbox_max.clear();
         loadingPinnedDialogs.clear();
         dialogs_read_outbox_max.clear();
+        Utilities.stageQueue.postRunnable(updatePrefetchQueue::clear);
         exportedChats.clear();
         fullUsers.clear();
         fullChats.clear();
@@ -15679,30 +15681,145 @@ public class MessagesController extends BaseController implements NotificationCe
         });
     }
 
+    private final UpdatePrefetchHelper.CacheLookup updatePrefetchCacheLookup = new UpdatePrefetchHelper.CacheLookup() {
+        @Override
+        public TLRPC.User getUser(long userId) {
+            return MessagesController.this.getUser(userId);
+        }
+
+        @Override
+        public TLRPC.Chat getChat(long chatId) {
+            return MessagesController.this.getChat(chatId);
+        }
+
+        @Override
+        public int getChannelPts(long channelId) {
+            return channelsPts.get(channelId, 0);
+        }
+
+        @Override
+        public Integer getReadInboxMax(long dialogId) {
+            return dialogs_read_inbox_max.get(dialogId);
+        }
+
+        @Override
+        public Integer getReadOutboxMax(long dialogId) {
+            return dialogs_read_outbox_max.get(dialogId);
+        }
+
+        @Override
+        public long getClientUserId() {
+            return getUserConfig().getClientUserId();
+        }
+
+        @Override
+        public boolean isSendAsPeerOut(long dialogId, long fromId) {
+            TLRPC.TL_channels_sendAsPeers peers = getSendAsPeers(dialogId);
+            if (peers != null && peers.peers != null) {
+                for (TLRPC.TL_sendAsPeer peer : peers.peers) {
+                    if (peer != null && fromId == DialogObject.getPeerDialogId(peer.peer)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public int getUpdateType(TLRPC.Update update) {
+            return MessagesController.this.getUpdateType(update);
+        }
+
+        @Override
+        public long getUpdateChannelId(TLRPC.Update update) {
+            return MessagesController.this.getUpdateChannelId(update);
+        }
+    };
+
+    private final UpdatePrefetchHelper.PerAccountUpdateQueue.Host updatePrefetchHost = new UpdatePrefetchHelper.PerAccountUpdateQueue.Host() {
+        @Override
+        public boolean handleMessageIdUpdates(TLRPC.Updates updates, Runnable onBarrierComplete) {
+            if (updates instanceof TLRPC.TL_updates || updates instanceof TLRPC.TL_updatesCombined) {
+                boolean hasMessageIdUpdates = false;
+                for (int i = 0; i < updates.updates.size(); i++) {
+                    TLRPC.Update update = updates.updates.get(i);
+                    if (update instanceof TL_update.TL_updateMessageID) {
+                        processMessageIDUpdate((TL_update.TL_updateMessageID) update);
+                        updates.updates.remove(i--);
+                        hasMessageIdUpdates = true;
+                    }
+                }
+                if (hasMessageIdUpdates) {
+                    // Like getDifference, remap local IDs before processing accompanying messages.
+                    // Otherwise pts sorting delivers updateNewMessage first, and the later ID
+                    // notification removes the local row instead of updating it in place.
+                    getMessagesStorage().getStorageQueue().postRunnable(onBarrierComplete);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public UpdatePrefetchHelper.UpdatePrefetchRequest scanMissing(TLRPC.Updates updates) {
+            return UpdatePrefetchHelper.collectMissingEntities(updates, updatePrefetchCacheLookup);
+        }
+
+        @Override
+        public void prefetch(UpdatePrefetchHelper.UpdatePrefetchRequest request, Utilities.Callback<UpdatePrefetchHelper.UpdatePrefetchResult> onResult) {
+            getMessagesStorage().prefetchUpdateData(request, onResult);
+        }
+
+        @Override
+        public void postToStageQueue(Runnable runnable) {
+            Utilities.stageQueue.postRunnable(runnable);
+        }
+
+        @Override
+        public void applyPrefetchResult(UpdatePrefetchHelper.UpdatePrefetchResult result) {
+            applyUpdatePrefetchResult(result);
+        }
+
+        @Override
+        public void processUpdatesInternal(TLRPC.Updates updates, boolean fromQueue, UpdatePrefetchHelper.LoginCheck login,
+                                           UpdatePrefetchHelper.UpdatePrefetchResult prefetched, boolean resumedFromAsync) {
+            MessagesController.this.processUpdatesInternal(updates, fromQueue, login, prefetched, resumedFromAsync);
+        }
+    };
+
+    private void applyUpdatePrefetchResult(UpdatePrefetchHelper.UpdatePrefetchResult result) {
+        if (result == null) {
+            return;
+        }
+        for (int a = 0, size = result.users.size(); a < size; a++) {
+            putUser(result.users.get(a), true);
+        }
+        for (int a = 0, size = result.chats.size(); a < size; a++) {
+            putChat(result.chats.get(a), true);
+        }
+        for (java.util.Map.Entry<Long, Integer> entry : result.channelPts.entrySet()) {
+            long channelId = entry.getKey();
+            int pts = entry.getValue();
+            if (pts != 0 && channelsPts.get(channelId, 0) == 0) {
+                channelsPts.put(channelId, pts);
+            }
+        }
+        for (java.util.Map.Entry<Long, Integer> entry : result.readInboxMax.entrySet()) {
+            dialogs_read_inbox_max.putIfAbsent(entry.getKey(), entry.getValue());
+        }
+        for (java.util.Map.Entry<Long, Integer> entry : result.readOutboxMax.entrySet()) {
+            dialogs_read_outbox_max.putIfAbsent(entry.getKey(), entry.getValue());
+        }
+    }
+
     // must be run from Utilities.stageQueue
     public void processUpdates(final TLRPC.Updates updates, boolean fromQueue) {
         final UserConfig.Login login = getUserConfig().captureLogin();
-        if (updates instanceof TLRPC.TL_updates || updates instanceof TLRPC.TL_updatesCombined) {
-            boolean hasMessageIdUpdates = false;
-            for (int i = 0; i < updates.updates.size(); i++) {
-                TLRPC.Update update = updates.updates.get(i);
-                if (update instanceof TL_update.TL_updateMessageID) {
-                    processMessageIDUpdate((TL_update.TL_updateMessageID) update);
-                    updates.updates.remove(i--);
-                    hasMessageIdUpdates = true;
-                }
-            }
-            if (hasMessageIdUpdates) {
-                // Like getDifference, remap local IDs before processing accompanying messages.
-                // Otherwise pts sorting delivers updateNewMessage first, and the later ID
-                // notification removes the local row instead of updating it in place.
-                getMessagesStorage().getStorageQueue().postRunnable(() ->
-                        Utilities.stageQueue.postRunnable(() -> {
-                            if (login.isCurrent()) processUpdates(updates, fromQueue);
-                        }));
-                return;
-            }
-        }
+        updatePrefetchQueue.enqueueOrProcess(updates, fromQueue, login::isCurrent, updatePrefetchHost);
+    }
+
+    private void processUpdatesInternal(final TLRPC.Updates updates, boolean fromQueue, final UpdatePrefetchHelper.LoginCheck login,
+                                        final UpdatePrefetchHelper.UpdatePrefetchResult prefetched, boolean resumedFromAsync) {
         ArrayList<Long> needGetChannelsDiff = null;
         boolean needGetDiff = false;
         boolean needReceivedQueue = false;
@@ -15710,7 +15827,7 @@ public class MessagesController extends BaseController implements NotificationCe
         if (updates instanceof TLRPC.TL_updateShort) {
             ArrayList<TLRPC.Update> arr = new ArrayList<>();
             arr.add(updates.update);
-            processUpdateArray(arr, null, null, false, updates.date);
+            processUpdateArray(arr, null, null, false, updates.date, prefetched);
         } else if (updates instanceof TLRPC.TL_updateShortChatMessage || updates instanceof TLRPC.TL_updateShortMessage) {
             long userId = updates instanceof TLRPC.TL_updateShortChatMessage ? updates.from_id : updates.user_id;
             TLRPC.User user = getUser(userId);
@@ -15720,32 +15837,36 @@ public class MessagesController extends BaseController implements NotificationCe
 
             FileLog.d("update message short userId = " + userId);
             if (user == null || user.min) {
-                user = getMessagesStorage().getUserSync(userId);
-                if (user != null && user.min) {
+                if (prefetched == null || !prefetched.wasUserRequested(userId)) {
+                    user = getMessagesStorage().getUserSync(userId);
+                    if (user != null && user.min) {
+                        user = null;
+                    }
+                    putUser(user, true);
+                } else {
                     user = null;
                 }
-                putUser(user, true);
             }
 
             boolean needFwdUser = false;
             if (updates.fwd_from != null) {
                 if (updates.fwd_from.from_id instanceof TLRPC.TL_peerUser) {
                     user2 = getUser(updates.fwd_from.from_id.user_id);
-                    if (user2 == null) {
+                    if (user2 == null && (prefetched == null || !prefetched.wasUserRequested(updates.fwd_from.from_id.user_id))) {
                         user2 = getMessagesStorage().getUserSync(updates.fwd_from.from_id.user_id);
                         putUser(user2, true);
                     }
                     needFwdUser = true;
                 } else if (updates.fwd_from.from_id instanceof TLRPC.TL_peerChannel) {
                     channel = getChat(updates.fwd_from.from_id.channel_id);
-                    if (channel == null) {
+                    if (channel == null && (prefetched == null || !prefetched.wasChatRequested(updates.fwd_from.from_id.channel_id))) {
                         channel = getMessagesStorage().getChatSync(updates.fwd_from.from_id.channel_id);
                         putChat(channel, true);
                     }
                     needFwdUser = true;
                 } else if (updates.fwd_from.from_id instanceof TLRPC.TL_peerChat) {
                     channel = getChat(updates.fwd_from.from_id.chat_id);
-                    if (channel == null) {
+                    if (channel == null && (prefetched == null || !prefetched.wasChatRequested(updates.fwd_from.from_id.chat_id))) {
                         channel = getMessagesStorage().getChatSync(updates.fwd_from.from_id.chat_id);
                         putChat(channel, true);
                     }
@@ -15756,7 +15877,7 @@ public class MessagesController extends BaseController implements NotificationCe
             boolean needBotUser = false;
             if (updates.via_bot_id != 0) {
                 user3 = getUser(updates.via_bot_id);
-                if (user3 == null) {
+                if (user3 == null && (prefetched == null || !prefetched.wasUserRequested(updates.via_bot_id))) {
                     user3 = getMessagesStorage().getUserSync(updates.via_bot_id);
                     putUser(user3, true);
                 }
@@ -15768,7 +15889,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 missingData = user == null || needFwdUser && user2 == null && channel == null || needBotUser && user3 == null;
             } else {
                 TLRPC.Chat chat = getChat(updates.chat_id);
-                if (chat == null) {
+                if (chat == null && (prefetched == null || !prefetched.wasChatRequested(updates.chat_id))) {
                     chat = getMessagesStorage().getChatSync(updates.chat_id);
                     putChat(chat, true);
                 }
@@ -15781,15 +15902,20 @@ public class MessagesController extends BaseController implements NotificationCe
                         long uid = ((TLRPC.TL_messageEntityMentionName) entity).user_id;
                         TLRPC.User entityUser = getUser(uid);
                         if (entityUser == null || entityUser.min) {
-                            entityUser = getMessagesStorage().getUserSync(uid);
-                            if (entityUser != null && entityUser.min) {
-                                entityUser = null;
-                            }
-                            if (entityUser == null) {
+                            if (prefetched == null || !prefetched.wasUserRequested(uid)) {
+                                entityUser = getMessagesStorage().getUserSync(uid);
+                                if (entityUser != null && entityUser.min) {
+                                    entityUser = null;
+                                }
+                                if (entityUser == null) {
+                                    missingData = true;
+                                    break;
+                                }
+                                putUser(entityUser, true);
+                            } else {
                                 missingData = true;
                                 break;
                             }
-                            putUser(user, true);
                         }
                     }
                 }
@@ -15892,7 +16018,8 @@ public class MessagesController extends BaseController implements NotificationCe
                         });
                     }
                     if (!obj.isOut()) {
-                        getMessagesStorage().getStorageQueue().postRunnable(() -> dispatchUnreadNotifications(login, objArr, true));
+                        final UserConfig.Login notifLogin = getUserConfig().captureLogin();
+                        getMessagesStorage().getStorageQueue().postRunnable(() -> dispatchUnreadNotifications(notifLogin, objArr, true));
                     }
                     getMessagesStorage().putMessages(arr, false, true, false, 0, 0, 0);
                 } else if (getMessagesStorage().getLastPtsValue() != updates.pts) {
@@ -15919,7 +16046,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 if (chat instanceof TLRPC.TL_channel) {
                     if (chat.min) {
                         TLRPC.Chat existChat = getChat(chat.id);
-                        if (existChat == null || existChat.min) {
+                        if ((existChat == null || existChat.min) && (prefetched == null || !prefetched.wasChatRequested(chat.id))) {
                             TLRPC.Chat cacheChat = getMessagesStorage().getChatSync(updates.chat_id);
                             putChat(cacheChat, true);
                             existChat = cacheChat;
@@ -15984,7 +16111,7 @@ public class MessagesController extends BaseController implements NotificationCe
                             }
                         }
                         if (getMessagesStorage().getLastPtsValue() + updatesNew.pts_count == updatesNew.pts) {
-                            if (!processUpdateArray(updatesNew.updates, updates.users, updates.chats, false, updates.date)) {
+                            if (!processUpdateArray(updatesNew.updates, updates.users, updates.chats, false, updates.date, prefetched)) {
                                 if (BuildVars.LOGS_ENABLED) {
                                     FileLog.d("need get diff inner TL_updates, pts: " + getMessagesStorage().getLastPtsValue() + " " + updates.seq);
                                 }
@@ -16025,7 +16152,7 @@ public class MessagesController extends BaseController implements NotificationCe
                             }
                         }
                         if (getMessagesStorage().getLastQtsValue() == 0 || getMessagesStorage().getLastQtsValue() + updatesNew.updates.size() == updatesNew.pts) {
-                            processUpdateArray(updatesNew.updates, updates.users, updates.chats, false, updates.date);
+                            processUpdateArray(updatesNew.updates, updates.users, updates.chats, false, updates.date, prefetched);
                             getMessagesStorage().setLastQtsValue(updatesNew.pts);
                             needReceivedQueue = true;
                         } else if (getMessagesStorage().getLastPtsValue() != updatesNew.pts) {
@@ -16049,7 +16176,9 @@ public class MessagesController extends BaseController implements NotificationCe
                         boolean skipUpdate = false;
                         int channelPts = channelsPts.get(channelId);
                         if (channelPts == 0) {
-                            channelPts = getMessagesStorage().getChannelPtsSync(channelId);
+                            if (prefetched == null || !prefetched.wasChannelPtsRequested(channelId)) {
+                                channelPts = getMessagesStorage().getChannelPtsSync(channelId);
+                            }
                             if (channelPts == 0) {
                                 for (int c = 0; c < updates.chats.size(); c++) {
                                     TLRPC.Chat chat = updates.chats.get(c);
@@ -16083,7 +16212,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         }
                         if (!skipUpdate) {
                             if (channelPts + updatesNew.pts_count == updatesNew.pts) {
-                                if (!processUpdateArray(updatesNew.updates, updates.users, updates.chats, false, updates.date)) {
+                                if (!processUpdateArray(updatesNew.updates, updates.users, updates.chats, false, updates.date, prefetched)) {
                                     if (BuildVars.LOGS_ENABLED) {
                                         FileLog.d("need get channel diff inner TL_updates, channel_id = " + channelId);
                                     }
@@ -16145,7 +16274,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     processUpdate = getMessagesStorage().getLastSeqValue() + 1 == updates.seq || updates.seq == 0 || updates.seq == getMessagesStorage().getLastSeqValue();
                 }
                 if (processUpdate) {
-                    processUpdateArray(updates.updates, updates.users, updates.chats, false, updates.date);
+                    processUpdateArray(updates.updates, updates.users, updates.chats, false, updates.date, prefetched);
                     if (updates.seq != 0) {
                         if (updates.date != 0) {
                             getMessagesStorage().setLastDateValue(updates.date);
@@ -16190,7 +16319,7 @@ public class MessagesController extends BaseController implements NotificationCe
             }
         }
         getSecretChatHelper().processPendingEncMessages();
-        if (!fromQueue) {
+        if (!fromQueue || resumedFromAsync) {
             for (int a = 0; a < updatesQueueChannels.size(); a++) {
                 long key = updatesQueueChannels.keyAt(a);
                 if (needGetChannelsDiff != null && needGetChannelsDiff.contains(key)) {
@@ -16247,6 +16376,10 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public boolean processUpdateArray(ArrayList<TLRPC.Update> updates, ArrayList<TLRPC.User> usersArr, ArrayList<TLRPC.Chat> chatsArr, boolean fromGetDifference, int date) {
+        return processUpdateArray(updates, usersArr, chatsArr, fromGetDifference, date, null);
+    }
+
+    private boolean processUpdateArray(ArrayList<TLRPC.Update> updates, ArrayList<TLRPC.User> usersArr, ArrayList<TLRPC.Chat> chatsArr, boolean fromGetDifference, int date, UpdatePrefetchHelper.UpdatePrefetchResult prefetched) {
         final UserConfig.Login updateLogin = getUserConfig().captureLogin();
         if (updates.isEmpty()) {
             if (usersArr != null || chatsArr != null) {
@@ -16373,7 +16506,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     if (chat == null || chat.min) {
                         chat = getChat(chatId);
                     }
-                    if (chat == null || chat.min) {
+                    if ((chat == null || chat.min) && (prefetched == null || !prefetched.wasChatRequested(chatId))) {
                         chat = getMessagesStorage().getChatSync(chatId);
                         putChat(chat, true);
                     }
@@ -16410,11 +16543,15 @@ public class MessagesController extends BaseController implements NotificationCe
                                 user = getUser(userId);
                             }
                             if (user == null || !allowMin && user.min) {
-                                user = getMessagesStorage().getUserSync(userId);
-                                if (user != null && !allowMin && user.min) {
+                                if (prefetched == null || !prefetched.wasUserRequested(userId)) {
+                                    user = getMessagesStorage().getUserSync(userId);
+                                    if (user != null && !allowMin && user.min) {
+                                        user = null;
+                                    }
+                                    putUser(user, true);
+                                } else {
                                     user = null;
                                 }
-                                putUser(user, true);
                             }
                             if (user == null) {
                                 if (BuildVars.LOGS_ENABLED) {
@@ -17122,13 +17259,15 @@ public class MessagesController extends BaseController implements NotificationCe
                 }
                 int channelPts = channelsPts.get(update.channel_id, 0);
                 if (channelPts == 0) {
-                    channelPts = getMessagesStorage().getChannelPtsSync(update.channel_id);
+                    if (prefetched == null || !prefetched.wasChannelPtsRequested(update.channel_id)) {
+                        channelPts = getMessagesStorage().getChannelPtsSync(update.channel_id);
+                    }
                     if (channelPts == 0) {
                         TLRPC.Chat chat = chatsDict.get(update.channel_id);
                         if (chat == null || chat.min) {
                             chat = getChat(update.channel_id);
                         }
-                        if (chat == null || chat.min) {
+                        if ((chat == null || chat.min) && (prefetched == null || !prefetched.wasChatRequested(update.channel_id))) {
                             chat = getMessagesStorage().getChatSync(update.channel_id);
                             putChat(chat, true);
                         }
@@ -17276,7 +17415,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     if (chat == null) {
                         chat = getChat(message.peer_id.channel_id);
                     }
-                    if (chat == null) {
+                    if (chat == null && (prefetched == null || !prefetched.wasChatRequested(message.peer_id.channel_id))) {
                         chat = getMessagesStorage().getChatSync(message.peer_id.channel_id);
                         putChat(chat, true);
                     }
@@ -17315,11 +17454,15 @@ public class MessagesController extends BaseController implements NotificationCe
                                 user = getUser(userId);
                             }
                             if (user == null || user.min) {
-                                user = getMessagesStorage().getUserSync(userId);
-                                if (user != null && user.min) {
+                                if (prefetched == null || !prefetched.wasUserRequested(userId)) {
+                                    user = getMessagesStorage().getUserSync(userId);
+                                    if (user != null && user.min) {
+                                        user = null;
+                                    }
+                                    putUser(user, true);
+                                } else {
                                     user = null;
                                 }
-                                putUser(user, true);
                             }
                             if (user == null) {
                                 return false;

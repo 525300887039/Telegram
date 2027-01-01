@@ -15,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -1212,9 +1213,9 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
     OnePanelEffect(screen, field)
 
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
         verticalAlignment = Alignment.Bottom,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         PanelButton(
             screen, ComposerPanel.Attach, !sending, if (screen.panel == ComposerPanel.Attach) ExpressiveIcons.Close else ExpressiveIcons.Add,
@@ -1262,26 +1263,33 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
             tooLong = screen.tooLong
         )
         if (hasContentToSend) {
-            Surface(
-                shape = CircleShape,
-                color = if (canSendNow) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
-                contentColor = if (canSendNow) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+            Box(
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
+                    .clip(CircleShape)
                     .semantics { contentDescription = sendLabel }
                     .combinedClickable(
                         enabled = canTry,
+                        role = Role.Button,
                         onClickLabel = sendLabel,
                         onLongClickLabel = "发送选项",
                         onClick = { requestSend(draft) },
                         onLongClick = { sendOptionsOpen = true }
-                    )
+                    ),
+                contentAlignment = Alignment.Center
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (busy) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
-                    } else {
-                        Icon(ExpressiveIcons.Send, contentDescription = null, modifier = Modifier.size(20.dp))
+                Surface(
+                    shape = CircleShape,
+                    color = if (canSendNow) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
+                    contentColor = if (canSendNow) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (busy) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        } else {
+                            Icon(ExpressiveIcons.Send, contentDescription = null, modifier = Modifier.size(20.dp))
+                        }
                     }
                 }
             }

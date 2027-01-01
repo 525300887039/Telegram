@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -29,8 +30,11 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -1530,15 +1534,31 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (multiSelectMode && selectable) {
-                        Surface(
-                            shape = CircleShape,
-                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
-                            border = if (isSelected) null else BorderStroke(2.dp, MaterialTheme.colorScheme.outline),
-                            modifier = Modifier.padding(end = 8.dp).size(22.dp).clickable { toggleSelection() }
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .semantics {
+                                    contentDescription = if (isSelected) "取消选中消息" else "选中消息"
+                                    stateDescription = if (isSelected) "已选中" else "未选中"
+                                }
+                                .toggleable(
+                                    value = isSelected,
+                                    role = Role.Checkbox,
+                                    onValueChange = { toggleSelection() }
+                                ),
+                            contentAlignment = Alignment.Center
                         ) {
-                            if (isSelected) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(ExpressiveIcons.Check, contentDescription = "已选中", tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(14.dp))
+                            Surface(
+                                shape = CircleShape,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                                border = if (isSelected) null else BorderStroke(2.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier.size(22.dp)
+                            ) {
+                                if (isSelected) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(ExpressiveIcons.Check, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(14.dp))
+                                    }
                                 }
                             }
                         }
@@ -1908,7 +1928,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
                 ) {
-                    Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.width(3.dp).height(26.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.primary))
                         Spacer(Modifier.width(8.dp))
                         val source = messages.firstOrNull { it.id == draft.replyId }
@@ -1926,7 +1946,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
-                        IconButton(onClick = { save(draft.withReply(0)) }, Modifier.size(32.dp)) { Icon(ExpressiveIcons.Close, contentDescription = "取消回复", modifier = Modifier.size(16.dp)) }
+                        IconButton(onClick = { save(draft.withReply(0)) }) { Icon(ExpressiveIcons.Close, contentDescription = "取消回复", modifier = Modifier.size(16.dp)) }
                     }
                 }
             }

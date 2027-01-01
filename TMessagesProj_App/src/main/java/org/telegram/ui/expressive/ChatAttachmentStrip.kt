@@ -18,6 +18,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -105,7 +106,7 @@ private fun AttachmentTile(
             }
         }
         if (onRemove != null) Box(
-            Modifier.align(Alignment.TopEnd).size(32.dp).semantics { contentDescription = "移除 ${file.name}" }.clickable(onClick = onRemove),
+            Modifier.align(Alignment.TopEnd).size(48.dp).semantics { contentDescription = "移除 ${file.name}" }.clickable(role = Role.Button, onClick = onRemove),
             Alignment.TopEnd
         ) {
             Icon(

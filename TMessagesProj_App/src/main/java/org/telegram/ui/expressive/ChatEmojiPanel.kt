@@ -681,11 +681,22 @@ private fun rememberPanelRevision(slot: Int, page: PanelPage): Int {
 /** One of the places that the row above the panel leads to. */
 @Composable
 private fun PanelTab(chosen: Boolean, onChoose: () -> Unit, modifier: Modifier = Modifier, content: @Composable () -> Unit) = Box(
-    modifier.padding(vertical = 4.dp).clip(RoundedCornerShape(12.dp))
-        .background(if (chosen) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
-        .selectable(chosen, role = Role.Tab, onClick = onChoose).defaultMinSize(minWidth = 38.dp, minHeight = 40.dp).padding(horizontal = 8.dp),
+    modifier
+        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+        .clip(RoundedCornerShape(12.dp))
+        .selectable(chosen, role = Role.Tab, onClick = onChoose),
     Alignment.Center
-) { content() }
+) {
+    Box(
+        Modifier
+            .padding(vertical = 4.dp)
+            .defaultMinSize(minWidth = 38.dp, minHeight = 40.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (chosen) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+            .padding(horizontal = 8.dp),
+        Alignment.Center
+    ) { content() }
+}
 
 @Composable
 private fun KindRow(kinds: List<EmojiSection>, chosen: Int, onChoose: (Int) -> Unit) {
@@ -707,7 +718,7 @@ private fun DeleteKey(onDelete: () -> Unit) {
     val delete by rememberUpdatedState(onDelete)
     val scope = rememberCoroutineScope()
     Box(
-        Modifier.size(44.dp).semantics {
+        Modifier.size(48.dp).semantics {
             contentDescription = "删除前一个字"
             role = Role.Button
             onClick { delete(); true }
@@ -727,7 +738,7 @@ private fun DeleteKey(onDelete: () -> Unit) {
 private fun EmojiGrid(kinds: List<EmojiSection>, grid: LazyGridState, onPick: (String) -> Unit) {
     // The cells do not grow with the letters of the system.
     val size = with(LocalDensity.current) { 27.dp.toSp() }
-    LazyVerticalGrid(GridCells.Adaptive(44.dp), Modifier.fillMaxSize(), grid, PaddingValues(horizontal = 6.dp)) {
+    LazyVerticalGrid(GridCells.Adaptive(48.dp), Modifier.fillMaxSize(), grid, PaddingValues(horizontal = 6.dp)) {
         kinds.forEach { kind ->
             item(key = kind.name, span = { GridItemSpan(maxLineSpan) }, contentType = "name") {
                 Text(
@@ -736,7 +747,7 @@ private fun EmojiGrid(kinds: List<EmojiSection>, grid: LazyGridState, onPick: (S
                 )
             }
             items(kind.emoji, key = { "${kind.name} $it" }, contentType = { "emoji" }) { emoji ->
-                Box(Modifier.height(44.dp).clip(RoundedCornerShape(12.dp)).clickable { onPick(emoji) }, Alignment.Center) { Text(emoji, fontSize = size) }
+                Box(Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp).clip(RoundedCornerShape(12.dp)).clickable(role = Role.Button) { onPick(emoji) }, Alignment.Center) { Text(emoji, fontSize = size) }
             }
         }
     }

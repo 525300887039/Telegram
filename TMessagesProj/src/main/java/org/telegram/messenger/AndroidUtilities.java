@@ -141,8 +141,6 @@ import androidx.dynamicanimation.animation.DynamicAnimation;
 import androidx.dynamicanimation.animation.SpringAnimation;
 import androidx.dynamicanimation.animation.SpringForce;
 import androidx.exifinterface.media.ExifInterface;
-import androidx.recyclerview.widget.LinearLayoutManager;
-import androidx.recyclerview.widget.RecyclerView;
 import androidx.viewpager.widget.ViewPager;
 
 import com.android.internal.telephony.ITelephony;
@@ -5959,24 +5957,6 @@ public class AndroidUtilities {
         }
     }
 
-    public static void forEachViews(RecyclerView recyclerView, Utilities.Callback<View> consumer) {
-        if (recyclerView == null) {
-            return;
-        }
-        for (int i = 0; i < recyclerView.getChildCount(); i++) {
-            consumer.run(recyclerView.getChildAt(i));
-        }
-        for (int i = 0; i < recyclerView.getCachedChildCount(); i++) {
-            consumer.run(recyclerView.getCachedChildAt(i));
-        }
-        for (int i = 0; i < recyclerView.getHiddenChildCount(); i++) {
-            consumer.run(recyclerView.getHiddenChildAt(i));
-        }
-        for (int i = 0; i < recyclerView.getAttachedScrapChildCount(); i++) {
-            consumer.run(recyclerView.getAttachedScrapChildAt(i));
-        }
-    }
-
     public static int getDominantColor(Bitmap bitmap) {
         if (bitmap == null) {
             return Color.WHITE;
@@ -6194,20 +6174,6 @@ public class AndroidUtilities {
             spannable.removeSpan(spans[i]);
         }
         return spannable;
-    }
-
-    public static void notifyDataSetChanged(RecyclerView listView) {
-        if (listView == null) return;
-        if (listView.getAdapter() == null) return;
-        if (listView.isComputingLayout()) {
-            listView.post(() -> {
-                if (listView.getAdapter() != null) {
-                    listView.getAdapter().notifyDataSetChanged();
-                }
-            });
-        } else {
-            listView.getAdapter().notifyDataSetChanged();
-        }
     }
 
     public static void doOnPreDraw(@NonNull View view, @NonNull Runnable action) {

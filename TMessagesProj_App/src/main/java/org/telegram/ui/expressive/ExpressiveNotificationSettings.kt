@@ -166,19 +166,16 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
     val note = remember(accountSlot) { mutableStateOf<ActionNote?>(null) }
     fun changed(news: ActionNote?) { note.value = news; changes++ }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, accountSlot) {
+    DisposableEffect(lifecycle) {
         val back = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) changes++ }
-        val center = NotificationCenter.getInstance(accountSlot)
-        val delegate = NotificationCenter.NotificationCenterDelegate { _, _, _ -> changes++ }
         lifecycle.addObserver(back)
-        center.addObserver(delegate, NotificationCenter.notificationsSettingsUpdated)
-        center.addObserver(delegate, NotificationCenter.didUpdateConnectionState)
-        onDispose {
-            lifecycle.removeObserver(back)
-            center.removeObserver(delegate, NotificationCenter.notificationsSettingsUpdated)
-            center.removeObserver(delegate, NotificationCenter.didUpdateConnectionState)
-        }
+        onDispose { lifecycle.removeObserver(back) }
     }
+    ObserveNotificationCenter(
+        NotificationCenter.getInstance(accountSlot),
+        NotificationCenter.notificationsSettingsUpdated,
+        NotificationCenter.didUpdateConnectionState
+    ) { _, _, _ -> changes++ }
     val reach = remember(accountSlot, changes) { NotifyReach(context, accountSlot) }
     SettingsPage({ ActionNoteLine(note) }) {
         reach.trouble?.let { TroubleLine(it, reach.batterySaved, ::changed) }

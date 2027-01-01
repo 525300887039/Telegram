@@ -51,12 +51,12 @@ internal fun LanguageCard(
     if (closed || !LocaleController.usesBundledChinese()) return
 
     var pack by remember(slot) { mutableStateOf(suggestedChinesePack(slot)) }
+    ObserveNotificationCenter(NotificationCenter.getGlobalInstance(), NotificationCenter.suggestedLangpack) { _, _, _ ->
+        pack = suggestedChinesePack(slot)
+    }
     DisposableEffect(slot) {
-        val center = NotificationCenter.getGlobalInstance()
-        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> pack = suggestedChinesePack(slot) }
-        center.addObserver(observer, NotificationCenter.suggestedLangpack)
         if (pack == null) LocaleController.getInstance().loadRemoteLanguages(slot, false)
-        onDispose { center.removeObserver(observer, NotificationCenter.suggestedLangpack) }
+        onDispose {}
     }
     val language = pack ?: return
 

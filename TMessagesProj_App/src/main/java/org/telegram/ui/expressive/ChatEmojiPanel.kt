@@ -660,14 +660,15 @@ private fun rememberPanelRevision(slot: Int, page: PanelPage): Int {
             revision++
         }
     }
-    if (known) DisposableEffect(slot) {
-        val center = NotificationCenter.getInstance(slot)
-        val events = intArrayOf(
-            NotificationCenter.stickersDidLoad, NotificationCenter.recentDocumentsDidLoad, NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed
-        )
-        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> pulse.trySend(Unit) }
-        events.forEach { center.addObserver(observer, it) }
-        onDispose { events.forEach { center.removeObserver(observer, it) } }
+    ObserveNotificationCenter(
+        if (known) NotificationCenter.getInstance(slot) else null,
+        NotificationCenter.stickersDidLoad,
+        NotificationCenter.recentDocumentsDidLoad,
+        NotificationCenter.fileLoaded,
+        NotificationCenter.fileLoadFailed,
+        enabled = known
+    ) { _, _, _ ->
+        pulse.trySend(Unit)
     }
     LaunchedEffect(page, slot) {
         if (!known || page == PanelPage.Emoji) return@LaunchedEffect

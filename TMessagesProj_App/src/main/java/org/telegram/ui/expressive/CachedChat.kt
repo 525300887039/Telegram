@@ -935,36 +935,33 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     val center = business?.notifications
     val isOpeningOrigin by rememberUpdatedState(originPending)
     fun mayFollowSend() = !isOpeningOrigin() && screen.jump == null && !searchOpen && viewer == null && screen.selectedIds.isEmpty()
-    DisposableEffect(target, center) {
-        var observed = DraftHandoff(draft)
-        val observer = NotificationCenter.NotificationCenterDelegate { event, slot, args ->
-            if (slot != target.account.slot) return@NotificationCenterDelegate
-            if (event == NotificationCenter.messageReceivedByServer) {
-                if (args.getOrNull(3) == target.dialogId && args.getOrNull(6) == true) screen.scheduledRefreshNonce++
-            }
-            if (event == NotificationCenter.didReceiveNewMessages && args.firstOrNull() == target.dialogId && args.getOrNull(2) != true &&
-                (args.getOrNull(1) as? List<*>).orEmpty().any { it is MessageObject && it.id < 0 && it.messageOwner?.out == true }) {
-                follow.sentHere = mayFollowSend()
-                if (follow.sentHere) sentHere++
-            }
-            if (event == NotificationCenter.newDraftReceived) {
-                if (args.firstOrNull() == target.dialogId) screen.cloudDraftNonce++
-                return@NotificationCenterDelegate
-            }
-            val token = draft.submission
-            if (token.isEmpty()) return@NotificationCenterDelegate
-            if (observed.token != token) observed = DraftHandoff(draft)
-            observed.observe(event, args, target)
-            if (event == NotificationCenter.didReceiveNewMessages && args.firstOrNull() == target.dialogId && args.getOrNull(2) == true &&
-                observed.complete) screen.scheduledRefreshNonce++
-            if (event == NotificationCenter.messageReceivedByServer) store.recordReceipt(target, token, args)
-            if (observed.seen) store.noteHandoff(target, token)
-            handoff = observed.takeIf { it.complete }
-            if (handoff != null) handoffRevision++
+    val observedHolder = remember(target, center) { arrayOf(DraftHandoff(draft)) }
+    val handoffEvents = remember { HANDOFF_EVENTS + NotificationCenter.newDraftReceived }
+    ObserveNotificationCenter(center, *handoffEvents) { event, slot, args ->
+        if (slot != target.account.slot) return@ObserveNotificationCenter
+        if (event == NotificationCenter.messageReceivedByServer) {
+            if (args.getOrNull(3) == target.dialogId && args.getOrNull(6) == true) screen.scheduledRefreshNonce++
         }
-        val events = HANDOFF_EVENTS + NotificationCenter.newDraftReceived
-        events.forEach { center?.addObserver(observer, it) }
-        onDispose { events.forEach { center?.removeObserver(observer, it) } }
+        if (event == NotificationCenter.didReceiveNewMessages && args.firstOrNull() == target.dialogId && args.getOrNull(2) != true &&
+            (args.getOrNull(1) as? List<*>).orEmpty().any { it is MessageObject && it.id < 0 && it.messageOwner?.out == true }) {
+            follow.sentHere = mayFollowSend()
+            if (follow.sentHere) sentHere++
+        }
+        if (event == NotificationCenter.newDraftReceived) {
+            if (args.firstOrNull() == target.dialogId) screen.cloudDraftNonce++
+            return@ObserveNotificationCenter
+        }
+        val token = draft.submission
+        if (token.isEmpty()) return@ObserveNotificationCenter
+        if (observedHolder[0].token != token) observedHolder[0] = DraftHandoff(draft)
+        val observed = observedHolder[0]
+        observed.observe(event, args, target)
+        if (event == NotificationCenter.didReceiveNewMessages && args.firstOrNull() == target.dialogId && args.getOrNull(2) == true &&
+            observed.complete) screen.scheduledRefreshNonce++
+        if (event == NotificationCenter.messageReceivedByServer) store.recordReceipt(target, token, args)
+        if (observed.seen) store.noteHandoff(target, token)
+        handoff = observed.takeIf { it.complete }
+        if (handoff != null) handoffRevision++
     }
     LaunchedEffect(messages, draft.submission, business, handoffRevision, ChatDraftStore.submissionsEnded) {
         val token = draft.submission

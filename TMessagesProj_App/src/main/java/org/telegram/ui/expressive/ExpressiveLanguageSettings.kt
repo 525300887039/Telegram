@@ -32,21 +32,18 @@ internal fun ExpressiveLanguageSettingsScreen(accountSlot: Int, onLanguageApplie
     var applying by remember { mutableStateOf<String?>(null) }
     DisposableEffect(accountSlot) {
         LocaleController.getInstance().loadRemoteLanguages(accountSlot, false)
-        val global = NotificationCenter.getGlobalInstance()
-        val observer = NotificationCenter.NotificationCenterDelegate { _, _, _ -> changes++ }
-        global.addObserver(observer, NotificationCenter.suggestedLangpack)
-        global.addObserver(observer, NotificationCenter.reloadInterface)
-        onDispose {
-            global.removeObserver(observer, NotificationCenter.suggestedLangpack)
-            global.removeObserver(observer, NotificationCenter.reloadInterface)
-        }
+        onDispose {}
     }
-    val languages = remember(changes) {
+    val langRevision = rememberGlobalNotificationRevision(
+        NotificationCenter.suggestedLangpack,
+        NotificationCenter.reloadInterface
+    )
+    val languages = remember(changes, langRevision) {
         val controller = LocaleController.getInstance()
         val all = controller.languages.orEmpty() + controller.remoteLanguages.orEmpty()
         languagesInOrder(all.filter { !it.getKey().isNullOrBlank() }.distinctBy { it.getKey() }) { it.shortName.orEmpty() }
     }
-    val shown = remember(changes) {
+    val shown = remember(changes, langRevision) {
         shownLanguage(LocaleController.usesBundledChinese(), LocaleController.getInstance().currentLocaleInfo?.getKey().orEmpty())
     }
     fun choose(language: LocaleController.LocaleInfo) {

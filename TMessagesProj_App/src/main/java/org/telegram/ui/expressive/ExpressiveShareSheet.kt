@@ -307,21 +307,15 @@ internal fun ExpressiveShareSheetScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     // P0-8: a cold start lands here before the dialog list is loaded; observe reloads and kick a load.
-    var dialogsRevision by remember(account) { mutableIntStateOf(0) }
-    var loadingDialogs by remember(account) { mutableStateOf(false) }
-    DisposableEffect(account) {
-        val center = NotificationCenter.getInstance(account.slot)
-        // Typing / online pulses do not change the share targets; only names, pictures and chat info do.
-        val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
-            if (id != NotificationCenter.updateInterfaces || isInterfaceUpdate(id, args, PEER_INFO_UPDATE_MASK)) dialogsRevision++
-        }
-        center.addObserver(observer, NotificationCenter.dialogsNeedReload)
-        center.addObserver(observer, NotificationCenter.updateInterfaces)
-        onDispose {
-            center.removeObserver(observer, NotificationCenter.dialogsNeedReload)
-            center.removeObserver(observer, NotificationCenter.updateInterfaces)
-        }
+    // Typing / online pulses do not change the share targets; only names, pictures and chat info do.
+    val dialogsRevision = rememberNotificationRevision(
+        account.slot,
+        NotificationCenter.dialogsNeedReload,
+        NotificationCenter.updateInterfaces
+    ) { id, args ->
+        id != NotificationCenter.updateInterfaces || isInterfaceUpdate(id, args, PEER_INFO_UPDATE_MASK)
     }
+    var loadingDialogs by remember(account) { mutableStateOf(false) }
     LaunchedEffect(account) {
         if (account.isCurrent()) {
             val controller = MessagesController.getInstance(account.slot)

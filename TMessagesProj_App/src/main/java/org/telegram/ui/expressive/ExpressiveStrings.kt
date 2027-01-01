@@ -59,13 +59,8 @@ internal fun isExpressiveRtl(): Boolean = runCatching { LocaleController.isRTL }
  */
 @Composable
 internal fun ExpressiveLocaleProvider(content: @Composable () -> Unit) {
-    DisposableEffect(Unit) {
-        val center = NotificationCenter.getGlobalInstance()
-        val observer = NotificationCenter.NotificationCenterDelegate { id, _, _ ->
-            if (id == NotificationCenter.reloadInterface) ExpressiveLocaleState.bump()
-        }
-        center.addObserver(observer, NotificationCenter.reloadInterface)
-        onDispose { center.removeObserver(observer, NotificationCenter.reloadInterface) }
+    ObserveNotificationCenter(NotificationCenter.getGlobalInstance(), NotificationCenter.reloadInterface) { _, _, _ ->
+        ExpressiveLocaleState.bump()
     }
     val revision = ExpressiveLocaleState.revision
     val direction = remember(revision) { if (isExpressiveRtl()) LayoutDirection.Rtl else LayoutDirection.Ltr }

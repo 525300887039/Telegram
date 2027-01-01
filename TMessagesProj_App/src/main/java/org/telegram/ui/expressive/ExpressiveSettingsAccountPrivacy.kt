@@ -329,18 +329,17 @@ internal fun ExpressivePrivacySettingsScreen(
         ContactsController.getInstance(accountSlot).loadPrivacySettings(false)
         controller.getBlockedPeers(true)
         revision++
-        val accCenter = NotificationCenter.getInstance(accountSlot)
-        val global = NotificationCenter.getGlobalInstance()
-        val obs = NotificationCenter.NotificationCenterDelegate { _, _, _ -> revision++ }
-        accCenter.addObserver(obs, NotificationCenter.privacyRulesUpdated)
-        accCenter.addObserver(obs, NotificationCenter.blockedUsersDidLoad)
-        global.addObserver(obs, NotificationCenter.didSetPasscode)
-        onDispose {
-            accCenter.removeObserver(obs, NotificationCenter.privacyRulesUpdated)
-            accCenter.removeObserver(obs, NotificationCenter.blockedUsersDidLoad)
-            global.removeObserver(obs, NotificationCenter.didSetPasscode)
-        }
+        onDispose {}
     }
+    ObserveNotificationCenter(
+        NotificationCenter.getInstance(accountSlot),
+        NotificationCenter.privacyRulesUpdated,
+        NotificationCenter.blockedUsersDidLoad
+    ) { _, _, _ -> revision++ }
+    ObserveNotificationCenter(
+        NotificationCenter.getGlobalInstance(),
+        NotificationCenter.didSetPasscode
+    ) { _, _, _ -> revision++ }
 
     val blockedIds = remember(accountSlot, revision) { controller.blockePeers.let { peers -> (0 until peers.size()).map(peers::keyAt) } }
     val blockedTotal = controller.totalBlockedCount

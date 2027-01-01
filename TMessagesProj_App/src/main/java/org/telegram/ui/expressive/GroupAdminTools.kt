@@ -186,20 +186,18 @@ internal fun GroupSettingsPanel(selection: ChatSelection, task: PageTask, onDele
     var revision by remember { mutableIntStateOf(0) }
     DisposableEffect(slot, chatId) {
         runCatching { controller.loadFullChat(chatId, 0, true) }
-        val nc = NotificationCenter.getInstance(slot)
-        val obs = NotificationCenter.NotificationCenterDelegate { id, _, args ->
-            if (id == NotificationCenter.chatInfoDidLoad) {
-                val loadedFull = args.firstOrNull() as? TLRPC.ChatFull
-                if (loadedFull == null || loadedFull.id == chatId) revision++
-            } else if (isInterfaceUpdate(id, args, PEER_INFO_UPDATE_MASK or MessagesController.UPDATE_MASK_CHAT_MEMBERS)) {
-                revision++
-            }
-        }
-        nc.addObserver(obs, NotificationCenter.chatInfoDidLoad)
-        nc.addObserver(obs, NotificationCenter.updateInterfaces)
-        onDispose {
-            nc.removeObserver(obs, NotificationCenter.chatInfoDidLoad)
-            nc.removeObserver(obs, NotificationCenter.updateInterfaces)
+        onDispose {}
+    }
+    ObserveNotificationCenter(
+        NotificationCenter.getInstance(slot),
+        NotificationCenter.chatInfoDidLoad,
+        NotificationCenter.updateInterfaces
+    ) { id, _, args ->
+        if (id == NotificationCenter.chatInfoDidLoad) {
+            val loadedFull = args.firstOrNull() as? TLRPC.ChatFull
+            if (loadedFull == null || loadedFull.id == chatId) revision++
+        } else if (isInterfaceUpdate(id, args, PEER_INFO_UPDATE_MASK or MessagesController.UPDATE_MASK_CHAT_MEMBERS)) {
+            revision++
         }
     }
     val chat = remember(revision) { controller.getChat(chatId) }

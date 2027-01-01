@@ -97,13 +97,17 @@ private val PROFILE_UPDATE_MASK: Int
 /** P1-12: loads full user / chat info + big avatar on entry and refreshes when native data arrives. */
 @Composable
 internal fun ProfileLiveEffect(selection: ChatSelection, onChanged: () -> Unit) {
-    val latest = rememberUpdatedState(onChanged)
+    val slot = selection.account.slot
+    val current = selection.account.isCurrent()
+    val peerId = remember(selection) {
+        if (!current) 0L
+        else if (isSecretDialog(selection.dialogId)) secretChatOf(slot, selection.dialogId)?.user_id ?: 0L
+        else selection.dialogId
+    }
     DisposableEffect(selection) {
-        val slot = selection.account.slot
-        if (!selection.account.isCurrent()) return@DisposableEffect onDispose {}
+        if (!current) return@DisposableEffect onDispose {}
         val controller = MessagesController.getInstance(slot)
         val classGuid = org.telegram.tgnet.ConnectionsManager.generateClassGuid()
-        val peerId = if (isSecretDialog(selection.dialogId)) secretChatOf(slot, selection.dialogId)?.user_id ?: 0L else selection.dialogId
         fun user() = if (peerId > 0) controller.getUser(peerId) else null
         fun chat() = if (peerId < 0) controller.getChat(-peerId) else null
         runCatching {
@@ -116,27 +120,31 @@ internal fun ProfileLiveEffect(selection: ChatSelection, onChanged: () -> Unit) 
                 chat.photo?.photo_big?.let { FileLoader.getInstance(slot).loadFile(ImageLocation.getForChat(chat, ImageLocation.TYPE_BIG), chat, null, FileLoader.PRIORITY_NORMAL, 1) }
             }
         }
-        val events = intArrayOf(
-            NotificationCenter.userInfoDidLoad,
-            NotificationCenter.chatInfoDidLoad,
-            NotificationCenter.fileLoaded,
-            NotificationCenter.blockedUsersDidLoad,
-            NotificationCenter.updateInterfaces,
-            NotificationCenter.encryptedChatUpdated
-        )
-        val center = NotificationCenter.getInstance(slot)
-        val obs = NotificationCenter.NotificationCenterDelegate { id, _, args ->
-            val matters = when (id) {
-                // Typing pulses, read/new-message counters and send states do not change anything on the profile.
-                NotificationCenter.updateInterfaces -> isInterfaceUpdate(id, args, PROFILE_UPDATE_MASK)
-                // The pictures below load by themselves.
-                NotificationCenter.fileLoaded -> (user()?.photo?.photo_big ?: chat()?.photo?.photo_big)?.let { FileLoader.getAttachFileName(it) == args.firstOrNull() } == true
-                else -> true
+        onDispose {}
+    }
+    ObserveNotificationCenter(
+        if (current) NotificationCenter.getInstance(slot) else null,
+        NotificationCenter.userInfoDidLoad,
+        NotificationCenter.chatInfoDidLoad,
+        NotificationCenter.fileLoaded,
+        NotificationCenter.blockedUsersDidLoad,
+        NotificationCenter.updateInterfaces,
+        NotificationCenter.encryptedChatUpdated,
+        enabled = current
+    ) { id, _, args ->
+        val controller = MessagesController.getInstance(slot)
+        val matters = when (id) {
+            // Typing pulses, read/new-message counters and send states do not change anything on the profile.
+            NotificationCenter.updateInterfaces -> isInterfaceUpdate(id, args, PROFILE_UPDATE_MASK)
+            // The pictures below load by themselves.
+            NotificationCenter.fileLoaded -> {
+                val userPhoto = if (peerId > 0) controller.getUser(peerId)?.photo?.photo_big else null
+                val chatPhoto = if (peerId < 0) controller.getChat(-peerId)?.photo?.photo_big else null
+                (userPhoto ?: chatPhoto)?.let { FileLoader.getAttachFileName(it) == args.firstOrNull() } == true
             }
-            if (matters) latest.value()
+            else -> true
         }
-        events.forEach { center.addObserver(obs, it) }
-        onDispose { events.forEach { center.removeObserver(obs, it) } }
+        if (matters) onChanged()
     }
 }
 

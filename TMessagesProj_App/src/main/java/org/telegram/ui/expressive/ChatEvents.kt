@@ -31,6 +31,55 @@ internal fun isInterfaceUpdate(id: Int, args: Array<out Any?>, mask: Int): Boole
     id == NotificationCenter.updateInterfaces && ((args.getOrNull(0) as? Int ?: 0) and mask) != 0
 
 /**
+ * Registers a [NotificationCenter.NotificationCenterDelegate] on [center] for [events] while [enabled] is true
+ * and [center] is non-null, removing it cleanly on disposal. [onEvent] is tracked via [rememberUpdatedState]
+ * and [events] is keyed by structural list equality so recompositions do not re-register observers.
+ */
+@Composable
+internal fun ObserveNotificationCenter(
+    center: NotificationCenter?,
+    vararg events: Int,
+    enabled: Boolean = true,
+    onEvent: (id: Int, account: Int, args: Array<out Any?>) -> Unit
+) {
+    val latestOnEvent by rememberUpdatedState(onEvent)
+    val eventList = events.toList()
+    DisposableEffect(center, eventList, enabled) {
+        if (!enabled || center == null || eventList.isEmpty()) return@DisposableEffect onDispose {}
+        val observer = NotificationCenter.NotificationCenterDelegate { id, account, args ->
+            latestOnEvent(id, account, args)
+        }
+        eventList.forEach { center.addObserver(observer, it) }
+        onDispose { eventList.forEach { center.removeObserver(observer, it) } }
+    }
+}
+
+/**
+ * Multi-center variant of [ObserveNotificationCenter] for observing the same [events] across multiple
+ * [NotificationCenter] instances (for example, all account slots).
+ */
+@Composable
+internal fun ObserveNotificationCenters(
+    centers: List<NotificationCenter>,
+    vararg events: Int,
+    enabled: Boolean = true,
+    onEvent: (id: Int, account: Int, args: Array<out Any?>) -> Unit
+) {
+    val latestOnEvent by rememberUpdatedState(onEvent)
+    val eventList = events.toList()
+    DisposableEffect(centers, eventList, enabled) {
+        if (!enabled || centers.isEmpty() || eventList.isEmpty()) return@DisposableEffect onDispose {}
+        val observer = NotificationCenter.NotificationCenterDelegate { id, account, args ->
+            latestOnEvent(id, account, args)
+        }
+        centers.forEach { center -> eventList.forEach { center.addObserver(observer, it) } }
+        onDispose {
+            centers.forEach { center -> eventList.forEach { center.removeObserver(observer, it) } }
+        }
+    }
+}
+
+/**
  * Revision counter bumped whenever one of [events] fires on [slot]'s NotificationCenter and [accept] (when
  * given) returns true. Use it as a `remember` key to re-read controller state after those events.
  */
@@ -41,15 +90,24 @@ internal fun rememberNotificationRevision(
     accept: ((id: Int, args: Array<out Any?>) -> Boolean)? = null
 ): Int {
     var revision by remember(slot) { mutableIntStateOf(0) }
-    val latestAccept by rememberUpdatedState(accept)
-    val eventList = events.toList()
-    DisposableEffect(slot, eventList) {
-        val center = NotificationCenter.getInstance(slot)
-        val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
-            if (latestAccept?.invoke(id, args) != false) revision++
-        }
-        eventList.forEach { center.addObserver(observer, it) }
-        onDispose { eventList.forEach { center.removeObserver(observer, it) } }
+    ObserveNotificationCenter(NotificationCenter.getInstance(slot), *events) { id, _, args ->
+        if (accept?.invoke(id, args) != false) revision++
+    }
+    return revision
+}
+
+/**
+ * Revision counter bumped whenever one of [events] fires on the global NotificationCenter and [accept] (when
+ * given) returns true.
+ */
+@Composable
+internal fun rememberGlobalNotificationRevision(
+    vararg events: Int,
+    accept: ((id: Int, args: Array<out Any?>) -> Boolean)? = null
+): Int {
+    var revision by remember { mutableIntStateOf(0) }
+    ObserveNotificationCenter(NotificationCenter.getGlobalInstance(), *events) { id, _, args ->
+        if (accept?.invoke(id, args) != false) revision++
     }
     return revision
 }
@@ -165,18 +223,12 @@ internal fun rememberChatNotificationGeneration(
             if (handler != null) handler() else generation.intValue++
         }
     }
-    DisposableEffect(account, dialogId) {
-        val center = NotificationCenter.getInstance(account.slot)
-        val events = CHAT_OBSERVED_EVENTS
-        val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
-            when (classifyChatEvent(id, args, dialogId)) {
-                ChatEventKind.Reload -> pulse.trySend(Unit)
-                ChatEventKind.Media -> mediaPulse.trySend(Unit)
-                ChatEventKind.Ignore -> Unit
-            }
+    ObserveNotificationCenter(NotificationCenter.getInstance(account.slot), *CHAT_OBSERVED_EVENTS) { id, _, args ->
+        when (classifyChatEvent(id, args, dialogId)) {
+            ChatEventKind.Reload -> pulse.trySend(Unit)
+            ChatEventKind.Media -> mediaPulse.trySend(Unit)
+            ChatEventKind.Ignore -> Unit
         }
-        events.forEach { center.addObserver(observer, it) }
-        onDispose { events.forEach { center.removeObserver(observer, it) } }
     }
     return generation
 }

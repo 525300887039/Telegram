@@ -260,22 +260,21 @@ private data class ResolvedTransferTarget(
 /** Download progress is independent of an upload using the same path. */
 @Composable internal fun rememberTransferState(slot: Int, name: String, initial: () -> TransferState): MutableState<TransferState> {
     val state = remember(slot, name) { mutableStateOf(initial()) }
-    DisposableEffect(slot, name) {
-        val center = NotificationCenter.getInstance(slot)
-        val events = intArrayOf(NotificationCenter.fileLoadProgressChanged, NotificationCenter.fileLoaded, NotificationCenter.fileLoadFailed)
-        val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
-            if (args.firstOrNull() == name) state.value = when (id) {
-                NotificationCenter.fileLoadProgressChanged -> {
-                    val done = (args.getOrNull(1) as? Number)?.toLong() ?: 0
-                    val total = (args.getOrNull(2) as? Number)?.toLong() ?: 0
-                    TransferState(true, if (total > 0) (done.toDouble() / total).toFloat().coerceIn(0f, 1f) else null)
-                }
-                NotificationCenter.fileLoadFailed -> if (args.getOrNull(1) == 1) TransferState() else TransferState(error = "下载已停止，可重试下载。")
-                else -> TransferState()
+    ObserveNotificationCenter(
+        NotificationCenter.getInstance(slot),
+        NotificationCenter.fileLoadProgressChanged,
+        NotificationCenter.fileLoaded,
+        NotificationCenter.fileLoadFailed
+    ) { id, _, args ->
+        if (args.firstOrNull() == name) state.value = when (id) {
+            NotificationCenter.fileLoadProgressChanged -> {
+                val done = (args.getOrNull(1) as? Number)?.toLong() ?: 0
+                val total = (args.getOrNull(2) as? Number)?.toLong() ?: 0
+                TransferState(true, if (total > 0) (done.toDouble() / total).toFloat().coerceIn(0f, 1f) else null)
             }
+            NotificationCenter.fileLoadFailed -> if (args.getOrNull(1) == 1) TransferState() else TransferState(error = "下载已停止，可重试下载。")
+            else -> TransferState()
         }
-        events.forEach { center.addObserver(observer, it) }
-        onDispose { events.forEach { center.removeObserver(observer, it) } }
     }
     return state
 }

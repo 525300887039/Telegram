@@ -124,7 +124,7 @@ internal fun ReadOnlyDialogsCheck.checkPhotoSaveFailures() {
         val mixed = LocalChatDraft("混合相册").withAttachments(listOf(photo(320, 200, groupKey), photo(120, 1400, groupKey)))
         val originals = sources.map { it.readBytes() }
         store.write(key, draft)
-        check(store.flush())
+        check(runBlocking { store.flushSuspend() })
         fun checkReleased(start: Int, count: Int = 4, submitted: Int = 0) {
             val created = sender.generated.drop(start)
             check(created.distinct().size == count && created.size == count)

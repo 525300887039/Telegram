@@ -159,7 +159,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         }
         settle()
         check(store.read(key).submission == directToken) { "Memory-only SENDING row consumed the draft" }
-        check(runCatching { store.restoreUnsubmitted(key, directToken) }.isFailure)
+        check(runCatching { runBlocking { store.restoreUnsubmitted(key, directToken) } }.isFailure)
         runOnMainSync { committed = true; probeRows = probeRows.map { it.copy(date = 22) } }
         await("matching handoff unlocks composer") { store.read(key).submission.isEmpty() && searchText().isEmpty() }
         closeComposer(); settle()
@@ -220,7 +220,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         val marker = "${key.storageKey}:handoff"
         val journal = "${key.storageKey}:dispatch"
         val conflicted = album.copy(submission = "partial", nextText = "下一条")
-        store.beginSubmission(key, conflicted)
+        runBlocking { store.beginSubmission(key, conflicted) }
         val attempted = TLRPC.TL_message().apply {
             id = -58; dialog_id = key.dialogId; out = true; random_id = 58L
             params = hashMapOf("expressive_submission" to "partial", "expressive_album_index" to "0")
@@ -234,7 +234,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         val damaged = conflicted.copy(submission = "truncated").withAttachments(List(10) {
             photo.copy(name = "附件$it-" + "长文件名".repeat(40) + ".png")
         })
-        store.beginSubmission(key, damaged)
+        runBlocking { store.beginSubmission(key, damaged) }
         val truncated = checkNotNull(prefs.getString(journal, null)).dropLast(2)
         check(prefs.edit().putString(journal, truncated).commit())
         showComposer()
@@ -442,7 +442,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaBusiness(activity: Activity) {
         throw error
     } finally {
         runOnMainSync { owner.registry.currentState = Lifecycle.State.DESTROYED; checkNotNull(composeView(activity.window.decorView)).setContent { Text("检查完成") } }
-        store.flush(); prefs.edit().clear().commit()
+        runBlocking { store.flushSuspend() }; prefs.edit().clear().commit()
         folder.listFiles()?.forEach { it.delete() }; folder.delete()
     }
 }

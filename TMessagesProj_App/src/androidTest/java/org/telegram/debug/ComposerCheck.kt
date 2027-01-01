@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
 import org.telegram.messenger.MessageObject
 import org.telegram.messenger.NotificationCenter
 import org.telegram.tgnet.TLRPC
@@ -149,7 +150,7 @@ internal fun ReadOnlyDialogsCheck.checkSendingAfterLeaving(activity: Activity, s
     sendAndLeave("发完就走")
     open(activity, chat)
     android.os.SystemClock.sleep(3300)
-    check(!has("放回输入框") && runCatching { store.restoreUnsubmitted(chat.key, chat.draft.submission) }.isFailure)
+    check(!has("放回输入框") && runCatching { runBlocking { store.restoreUnsubmitted(chat.key, chat.draft.submission) } }.isFailure)
     leave(activity)
     runOnMainSync { chat.gate.complete(Unit) }
     await("the message goes out") { chat.sent.size == 1 }

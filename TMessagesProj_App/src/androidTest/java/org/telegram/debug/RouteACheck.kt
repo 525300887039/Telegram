@@ -400,7 +400,7 @@ internal fun ReadOnlyDialogsCheck.checkRouteA(activity: Activity) {
     } finally {
         runOnMainSync { checkNotNull(composeView(activity.window.decorView)).setContent { Text("检查完成") } }
         cloudLoader.close()
-        store.flush()
+        runBlocking { store.flushSuspend() }
         prefs.edit().clear().commit()
     }
 }

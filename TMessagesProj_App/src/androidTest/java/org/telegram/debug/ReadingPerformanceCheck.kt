@@ -384,7 +384,7 @@ private suspend fun ReadOnlyDialogsCheck.readWindow(activity: Activity, view: Co
         } finally {
             db?.close()
             if (store != null) {
-                val flushed = store.flush()
+                val flushed = withContext(NonCancellable) { store.flushSuspend() }
                 check(targetContext.deleteSharedPreferences(prefsName) && flushed) { "测试偏好清理失败" }
             }
         }

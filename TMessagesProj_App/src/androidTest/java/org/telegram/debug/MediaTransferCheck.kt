@@ -98,7 +98,7 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
                 check(runCatching { validateAttachment(fixtureContext, key.copy(topicId = 19), imported) }.isFailure)
                 check(runCatching { validateAttachment(fixtureContext, key.copy(account = key.account.copy(loginTime = 903)), imported) }.isFailure)
                 val draft = LocalChatDraft("说明", attachment = imported)
-                store.write(key, draft); check(store.flush()); check(ChatDraftStore(prefs).read(key) == draft)
+                store.write(key, draft); check(store.flushSuspend()); check(ChatDraftStore(prefs).read(key) == draft)
                 val params = attachmentSendParams(fixtureContext, key, draft, null, null, "test-media")
                 check(params.peer == key.dialogId && params.caption == "说明" && params.message == null && params.path == imported.path && params.notify)
                 check(params.params["expressive_submission"] == "test-media")
@@ -554,17 +554,17 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransfers(activity: Activity) {
         val mixed = restoreKey.copy(topicId = 15)
         val items = runBlocking { listOf(importAttachment(fixtureContext, mixed, uri(gif), MediaKind.Gif),
             importAttachment(fixtureContext, mixed, uri(image), MediaKind.Photo)) }
-        restoreStore.beginSubmission(mixed, pending.copy(submission = "mixed", nextText = "新消息").withAttachments(items))
+        runBlocking { restoreStore.beginSubmission(mixed, pending.copy(submission = "mixed", nextText = "新消息").withAttachments(items)) }
         val first = TLRPC.TL_message().apply {
             id = -43; random_id = 984; out = true; dialog_id = mixed.dialogId
             params = hashMapOf("expressive_submission" to "mixed", "expressive_album_index" to "0")
         }
         check(restoreStore.checkpoint(mixed, "mixed", listOf(first)))
         restoreStore.recordReceipt(mixed, "mixed", arrayOf(-43, 19, first, mixed.dialogId, 0L, 0, false))
-        restoreStore.beginSubmission(restoreKey.copy(topicId = 16), pending.copy(submission = "not-started", nextText = "仍在"))
+        runBlocking { restoreStore.beginSubmission(restoreKey.copy(topicId = 16), pending.copy(submission = "not-started", nextText = "仍在")) }
         val seedPid = android.os.Process.myPid()
         check(targetContext.getSharedPreferences("expressive-transfer-restore", Context.MODE_PRIVATE)
-            .edit().putInt("seedPid", seedPid).commit() && restoreStore.flush())
+            .edit().putInt("seedPid", seedPid).commit() && runBlocking { restoreStore.flushSuspend() })
         progress("seed in PID $seedPid saved legacy and partial attachments")
         progress("PASS: photo/video/file import and parameters, persisted media handoff, explicit transfer UI; no real upload/download/send")
     } catch (failure: Throwable) { capture("failure"); throw failure }
@@ -870,20 +870,20 @@ internal fun ReadOnlyDialogsCheck.checkMediaTransferRestore() {
         val business = ChatBusiness({ NativeDraft() }, { null }, { _, _, _ -> sends++ }, {})
         check(runCatching { submitChatDraft(key, NativeDraft(), restored, store, business) }.isFailure && sends == 0)
     }
-    check(runCatching { store.restoreUnsubmitted(key, restored.submission) }.isFailure)
-    check(runCatching { store.nextDraft(key, restored.submission) }.isFailure)
+    check(runCatching { runBlocking { store.restoreUnsubmitted(key, restored.submission) } }.isFailure)
+    check(runCatching { runBlocking { store.nextDraft(key, restored.submission) } }.isFailure)
     check(ChatDraftStore(prefs).read(key) == restored && store.submittedCopies(key).isEmpty())
-    check(store.nextDraft(key, restored.submission, confirmedDiscard = restored).attachment == null)
+    check(runBlocking { store.nextDraft(key, restored.submission, confirmedDiscard = restored) }.attachment == null)
     check(store.submittedCopies(key).any { it.contains("sample.txt") })
     val mixed = key.copy(topicId = 15)
     check(store.dispatchEntries(mixed, "mixed").map { it.serverId } == listOf(19, 0))
-    check(runCatching { store.restoreUnsubmitted(mixed, "mixed") }.isFailure)
-    val next = store.nextDraft(mixed, "mixed")
+    check(runCatching { runBlocking { store.restoreUnsubmitted(mixed, "mixed") } }.isFailure)
+    val next = runBlocking { store.nextDraft(mixed, "mixed") }
     val photo = next.allAttachments.single()
     check(next.text == "新消息" && photo.kind == MediaKind.Photo && photo.name == "图片.png")
     validateAttachment(fixtureContext, mixed, photo)
     val unstarted = key.copy(topicId = 16)
-    store.restoreUnsubmitted(unstarted, "not-started")
+    runBlocking { store.restoreUnsubmitted(unstarted, "not-started") }
     check(store.read(unstarted).text == restored.text + "\n仍在")
     check(store.read(unstarted).allAttachments == restored.allAttachments)
     attachmentDirectory(fixtureContext, mixed).deleteRecursively()

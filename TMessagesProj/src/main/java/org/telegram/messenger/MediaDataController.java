@@ -4597,35 +4597,38 @@ public class MediaDataController extends BaseController {
                     cursor.dispose();
 
                     if (tag != null && !groupsToLoad.isEmpty()) {
-                        for (long grouped_id : groupsToLoad) {
-                            int index = -1;
-                            for (int i = 0; i < res.messages.size(); ++i) {
-                                if (res.messages.get(i).grouped_id == grouped_id) {
-                                    index = i;
-                                    break;
+                        ArrayList<Long> groupIds = new ArrayList<>(groupsToLoad);
+                        HashMap<Long, List<TLRPC.Message>> messagesByGroupId = new HashMap<>();
+                        AlbumBatchQueryHelper.forEachChunk(groupIds.size(), AlbumBatchQueryHelper.GROUP_ID_BATCH_SIZE, (start, chunkSize) -> {
+                            Object[] args = AlbumBatchQueryHelper.buildDialogGroupArgs(uid, groupIds, start, chunkSize);
+                            SQLiteCursor groupCursor = database.queryFinalized(AlbumBatchQueryHelper.buildMediaGroupedMessagesQuery(chunkSize), args);
+                            try {
+                                while (groupCursor.next()) {
+                                    int id = groupCursor.intValue(1);
+                                    long groupId = groupCursor.longValue(2);
+                                    NativeByteBuffer data = groupCursor.byteBufferValue(0);
+                                    if (data == null) continue;
+                                    TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                                    if (message != null) {
+                                        message.readAttachPath(data, selfId);
+                                    }
+                                    data.reuse();
+                                    if (message == null) continue;
+                                    message.id = id;
+                                    message.dialog_id = uid;
+                                    List<TLRPC.Message> groupMessages = messagesByGroupId.get(groupId);
+                                    if (groupMessages == null) {
+                                        groupMessages = new ArrayList<>();
+                                        messagesByGroupId.put(groupId, groupMessages);
+                                    }
+                                    groupMessages.add(message);
+                                    MessagesStorage.addUsersAndChatsFromMessage(message, usersToLoad, chatsToLoad, null);
                                 }
+                            } finally {
+                                groupCursor.dispose();
                             }
-                            if (index < 0) continue;
-                            cursor = database.queryFinalized("SELECT data, mid FROM messages_v2 WHERE uid = ? AND group_id = ? ORDER BY mid DESC", uid, grouped_id);
-                            ArrayList<TLRPC.Message> groupMessages = new ArrayList<>();
-                            while (cursor.next()) {
-                                int id = cursor.intValue(1);
-                                NativeByteBuffer data = cursor.byteBufferValue(0);
-                                if (data == null) continue;
-                                TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
-                                message.readAttachPath(data, selfId);
-                                data.reuse();
-                                message.id = id;
-                                message.dialog_id = uid;
-                                groupMessages.add(message);
-                                MessagesStorage.addUsersAndChatsFromMessage(message, usersToLoad, chatsToLoad, null);
-                            }
-                            if (reverseMessages)
-                                Collections.reverse(groupMessages);
-                            res.messages.remove(index);
-                            res.messages.addAll(index, groupMessages);
-                            cursor.dispose();
-                        }
+                        });
+                        AlbumBatchQueryHelper.spliceGroupedMessages(res.messages, groupIds, messagesByGroupId, reverseMessages, msg -> msg.grouped_id);
                     }
 
                     if (!usersToLoad.isEmpty()) {

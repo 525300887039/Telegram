@@ -102,18 +102,9 @@ internal suspend fun sendAuthRpcWithMigrate(accountSlot: Int, maxHops: Int = 3, 
 }
 
 internal fun formatAuthError(error: Throwable): String {
-    val raw = (error as? AuthRpcException)?.rpcText ?: return failureText(error, "登录请求没有成功")
-    return when {
-        raw.contains("PHONE_NUMBER_INVALID") -> "手机号格式无效，请检查国家区号与号码。"
-        // A code from a letter is refused by another name than one from a text message.
-        raw.contains("CODE_INVALID") -> "验证码不正确，请重新输入。"
-        raw.contains("CODE_EXPIRED") || raw.contains("EMAIL_VERIFY_EXPIRED") -> "验证码已过期，请重新获取。"
-        raw.contains("PASSWORD_HASH_INVALID") -> "两步验证密码错误，请重试。"
-        raw.contains("API_ID_PUBLISHED_FLOOD") -> "当前构建使用了公开 APP_ID，请在 local.properties 配置个人 TELEGRAM_API_ID / HASH。"
-        waitAskedFor(raw) != null -> tooOftenText(waitAskedFor(raw)!!)
-        raw.isBlank() -> "网络请求失败，请检查代理或网络连接。"
-        else -> "登录请求失败：$raw"
-    }
+    val rpc = error as? AuthRpcException ?: return failureText(error, "登录请求没有成功")
+    val fallback = if (rpc.rpcText.isBlank()) "网络请求失败，请检查代理或网络连接。" else "登录请求失败，请稍后重试。"
+    return formatExpressiveRpcError(rpc, fallback)
 }
 
 private fun describeCodeDelivery(sent: TLRPC.auth_SentCode): Pair<String, Int> = describeSentCodeType(sent.type)
@@ -450,6 +441,7 @@ internal fun ExpressiveAuthScreen(
     fun otherNumber() {
         step = ExpressiveAuthStep.Phone
         error = null
+        statusNote = null
     }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -507,7 +499,14 @@ internal fun ExpressiveAuthScreen(
                         current.passwordInfo, passwordInput, busy, news, { if (!busy) { passwordInput = it; error = null } },
                         onSubmit = { checkPassword(current) }, onBack = ::otherNumber, onForgot = { passwordRecoveryOpen = true }
                     )
-                    is ExpressiveAuthStep.SignUp -> NameFields(busy, news) { first, last -> signUp(current, first, last) }
+                    is ExpressiveAuthStep.SignUp -> NameFields(
+                        phoneFormatted = current.phoneFormatted,
+                        busy = busy,
+                        proxyEnabled = proxyEnabled,
+                        news = news,
+                        onOtherNumber = ::otherNumber,
+                        onProxy = { proxyDialogOpen = true }
+                    ) { first, last -> signUp(current, first, last) }
                 }
             }
         }
@@ -528,8 +527,30 @@ internal fun ExpressiveAuthScreen(
         },
         onDismiss = { passwordRecoveryOpen = false }
     )
-    if (proxyDialogOpen) ExpressiveQuickProxyDialog(onDismiss = { proxyDialogOpen = false }) { enabled ->
-        proxyEnabled = enabled
+    if (proxyDialogOpen) ExpressiveProxyEditorDialog(
+        existing = SharedConfig.currentProxy,
+        onDismiss = { proxyDialogOpen = false },
+        onDisable = if (proxyEnabled) {
+            {
+                applyActiveProxyPrefs(SharedConfig.currentProxy, enabled = false, callsEnabled = false)
+                proxyEnabled = false
+                proxyDialogOpen = false
+            }
+        } else null,
+        showLinkPaste = true
+    ) { host, port, username, password, secret, activate ->
+        val existing = SharedConfig.currentProxy
+        val info = if (existing != null) {
+            existing.settings = buildProxySettings(host, port, username, password, secret)
+            existing.availableCheckTime = 0L
+            SharedConfig.saveProxyList()
+            existing
+        } else {
+            SharedConfig.addProxy(newProxyInfo(host, port, username, password, secret))
+        }
+        val callsEnabled = MessagesController.getGlobalMainSettings().getBoolean("proxy_enabled_calls", false)
+        applyActiveProxyPrefs(info, enabled = activate, callsEnabled = callsEnabled)
+        proxyEnabled = SharedConfig.isProxyEnabled()
         proxyDialogOpen = false
     }
 }
@@ -609,10 +630,19 @@ private fun PasswordField(
 }
 
 @Composable
-private fun NameFields(busy: Boolean, news: @Composable () -> Unit, onSubmit: (String, String) -> Unit) {
+private fun NameFields(
+    phoneFormatted: String,
+    busy: Boolean,
+    proxyEnabled: Boolean,
+    news: @Composable () -> Unit,
+    onOtherNumber: () -> Unit,
+    onProxy: () -> Unit,
+    onSubmit: (String, String) -> Unit
+) {
     var first by rememberSaveable { mutableStateOf("") }
     var last by rememberSaveable { mutableStateOf("") }
     fun submit() = onSubmit(first.trim(), last.trim())
+    Text("+$phoneFormatted · 新账号注册", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     OutlinedTextField(
         first, { first = it.take(64) }, Modifier.fillMaxWidth().focusRequester(rememberTypingFocus()), label = { Text("名字（必填）") }, singleLine = true, shape = RoundedCornerShape(16.dp),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next)
@@ -623,6 +653,10 @@ private fun NameFields(busy: Boolean, news: @Composable () -> Unit, onSubmit: (S
     )
     news()
     AuthButton(if (busy) "注册中…" else "完成注册并登录", enabled = !busy && first.isNotBlank(), ::submit)
+    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+        TextButton(onOtherNumber, enabled = !busy) { Text("换手机号") }
+        TextButton(onProxy) { Text(if (proxyEnabled) "代理（已启用）" else "代理") }
+    }
 }
 
 private const val MIN_PHONE_DIGITS = 6
@@ -641,71 +675,4 @@ private fun dialCodeHere(): String {
     val phone = ApplicationLoader.applicationContext.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
     val country = listOf(phone?.simCountryIso, phone?.networkCountryIso, LocaleController.getInstance().systemDefaultLocale?.country).firstOrNull { !it.isNullOrBlank() }
     return country?.let { PhoneFormat.getInstance().callingCodeForCountryCode(it) }.orEmpty()
-}
-
-
-@Composable
-private fun ExpressiveQuickProxyDialog(onDismiss: () -> Unit, onApplied: (Boolean) -> Unit) {
-    val existing = SharedConfig.currentProxy
-    val before = remember {
-        listOf(existing?.address?.takeIf { it.isNotBlank() } ?: "127.0.0.1", (existing?.port ?: 7890).toString(), existing?.username.orEmpty(), existing?.password.orEmpty())
-    }
-    var host by rememberSaveable { mutableStateOf(before[0]) }
-    var port by rememberSaveable { mutableStateOf(before[1]) }
-    var username by rememberSaveable { mutableStateOf(before[2]) }
-    var password by rememberSaveable { mutableStateOf(before[3]) }
-    val leave = askingToLeave(listOf(host, port, username, password) != before, onDismiss)
-
-    AlertDialog(
-        onDismissRequest = leave,
-        title = { Text("代理（SOCKS5）") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(host, { host = it.trim() }, label = { Text("服务器地址") }, singleLine = true, shape = RoundedCornerShape(16.dp))
-                OutlinedTextField(
-                    port, { port = it.filter(Char::isDigit).take(5) }, label = { Text("端口") }, singleLine = true, shape = RoundedCornerShape(16.dp),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                )
-                OutlinedTextField(username, { username = it }, label = { Text("用户名（可选）") }, singleLine = true, shape = RoundedCornerShape(16.dp))
-                OutlinedTextField(
-                    password, { password = it }, label = { Text("密码（可选）") }, singleLine = true, shape = RoundedCornerShape(16.dp),
-                    visualTransformation = PasswordVisualTransformation()
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val p = port.toIntOrNull()?.coerceIn(1, 65535) ?: 7890
-                val cleanHost = host.trim()
-                if (cleanHost.isNotEmpty()) {
-                    val info = SharedConfig.addProxy(newProxyInfo(cleanHost, p, username, password, ""))
-                    SharedConfig.currentProxy = info
-                    SharedConfig.saveProxyList()
-                    val prefs = MessagesController.getGlobalMainSettings()
-                    prefs.edit()
-                        .putBoolean("proxy_enabled", true)
-                        .putString("proxy_ip", info.address)
-                        .putInt("proxy_port", info.port)
-                        .putString("proxy_user", info.username)
-                        .putString("proxy_pass", info.password)
-                        .putString("proxy_secret", "")
-                        .apply()
-                    ConnectionsManager.setProxySettings(true, info.settings)
-                    onApplied(true)
-                }
-            }) { Text("启用代理") }
-        },
-        dismissButton = {
-            Row {
-                if (SharedConfig.isProxyEnabled()) {
-                    TextButton(onClick = {
-                        MessagesController.getGlobalMainSettings().edit().putBoolean("proxy_enabled", false).apply()
-                        ConnectionsManager.setProxySettings(false, org.telegram.utils.proxy.ProxySettings.EMPTY)
-                        onApplied(false)
-                    }) { Text("关闭代理") }
-                }
-                TextButton(onClick = leave) { Text(Ex.cancel) }
-            }
-        }
-    )
 }

@@ -959,36 +959,43 @@ public class FileRefController extends BaseController {
             getConnectionsManager().sendRequest(req, (RequestDelegate) requester.args[1]);
         } else if (requester.args[1] instanceof FileLoadOperation) {
             FileLoadOperation fileLoadOperation = (FileLoadOperation) requester.args[1];
-            String oldRef = null;
-            String newRef = null;
             if (locationReplacement != null) {
                 if (fromCache && isSameReference(fileLoadOperation.location.file_reference, locationReplacement.file_reference)) {
                     return false;
-                }
-                if (BuildVars.LOGS_ENABLED) {
-                    oldRef = Utilities.bytesToHex(fileLoadOperation.location.file_reference);
-                }
-                fileLoadOperation.location = locationReplacement;
-                if (BuildVars.LOGS_ENABLED) {
-                    newRef = Utilities.bytesToHex(fileLoadOperation.location.file_reference);
                 }
             } else {
                 if (fromCache && isSameReference(requester.location.file_reference, file_reference)) {
                     return false;
                 }
-                if (BuildVars.LOGS_ENABLED) {
-                    oldRef = Utilities.bytesToHex(fileLoadOperation.location.file_reference);
-                }
-                fileLoadOperation.location.file_reference = requester.location.file_reference = file_reference;
-                if (BuildVars.LOGS_ENABLED) {
-                    newRef = Utilities.bytesToHex(fileLoadOperation.location.file_reference);
-                }
             }
-            fileLoadOperation.requestingReference = false;
-            if (BuildVars.LOGS_ENABLED) {
-                FileLog.d("debug_loading: " + fileLoadOperation.getCacheFileFinal().getName() + " " + oldRef + " " + newRef + " reference updated resume download");
-            }
-            fileLoadOperation.startDownloadRequest(-1);
+            final TLRPC.InputFileLocation finalLocationReplacement = locationReplacement;
+            final byte[] finalFileReference = file_reference;
+            Utilities.downloadQueue.postRunnable(() -> {
+                String oldRef = null;
+                String newRef = null;
+                if (finalLocationReplacement != null) {
+                    if (BuildVars.LOGS_ENABLED) {
+                        oldRef = Utilities.bytesToHex(fileLoadOperation.location.file_reference);
+                    }
+                    fileLoadOperation.location = finalLocationReplacement;
+                    if (BuildVars.LOGS_ENABLED) {
+                        newRef = Utilities.bytesToHex(fileLoadOperation.location.file_reference);
+                    }
+                } else {
+                    if (BuildVars.LOGS_ENABLED) {
+                        oldRef = Utilities.bytesToHex(fileLoadOperation.location.file_reference);
+                    }
+                    fileLoadOperation.location.file_reference = requester.location.file_reference = finalFileReference;
+                    if (BuildVars.LOGS_ENABLED) {
+                        newRef = Utilities.bytesToHex(fileLoadOperation.location.file_reference);
+                    }
+                }
+                fileLoadOperation.requestingReference = false;
+                if (BuildVars.LOGS_ENABLED) {
+                    FileLog.d("debug_loading: " + fileLoadOperation.getCacheFileFinal().getName() + " " + oldRef + " " + newRef + " reference updated resume download");
+                }
+                fileLoadOperation.startDownloadRequest(-1);
+            });
         }
         return true;
     }
@@ -1038,9 +1045,11 @@ public class FileRefController extends BaseController {
         } else {
             if (args[1] instanceof FileLoadOperation) {
                 FileLoadOperation fileLoadOperation = (FileLoadOperation) args[1];
-                fileLoadOperation.requestingReference = false;
-                FileLog.e("debug_loading: " + fileLoadOperation.getCacheFileFinal().getName() + " reference can't update: fail operation ");
-                fileLoadOperation.onFail(false, 0);
+                Utilities.downloadQueue.postRunnable(() -> {
+                    fileLoadOperation.requestingReference = false;
+                    FileLog.e("debug_loading: " + fileLoadOperation.getCacheFileFinal().getName() + " reference can't update: fail operation ");
+                    fileLoadOperation.onFail(false, 0);
+                });
             }
         }
     }

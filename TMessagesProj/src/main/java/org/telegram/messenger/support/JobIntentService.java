@@ -25,7 +25,6 @@ import android.app.job.JobWorkItem;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.os.AsyncTask;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -34,10 +33,19 @@ import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 import android.util.Log;
 
+import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.FileLog;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public abstract class JobIntentService extends Service {
     static final String TAG = "JobIntentService";
@@ -55,6 +63,28 @@ public abstract class JobIntentService extends Service {
 
     static final Object sLock = new Object();
     static final HashMap<ComponentName, WorkEnqueuer> sClassWorkEnqueuer = new HashMap<>();
+
+    private static final ThreadPoolExecutor sWorkExecutor;
+
+    static {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                2,
+                8,
+                30,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(128),
+                new ThreadFactory() {
+                    private final AtomicInteger mCount = new AtomicInteger(1);
+
+                    @Override
+                    public Thread newThread(Runnable r) {
+                        return new Thread(r, "JobIntentService #" + mCount.getAndIncrement());
+                    }
+                }
+        );
+        executor.allowCoreThreadTimeOut(true);
+        sWorkExecutor = executor;
+    }
 
     /**
      * Base class for the target service we can deliver work to and the implementation of
@@ -340,37 +370,81 @@ public abstract class JobIntentService extends Service {
     /**
      * This is a task to dequeue and process work in the background.
      */
-    final class CommandProcessor extends AsyncTask<Void, Void, Void> {
-        @Override
-        protected Void doInBackground(Void... params) {
-            GenericWorkItem work;
+    final class CommandProcessor {
+        private static final int STATE_PENDING = 0;
+        private static final int STATE_SUBMITTED = 1;
+        private static final int STATE_RUNNING = 2;
+        private static final int STATE_CANCELLED = 3;
 
-            if (DEBUG) Log.d(TAG, "Starting to dequeue work...");
+        private final AtomicInteger mState = new AtomicInteger(STATE_PENDING);
+        private final AtomicBoolean mCancelled = new AtomicBoolean(false);
+        private final AtomicBoolean mFinishedDispatched = new AtomicBoolean(false);
+        private volatile boolean mMayInterrupt;
+        private volatile Future<?> mFuture;
 
-            while ((work = dequeueWork()) != null) {
-                if (DEBUG) Log.d(TAG, "Processing next work: " + work);
-                onHandleWork(work.getIntent());
-                if (DEBUG) Log.d(TAG, "Completing work: " + work);
-                try {
-                    work.complete();
-                } catch (Throwable ignore) {
-
-                }
+        void execute(ExecutorService executor) {
+            if (!mState.compareAndSet(STATE_PENDING, STATE_SUBMITTED)) {
+                dispatchFinishedOnce();
+                return;
             }
+            Future<?> future;
+            try {
+                future = executor.submit(() -> {
+                    if (!mState.compareAndSet(STATE_SUBMITTED, STATE_RUNNING)) {
+                        return;
+                    }
+                    try {
+                        GenericWorkItem work;
 
-            if (DEBUG) Log.d(TAG, "Done processing work!");
+                        if (DEBUG) Log.d(TAG, "Starting to dequeue work...");
 
-            return null;
+                        while (!isCancelled() && (work = dequeueWork()) != null) {
+                            if (DEBUG) Log.d(TAG, "Processing next work: " + work);
+                            onHandleWork(work.getIntent());
+                            if (DEBUG) Log.d(TAG, "Completing work: " + work);
+                            try {
+                                work.complete();
+                            } catch (Throwable ignore) {
+
+                            }
+                        }
+
+                        if (DEBUG) Log.d(TAG, "Done processing work!");
+                    } finally {
+                        dispatchFinishedOnce();
+                    }
+                });
+            } catch (Throwable e) {
+                mState.set(STATE_PENDING);
+                throw e;
+            }
+            mFuture = future;
+            if (mCancelled.get()) {
+                future.cancel(mMayInterrupt);
+            }
         }
 
-        @Override
-        protected void onCancelled(Void aVoid) {
-            processorFinished();
+        boolean cancel(boolean mayInterruptIfRunning) {
+            mMayInterrupt = mMayInterrupt || mayInterruptIfRunning;
+            mCancelled.set(true);
+            Future<?> future = mFuture;
+            boolean result = future != null && future.cancel(mayInterruptIfRunning);
+            if (mState.compareAndSet(STATE_SUBMITTED, STATE_CANCELLED)) {
+                dispatchFinishedOnce();
+            } else {
+                mState.compareAndSet(STATE_PENDING, STATE_CANCELLED);
+            }
+            return result;
         }
 
-        @Override
-        protected void onPostExecute(Void aVoid) {
-            processorFinished();
+        boolean isCancelled() {
+            return mCancelled.get();
+        }
+
+        private void dispatchFinishedOnce() {
+            if (mFinishedDispatched.compareAndSet(false, true)) {
+                postProcessorFinished();
+            }
         }
     }
 
@@ -526,7 +600,7 @@ public abstract class JobIntentService extends Service {
      * Control whether code executing in {@link #onHandleWork(Intent)} will be interrupted
      * if the job is stopped.  By default this is false.  If called and set to true, any
      * time {@link #onStopCurrentWork()} is called, the class will first call
-     * {@link AsyncTask#cancel(boolean) AsyncTask.cancel(true)} to interrupt the running
+     * {@link Future#cancel(boolean) Future.cancel(true)} to interrupt the running
      * task.
      *
      * @param interruptIfStopped Set to true to allow the system to interrupt actively
@@ -567,6 +641,14 @@ public abstract class JobIntentService extends Service {
         return onStopCurrentWork();
     }
 
+    ExecutorService getWorkExecutor() {
+        return sWorkExecutor;
+    }
+
+    void postProcessorFinished() {
+        AndroidUtilities.runOnUIThread(this::processorFinished);
+    }
+
     void ensureProcessorRunningLocked(boolean reportStarted) {
         if (mCurProcessor == null) {
             mCurProcessor = new CommandProcessor();
@@ -574,7 +656,7 @@ public abstract class JobIntentService extends Service {
                 mCompatWorkEnqueuer.serviceProcessingStarted();
             }
             if (DEBUG) Log.d(TAG, "Starting processor: " + mCurProcessor);
-            mCurProcessor.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
+            mCurProcessor.execute(getWorkExecutor());
         }
     }
 

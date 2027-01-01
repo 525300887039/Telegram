@@ -476,6 +476,98 @@ private fun List<CachedMessage>.untilGap(): List<CachedMessage> =
 private fun List<CachedMessage>.beforeGap(skip: Int = 0): List<CachedMessage> =
     drop(skip).indexOfFirst { it.olderGap }.let { gap -> if (gap < 0) this else take(skip + gap) }
 
+internal const val HISTORY_PAGE_SIZE = 100
+internal const val HISTORY_MAX_WINDOW = 400
+
+/** Active viewport state reported from the chat list so sliding-window eviction never drops visible or pinned rows. */
+internal data class HistoryViewport(
+    val anchorId: Int = 0,
+    val visibleIds: Set<Int> = emptySet(),
+    val pinnedAnchorId: Int = 0
+)
+
+/** Tracks boundary message IDs for prefetching so paging never stalls once window size stays constant at the cap. */
+internal class HistoryPrefetchTracker {
+    var olderAskedAtId: Int? = null; private set
+    var newerAskedAtId: Int? = null; private set
+
+    fun shouldAskNewer(newestId: Int?): Boolean {
+        if (newestId == null || newerAskedAtId == newestId) return false
+        newerAskedAtId = newestId
+        return true
+    }
+
+    fun shouldAskOlder(oldestId: Int?): Boolean {
+        if (oldestId == null || olderAskedAtId == oldestId) return false
+        olderAskedAtId = oldestId
+        return true
+    }
+
+    fun reset() {
+        olderAskedAtId = null
+        newerAskedAtId = null
+    }
+}
+
+private fun addMediaIdentifier(out: MutableList<String>, raw: String?) {
+    val name = raw?.trim()?.takeIf { it.isNotEmpty() }?.substringAfterLast('/') ?: return
+    out.add(name)
+    val stem = name.substringBeforeLast('.', "")
+    if (stem.isNotEmpty() && stem != name) out.add(stem)
+}
+
+private fun addAttachmentIdentifiers(out: MutableList<String>, attach: org.telegram.tgnet.TLObject?) {
+    if (attach == null) return
+    runCatching { FileLoader.getAttachFileName(attach) }.getOrNull()?.let { addMediaIdentifier(out, it) }
+    when (attach) {
+        is TLRPC.PhotoSize -> attach.location
+            ?.takeIf { it !is TLRPC.TL_fileLocationUnavailable }
+            ?.let { addMediaIdentifier(out, "${it.volume_id}_${it.local_id}") }
+        is TLRPC.Document -> if (attach.id != 0L) addMediaIdentifier(out, "${attach.dc_id}_${attach.id}")
+    }
+}
+
+/** Lightweight file identifiers referenced by [row] so [CachedHistory.remapMedia] only re-resolves affected messages. */
+internal fun mediaFileIdentifiers(row: CachedMessage): List<String> {
+    val out = ArrayList<String>(4)
+    addMediaIdentifier(out, row.media?.file?.name)
+    addMediaIdentifier(out, row.media?.image?.name)
+    val source = row.source ?: return out
+    addMediaIdentifier(out, source.attachPath)
+    when (val media = source.media) {
+        is TLRPC.TL_messageMediaPhoto -> media.photo?.sizes.orEmpty().forEach { size ->
+            if (size !is TLRPC.TL_photoStrippedSize && size !is TLRPC.TL_photoPathSize) addAttachmentIdentifiers(out, size)
+        }
+        is TLRPC.TL_messageMediaDocument -> media.document?.let { doc ->
+            addAttachmentIdentifiers(out, doc)
+            doc.thumbs.orEmpty().forEach { thumb ->
+                if (thumb !is TLRPC.TL_photoStrippedSize && thumb !is TLRPC.TL_photoPathSize) addAttachmentIdentifiers(out, thumb)
+            }
+        }
+        is TLRPC.TL_messageMediaWebPage -> media.webpage?.let { page ->
+            page.photo?.sizes.orEmpty().forEach { size ->
+                if (size !is TLRPC.TL_photoStrippedSize && size !is TLRPC.TL_photoPathSize) addAttachmentIdentifiers(out, size)
+            }
+            page.document?.thumbs.orEmpty().forEach { thumb ->
+                if (thumb !is TLRPC.TL_photoStrippedSize && thumb !is TLRPC.TL_photoPathSize) addAttachmentIdentifiers(out, thumb)
+            }
+        }
+    }
+    return out
+}
+
+private fun buildMediaIndex(rows: List<CachedMessage>): Map<String, List<Int>> {
+    val index = HashMap<String, MutableList<Int>>()
+    for (row in rows) {
+        if (row.media == null && row.source?.media == null && row.source?.attachPath.isNullOrBlank()) continue
+        for (key in mediaFileIdentifiers(row)) {
+            val ids = index.getOrPut(key) { ArrayList(2) }
+            if (ids.lastOrNull() != row.id) ids.add(row.id)
+        }
+    }
+    return index
+}
+
 /**
  * Keyset pages; a saved anchor starts a bounded window even deep in the local history.
  *
@@ -487,7 +579,9 @@ internal class CachedHistory(
     private val read: suspend (CacheQuery) -> List<CachedMessage>,
     private val fill: (suspend (from: Int, page: HistoryPage) -> Boolean)? = null,
     /** Whether [read] finds anything. Asked where only that matters, since it can be answered without reading. */
-    private val exists: suspend (CacheQuery) -> Boolean = { read(it).isNotEmpty() }
+    private val exists: suspend (CacheQuery) -> Boolean = { read(it).isNotEmpty() },
+    private val maxWindow: Int = HISTORY_MAX_WINDOW,
+    private val resolveMedia: (TLRPC.Message, Int) -> CachedMedia? = ::cachedMedia
 ) {
     /** Whether messages are missing right after what [query] bounds: the next newer one is not here, or a gap comes before it. */
     private suspend fun gapAfter(query: CacheQuery): Boolean = read(query.copy(ascending = true, limit = 1)).firstOrNull()?.olderGap != false
@@ -505,9 +599,16 @@ internal class CachedHistory(
     private var paging = false
     // Only a committed replacement supersedes an opening or sync waiting for the network or mutex.
     @Volatile private var windowGeneration = 0L
+    @Volatile private var viewport = HistoryViewport()
+    private var mediaIndex: Map<String, List<Int>> = emptyMap()
     /** The cache goes on behind the last row; otherwise only the server can tell whether the chat does. */
     private var cachedOlder = false
     private var startReached = false
+
+    fun updateViewport(next: HistoryViewport) {
+        viewport = next
+    }
+
     private suspend fun update(expectedWindow: Long? = null, action: suspend () -> Unit) = mutex.withLock {
         currentCoroutineContext().ensureActive()
         if (expectedWindow != null && expectedWindow != windowGeneration) return@withLock
@@ -519,6 +620,74 @@ internal class CachedHistory(
     private fun show(rows: List<CachedMessage>, older: Boolean, newer: Boolean) {
         messages = rows; cachedOlder = older; hasNewer = newer
         hasOlder = older || fill != null && !startReached
+        mediaIndex = buildMediaIndex(rows)
+    }
+    private fun trimNewer(rows: List<CachedMessage>): Pair<List<CachedMessage>, Boolean> {
+        if (rows.size <= maxWindow) return rows to false
+        val desiredDrop = rows.size - maxWindow
+        val vp = viewport
+        var minViewportIdx = Int.MAX_VALUE
+        var minPinnedIdx = Int.MAX_VALUE
+        if (vp.anchorId != 0 || vp.visibleIds.isNotEmpty() || vp.pinnedAnchorId != 0) {
+            rows.forEachIndexed { idx, row ->
+                if (row.id == vp.anchorId || row.id in vp.visibleIds) {
+                    if (idx < minViewportIdx) minViewportIdx = idx
+                }
+                if (vp.pinnedAnchorId != 0 && row.id == vp.pinnedAnchorId) {
+                    if (idx < minPinnedIdx) minPinnedIdx = idx
+                }
+            }
+        }
+        var maxDrop = desiredDrop
+        if (minViewportIdx != Int.MAX_VALUE) {
+            maxDrop = minOf(maxDrop, (minViewportIdx - HISTORY_PAGE_SIZE).coerceAtLeast(0))
+        }
+        if (minPinnedIdx != Int.MAX_VALUE) {
+            maxDrop = minOf(maxDrop, minPinnedIdx)
+        }
+        if (maxDrop <= 0) return rows to false
+        return rows.drop(maxDrop) to true
+    }
+    private fun trimOlder(rows: List<CachedMessage>): Pair<List<CachedMessage>, Boolean> {
+        if (rows.size <= maxWindow) return rows to false
+        val desiredDrop = rows.size - maxWindow
+        val vp = viewport
+        var maxViewportIdx = -1
+        var maxPinnedIdx = -1
+        if (vp.anchorId != 0 || vp.visibleIds.isNotEmpty() || vp.pinnedAnchorId != 0) {
+            rows.forEachIndexed { idx, row ->
+                if (row.id == vp.anchorId || row.id in vp.visibleIds) {
+                    if (idx > maxViewportIdx) maxViewportIdx = idx
+                }
+                if (vp.pinnedAnchorId != 0 && row.id == vp.pinnedAnchorId) {
+                    if (idx > maxPinnedIdx) maxPinnedIdx = idx
+                }
+            }
+        }
+        var maxDrop = desiredDrop
+        if (maxViewportIdx >= 0) {
+            maxDrop = minOf(maxDrop, (rows.lastIndex - (maxViewportIdx + HISTORY_PAGE_SIZE)).coerceAtLeast(0))
+        }
+        if (maxPinnedIdx >= 0) {
+            maxDrop = minOf(maxDrop, (rows.lastIndex - maxPinnedIdx).coerceAtLeast(0))
+        }
+        if (maxDrop <= 0) return rows to false
+        return rows.dropLast(maxDrop) to true
+    }
+    private fun trimForRefresh(rows: List<CachedMessage>): Triple<List<CachedMessage>, Boolean, Boolean> {
+        if (rows.size <= maxWindow) return Triple(rows, false, false)
+        val vp = viewport
+        val anchorIdx = if (vp.anchorId != 0) rows.indexOfFirst { it.id == vp.anchorId } else -1
+        val preferTrimNewer = anchorIdx > rows.size / 2
+        return if (preferTrimNewer) {
+            val (afterNewer, trimmedNewer) = trimNewer(rows)
+            val (afterOlder, trimmedOlder) = trimOlder(afterNewer)
+            Triple(afterOlder, trimmedOlder, trimmedNewer)
+        } else {
+            val (afterOlder, trimmedOlder) = trimOlder(rows)
+            val (afterNewer, trimmedNewer) = trimNewer(afterOlder)
+            Triple(afterNewer, trimmedOlder, trimmedNewer)
+        }
     }
     /** The mutex stays free meanwhile: a slow connection must not hold up what arrives. */
     private suspend fun ask(from: Int, page: HistoryPage): Boolean {
@@ -537,9 +706,9 @@ internal class CachedHistory(
         windowGeneration++
     }
     private suspend fun showFrom(anchorId: Int, exact: Boolean = false, canCommit: () -> Boolean = { true }) {
-        val rows = read(CacheQuery(anchorId = anchorId, limit = 101))
+        val rows = read(CacheQuery(anchorId = anchorId, limit = HISTORY_PAGE_SIZE + 1))
         val newer = rows.firstOrNull()?.let { exists(CacheQuery(after = it.cursor, limit = 1)) } ?: false
-        val shown = rows.take(100).let { if (fill == null) it else it.untilGap() }
+        val shown = rows.take(HISTORY_PAGE_SIZE).let { if (fill == null) it else it.untilGap() }
         currentCoroutineContext().ensureActive()
         if (exact) check(shown.any { it.id == anchorId }) { "未找到目标消息。" }
         if (canCommit()) commitWindow(shown, older = rows.size > shown.size, newer = newer)
@@ -569,11 +738,11 @@ internal class CachedHistory(
             if (missing) ask(readUpTo, HistoryPage.Around)
         }
         update(opening) {
-            val rows = read(CacheQuery(newerThan = readUpTo, ascending = true, limit = 101))
-            val unread = rows.take(100).let { if (fill == null) it else it.beforeGap(skip = 1) }
+            val rows = read(CacheQuery(newerThan = readUpTo, ascending = true, limit = HISTORY_PAGE_SIZE + 1))
+            val unread = rows.take(HISTORY_PAGE_SIZE).let { if (fill == null) it else it.beforeGap(skip = 1) }
             val first = unread.firstOrNull() ?: return@update showFrom(0)
-            val before = read(CacheQuery(before = first.cursor, limit = 101))
-            val context = if (fill == null) before.take(100) else if (first.olderGap) emptyList() else before.take(100).untilGap()
+            val before = read(CacheQuery(before = first.cursor, limit = HISTORY_PAGE_SIZE + 1))
+            val context = if (fill == null) before.take(HISTORY_PAGE_SIZE) else if (first.olderGap) emptyList() else before.take(HISTORY_PAGE_SIZE).untilGap()
             currentCoroutineContext().ensureActive()
             commitWindow(unread.asReversed() + context, older = before.size > context.size, newer = rows.size > unread.size)
         }
@@ -607,11 +776,13 @@ internal class CachedHistory(
         val answered = missing && ask(from?.id ?: 0, HistoryPage.Older)
         update {
             if (messages.lastOrNull()?.id != last?.id) return@update // Another window by now.
-            val rows = read(CacheQuery(before = last?.cursor, limit = 101))
-            val page = rows.take(100).let { if (fill == null || missing && !answered) it else it.untilGap() }
+            val rows = read(CacheQuery(before = last?.cursor, limit = HISTORY_PAGE_SIZE + 1))
+            val page = rows.take(HISTORY_PAGE_SIZE).let { if (fill == null || missing && !answered) it else it.untilGap() }
             if (answered && rows.isEmpty()) startReached = true
             val shown = if (answered) messages.map { if (it.id == from?.id) it.copy(olderGap = false) else it } else messages
-            show((shown + page).distinctBy { it.id }, older = rows.size > page.size, newer = hasNewer)
+            val combined = (shown + page).distinctBy { it.id }
+            val (window, trimmedNewer) = trimNewer(combined)
+            show(window, older = rows.size > page.size, newer = hasNewer || trimmedNewer)
         }
     }
     suspend fun newer() = page {
@@ -625,47 +796,140 @@ internal class CachedHistory(
         val answered = missing && ask(messages.firstOrNull { it.id > 0 }?.id ?: 0, HistoryPage.Newer)
         update {
             if (messages.firstOrNull()?.id != first.id) return@update
-            val rows = read(CacheQuery(after = first.cursor, ascending = true, limit = 101))
-            val page = rows.take(100).let { if (fill == null || missing && !answered) it else it.beforeGap(skip = if (answered) 1 else 0) }
+            val rows = read(CacheQuery(after = first.cursor, ascending = true, limit = HISTORY_PAGE_SIZE + 1))
+            val page = rows.take(HISTORY_PAGE_SIZE).let { if (fill == null || missing && !answered) it else it.beforeGap(skip = if (answered) 1 else 0) }
                 .mapIndexed { index, row -> if (answered && index == 0) row.copy(olderGap = false) else row }
-            show((page.asReversed() + messages).distinctBy { it.id }, older = cachedOlder, newer = rows.size > page.size)
+            val combined = (page.asReversed() + messages).distinctBy { it.id }
+            val (window, trimmedOlder) = trimOlder(combined)
+            if (trimmedOlder) startReached = false
+            show(window, older = cachedOlder || trimmedOlder, newer = rows.size > page.size)
         }
     }
     suspend fun refresh() = update { refreshLocked() }
     private suspend fun refreshLocked() {
         if (!initialized || messages.isEmpty()) return showFrom(0)
-        // Re-read the loaded interval so edits/deletions are reconciled, including older pages.
-        // ponytail: keep the user-loaded interval in memory; use an evicting window if profiling requires it.
+        // Re-read the capped window in bounded <=100-row chunks, prioritizing the visible viewport slice first.
         val first = messages.first()
-        var rows = read(CacheQuery(before = if (hasNewer) first.cursor else null,
-            after = messages.last().cursor, inclusive = true, limit = null))
-        if (fill != null && !hasNewer) {
-            // What came since then belongs to the window only if nothing is missing in between.
-            val known = rows.indexOfFirst { it.id == first.id || it.date < first.date }.let { if (it < 0) rows.size else it }
-            rows = rows.drop(rows.take(known).indexOfLast { it.olderGap } + 1)
+        val last = messages.last()
+        val vp = viewport
+        val anchorRow = messages.firstOrNull { it.id == vp.anchorId }
+            ?: messages.firstOrNull { it.id == vp.pinnedAnchorId }
+        val maxChunks = ((maxWindow + HISTORY_PAGE_SIZE - 1) / HISTORY_PAGE_SIZE) + 2
+        val seenIds = HashSet<Int>(minOf(messages.size + HISTORY_PAGE_SIZE, maxWindow + HISTORY_PAGE_SIZE))
+
+        suspend fun readDescending(start: CacheCursor, end: CacheCursor): List<CachedMessage> {
+            val acc = ArrayList<CachedMessage>()
+            var cursor = start
+            var chunks = 0
+            while (chunks < maxChunks && acc.size < maxWindow) {
+                chunks++
+                val chunk = read(CacheQuery(before = cursor, after = end, inclusive = true, limit = HISTORY_PAGE_SIZE))
+                val added = chunk.filter { seenIds.add(it.id) }
+                acc.addAll(added)
+                if (chunk.size < HISTORY_PAGE_SIZE || added.isEmpty() || chunk.last().cursor == end) break
+                cursor = chunk.last().cursor
+            }
+            return acc
         }
-        if (rows.isEmpty()) return showFrom(0)
-        val older = exists(CacheQuery(before = rows.last().cursor, limit = 1))
-        val newer = exists(CacheQuery(after = rows.first().cursor, limit = 1))
+
+        suspend fun readAscendingTo(start: CacheCursor, end: CacheCursor): List<CachedMessage> {
+            val acc = ArrayList<CachedMessage>()
+            var cursor = start
+            var chunks = 0
+            while (chunks < maxChunks && acc.size < maxWindow) {
+                chunks++
+                val chunk = read(CacheQuery(before = end, after = cursor, inclusive = true, ascending = true, limit = HISTORY_PAGE_SIZE))
+                val added = chunk.filter { seenIds.add(it.id) }
+                acc.addAll(added)
+                if (chunk.size < HISTORY_PAGE_SIZE || added.isEmpty() || chunk.last().cursor == end) break
+                cursor = chunk.last().cursor
+            }
+            return acc.asReversed()
+        }
+
+        suspend fun readNewerAbove(start: CacheCursor): List<CachedMessage> {
+            val acc = ArrayList<CachedMessage>()
+            var cursor = start
+            var chunks = 0
+            while (chunks < maxChunks && acc.size < maxWindow) {
+                chunks++
+                val raw = read(CacheQuery(after = cursor, ascending = true, limit = HISTORY_PAGE_SIZE))
+                val chunk = if (fill != null) raw.beforeGap() else raw
+                val added = chunk.filter { seenIds.add(it.id) }
+                acc.addAll(added)
+                if (chunk.size < raw.size || raw.size < HISTORY_PAGE_SIZE || added.isEmpty()) break
+                cursor = raw.last().cursor
+            }
+            return acc.asReversed()
+        }
+
+        val combined = if (anchorRow != null && anchorRow.id != first.id) {
+            val anchorAndOlder = readDescending(anchorRow.cursor, last.cursor)
+            val betweenAnchorAndFirst = readAscendingTo(anchorRow.cursor, first.cursor)
+            val aboveFirst = if (!hasNewer) readNewerAbove(first.cursor) else emptyList()
+            aboveFirst + betweenAnchorAndFirst + anchorAndOlder
+        } else {
+            val interval = readDescending(first.cursor, last.cursor)
+            val aboveFirst = if (!hasNewer) readNewerAbove(first.cursor) else emptyList()
+            aboveFirst + interval
+        }
+
+        if (combined.isEmpty()) return showFrom(0)
+        val (rows, trimmedOlder, trimmedNewer) = trimForRefresh(combined)
+        if (trimmedOlder) startReached = false
+        val older = trimmedOlder || exists(CacheQuery(before = rows.last().cursor, limit = 1))
+        val newer = trimmedNewer || exists(CacheQuery(after = rows.first().cursor, limit = 1))
         currentCoroutineContext().ensureActive()
         show(rows, older, newer)
     }
     suspend fun retry() { retryAction?.let { if (!loading) update(windowGeneration, it) } }
 
-    /** P2-A1: re-resolves downloaded media for the loaded window on a background thread (no SQL). */
-    suspend fun remapMedia(account: Int) {
+    /** Re-resolves only messages matching [changedFiles] (or visible/pending media rows on wildcard) on IO without SQL. */
+    suspend fun remapMedia(account: Int, changedFiles: Set<String>? = null) {
         if (loading) return
         mutex.withLock {
             val snapshot = messages
             if (snapshot.isEmpty()) return@withLock
-            val mapped = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                snapshot.map { row ->
-                    val source = row.source ?: return@map row
-                    val media = runCatching { cachedMedia(source, account) }.getOrNull() ?: return@map row
-                    if (media == row.media) row else row.copy(media = media)
+            val targetIds: Set<Int> = if (!changedFiles.isNullOrEmpty()) {
+                val matched = HashSet<Int>()
+                val idx = mediaIndex
+                for (raw in changedFiles) {
+                    val name = raw.trim().substringAfterLast('/')
+                    if (name.isEmpty()) continue
+                    idx[name]?.let(matched::addAll)
+                    val stem = name.substringBeforeLast('.', "")
+                    if (stem.isNotEmpty() && stem != name) idx[stem]?.let(matched::addAll)
+                }
+                if (matched.isEmpty()) return@withLock
+                matched
+            } else {
+                val vp = viewport
+                val visibleMedia = if (vp.visibleIds.isNotEmpty()) {
+                    snapshot.mapNotNullTo(HashSet()) { row ->
+                        row.id.takeIf { it in vp.visibleIds && row.source != null && (row.media != null || row.source.media != null) }
+                    }
+                } else emptySet()
+                if (visibleMedia.isNotEmpty()) visibleMedia
+                else snapshot.mapNotNullTo(HashSet()) { row ->
+                    row.id.takeIf { row.source != null && row.media != null && (row.media.file == null || row.media.image == null) }
                 }
             }
-            if (messages === snapshot) messages = mapped
+            if (targetIds.isEmpty()) return@withLock
+            val updates = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val resolved = HashMap<Int, CachedMedia>(targetIds.size)
+                for (row in snapshot) {
+                    if (row.id !in targetIds) continue
+                    val source = row.source ?: continue
+                    val media = runCatching { resolveMedia(source, account) }.getOrNull() ?: continue
+                    if (media != row.media) resolved[row.id] = media
+                }
+                resolved
+            }
+            if (updates.isNotEmpty() && messages === snapshot) {
+                val mapped = snapshot.map { row -> updates[row.id]?.let { row.copy(media = it) } ?: row }
+                messages = mapped
+                mediaIndex = buildMediaIndex(mapped)
+            }
         }
     }
 }

@@ -95,14 +95,17 @@ internal fun rememberVisibleChatMessages(target: ChatKey, messages: List<CachedM
  * one at once, but not through thousands of them without being asked.
  */
 internal class HiddenPages(private val most: Int = 10) {
-    private var loaded = 0
+    private var loadedKey: Long = 0L
     private var shown = 0
     private var inARow = 0
 
     /** Whether to go on from here. The same place counts once. */
-    fun goOn(loadedNow: Int, shownNow: Int): Boolean {
-        if (shownNow != shown) inARow = 0 else if (loadedNow != loaded) inARow++
-        loaded = loadedNow
+    fun goOn(loadedNow: Int, shownNow: Int): Boolean = goOn(loadedNow.toLong(), shownNow)
+
+    /** Boundary-key variant that keeps counting pages even when the window size stays constant at the cap. */
+    fun goOn(boundaryKey: Long, shownNow: Int): Boolean {
+        if (shownNow != shown) inARow = 0 else if (boundaryKey != loadedKey) inARow++
+        loadedKey = boundaryKey
         shown = shownNow
         return inARow < most
     }

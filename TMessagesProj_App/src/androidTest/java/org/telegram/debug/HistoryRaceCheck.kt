@@ -4,6 +4,7 @@ import kotlinx.coroutines.*
 import org.telegram.ui.expressive.CacheQuery
 import org.telegram.ui.expressive.CachedHistory
 import org.telegram.ui.expressive.CachedMessage
+import org.telegram.ui.expressive.HISTORY_PAGE_SIZE
 import org.telegram.ui.expressive.HistoryPage
 
 /** In-memory only. The runner checks that every account is signed out before invoking this fixture. */
@@ -129,7 +130,7 @@ private suspend fun syncDuringRead(change: FollowChange) = coroutineScope {
     var follows = true
     val resumeRead = CompletableDeferred<Unit>()
     val history = CachedHistory({ query ->
-        val pause = if (change == FollowChange.JumpDuringRefresh) query.limit == null else query == CacheQuery(limit = 101)
+        val pause = if (change == FollowChange.JumpDuringRefresh) query.limit == HISTORY_PAGE_SIZE else query == CacheQuery(limit = 101)
         if (gap && pause) resumeRead.await()
         historyRows(query, gap = gap)
     }, { _, page ->

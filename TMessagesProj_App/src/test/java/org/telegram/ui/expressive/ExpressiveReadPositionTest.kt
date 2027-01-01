@@ -303,4 +303,211 @@ class ExpressiveReadPositionTest {
         assertTrue(shouldMarkRead(state.copy(readUpTo = null), 112, latest = true, secret = false))
         assertTrue("the count was wrong", shouldMarkRead(state.copy(readUpTo = 112), 112, latest = true, secret = false))
     }
+
+    @Test
+    fun slidingWindow_capsAt400Across5000MessagesAndReversesWithoutLoss() = runBlocking {
+        val total = 5_000
+        val queries = ArrayList<CacheQuery>()
+        val chat = Chat((1..total).toList(), 1..total)
+        val history = CachedHistory(
+            read = { q ->
+                queries.add(q)
+                val anchor = q.anchorId.takeIf { it in chat.cached }
+                val before = anchor ?: q.before?.id
+                val inclusive = q.inclusive || anchor != null
+                val rows = chat.cached.filter { id ->
+                    (before == null || id < before || inclusive && id == before) &&
+                        q.after.let { it == null || id > it.id || inclusive && id == it.id } &&
+                        q.newerThan.let { it == null || id > it }
+                }
+                (if (q.ascending) rows else rows.reversed()).take(q.limit ?: rows.size).map { id -> row(id) }
+            }
+        )
+        history.open()
+        assertEquals(HISTORY_PAGE_SIZE, history.messages.size)
+        assertEquals(total, history.messages.first().id)
+        assertFalse(history.hasNewer)
+        assertTrue(history.hasOlder)
+
+        val seenDescending = LinkedHashSet<Int>(history.messages.map { it.id })
+        while (history.hasOlder) {
+            history.older()
+            val ids = history.messages.map { it.id }
+            assertTrue("window exceeded cap: ${ids.size}", ids.size <= HISTORY_MAX_WINDOW)
+            assertEquals("no duplicates", ids.size, ids.distinct().size)
+            assertTrue("contiguous descending", ids.zipWithNext().all { (a, b) -> a == b + 1 })
+            seenDescending.addAll(ids)
+        }
+        assertEquals("all 5000 messages visited going older", total, seenDescending.size)
+        assertEquals((HISTORY_MAX_WINDOW downTo 1).toList(), history.messages.map { it.id })
+        assertTrue("evicted newer pages set hasNewer", history.hasNewer)
+        assertFalse(history.hasOlder)
+
+        // Scroll all the way back to the newest end via newer() and verify older eviction + flags.
+        val seenAscending = LinkedHashSet<Int>(history.messages.map { it.id })
+        while (history.hasNewer) {
+            history.newer()
+            val ids = history.messages.map { it.id }
+            assertTrue("window exceeded cap going newer: ${ids.size}", ids.size <= HISTORY_MAX_WINDOW)
+            assertEquals("no duplicates going newer", ids.size, ids.distinct().size)
+            assertTrue("contiguous descending going newer", ids.zipWithNext().all { (a, b) -> a == b + 1 })
+            if (ids.last() > 1) assertTrue("older eviction sets hasOlder", history.hasOlder)
+            seenAscending.addAll(ids)
+        }
+        assertEquals("all 5000 messages visited going newer", total, seenAscending.size)
+        assertEquals((total downTo total - HISTORY_MAX_WINDOW + 1).toList(), history.messages.map { it.id })
+        assertFalse(history.hasNewer)
+        assertTrue(history.hasOlder)
+        assertTrue("never issued limit = null", queries.all { it.limit != null && it.limit <= HISTORY_PAGE_SIZE + 1 })
+    }
+
+    @Test
+    fun slidingWindow_preservesViewportBufferAndPinnedAnchor() = runBlocking {
+        val all = (1..600).toList()
+        val history = CachedHistory(read = { q ->
+            val before = q.before?.id
+            val rows = all.filter { id ->
+                (before == null || id < before || q.inclusive && id == before) &&
+                    q.after.let { it == null || id > it.id || q.inclusive && id == it.id }
+            }
+            (if (q.ascending) rows else rows.reversed()).take(q.limit ?: rows.size).map { id -> row(id) }
+        })
+        history.open() // 600..501
+        repeat(3) { history.older() } // 600..201 (400 rows)
+        // Pin viewport near the newer end (index 50 -> id 550); older() must not evict it or violate the 100-row buffer.
+        history.updateViewport(HistoryViewport(anchorId = 550, visibleIds = setOf(552, 551, 550)))
+        history.older() // loads 200..101 -> combined 600..101
+        assertTrue("visible anchor preserved", history.messages.any { it.id == 550 })
+        assertTrue("at least 1 buffer page kept above anchor when possible", history.messages.indexOfFirst { it.id == 550 } >= 50)
+        assertEquals("could not drop because anchor index < 100", 600, history.messages.first().id)
+
+        // Move viewport deep to id 220 (index 380) -> now newer end can evict cleanly while keeping >= 100 buffer rows above 220.
+        history.updateViewport(HistoryViewport(anchorId = 220, visibleIds = setOf(225, 220, 215)))
+        history.older() // loads 100..1
+        assertTrue("viewport kept", history.messages.any { it.id == 220 })
+        assertTrue("buffer page above viewport", history.messages.indexOfFirst { it.id == 220 } >= HISTORY_PAGE_SIZE)
+        assertTrue(history.hasNewer)
+        assertTrue("capped at 400", history.messages.size <= HISTORY_MAX_WINDOW)
+
+        // Pinned jump/search anchor is never evicted even when viewport is elsewhere.
+        val pinned = history.messages.last().id
+        history.updateViewport(HistoryViewport(anchorId = history.messages.first().id, visibleIds = setOf(history.messages.first().id), pinnedAnchorId = pinned))
+        history.newer()
+        assertTrue("pinned anchor must not be evicted", history.messages.any { it.id == pinned })
+    }
+
+    @Test
+    fun chunkedRefresh_neverUsesNullLimitAndPrioritizesViewportAnchorSlice() = runBlocking {
+        val db = (1..1000).associateWith { "msg $it" }.toMutableMap()
+        val queries = ArrayList<CacheQuery>()
+        val history = CachedHistory(read = { q ->
+            queries.add(q)
+            val before = q.before?.id
+            val after = q.after?.id
+            val rows = db.keys.sorted().filter { id ->
+                (before == null || id < before || q.inclusive && id == before) &&
+                    (after == null || id > after || q.inclusive && id == after)
+            }
+            (if (q.ascending) rows else rows.reversed()).take(q.limit ?: rows.size).map { id ->
+                CachedMessage(id, db.getValue(id), id, false, true)
+            }
+        })
+        history.open()
+        repeat(5) { history.older() } // 800..401 (capped at 400)
+        assertEquals(HISTORY_MAX_WINDOW, history.messages.size)
+        assertEquals(800, history.messages.first().id)
+        assertEquals(401, history.messages.last().id)
+
+        // Anchor in the middle of the window at message 550; edit 550 and delete 600.
+        history.updateViewport(HistoryViewport(anchorId = 550, visibleIds = setOf(550)))
+        db[550] = "edited 550"
+        db.remove(600)
+        queries.clear()
+        history.refresh()
+
+        assertTrue("refresh must never use limit = null", queries.all { it.limit != null && it.limit <= HISTORY_PAGE_SIZE })
+        val firstRefreshRead = queries.first()
+        assertEquals("first refresh chunk must target viewport anchor slice", 550, firstRefreshRead.before?.id)
+        assertEquals("edited 550", history.messages.first { it.id == 550 }.text)
+        assertTrue("deleted row removed", history.messages.none { it.id == 600 })
+        assertTrue(history.hasNewer && history.hasOlder)
+    }
+
+    @Test
+    fun remapMedia_targetsOnlyMatchingFileOrVisibleMedia() = runBlocking {
+        fun photoMessage(id: Int, volumeId: Long, localId: Int): CachedMessage {
+            val size = org.telegram.tgnet.TLRPC.TL_photoSize().apply {
+                type = "x"; w = 400; h = 300
+                location = org.telegram.tgnet.TLRPC.TL_fileLocationToBeDeprecated().apply {
+                    volume_id = volumeId; local_id = localId
+                }
+            }
+            val src = org.telegram.tgnet.TLRPC.TL_message().apply {
+                this.id = id; date = id
+                media = org.telegram.tgnet.TLRPC.TL_messageMediaPhoto().apply {
+                    photo = org.telegram.tgnet.TLRPC.TL_photo().apply { this.id = volumeId; sizes.add(size) }
+                }
+            }
+            return CachedMessage(id, "", id, false, true, source = src, media = CachedMedia(MediaKind.Photo, "图片"))
+        }
+
+        val resolvedIds = ArrayList<Int>()
+        val rows = (1..200).map { id ->
+            if (id == 50) photoMessage(50, 9001L, 1)
+            else if (id == 150) photoMessage(150, 9002L, 2)
+            else row(id)
+        }.reversed()
+        val history = CachedHistory(
+            read = { q ->
+                val before = q.before?.id
+                rows.filter { before == null || it.id < before }.take(q.limit ?: rows.size)
+            },
+            resolveMedia = { msg, _ ->
+                resolvedIds.add(msg.id)
+                CachedMedia(MediaKind.Photo, "图片", file = java.io.File("/tmp/${msg.id}.jpg"))
+            }
+        )
+        history.open()
+        history.older()
+        assertEquals(200, history.messages.size)
+
+        // Unrelated file event -> zero resolver calls.
+        history.remapMedia(0, setOf("99999_9.jpg"))
+        assertEquals(emptyList<Int>(), resolvedIds)
+
+        // Matching file identifier -> resolves ONLY message 150, not all 200 messages.
+        history.remapMedia(0, setOf("9002_2.jpg"))
+        assertEquals(listOf(150), resolvedIds)
+        assertEquals("150.jpg", history.messages.first { it.id == 150 }.media?.file?.name)
+        assertNull(history.messages.first { it.id == 50 }.media?.file)
+
+        // Wildcard fallback -> resolves only visible media rows when viewport is known.
+        resolvedIds.clear()
+        history.updateViewport(HistoryViewport(anchorId = 50, visibleIds = setOf(51, 50, 49)))
+        history.remapMedia(0, null)
+        assertEquals(listOf(50), resolvedIds)
+        assertEquals("50.jpg", history.messages.first { it.id == 50 }.media?.file?.name)
+    }
+
+    @Test
+    fun prefetchTracker_tracksBoundaryIdsWhenWindowSizeIsConstant() {
+        val tracker = HistoryPrefetchTracker()
+        // At cap (400 rows): oldestId changes from 4601 -> 4501 -> 4401 even though messageCount stays 400.
+        assertTrue(tracker.shouldAskOlder(4601))
+        assertFalse("same boundary does not re-fire before retry", tracker.shouldAskOlder(4601))
+        assertTrue("shifted boundary fires immediately", tracker.shouldAskOlder(4501))
+        assertTrue(tracker.shouldAskNewer(4900))
+        assertFalse(tracker.shouldAskNewer(4900))
+        assertTrue(tracker.shouldAskNewer(5000))
+        tracker.reset()
+        assertTrue(tracker.shouldAskOlder(4501))
+    }
+
+    @Test
+    fun mediaEventFileName_extractsFileIdFromFileLoadedAndFailed() {
+        assertEquals("123_45.jpg", mediaEventFileName(org.telegram.messenger.NotificationCenter.fileLoaded, arrayOf<Any?>("/cache/123_45.jpg")))
+        assertEquals("99_7.mp4", mediaEventFileName(org.telegram.messenger.NotificationCenter.fileLoadFailed, arrayOf<Any?>("99_7.mp4", 1)))
+        assertEquals("fallback.png", mediaEventFileName(org.telegram.messenger.NotificationCenter.fileLoaded, arrayOf<Any?>("", java.io.File("/tmp/fallback.png"))))
+        assertNull(mediaEventFileName(org.telegram.messenger.NotificationCenter.didReceiveNewMessages, arrayOf<Any?>("123_45.jpg")))
+    }
 }

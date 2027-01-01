@@ -219,7 +219,7 @@ internal fun ReadOnlyDialogsCheck.checkCachedHistory(activity: Activity) {
             history.open(99999); check(history.messages.first().id == 236)
             history.open()
         }
-        check(queries.filter { it.limit != null }.all { it.limit!! <= 101 })
+        check(queries.all { it.limit != null && it.limit!! <= 101 }) { "Unexpected unbounded query: ${queries.filter { it.limit == null }}" }
         progress("same UI: pagination, anchor/offset, update/delete, rich content, local image/audio")
         val position = LazyListState()
         runOnMainSync {

@@ -33,9 +33,6 @@ public final class MediaStoreGallerySource implements GallerySource {
 
     @Override
     public boolean canRead() {
-        if (Build.VERSION.SDK_INT < 23) {
-            return true;
-        }
         if (Build.VERSION.SDK_INT >= 33) {
             return context.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
                 || context.checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED

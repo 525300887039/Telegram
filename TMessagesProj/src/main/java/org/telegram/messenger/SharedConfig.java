@@ -102,9 +102,6 @@ public class SharedConfig {
     static Boolean allowPreparingHevcPlayers;
 
     public static boolean allowPreparingHevcPlayers() {
-        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.M) {
-            return false;
-        }
         if (allowPreparingHevcPlayers == null) {
             int codecCount = MediaCodecList.getCodecCount();
             int maxInstances = 0;
@@ -1204,9 +1201,7 @@ public class SharedConfig {
 
     public static void toggleDebugWebView() {
         debugWebView = !debugWebView;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-            WebView.setWebContentsDebuggingEnabled(debugWebView);
-        }
+        WebView.setWebContentsDebuggingEnabled(debugWebView);
         SharedPreferences preferences = MessagesController.getGlobalMainSettings();
         SharedPreferences.Editor editor = preferences.edit();
         editor.putBoolean("debugWebView", debugWebView);

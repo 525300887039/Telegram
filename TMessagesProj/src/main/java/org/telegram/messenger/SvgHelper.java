@@ -370,18 +370,10 @@ public class SvgHelper {
                     if (backgroundPaint == null) {
                         backgroundPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
                     }
-                    if (Build.VERSION.SDK_INT <= 22) {
-                        backgroundPaint.setShader(backgroundGradient);
-                    } else {
-                        backgroundPaint.setShader(new ComposeShader(placeholderGradient[index], backgroundGradient, PorterDuff.Mode.ADD));
-                    }
+                    backgroundPaint.setShader(new ComposeShader(placeholderGradient[index], backgroundGradient, PorterDuff.Mode.ADD));
                 } else {
                     for (Paint paint : paints.values()) {
-                        if (Build.VERSION.SDK_INT <= 22) {
-                            paint.setShader(backgroundGradient);
-                        } else {
-                            paint.setShader(new ComposeShader(placeholderGradient[index], backgroundGradient, PorterDuff.Mode.ADD));
-                        }
+                        paint.setShader(new ComposeShader(placeholderGradient[index], backgroundGradient, PorterDuff.Mode.ADD));
                     }
                 }
             }

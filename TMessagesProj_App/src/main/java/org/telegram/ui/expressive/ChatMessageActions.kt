@@ -58,17 +58,17 @@ internal class ChatMessageActions(
     /** The few that the menu offers first. */
     val quickReactions: (CachedMessage) -> List<ReactionOption> = { DEFAULT_QUICK_REACTIONS },
     val copyText: (CachedMessage) -> Unit = {},
-    val editMessage: suspend (CachedMessage, String) -> Unit = { _, _ -> error("不支持编辑") },
-    val deleteMessage: suspend (CachedMessage, Boolean) -> Unit = { _, _ -> error("不支持删除") },
+    val editMessage: suspend (CachedMessage, String) -> Unit = { _, _ -> error(ExChat.editingNotSupported) },
+    val deleteMessage: suspend (CachedMessage, Boolean) -> Unit = { _, _ -> error(ExChat.deleteNotSupported) },
     val forwardTargets: () -> List<ForwardTarget> = { emptyList() },
-    val forwardMessage: suspend (CachedMessage, ForwardTarget) -> Unit = { _, _ -> error("不支持转发") },
+    val forwardMessage: suspend (CachedMessage, ForwardTarget) -> Unit = { _, _ -> error(ExChat.forwardingNotSupported) },
     val canCopy: (CachedMessage) -> Boolean = { true },
     val canPin: (CachedMessage) -> Boolean = { false },
     /** (message, unpin, oneSide, notify) */
-    val pinMessage: suspend (CachedMessage, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> error("不支持置顶") },
+    val pinMessage: suspend (CachedMessage, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> error(ExChat.pinningNotSupported) },
     val pinScope: () -> PinScope = { PinScope.Group },
     val copyBatch: (List<CachedMessage>) -> Unit = { list ->
-        val first = list.firstOrNull() ?: error("没有可复制的消息。")
+        val first = list.firstOrNull() ?: error(ExChat.noMessagesToCopy)
         copyText(first)
     },
     val forwardBatch: suspend (List<CachedMessage>, ForwardTarget) -> Unit = { list, target ->
@@ -112,33 +112,33 @@ internal class ChatMessageActions(
 
 internal fun copyTextToClipboard(context: Context, text: String) {
     val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        ?: error("系统剪贴板不可用。")
+        ?: error(ExChat.systemClipboardIsUnavailable)
     manager.setPrimaryClip(ClipData.newPlainText("Telegram", text))
 }
 
 internal fun nativeForwardRestriction(account: DialogAccount, targetDialogId: Long, targetTopicId: Long = 0L): String? {
-    if (!account.isCurrent()) return "账号已退出或重新登录，请重新打开会话。"
-    if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) return "请先解锁 Telegram。"
-    if (UserConfig.selectedAccount != account.slot) return "请先在 Telegram 主界面切换到此账号，再转发。"
+    if (!account.isCurrent()) return ExChat.accountLoggedOutOrReAuthenticated
+    if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) return ExChat.pleaseUnlockTelegramFirst
+    if (UserConfig.selectedAccount != account.slot) return ExChat.switchToThisAccountInTelegram4
     val controller = MessagesController.getInstance(account.slot)
-    if (!DialogObject.isUserDialog(targetDialogId) && !DialogObject.isChatDialog(targetDialogId)) return "目标会话不支持转发。"
-    if (controller.blockePeers.indexOfKey(targetDialogId) >= 0) return "目标会话已被屏蔽，无法转发。"
+    if (!DialogObject.isUserDialog(targetDialogId) && !DialogObject.isChatDialog(targetDialogId)) return ExChat.targetChatDoesnTSupportForwarding
+    if (controller.blockePeers.indexOfKey(targetDialogId) >= 0) return ExChat.targetChatIsBlockedCannotForward
     if (targetDialogId > 0) {
-        val user = controller.getUser(targetDialogId) ?: return "目标用户资料尚未加载。"
-        if (UserObject.isDeleted(user) || user is TLRPC.TL_userEmpty) return "目标用户已不可用。"
+        val user = controller.getUser(targetDialogId) ?: return ExChat.targetUserInfoIsnTLoaded
+        if (UserObject.isDeleted(user) || user is TLRPC.TL_userEmpty) return ExChat.targetUserIsNoLongerAvailable
         val full = controller.getUserFull(targetDialogId)
         userFullRestriction(full, full, UserConfig.getInstance(account.slot).isPremium)?.let { return it }
     } else {
-        val chat = controller.getChat(-targetDialogId) ?: return "目标群组资料尚未加载。"
+        val chat = controller.getChat(-targetDialogId) ?: return ExChat.targetGroupInfoIsnTLoaded
         if (ChatObject.isNotInChat(chat) || !ChatObject.canSendMessages(chat) ||
-            (ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.canPost(chat))) return "当前没有向该目标发送消息的权限。"
-        if (ChatObject.isMonoForum(chat)) return "当前独立版暂不支持向频道私信转发。"
+            (ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.canPost(chat))) return ExChat.youDonTHavePermissionTo3
+        if (ChatObject.isMonoForum(chat)) return ExChat.forwardingToChannelDirectMessagesIsn
         if (ChatObject.isForum(chat) && targetTopicId != 0L) {
             val topic = controller.topicsController.findTopic(chat.id, targetTopicId)
-            if (topic != null && (topic.closed || topic.hidden)) return "目标话题已关闭或隐藏，无法转发。"
+            if (topic != null && (topic.closed || topic.hidden)) return ExChat.targetTopicIsClosedOrHidden
         }
         val full = controller.getChatFull(chat.id)
-        if (full?.blocked == true) return "目标会话已被屏蔽。"
+        if (full?.blocked == true) return ExChat.targetChatIsBlocked
         if (full != null) {
             val remaining = slowmodeRemainingSeconds(
                 slowmodeEnabled = chat.slowmode_enabled,
@@ -146,15 +146,15 @@ internal fun nativeForwardRestriction(account: DialogAccount, targetDialogId: Lo
                 nextSendDate = full.slowmode_next_send_date,
                 currentTimeSeconds = ConnectionsManager.getInstance(account.slot).currentTime
             )
-            formatSlowmodeNotice(remaining, "转发")?.let { return it }
+            formatSlowmodeNotice(remaining, Ex.forward)?.let { return it }
         }
     }
     val stars = maxOf(
         controller.getSendPaidMessagesStars(targetDialogId),
         DialogObject.getMessagesStarsPrice(controller.isUserContactBlocked(targetDialogId, true))
     )
-    if (stars > 0) return "目标会话需支付 $stars Stars，当前独立版暂不支持付费转发。"
-    val peer = controller.inputPeerOrNull(targetDialogId) ?: return "目标会话地址尚未就绪。"
+    if (stars > 0) return ExChat.targetChatCostsStarsPaidForwarding(stars)
+    val peer = controller.inputPeerOrNull(targetDialogId) ?: return ExChat.targetChatPeerIsnTReady
     return null
 }
 
@@ -171,14 +171,14 @@ private fun nativeForwardTargets(account: DialogAccount, dialogId: Long): List<F
         chat != null -> PeerKind.Group
         else -> PeerKind.User
     }
-    val title = if (kind == PeerKind.Self) "收藏消息" else DialogObject.getDialogTitle(peer).ifBlank { "会话 $dialogId" }
+    val title = if (kind == PeerKind.Self) Ex.savedMessages else DialogObject.getDialogTitle(peer).ifBlank { ExCommon.chat(dialogId) }
     val avatar = if (kind == PeerKind.Self) null else localAvatarFile(account.slot, peer)
     if (chat == null || !ChatObject.isForum(chat)) return listOf(ForwardTarget(dialogId, title, kind, avatar))
     val openTopics = controller.topicsController.getTopics(chat.id).orEmpty().filter { !it.closed && !it.hidden }
-    if (openTopics.isEmpty()) return listOf(ForwardTarget(dialogId, "$title · 默认话题", kind, avatar, topicId = 1L, topicTitle = "默认话题"))
+    if (openTopics.isEmpty()) return listOf(ForwardTarget(dialogId, ExChat.generalTopic(title), kind, avatar, topicId = 1L, topicTitle = ExChat.generalTopic2))
     return openTopics.map { topic ->
-        val name = topic.title.orEmpty().ifBlank { "话题 #${topic.id}" }
-        ForwardTarget(dialogId, "$title · $name", kind, avatar, topicId = topic.id.toLong(), topicTitle = name)
+        val name = topic.title.orEmpty().ifBlank { ExChat.topic(topic.id) }
+        ForwardTarget(dialogId, "${title} · ${name}", kind, avatar, topicId = topic.id.toLong(), topicTitle = name)
     }
 }
 
@@ -197,8 +197,8 @@ private suspend fun sendMessageUpdateRequest(
                 if (continuation.isActive) {
                     if (!permissionIdentityValid(key)) continuation.cancel()
                     else if (error != null || response !is TLRPC.Updates) {
-                        val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                        continuation.resumeWithException(IllegalStateException("$errorPrefix$detail，请重试。"))
+                        val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（${it}）" }.orEmpty()
+                        continuation.resumeWithException(IllegalStateException(ExGroup.pleaseTryAgain(errorPrefix, detail)))
                     } else {
                         continuation.resume(response)
                     }
@@ -237,11 +237,11 @@ private fun prepareForwardPhoto(helper: SendMessagesHelper, file: File, created:
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: OutOfMemoryError) {
-        throw IllegalStateException("内存不足，未转发，原图已保留。请稍后重试。", failure)
+        throw IllegalStateException(ExChat.outOfMemoryNotForwardedOriginal, failure)
     } catch (failure: Exception) {
-        val reason = if (AndroidUtilities.isENOSPC(failure)) "设备存储空间不足" else "无法保存图片"
-        throw IllegalStateException("$reason，未转发，原图已保留。请检查存储空间后重试。", failure)
-    } ?: error("无法解码图片，未转发，原图已保留。请重新下载后重试。")
+        val reason = if (AndroidUtilities.isENOSPC(failure)) ExChat.notEnoughStorageSpace else ExChat.couldnTSavePhoto
+        throw IllegalStateException(ExChat.notForwardedOriginalKeptCheckStorage(reason), failure)
+    } ?: error(ExChat.couldnTDecodeImageNotForwarded)
 }
 
 /** Prepare the entire selection before handing off even the comment. The sender takes ownership one photo at a time. */
@@ -271,7 +271,7 @@ internal suspend fun sendProtectedCopies(
                                 val photo = prepareForwardPhoto(helper, checkNotNull(files[index]), created.getOrPut(index) { ArrayList(2) })
                                 generated[index] = photo
                                 check(photo.sizes.size >= 2 && photo.sizes.last().size > 0) {
-                                    "主图保存失败，未转发，原图已保留。"
+                                    ExChat.failedToSaveMainImageNot
                                 }
                             }
                         }
@@ -284,7 +284,7 @@ internal suspend fun sendProtectedCopies(
                         }
                     }
                 }
-            } ?: error("图片准备超时，未转发，原图已保留。请稍后重试。")
+            } ?: error(ExChat.preparingPhotoTimedOutNotForwarded)
         }
         currentCoroutineContext().ensureActive()
         val replyTop = checkedReplyTop()
@@ -322,7 +322,7 @@ private fun sendProtectedCopy(
             source.entities?.let { ArrayList(it) }, null, hashMapOf("expressive_keep_draft" to "1"),
             notify, 0, 0, 0, null, false, media.spoiler
         )
-        check(helper.sendPreparedMessages(listOf(params))) { "转发中断，请先在目标会话核对已发消息。" }
+        check(helper.sendPreparedMessages(listOf(params))) { ExChat.forwardingInterruptedCheckTheTargetChat }
     } else if (MessageObject.isVideoMessage(source)) {
         val info = SendMessagesHelper.SendingMediaInfo().apply {
             path = local.absolutePath
@@ -347,14 +347,14 @@ private fun sendProtectedCopy(
 internal fun protectedCopyFile(slot: Int, source: TLRPC.Message): java.io.File? {
     val media = source.media
     if (media == null || media is TLRPC.TL_messageMediaEmpty || media is TLRPC.TL_messageMediaWebPage) {
-        check(!source.message.isNullOrBlank()) { "此消息没有可复制的内容。" }
+        check(!source.message.isNullOrBlank()) { ExChat.thisMessageHasNoCopyableContent }
         return null
     }
     return listOfNotNull(
         source.attachPath?.takeIf { it.isNotBlank() }?.let { java.io.File(it) },
         runCatching { FileLoader.getInstance(slot).getPathToMessage(source) }.getOrNull(),
         runCatching { cachedMedia(source, slot)?.file }.getOrNull()
-    ).firstOrNull { it.isFile && it.length() > 0L } ?: error("受保护的媒体需先下载到本机后才能以副本转发。")
+    ).firstOrNull { it.isFile && it.length() > 0L } ?: error(ExChat.protectedMediaMustBeDownloadedLocally)
 }
 
 /**
@@ -368,27 +368,27 @@ internal fun forwardKindRestriction(slot: Int, targetDialogId: Long, source: TLR
     val voice = MessageObject.isVoiceMessage(source)
     val round = MessageObject.isRoundVideoMessage(source)
     if (targetDialogId > 0) return if ((voice || round) && controller.getUserFull(targetDialogId)?.voice_messages_forbidden == true) {
-        "对方不接收语音和视频消息。"
+        ExChat.thisUserDoesnTAcceptVoice
     } else null
     val chat = controller.getChat(-targetDialogId) ?: return null
     val sticker = message.isSticker || message.isAnimatedSticker || message.isGif || message.isGame
     val refused = when {
-        sticker -> if (ChatObject.canSendStickers(chat)) null else "贴纸和 GIF"
-        media is TLRPC.TL_messageMediaPhoto -> if (ChatObject.canSendPhoto(chat)) null else "图片"
-        media is TLRPC.TL_messageMediaPoll || media is TLRPC.TL_messageMediaToDo -> if (ChatObject.canSendPolls(chat)) null else "投票"
+        sticker -> if (ChatObject.canSendStickers(chat)) null else ExChat.stickersAndGifs
+        media is TLRPC.TL_messageMediaPhoto -> if (ChatObject.canSendPhoto(chat)) null else ExChat.photo
+        media is TLRPC.TL_messageMediaPoll || media is TLRPC.TL_messageMediaToDo -> if (ChatObject.canSendPolls(chat)) null else ExChat.poll
         media is TLRPC.TL_messageMediaDocument -> when {
-            voice && !ChatObject.canSendVoice(chat) -> "语音"
-            round && !ChatObject.canSendRoundVideo(chat) -> "视频消息"
-            message.isMusic && !ChatObject.canSendMusic(chat) -> "音乐"
-            message.isVideo && !ChatObject.canSendVideo(chat) -> "视频"
-            !ChatObject.canSendDocument(chat) -> "文件"
+            voice && !ChatObject.canSendVoice(chat) -> ExMedia.voiceMessage
+            round && !ChatObject.canSendRoundVideo(chat) -> ExChat.videoMessage
+            message.isMusic && !ChatObject.canSendMusic(chat) -> ExMedia.music
+            message.isVideo && !ChatObject.canSendVideo(chat) -> ExChat.video
+            !ChatObject.canSendDocument(chat) -> ExChat.file
             else -> null
         }
         media == null || media is TLRPC.TL_messageMediaEmpty || media is TLRPC.TL_messageMediaWebPage ->
-            if (ChatObject.canSendPlain(chat)) null else "文字"
+            if (ChatObject.canSendPlain(chat)) null else ExChat.text
         else -> null
     }
-    return refused?.let { "该会话不允许发送$it，没有转发。" }
+    return refused?.let { ExChat.thisChatDoesnTAllowSending(it) }
 }
 
 internal fun resolveForwardTopMessage(
@@ -403,7 +403,7 @@ internal fun resolveForwardTopMessage(
         dialog_id = target.dialogId
         peer_id = controller.getPeer(target.dialogId)
         action = TLRPC.TL_messageActionTopicCreate().apply {
-            title = target.topicTitle.ifBlank { "话题 #${target.topicId}" }
+            title = target.topicTitle.ifBlank { ExChat.topic(target.topicId) }
         }
     }
     return MessageObject(slot, msg, false, false).apply { isTopicMainMessage = true }
@@ -414,7 +414,7 @@ internal fun secretDeleteRandomIds(sources: List<TLRPC.Message>): ArrayList<Long
     sources.filter { it.random_id != 0L && (it.action == null || it.action is TLRPC.TL_messageActionEmpty) }
         .mapTo(ArrayList()) { it.random_id }
 
-private const val DELETE_STATE_CHANGED = "发送状态已变化，消息可能已发送，请刷新后核对。"
+private val DELETE_STATE_CHANGED: String get() = ExChat.sendStatusChangedTheMessageMay
 
 /** Secret chats also use negative ids for delivered messages. Never switch deletion paths on reload. */
 private fun sameLocalDeleteTarget(original: CachedMessage, fresh: CachedMessage): Boolean {
@@ -439,8 +439,8 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
     fun currentChat(): TLRPC.Chat? = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
     fun checkActiveAccount() {
         check(Looper.myLooper() == Looper.getMainLooper())
-        check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
-        check(UserConfig.selectedAccount == key.account.slot) { "请先在 Telegram 主界面切换到此账号，再操作消息。" }
+        check(permissionIdentityValid(key)) { ExChat.accountOrLockStateChangedPlease }
+        check(UserConfig.selectedAccount == key.account.slot) { ExChat.switchToThisAccountInTelegram2 }
     }
     fun reactionsFor(message: CachedMessage): List<ReactionOption> =
         reactionChoices(nativeAvailableReactions(key), message, controller.getChatMaxUniqReactions(key.dialogId))
@@ -456,7 +456,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
     suspend fun deleteSelected(messages: List<CachedMessage>, forAll: Boolean) {
         checkActiveAccount()
         currentCoroutineContext().ensureActive()
-        check(messages.isNotEmpty()) { "没有可删除的消息。" }
+        check(messages.isNotEmpty()) { ExChat.noMessagesToDelete }
         val pending = ArrayList<TLRPC.Message>()
         for (msg in messages) {
             val source = msg.source ?: error(DELETE_STATE_CHANGED)
@@ -475,7 +475,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             val verified = messages.map { msg ->
                 val fresh = loadCachedMessage(key, msg.id)
                 checkActiveAccount()
-                val source = fresh?.source ?: error(if (msg.id < 0) DELETE_STATE_CHANGED else "原消息已不在缓存中，请刷新。")
+                val source = fresh?.source ?: error(if (msg.id < 0) DELETE_STATE_CHANGED else ExChat.originalMessageIsNoLongerCached)
                 check(source.id == msg.id && source.dialog_id == key.dialogId &&
                     (msg.id > 0 || sameLocalDeleteTarget(msg, fresh))) { DELETE_STATE_CHANGED }
                 val obj = MessageObject(key.account.slot, source, false, false)
@@ -483,7 +483,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 obj
             }
             val chat = currentChat()
-            check(verified.all { it.canDeleteMessage(false, chat) }) { "当前没有删除所选消息的权限。" }
+            check(verified.all { it.canDeleteMessage(false, chat) }) { ExChat.youDonTHavePermissionTo }
             currentCoroutineContext().ensureActive()
             if (unsent.isNotEmpty()) check(sender.cancelBeforeDispatch(unsent)) { DELETE_STATE_CHANGED }
             deleteSent(sent, forAll)
@@ -545,23 +545,23 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
         },
         copyText = { message ->
             val content = message.source?.message?.takeIf { it.isNotBlank() } ?: message.text
-            check(content.isNotBlank()) { "此消息没有可复制的文字。" }
+            check(content.isNotBlank()) { ExChat.thisMessageHasNoCopyableText }
             copyTextToClipboard(context, content)
         },
         editMessage = { message, newText ->
             checkActiveAccount()
             val fresh = loadCachedMessage(key, message.id)
             checkActiveAccount()
-            val source = fresh?.source ?: error("原消息已不可用，请刷新。")
+            val source = fresh?.source ?: error(ExChat.originalMessageIsNoLongerAvailable)
             val chat = currentChat()
-            check(MessageObject(key.account.slot, source, false, false).canEditMessage(chat)) { "当前消息已超过编辑权限或时限。" }
+            check(MessageObject(key.account.slot, source, false, false).canEditMessage(chat)) { ExChat.thisMessageCanNoLongerBe }
             val hasMedia = source.media != null && source.media !is TLRPC.TL_messageMediaEmpty && source.media !is TLRPC.TL_messageMediaWebPage
             val maxLen = composerTextLimit(key.account.slot, hasMedia)
             val trimmed = newText.trim()
-            check(hasMedia || trimmed.isNotEmpty()) { "文字消息不能为空。" }
-            check(trimmed.length <= maxLen) { "内容最多 $maxLen 字符。" }
-            check(trimmed != source.message.orEmpty().trim()) { "内容未发生变化。" }
-            val peer = checkNotNull(controller.inputPeerOrNull(key.dialogId)) { "会话地址尚未加载。" }
+            check(hasMedia || trimmed.isNotEmpty()) { ExChat.textMessageCannotBeEmpty }
+            check(trimmed.length <= maxLen) { ExChat.contentCanBeAtMostCharacters(maxLen) }
+            check(trimmed != source.message.orEmpty().trim()) { ExChat.noChangesMade }
+            val peer = checkNotNull(controller.inputPeerOrNull(key.dialogId)) { ExChat.chatPeerIsNotLoadedYet }
             // P1-2: keep bold/links/spoilers etc. by re-mapping the original entities onto the edited text.
             val keptEntities = adjustMessageEntitiesForEdit(source.message.orEmpty(), trimmed, source.entities.orEmpty())
             val req = TLRPC.TL_messages_editMessage().apply {
@@ -576,14 +576,14 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 }
                 // Link previews are regenerated by the server; never force-disable them for text messages.
             }
-            sendMessageUpdateRequest(key, req, "编辑失败", ::checkActiveAccount)
+            sendMessageUpdateRequest(key, req, ExChat.editFailed, ::checkActiveAccount)
         },
         deleteMessage = { message, forAll -> deleteSelected(listOf(message), forAll) },
         forwardTargets = {
             if (!key.account.isCurrent()) emptyList() else {
                 val mapped = controller.getDialogs(0).flatMap { nativeForwardTargets(key.account, it.id) }
                 val self = mapped.firstOrNull { it.kind == PeerKind.Self }
-                    ?: ForwardTarget(key.account.userId, "收藏消息", PeerKind.Self, null)
+                    ?: ForwardTarget(key.account.userId, Ex.savedMessages, PeerKind.Self, null)
                 listOf(self) + mapped.filter { it.dialogId != self.dialogId }
             }
         },
@@ -610,7 +610,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             checkActiveAccount()
             val chat = currentChat()
             val user = if (!isSecretDialog(key.dialogId) && key.dialogId > 0) controller.getUser(key.dialogId) else null
-            check(chat != null || user != null) { "会话资料尚未加载。" }
+            check(chat != null || user != null) { ExChat.chatInfoIsNotLoadedYet }
             controller.pinMessage(chat, user, message.id, unpin, oneSide, notify)
         },
         pinScope = { nativePinScope(key) },
@@ -626,9 +626,9 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             for (msg in sorted) {
                 val fresh = loadCachedMessage(key, msg.id)
                 checkActiveAccount()
-                sources += fresh?.source ?: error("部分消息已不可用，请刷新后重试。")
+                sources += fresh?.source ?: error(ExChat.someMessagesAreNoLongerAvailable)
             }
-            check(sources.isNotEmpty()) { "没有可转发的消息。" }
+            check(sources.isNotEmpty()) { ExChat.noMessagesToForward }
             val protectedCopies = currentChat()?.noforwards == true || sources.any { it.noforwards }
             val comment = options.comment.trim()
             fun checkForward() {
@@ -637,14 +637,14 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 if (protectedCopies) {
                     val chat = currentChat()
                     check(!isSecretDialog(key.dialogId) && sources.all { canSendProtectedCopy(key.account.slot, it, chat) }) {
-                        "当前会话受转发保护限制。"
+                        ExChat.forwardingIsRestrictedInThisChat
                     }
                 } else {
-                    check(sources.all { MessageObject(key.account.slot, it, false, false).canForwardMessage() }) { "部分所选消息不允许转发。" }
+                    check(sources.all { MessageObject(key.account.slot, it, false, false).canForwardMessage() }) { ExChat.someSelectedMessagesCannotBeForwarded }
                 }
                 sources.firstNotNullOfOrNull { forwardKindRestriction(key.account.slot, target.dialogId, it) }?.let { error(it) }
                 check(comment.isEmpty() || target.dialogId > 0 || controller.getChat(-target.dialogId).let { it == null || ChatObject.canSendPlain(it) }) {
-                    "该会话不允许发送文字，请去掉附加留言。"
+                    ExChat.thisChatDoesnTAllowText
                 }
             }
             checkForward()
@@ -659,7 +659,7 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 sendForwardComment(helper, comment, target.dialogId, replyTop, !options.silent)
                 val objs = ArrayList(sources.map { MessageObject(key.account.slot, it, false, false) })
                 val refused = helper.sendMessage(objs, target.dialogId, options.hideSender || options.hideCaptions, options.hideCaptions, !options.silent, 0, replyTop, -1, 0L)
-                check(refused == 0) { "该会话没有接收全部所选消息，请打开会话核对。" }
+                check(refused == 0) { ExChat.thisChatDidnTReceiveAll }
             }
         },
         availableReactions = ::reactionsFor,
@@ -691,9 +691,9 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
                 val body = source?.message?.takeIf { it.isNotBlank() } ?: msg.text
                 if (body.isBlank()) null
                 else if (sorted.size == 1 || msg.sender.isBlank()) body
-                else "${msg.sender}: $body"
+                else "${msg.sender}: ${body}"
             }
-            check(parts.isNotEmpty()) { "所选消息没有可复制的文字或受转发保护限制。" }
+            check(parts.isNotEmpty()) { ExChat.selectedMessagesHaveNoCopyableText }
             copyTextToClipboard(context, parts.joinToString("\n"))
         },
         deleteBatch = ::deleteSelected,
@@ -701,38 +701,38 @@ internal fun nativeChatMessageActions(key: ChatKey, context: Context): ChatMessa
             checkActiveAccount()
             val fresh = loadCachedMessage(key, message.id)
             checkActiveAccount()
-            val source = fresh?.source ?: error("原投票消息已不可用，请刷新。")
-            val media = source.media as? TLRPC.TL_messageMediaPoll ?: error("该消息不是投票。")
-            media.poll ?: error("投票内容不可用。")
-            val cachedPoll = fresh.media?.poll ?: error("投票内容不可用。")
+            val source = fresh?.source ?: error(ExChat.originalPollIsNoLongerAvailable)
+            val media = source.media as? TLRPC.TL_messageMediaPoll ?: error(ExChat.thisMessageIsNotAPoll)
+            media.poll ?: error(ExChat.pollContentIsUnavailable)
+            val cachedPoll = fresh.media?.poll ?: error(ExChat.pollContentIsUnavailable)
             validatePollVote(cachedPoll, optionBytes)?.let { error(it) }
-            val peer = checkNotNull(controller.inputPeerOrNull(key.dialogId)) { "会话地址尚未加载。" }
+            val peer = checkNotNull(controller.inputPeerOrNull(key.dialogId)) { ExChat.chatPeerIsNotLoadedYet }
             val req = TLRPC.TL_messages_sendVote().apply {
                 this.peer = peer
                 this.msg_id = source.id
                 this.options.addAll(optionBytes)
             }
-            sendMessageUpdateRequest(key, req, "投票失败", ::checkActiveAccount)
+            sendMessageUpdateRequest(key, req, ExChat.voteFailed, ::checkActiveAccount)
         },
         canExportMedia = { message ->
             val file = message.media?.file
             file != null && file.isFile && file.length() > 0L && !isMessageProtectedFromExport(key, message)
         },
         openExternal = { message ->
-            val media = message.media ?: error("没有可打开的本机媒体。")
-            val file = media.file ?: error("文件尚未下载到本机。")
+            val media = message.media ?: error(ExChat.noLocalMediaToOpen)
+            val file = media.file ?: error(ExChat.fileIsNotDownloadedLocallyYet)
             val doc = (message.source?.media as? TLRPC.TL_messageMediaDocument)?.document
             val mime = doc?.mime_type.orEmpty()
             openFileWithSystemApp(context, file, media.title, mime, media.kind).getOrThrow()
         },
         shareMedia = { message ->
-            val media = message.media ?: error("没有可分享的内容。")
-            val file = media.file ?: error("还没有下载完，请稍后再分享。")
+            val media = message.media ?: error(ExChat.nothingToShare)
+            val file = media.file ?: error(ExChat.downloadHasnTFinishedYetShare)
             shareFileWithOtherApps(context, file, exportName(message), (message.source?.media as? TLRPC.TL_messageMediaDocument)?.document?.mime_type.orEmpty(), media.kind)
         },
         saveMedia = { message ->
-            val media = message.media ?: return@ChatMessageActions Result.failure(IllegalStateException("没有可保存的本机媒体。"))
-            val file = media.file ?: return@ChatMessageActions Result.failure(IllegalStateException("文件尚未下载到本机。"))
+            val media = message.media ?: return@ChatMessageActions Result.failure(IllegalStateException(ExChat.noLocalMediaToSave))
+            val file = media.file ?: return@ChatMessageActions Result.failure(IllegalStateException(ExChat.fileIsNotDownloadedLocallyYet))
             val doc = (message.source?.media as? TLRPC.TL_messageMediaDocument)?.document
             val mime = doc?.mime_type.orEmpty()
             saveFileToLocalStorage(context, file, exportName(message), mime, media.kind)
@@ -807,7 +807,7 @@ internal fun MessageActionDialogs(
             }
         }
     }
-    fun copy(text: () -> Unit) = runCatching(text).onSuccess { copiedNote()?.let(onFeedback); closeAll() }.onFailure { dialogError = failureText(it, "没有复制") }
+    fun copy(text: () -> Unit) = runCatching(text).onSuccess { copiedNote()?.let(onFeedback); closeAll() }.onFailure { dialogError = failureText(it, ExChat.couldnTCopy) }
 
     when (val current = modal) {
         null -> Unit
@@ -818,7 +818,7 @@ internal fun MessageActionDialogs(
             // What the chat allows can arrive while the menu is open.
             val rules = rememberNotificationRevision(account.slot, NotificationCenter.chatInfoDidLoad)
             val host = row.reactionHost()
-            ActionMenu("消息操作", ::closeAll, dialogError) {
+            ActionMenu(ExChat.messageActions, ::closeAll, dialogError) {
                 if (ownReactions != null && actions.canReact(host)) Box(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
                     QuickReactionBar(
                         account = account,
@@ -829,32 +829,32 @@ internal fun MessageActionDialogs(
                     )
                 }
                 if (actions.reactionUsers != null && host.reactions.isNotEmpty() && host.source?.reactions?.can_see_list == true)
-                    ActionItem(ExpressiveIcons.Emoji, "查看回应的人") { go(MessageActionModal.ReactionUsers(host)) }
-                if (canReply && msg.replyable) ActionItem(ExpressiveIcons.Reply, "回复") { onReply(msg); closeAll() }
-                if (said.words.isNotBlank() && actions.canCopy(said)) ActionItem(ExpressiveIcons.Copy, "复制") { copy { actions.copyText(said) } }
-                if (row.all(actions.canForward)) ActionItem(ExpressiveIcons.Forward, "转发") { go(MessageActionModal.Forward(msg)) }
-                if (actions.canEdit(said)) ActionItem(ExpressiveIcons.Edit, "编辑") { go(MessageActionModal.Edit(said)) }
+                    ActionItem(ExpressiveIcons.Emoji, ExChat.viewWhoReacted) { go(MessageActionModal.ReactionUsers(host)) }
+                if (canReply && msg.replyable) ActionItem(ExpressiveIcons.Reply, Ex.reply) { onReply(msg); closeAll() }
+                if (said.words.isNotBlank() && actions.canCopy(said)) ActionItem(ExpressiveIcons.Copy, ExChat.copy) { copy { actions.copyText(said) } }
+                if (row.all(actions.canForward)) ActionItem(ExpressiveIcons.Forward, Ex.forward) { go(MessageActionModal.Forward(msg)) }
+                if (actions.canEdit(said)) ActionItem(ExpressiveIcons.Edit, Ex.edit) { go(MessageActionModal.Edit(said)) }
                 val files = row.filter { it.media?.file != null && actions.canExportMedia(it) }
                 if (files.isNotEmpty() && actions.saveMedia != null) ActionItem(
-                    ExpressiveIcons.Download, if (files.size > 1) "保存 ${files.size} 项" else "保存", enabled = !busy
-                ) { run("没有保存成功") { onFeedback(saveAll(files, actions.saveMedia)) } }
+                    ExpressiveIcons.Download, if (files.size > 1) ExChat.saveItems(files.size) else Ex.save, enabled = !busy
+                ) { run(ExGroup.couldnTSave) { onFeedback(saveAll(files, actions.saveMedia)) } }
                 // Pictures and videos offer that where they are shown, and files open there at a tap.
                 if (files.isNotEmpty() && actions.openExternal != null && (msg.media?.kind == MediaKind.Audio || msg.media?.kind == MediaKind.Voice))
-                    ActionItem(ExpressiveIcons.File, "用其他应用打开") { run("没有打开这个文件") { actions.openExternal.invoke(msg) } }
+                    ActionItem(ExpressiveIcons.File, ExMedia.openWithAnotherApp) { run(ExChat.couldnTOpenThisFile) { actions.openExternal.invoke(msg) } }
                 if (!said.source?.message.isNullOrBlank() && (actions.canCopy(said) || canReply && said.replyable && onQuoteReply != null))
-                    ActionItem(ExpressiveIcons.SelectText, "选择文字") { go(MessageActionModal.SelectText(said)) }
+                    ActionItem(ExpressiveIcons.SelectText, ExChat.selectText) { go(MessageActionModal.SelectText(said)) }
                 if (actions.canPin(msg)) {
                     val pinned = (pinnedMessageId != 0 && pinnedMessageId == msg.id) || msg.source?.pinned == true
-                    ActionItem(if (pinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin, if (pinned) "取消置顶" else "置顶", enabled = !busy) {
+                    ActionItem(if (pinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin, if (pinned) ExGroup.unpin else Ex.pin, enabled = !busy) {
                         // Only others have to be asked about.
                         if (!pinned && actions.pinScope() != PinScope.Self) go(MessageActionModal.PinOptions(msg))
-                        else run("置顶没有改好") { actions.pinMessage(msg, pinned, false, false); onRefresh() }
+                        else run(ExChat.couldnTUpdatePin) { actions.pinMessage(msg, pinned, false, false); onRefresh() }
                     }
                 }
                 if (onMarkAd != null && !msg.service && msg.sendState == 0 && row.isNotEmpty()) {
-                    ActionItem(ExpressiveIcons.Block, "标记为广告", enabled = !busy) { onMarkAd(row); closeAll() }
+                    ActionItem(ExpressiveIcons.Block, ExChat.markAsAd, enabled = !busy) { onMarkAd(row); closeAll() }
                 }
-                if (row.all(actions.canDelete)) ActionItem(ExpressiveIcons.Delete, "删除", tint = MaterialTheme.colorScheme.error) {
+                if (row.all(actions.canDelete)) ActionItem(ExpressiveIcons.Delete, Ex.delete, tint = MaterialTheme.colorScheme.error) {
                     go(MessageActionModal.Delete(msg, row.map { if (it.id == msg.id) msg else it }))
                 }
             }
@@ -872,8 +872,8 @@ internal fun MessageActionDialogs(
             val focus = remember { FocusRequester() }
             LaunchedEffect(Unit) { focus.requestFocus() }
             AskDialog(
-                "编辑消息", if (busy) "保存中…" else "保存", enabled = !busy && !invalid && changed,
-                onAction = { run("没有改好这条消息") { actions.editMessage(msg, text.text); onRefresh() } },
+                ExChat.editMessage, if (busy) ExMedia.saving else Ex.save, enabled = !busy && !invalid && changed,
+                onAction = { run(ExChat.couldnTEditThisMessage) { actions.editMessage(msg, text.text); onRefresh() } },
                 onDismiss = askingToLeave(changed && !busy, ::closeAll)
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -884,9 +884,9 @@ internal fun MessageActionDialogs(
                         enabled = !busy,
                         minLines = 2,
                         shape = RoundedCornerShape(16.dp),
-                        placeholder = { Text(if (hasMedia) "说明文字" else "消息") },
+                        placeholder = { Text(if (hasMedia) ExChat.caption2 else Ex.tabChats) },
                         isError = invalid,
-                        supportingText = if (trimmed.length > maxLen * 9 / 10) ({ Text("${trimmed.length} / $maxLen") }) else null
+                        supportingText = if (trimmed.length > maxLen * 9 / 10) ({ Text("${trimmed.length} / ${maxLen}") }) else null
                     )
                     dialogError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 }
@@ -920,7 +920,7 @@ internal fun MessageActionDialogs(
             PinOptionsDialog(
                 scope = remember(msg) { actions.pinScope() },
                 onConfirm = { oneSide, notify ->
-                    run("没有置顶", at = MessageActionModal.Menu(msg)) { actions.pinMessage(msg, false, oneSide, notify); onRefresh() }
+                    run(ExChat.notPinned, at = MessageActionModal.Menu(msg)) { actions.pinMessage(msg, false, oneSide, notify); onRefresh() }
                 },
                 onDismiss = ::closeAll
             )
@@ -957,10 +957,10 @@ internal suspend fun saveAll(messages: List<CachedMessage>, save: suspend (Cache
     var failure: Throwable? = null
     val saved = messages.count { message -> save(message).onFailure { failure = it }.isSuccess }
     failure?.let {
-        val why = failureText(it, "没有保存成功")
-        error(if (saved == 0) why else "只保存了 $saved 项，其余没有成功：$why")
+        val why = failureText(it, ExGroup.couldnTSave)
+        error(if (saved == 0) why else ExChat.savedItemsFailed(saved, why))
     }
-    return "已保存 $saved 项到相册"
+    return ExChat.savedItemsToGallery(saved)
 }
 
 /** Asks before messages are deleted, and for whom. */
@@ -980,8 +980,8 @@ private fun DeleteDialog(
     var error by remember(selection) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     AskDialog(
-        if (selection.size > 1) "删除 ${selection.size} 条消息？" else "删除这条消息？",
-        if (busy) "删除中…" else "删除",
+        if (selection.size > 1) ExChat.deleteMessages(selection.size) else ExChat.deleteThisMessage,
+        if (busy) ExChat.deleting else Ex.delete,
         enabled = !busy,
         dangerous = true,
         onAction = {
@@ -995,7 +995,7 @@ private fun DeleteDialog(
                     } catch (cancelled: CancellationException) {
                         busy = false; throw cancelled
                     } catch (failure: Exception) {
-                        busy = false; error = failureText(failure, "没有删除成功")
+                        busy = false; error = failureText(failure, ExChat.couldnTDelete)
                     }
                 }
             }
@@ -1004,7 +1004,7 @@ private fun DeleteDialog(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (selection.size == 1) Text(
-                selection[0].text.replace('\n', ' ').ifBlank { "图片或文件" }, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                selection[0].text.replace('\n', ' ').ifBlank { ExChat.photoOrFile }, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             when {
@@ -1013,10 +1013,10 @@ private fun DeleteDialog(
                     Arrangement.spacedBy(8.dp), Alignment.CenterVertically
                 ) {
                     Checkbox(checked = forAll, onCheckedChange = null)
-                    Text("同时为对方删除")
+                    Text(ExDialogs.alsoDeleteForTheOtherParty)
                 }
-                selection.any { it.unsent } -> Text("会先尝试取消发送。如果已经发出，请刷新后核对。")
-                actions.alwaysDeletesForPeer() -> Text("这是私密聊天，对方设备上的也会一起删除。")
+                selection.any { it.unsent } -> Text(ExChat.willTryToCancelSendingFirst)
+                actions.alwaysDeletesForPeer() -> Text(ExChat.thisIsASecretChatIt)
             }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         }

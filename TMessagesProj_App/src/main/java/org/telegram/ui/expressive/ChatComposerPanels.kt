@@ -102,14 +102,14 @@ internal fun PanelButton(screen: ChatScreenState, panel: ComposerPanel, enabled:
 internal fun AttachPanel(picker: AttachmentPickerController, onPoll: (() -> Unit)?, onChosen: () -> Unit) {
     val ways = buildList<Triple<String, ImageVector, () -> Unit>> {
         if (picker.canPick) {
-            add(Triple("照片和视频", ExpressiveIcons.Image, { picker.pick(MediaKind.Photo) }))
-            add(Triple("文件", ExpressiveIcons.File, { picker.pick(MediaKind.Document) }))
+            add(Triple(ExChat.photosVideos, ExpressiveIcons.Image, { picker.pick(MediaKind.Photo) }))
+            add(Triple(ExChat.file, ExpressiveIcons.File, { picker.pick(MediaKind.Document) }))
         }
         picker.capture?.let { capture ->
-            add(Triple("拍照", CameraIcon, { capture(false) }))
-            add(Triple("录像", ExpressiveIcons.Video, { capture(true) }))
+            add(Triple(ExChat.takePhoto, CameraIcon, { capture(false) }))
+            add(Triple(ExChat.recordVideo, ExpressiveIcons.Video, { capture(true) }))
         }
-        if (onPoll != null) add(Triple("投票", PollIcon, onPoll))
+        if (onPoll != null) add(Triple(ExChat.poll, PollIcon, onPoll))
     }
     Row(Modifier.fillMaxWidth().panelHeight().padding(horizontal = 8.dp, vertical = 6.dp)) {
         ways.forEach { (label, icon, open) ->
@@ -165,7 +165,7 @@ internal fun ComposerPanels(
     } else if (screen.panel == ComposerPanel.Bot && keyboard != null) {
         ReplyKeyboardPanel(keyboard, enabled = !waiting && !screen.keyboardSending) { button ->
             when {
-                !button.isSupported -> screen.feedback = button.unsupportedHint ?: "暂不支持该快捷键盘按钮"
+                !button.isSupported -> screen.feedback = button.unsupportedHint ?: ExChat.thisKeyboardButtonIsnTSupported
                 business == null -> onDraft(draft().copy(text = button.text.take(4096), entitySpans = emptyList()))
                 confirmBeforeSend -> screen.keyboardConfirm = keyboard to button.text
                 else -> onKeyboardText(keyboard, button.text)

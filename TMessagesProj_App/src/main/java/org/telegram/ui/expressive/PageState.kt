@@ -37,19 +37,19 @@ internal class PageTask(private val scope: CoroutineScope) {
         }
     }
 
-    fun copy(context: Context, text: String) = run("没有复制成功") {
+    fun copy(context: Context, text: String) = run(ExCommon.couldnTCopy) {
         copyTextToClipboard(context, text)
         // From this version on the system says so itself.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) "已复制" else null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) ExCommon.copied else null
     }
 }
 
 /** What to say about [error] after [failure], which names what did not work: the server's reasons are put into words, those of this app are words already. */
 internal fun failureText(error: Throwable, failure: String): String = when (error) {
-    is TimeoutCancellationException -> "$failure：服务器没有回应，请重试。"
+    is TimeoutCancellationException -> ExCommon.serverDidnTRespondPleaseTry(failure)
     is CancellationException -> throw error
     is ExpressiveRpcException -> formatExpressiveRpcError(error, failure)
-    else -> ownWords(error) ?: "$failure，请重试。（${error.javaClass.simpleName}）"
+    else -> ownWords(error) ?: ExCommon.pleaseTryAgain(failure, error.javaClass.simpleName)
 }
 
 /** What [error] says, if this app said it. What the system says is in English, often with a path in it, and for those who wrote it. */
@@ -77,7 +77,7 @@ internal fun <T : Any> rememberPageData(key: Any?, load: suspend () -> T): PageD
     val latest by rememberUpdatedState(load)
     LaunchedEffect(data, data.attempt) {
         data.error = null
-        try { data.value = latest() } catch (e: Exception) { data.error = failureText(e, "没有加载出来") }
+        try { data.value = latest() } catch (e: Exception) { data.error = failureText(e, ExCommon.couldnTLoad) }
     }
     return data
 }
@@ -137,7 +137,7 @@ internal class RowList<T : Any>(private val key: (T) -> Any) {
             rows = all
             found = wanted
         } catch (e: Exception) {
-            error = failureText(e, "没有加载出来")
+            error = failureText(e, ExCommon.couldnTLoad)
             if (found != wanted) rows = null
         }
     }

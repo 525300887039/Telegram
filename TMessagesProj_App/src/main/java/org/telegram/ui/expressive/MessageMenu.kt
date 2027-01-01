@@ -70,7 +70,7 @@ internal fun SelectTextDialog(text: String, onCopy: ((String) -> Unit)?, onQuote
     val range = normalizeQuoteRange(text, value.selection.start, value.selection.end)
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("选择文字") },
+        title = { Text(ExChat.selectText) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 CompositionLocalProvider(LocalTextToolbar provides NoToolbar) {
@@ -82,12 +82,12 @@ internal fun SelectTextDialog(text: String, onCopy: ((String) -> Unit)?, onQuote
                         modifier = Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
                     )
                 }
-                if (range == null) Text("长按文字开始选择", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (range == null) Text(ExChat.longPressTextToStartSelecting, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
         confirmButton = {
-            if (onQuote != null) TextButton(enabled = range != null, onClick = { range?.let { onQuote(it.first, it.last + 1) } }) { Text("引用") }
-            if (onCopy != null) TextButton(enabled = range != null, onClick = { onCopy(text.substring(value.selection.min, value.selection.max)) }) { Text("复制") }
+            if (onQuote != null) TextButton(enabled = range != null, onClick = { range?.let { onQuote(it.first, it.last + 1) } }) { Text(ExChat.quote) }
+            if (onCopy != null) TextButton(enabled = range != null, onClick = { onCopy(text.substring(value.selection.min, value.selection.max)) }) { Text(ExChat.copy) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(Ex.cancel) } }
     )

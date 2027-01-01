@@ -27,10 +27,10 @@ internal fun accountConnected(slot: Int): Boolean = permissionConnectionReady(Co
 internal fun MessagesController.inputPeerOrNull(dialogId: Long): TLRPC.InputPeer? =
     getInputPeer(dialogId)?.takeUnless { it is TLRPC.TL_inputPeerEmpty }
 
-internal const val CHAT_PERMISSION_WAITING = "没有网络，暂时不能发送。"
-internal const val CHAT_PERMISSION_CHECKING = "正在核对发送权限…"
+internal val CHAT_PERMISSION_WAITING: String get() = ExChat.noInternetConnectionCanTSend
+internal val CHAT_PERMISSION_CHECKING: String get() = ExChat.checkingSendPermissions
 /** The answer to the send button. Nothing went out, and nothing goes out by itself later. */
-internal const val NOT_SENT_OFFLINE = "没有网络，没有发出。内容还在输入框里。"
+internal val NOT_SENT_OFFLINE: String get() = ExChat.noInternetConnectionNotSentYour
 
 /** The generation also separates logins to the same slot and user within a single second. */
 internal data class PermissionTarget(val key: ChatKey, val loginGeneration: Long) {
@@ -81,7 +81,7 @@ internal suspend fun verifyIndependentPermissions(
     fetch: suspend (forceRefresh: Boolean, ticket: Any) -> Unit
 ) {
     currentCoroutineContext().ensureActive()
-    check(current()) { "账号、锁定状态或目标已变化，请重新确认。" }
+    check(current()) { ExChat.accountLockStateOrTargetChanged }
     checks.forgetPreviousLogin(target)
     val force = unblock != null || checks[target] != null
     val ticket = checkNotNull(checks.invalidate(target))
@@ -89,11 +89,11 @@ internal suspend fun verifyIndependentPermissions(
         if (unblock != null) {
             unblock()
             currentCoroutineContext().ensureActive()
-            check(current() && checks[target] === ticket) { "解除屏蔽结果尚未确认，请重新核对。" }
+            check(current() && checks[target] === ticket) { ExChat.unblockStatusIsUnconfirmedPleaseCheck }
         }
         fetch(force, ticket)
         currentCoroutineContext().ensureActive()
-        check(current() && checks.complete(target, ticket)) { "权限资料已变化，请重新核对。" }
+        check(current() && checks.complete(target, ticket)) { ExChat.permissionsChangedPleaseCheckAgain }
     } catch (failure: Throwable) {
         checks.fail(target, ticket)
         throw failure
@@ -116,7 +116,7 @@ internal class ChatPermissions(
     private var loadError by mutableStateOf<String?>(null)
     var error: String?
         get() = loadError ?: if (active == true && !waitingForConnection && !loading && checks.needsRetry(target))
-            "权限核对未完成，请重试。" else null
+            ExChat.permissionCheckDidnTFinishPlease else null
         private set(value) { loadError = value }
     var waitingForConnection by mutableStateOf(!initiallyConnected); private set
     var revision by mutableIntStateOf(0); private set
@@ -141,13 +141,13 @@ internal class ChatPermissions(
     }
 
     fun sendRestriction(): String? {
-        if (closed || !current()) return "账号或锁定状态已变化，请重新打开会话。"
+        if (closed || !current()) return ExChat.accountOrLockStateChangedPlease
         // A tap can precede the connection notification. Record the missed transition now.
         if (!waitingForConnection && !connectedNow()) onConnection(active != false, connected = false)
         if (ready && !metadataAvailable()) requestRefresh()
         return when {
             waitingForConnection -> CHAT_PERMISSION_WAITING
-            active == false -> "请返回当前会话后再发送。"
+            active == false -> ExChat.returnToTheCurrentChatBefore
             !ready -> error ?: CHAT_PERMISSION_CHECKING
             else -> null
         }
@@ -206,10 +206,10 @@ internal class ChatPermissions(
             if (attempt != generation || !current()) return
             when {
                 !connectedNow() -> onConnection(active != false, connected = false)
-                connection != disconnectGeneration() -> error = "网络已重新连接，请重新核对权限。"
-                completed != true -> error = "权限资料加载超时，请检查网络后重试。"
-                !metadataAvailable() -> error = "发送权限资料尚未加载完整，请重试。"
-                !checks.complete(target, ticket) -> error = "权限资料已变化，请重试。"
+                connection != disconnectGeneration() -> error = ExChat.networkReconnectedPleaseReCheckPermissions
+                completed != true -> error = ExChat.loadingPermissionsTimedOutCheckConnection
+                !metadataAvailable() -> error = ExChat.sendPermissionsAreIncompletePleaseTry
+                !checks.complete(target, ticket) -> error = ExChat.permissionsChangedPleaseTryAgain
                 else -> {
                     refreshRequired = false
                     verifiedConnection = connection
@@ -224,7 +224,7 @@ internal class ChatPermissions(
             currentCoroutineContext().ensureActive()
             if (attempt == generation && current()) {
                 if (!connectedNow()) onConnection(active != false, connected = false)
-                else error = failureText(failure, "权限没有加载出来")
+                else error = failureText(failure, ExChat.couldnTLoadPermissions)
             }
         } finally {
             if (attempt == generation) {
@@ -318,7 +318,7 @@ internal class PermissionMetadata {
         private set
 
     fun bind(value: PermissionTarget) {
-        check(target == null || target == value) { "账号或会话已变化，请重新打开。" }
+        check(target == null || target == value) { ExChat.accountOrChatChangedPleaseReopen }
         target = value
         userFull = null
     }
@@ -412,13 +412,13 @@ internal fun isPermissionMetadataCached(key: ChatKey): Boolean {
 /** Invalidate before the native optimistic removal. Its callback fires even on RPC errors. */
 internal suspend fun unblockAndVerifyPeer(target: PermissionTarget) {
     val key = target.key
-    check(target.isCurrent() && !isSecretDialog(key.dialogId)) { "账号或锁定状态已变化，请重新打开。" }
+    check(target.isCurrent() && !isSecretDialog(key.dialogId)) { ExChat.accountOrLockStateChangedPlease2 }
     val slot = key.account.slot
     val controller = MessagesController.getInstance(slot)
     check(if (key.dialogId > 0) controller.getUser(key.dialogId) != null else controller.getChat(-key.dialogId) != null) {
-        "会话资料尚未加载，请刷新后重试。"
+        ExChat.chatInfoIsNotLoadedYet2
     }
-    check(accountConnected(slot)) { "请连接网络后再解除屏蔽。" }
+    check(accountConnected(slot)) { ExChat.connectToTheInternetBeforeUnblocking }
     val metadata = PermissionMetadata()
     metadata.bind(target)
     val verified = withTimeoutOrNull(20_000) {
@@ -434,10 +434,10 @@ internal suspend fun unblockAndVerifyPeer(target: PermissionTarget) {
         }
         true
     }
-    check(verified == true) { "解除屏蔽结果尚未确认，请刷新后重试。" }
+    check(verified == true) { ExChat.unblockStatusIsUnconfirmedPleaseRefresh }
     val blocked = if (key.dialogId > 0) controller.getUserFull(key.dialogId)?.blocked
         else controller.getChatFull(-key.dialogId)?.blocked
-    check(blocked == false && controller.blockePeers.indexOfKey(key.dialogId) < 0) { "此会话仍被屏蔽，请稍后重试。" }
+    check(blocked == false && controller.blockePeers.indexOfKey(key.dialogId) < 0) { ExChat.thisChatIsStillBlockedPlease }
 }
 
 /** A chat that was not joined opens without its ChatFull. What it allows, such as which reactions, is only in there. */
@@ -459,7 +459,7 @@ internal suspend fun permissionRequest(key: ChatKey, request: TLObject): TLObjec
     val id = manager.sendRequest(request, { response, error -> AndroidUtilities.runOnUIThread {
         if (continuation.isActive) {
             if (!permissionIdentityValid(key)) continuation.cancel()
-            else if (error != null || response == null) continuation.resumeWithException(IllegalStateException("权限资料加载失败，请检查网络或访问权限后重试。"))
+            else if (error != null || response == null) continuation.resumeWithException(IllegalStateException(ExChat.failedToLoadPermissionsCheckConnection))
             else continuation.resume(response)
         }
     } })
@@ -476,9 +476,9 @@ internal suspend fun loadPermissionMetadata(
     metadata.bind(target)
     val connection = ConnectionsManager.getInstance(key.account.slot).disconnectGeneration
     fun checkCurrent() {
-        check(connection == ConnectionsManager.getInstance(key.account.slot).disconnectGeneration) { "网络已重新连接，请重新核对权限。" }
-        check(stillCurrent() && metadata.target == target && target.isCurrent()) { "账号、锁定状态或目标已变化，请重新确认。" }
-        check(pendingPermissionChecks[target] === ticket) { "权限资料已变化，请重新核对。" }
+        check(connection == ConnectionsManager.getInstance(key.account.slot).disconnectGeneration) { ExChat.networkReconnectedPleaseReCheckPermissions }
+        check(stillCurrent() && metadata.target == target && target.isCurrent()) { ExChat.accountLockStateOrTargetChanged }
+        check(pendingPermissionChecks[target] === ticket) { ExChat.permissionsChangedPleaseCheckAgain }
         check(accountConnected(key.account.slot)) { CHAT_PERMISSION_WAITING }
     }
     suspend fun request(value: TLObject): TLObject {
@@ -503,55 +503,55 @@ internal suspend fun loadPermissionMetadata(
             }
             checkCurrent()
         }
-        checkNotNull(secretChatOf(key.account.slot, key.dialogId)) { "私密聊天资料尚未加载。" }
+        checkNotNull(secretChatOf(key.account.slot, key.dialogId)) { ExChat.secretChatInfoIsNotLoaded }
         return
     }
     if (key.dialogId > 0) {
         if (key.dialogId != key.account.userId && (forceRefresh || controller.getUserFull(key.dialogId) == null)) {
-            val user = controller.getUser(key.dialogId) ?: error("会话地址尚未就绪，请返回列表后重试。")
+            val user = controller.getUser(key.dialogId) ?: error(ExChat.chatPeerIsNotReadyYet)
             fun blocked() = controller.blockePeers.indexOfKey(key.dialogId) >= 0
             val before = UserPermissionSnapshot(user, controller.getUserFull(key.dialogId), blocked())
             val contact = controller.isUserContactBlocked(key.dialogId, true)
             val response = request(TLRPC.TL_users_getFullUser().apply { id = controller.getInputUser(user) }) as? TLRPC.TL_users_userFull
-                ?: error("权限资料格式异常，请重试。")
-            val full = checkNotNull(response.full_user) { "用户权限资料缺失，请重试。" }
+                ?: error(ExChat.invalidPermissionsDataPleaseTryAgain)
+            val full = checkNotNull(response.full_user) { ExChat.userPermissionsMissingPleaseTryAgain }
             check(full.id == key.dialogId && response.users.any { it.id == key.dialogId && !it.min && it !is TLRPC.TL_userEmpty }) {
-                "用户权限资料缺失或与会话不匹配，请重试。"
+                ExChat.userPermissionsMissingOrMismatchedPlease
             }
             check(before.matches(controller.getUser(key.dialogId), controller.getUserFull(key.dialogId), blocked()) &&
                 UserObject.eq(contact, controller.isUserContactBlocked(key.dialogId, true))) {
-                "用户权限已变化，请重新核对。"
+                ExChat.userPermissionsChangedPleaseCheckAgain
             }
             putPeers(response.users, response.chats)
             checkCurrent()
             // Publish synchronously. A delayed processUserInfo callback could survive a logout or retain an old block/price.
             check(controller.publishCheckedUserFull(full, key.account.userId, key.account.loginTime, target.loginGeneration)) {
-                "用户权限资料已变化，请重试。"
+                ExChat.userPermissionsChangedPleaseTryAgain
             }
         }
     } else {
-        val chat = controller.getChat(-key.dialogId) ?: error("会话地址尚未就绪，请返回列表后重试。")
-        check(chat !is TLRPC.TL_community) { "当前客户端暂不支持在此类特殊社区发言。" }
+        val chat = controller.getChat(-key.dialogId) ?: error(ExChat.chatPeerIsNotReadyYet)
+        check(chat !is TLRPC.TL_community) { ExChat.postingInThisTypeOfCommunity }
         val chatId = -key.dialogId
         val topics = controller.topicsController
         fun liveTopic() = if (!key.isCommentThread && key.topicId != 0L) topics.findTopic(chatId, key.topicId) else null
         fun blocked() = controller.blockePeers.indexOfKey(key.dialogId) >= 0
         suspend fun groupRequest(value: TLObject): TLObject {
-            val live = checkNotNull(controller.getChat(chatId)) { "群组资料已变化，请重新核对。" }
+            val live = checkNotNull(controller.getChat(chatId)) { ExChat.groupInfoChangedPleaseCheckAgain }
             val before = GroupPermissionSnapshot(live, controller.getChatFull(chatId), liveTopic(), blocked())
             val result = request(value)
             check(before.matches(controller.getChat(chatId), controller.getChatFull(chatId), liveTopic(), blocked())) {
-                "群组或话题权限已变化，请重新核对。"
+                ExChat.groupOrTopicPermissionsChangedPlease
             }
             return result
         }
         if (forceRefresh || controller.getChatFull(chat.id) == null) {
             val query = if (ChatObject.isChannel(chat)) TLRPC.TL_channels_getFullChannel().apply { channel = controller.getInputChannel(chat.id) }
                 else TLRPC.TL_messages_getFullChat().apply { chat_id = chat.id }
-            val response = groupRequest(query) as? TLRPC.TL_messages_chatFull ?: error("权限资料格式异常，请重试。")
+            val response = groupRequest(query) as? TLRPC.TL_messages_chatFull ?: error(ExChat.invalidPermissionsDataPleaseTryAgain)
             check(response.full_chat?.id == chat.id && response.chats.any {
                 it.id == chat.id && !it.min && it !is TLRPC.TL_community
-            }) { "群组权限资料缺失或与会话不匹配，请重试。" }
+            }) { ExChat.groupPermissionsMissingOrMismatchedPlease }
             putPeers(response.users, response.chats, checkedChat = chatId)
             controller.putChatFull(response.full_chat)
             NotificationCenter.getInstance(key.account.slot).postNotificationName(NotificationCenter.chatInfoDidLoad, response.full_chat, 0, false, false)
@@ -564,16 +564,16 @@ internal suspend fun loadPermissionMetadata(
                 } else TL_forum.TL_messages_getForumTopics().apply {
                     peer = controller.getInputPeer(key.dialogId); limit = 100
                 }
-                val response = groupRequest(query) as? TLRPC.TL_messages_forumTopics ?: error("话题资料格式异常，请重试。")
+                val response = groupRequest(query) as? TLRPC.TL_messages_forumTopics ?: error(ExChat.invalidTopicInfoPleaseTryAgain)
                 if (key.topicId != 0L) {
                     check(response.topics.any { it.id.toLong() == key.topicId && it !is TLRPC.TL_forumTopicDeleted }) {
-                        "话题已删除或不可访问。"
+                        ExChat.topicDeletedOrInaccessible
                     }
                 } else {
                     // This request only starts with an empty topic list. A concurrent page owns its new entries.
                     check(topics.getTopics(chatId).isNullOrEmpty() && response.topics.none {
                         topics.findTopic(chatId, it.id.toLong()) != null
-                    }) { "话题资料已变化，请重新核对。" }
+                    }) { ExChat.topicInfoChangedPleaseCheckAgain }
                 }
                 putPeers(response.users, response.chats)
                 // Ignore response.messages. Routing needs only the topic id, as in native processTopics.
@@ -594,7 +594,7 @@ internal suspend fun loadPermissionMetadata(
         }
     }
     checkCurrent()
-    check(isPermissionMetadataCached(key)) { "发送权限资料尚未加载完整，请重试。" }
+    check(isPermissionMetadataCached(key)) { ExChat.sendPermissionsAreIncompletePleaseTry }
 }
 
 @Composable internal fun PermissionStatus(permissions: ChatPermissions) {
@@ -619,7 +619,7 @@ internal suspend fun loadPermissionMetadata(
         ) {
             Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(it, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { scope.launch { permissions.load() } }) { Text("重试加载权限") }
+                TextButton(onClick = { scope.launch { permissions.load() } }) { Text(ExGroup.retryLoadingPermissions) }
             }
         }
     }

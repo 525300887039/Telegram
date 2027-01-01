@@ -127,10 +127,10 @@ internal fun chatSearchMethod(
     sender: TLRPC.InputPeer?
 ): TLRPC.TL_messages_search {
     val key = request.key
-    check(!isSecretDialog(key.dialogId)) { "私密聊天仅支持本机搜索。" }
-    check(key.topicId in 0L..Int.MAX_VALUE.toLong() && (!key.isCommentThread || key.topicId > 0)) { "话题地址无效。" }
-    check(dialog !is TLRPC.TL_inputPeerEmpty) { "会话地址尚未加载。" }
-    check((request.filters.sender == null) == (sender == null) && sender !is TLRPC.TL_inputPeerEmpty) { "发送人资料尚未加载。" }
+    check(!isSecretDialog(key.dialogId)) { ExChat.secretChatsOnlySupportLocalSearch }
+    check(key.topicId in 0L..Int.MAX_VALUE.toLong() && (!key.isCommentThread || key.topicId > 0)) { ExChat.invalidTopicPeer }
+    check(dialog !is TLRPC.TL_inputPeerEmpty) { ExChat.chatPeerIsNotLoadedYet }
+    check((request.filters.sender == null) == (sender == null) && sender !is TLRPC.TL_inputPeerEmpty) { ExChat.senderInfoIsnTLoadedYet }
     return TLRPC.TL_messages_search().apply {
         peer = dialog
         q = request.query.trim()
@@ -172,22 +172,22 @@ internal fun inChatSearchScope(key: ChatKey, message: TLRPC.Message): Boolean {
 
 private suspend fun fetchChatSearch(request: ChatSearchRequest): TLRPC.messages_Messages {
     val key = request.key
-    check(!isSecretDialog(key.dialogId)) { "私密聊天仅支持本机搜索。" }
-    fun checkCurrent() = check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
+    check(!isSecretDialog(key.dialogId)) { ExChat.secretChatsOnlySupportLocalSearch }
+    fun checkCurrent() = check(permissionIdentityValid(key)) { ExChat.accountOrLockStateChangedPlease }
     checkCurrent()
     val slot = key.account.slot
     check(ConnectionsManager.getInstance(slot).connectionState != ConnectionsManager.ConnectionStateWaitingForNetwork) {
-        "当前没有网络，请联网后重试。"
+        ExChat.noInternetConnectionPleaseTryAgain
     }
     val controller = MessagesController.getInstance(slot)
-    val peer = controller.getInputPeer(key.dialogId) ?: error("会话地址尚未加载。")
+    val peer = controller.getInputPeer(key.dialogId) ?: error(ExChat.chatPeerIsNotLoadedYet)
     val sender = request.filters.sender?.let { controller.getInputPeer(it.id) }
     val method = chatSearchMethod(request, peer, sender)
-    val res = sendTimedExpressiveRpc(slot, method, "网络超时，请重试。") as? TLRPC.messages_Messages
-        ?: error("搜索结果格式异常。")
+    val res = sendTimedExpressiveRpc(slot, method, ExChat.networkTimedOutPleaseTryAgain2) as? TLRPC.messages_Messages
+        ?: error(ExChat.invalidSearchResultsResponse)
     currentCoroutineContext().ensureActive()
     checkCurrent()
-    check(res !is TLRPC.TL_messages_messagesNotModified) { "未收到搜索结果，请重试。" }
+    check(res !is TLRPC.TL_messages_messagesNotModified) { ExChat.noSearchResultsReceivedPleaseTry }
     controller.putUsers(res.users, false)
     controller.putChats(ArrayList(res.chats.filter { it !is TLRPC.TL_community }), false)
     return res
@@ -205,7 +205,7 @@ internal suspend fun nativeChatSearchPage(request: ChatSearchRequest): ChatSearc
         val from = searchSenderId(key, DialogObject.getPeerDialogId(message.from_id), message.out, message.post)
         if (!request.filters.accepts(message.date, from)) return@mapNotNull null
         val name = when {
-            from == key.account.userId -> "我"
+            from == key.account.userId -> ExChat.me
             from > 0 -> DialogObject.getDialogTitle(controller.getUser(from))
             from < 0 -> DialogObject.getDialogTitle(controller.getChat(-from))
             else -> ""
@@ -280,14 +280,14 @@ internal fun nativeExtraForwardTargets(key: ChatKey, existing: Set<Long>): List<
             else -> PeerKind.User
         }
         seen += d.id
-        out += ForwardTarget(d.id, DialogObject.getDialogTitle(user ?: chat).ifBlank { "会话 ${d.id}" }, kind, localAvatarFile(slot, user ?: chat), about = "已归档")
+        out += ForwardTarget(d.id, DialogObject.getDialogTitle(user ?: chat).ifBlank { ExCommon.chat(d.id) }, kind, localAvatarFile(slot, user ?: chat), about = ExSettings.archived)
     }
     ContactsController.getInstance(slot).contacts.orEmpty().forEach { c ->
         if (c.user_id in seen) return@forEach
         val user = controller.getUser(c.user_id) ?: return@forEach
         if (user.self || user.deleted) return@forEach
         seen += c.user_id
-        out += ForwardTarget(c.user_id, DialogObject.getDialogTitle(user), PeerKind.User, localAvatarFile(slot, user), about = "联系人")
+        out += ForwardTarget(c.user_id, DialogObject.getDialogTitle(user), PeerKind.User, localAvatarFile(slot, user), about = Ex.tabContacts)
     }
     return out
 }
@@ -304,19 +304,19 @@ internal fun PinOptionsDialog(scope: PinScope, onConfirm: (oneSide: Boolean, not
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(24.dp),
-        title = { Text("置顶消息") },
+        title = { Text(ExGroup.pin) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 when (scope) {
                     PinScope.Private -> Row(Modifier.fillMaxWidth().clickable { forBoth = !forBoth }, verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(forBoth, { forBoth = it })
-                        Text("同时为对方置顶（取消则仅提醒自己）")
+                        Text(ExChat.pinForBothSidesUncheckTo)
                     }
                     PinScope.Group, PinScope.Channel -> Row(Modifier.fillMaxWidth().clickable { notify = !notify }, verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(notify, { notify = it })
-                        Text(if (scope == PinScope.Channel) "通知所有订阅者" else "通知所有成员（取消即静默置顶）")
+                        Text(if (scope == PinScope.Channel) ExChat.notifyAllSubscribers else ExChat.notifyAllMembersUncheckToPin)
                     }
-                    PinScope.Self -> Text("置顶到收藏消息顶部。")
+                    PinScope.Self -> Text(ExChat.pinnedToTopOfSavedMessages)
                 }
             }
         },
@@ -328,7 +328,7 @@ internal fun PinOptionsDialog(scope: PinScope, onConfirm: (oneSide: Boolean, not
                     PinScope.Self -> false
                 }
                 onConfirm(scope == PinScope.Private && !forBoth, shouldNotify)
-            }) { Text("置顶") }
+            }) { Text(Ex.pin) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(Ex.cancel) } }
     )
@@ -347,7 +347,7 @@ internal fun PinnedMessagesDialog(key: ChatKey, onJump: (Int) -> Unit, onDismiss
     AlertDialog(
         onDismissRequest = ::close,
         shape = RoundedCornerShape(24.dp),
-        title = { Text("全部置顶消息" + if (state.hits.isEmpty()) "" else " · ${state.hits.size}") },
+        title = { Text(ExChat.allPinnedMessages + if (state.hits.isEmpty()) "" else " · ${state.hits.size}") },
         text = {
             Column(Modifier.heightIn(max = 420.dp)) {
                 if (state.hits.isNotEmpty()) {
@@ -371,11 +371,11 @@ internal fun PinnedMessagesDialog(key: ChatKey, onJump: (Int) -> Unit, onDismiss
                     }
                 }
                 when {
-                    isSecretDialog(key.dialogId) -> Text("私密聊天仅支持本机搜索。")
+                    isSecretDialog(key.dialogId) -> Text(ExChat.secretChatsOnlySupportLocalSearch)
                     state.pending != null -> PageLoading()
                     state.error != null -> PageNote(state.error.orEmpty()) { state.request(key, "", pinnedOnly = true) }
-                    state.hasMore -> TextButton(onClick = { state.request(key, "", pinnedOnly = true) }) { Text("加载更多") }
-                    state.hits.isEmpty() -> PageNote("没有置顶消息")
+                    state.hasMore -> TextButton(onClick = { state.request(key, "", pinnedOnly = true) }) { Text(Ex.loadMore) }
+                    state.hits.isEmpty() -> PageNote(ExChat.noPinnedMessages)
                 }
             }
         },
@@ -398,10 +398,10 @@ internal fun FullReactionPickerDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(24.dp),
-        title = { Text(if (several) "选择回应（最多 $maxReactions 个）" else "选择回应") },
+        title = { Text(if (several) ExChat.chooseReactionsUpTo(maxReactions) else ExChat.chooseReaction) },
         text = {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                if (options.isEmpty()) Text("此会话未开放回应。")
+                if (options.isEmpty()) Text(ExChat.reactionsArenTEnabledInThis)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     options.forEach { opt ->
                         Surface(
@@ -463,22 +463,22 @@ internal fun AdvancedForwardDialog(
                     // Trying again is for the others only.
                     picked.remove(target)
                 } catch (c: CancellationException) { throw c }
-                catch (e: Exception) { failed += "${target.name}：${failureText(e, "没有转发成功")}" }
+                catch (e: Exception) { failed += "${target.name}：${failureText(e, ExChat.forwardFailed)}" }
             }
             busy = false
             val done = chosen.size - failed.size
             if (failed.isEmpty()) {
-                onFeedback(if (done == 1) "已转发到 ${chosen[0].name}" else "已转发到 $done 个会话")
+                onFeedback(if (done == 1) ExChat.forwardedTo(chosen[0].name) else ExChat.forwardedToChats(done))
                 onDone()
             } else {
-                val result = (if (done > 0) "已转发到 $done 个会话，下面的没有成功：\n" else "转发没有成功：\n") + failed.joinToString("\n")
+                val result = (if (done > 0) ExChat.forwardedToChatsFailedFor(done) else ExChat.forwardingFailed) + failed.joinToString("\n")
                 error = result
                 if (!scope.isActive) onFeedback(result)
             }
         }
     }
     PickWindow(
-        title = if (messages.size > 1) "转发 ${messages.size} 条消息" else "转发到",
+        title = if (messages.size > 1) ExChat.forwardMessages(messages.size) else ExChat.forwardTo,
         onClose = onDismiss,
         busy = busy,
         tools = { ForwardOptionsMenu(options, asCopy) { options = it } },
@@ -487,10 +487,10 @@ internal fun AdvancedForwardDialog(
             Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (picked.isNotEmpty()) ChosenNames(picked.map { it.name }, enabled = !busy) { picked.removeAt(it) }
                 val notes = listOfNotNull(
-                    "受保护的会话，转发后不显示来源".takeIf { asCopy },
-                    "不显示发送人".takeIf { !asCopy && options.hideSender },
-                    "不带说明文字".takeIf { !asCopy && options.hideCaptions },
-                    "静音发送".takeIf { options.silent }
+                    ExChat.protectedChatForwardedMessagesWonT.takeIf { asCopy },
+                    ExChat.hideSenderName.takeIf { !asCopy && options.hideSender },
+                    ExChat.hideCaption.takeIf { !asCopy && options.hideCaptions },
+                    ExChat.sendWithoutSound.takeIf { options.silent }
                 )
                 if (notes.isNotEmpty()) Text(
                     notes.joinToString(" · "), Modifier.padding(horizontal = PAGE_EDGE),
@@ -500,10 +500,10 @@ internal fun AdvancedForwardDialog(
                 Row(Modifier.padding(horizontal = PAGE_EDGE), Arrangement.spacedBy(8.dp), Alignment.Bottom) {
                     OutlinedTextField(
                         options.comment, { options = options.copy(comment = it.take(4096)) }, Modifier.weight(1f),
-                        placeholder = { Text("留言（可选）") }, maxLines = 3, shape = RoundedCornerShape(16.dp)
+                        placeholder = { Text(ExChat.messageOptional) }, maxLines = 3, shape = RoundedCornerShape(16.dp)
                     )
                     Button(::send, Modifier.heightIn(min = 56.dp), enabled = !busy && picked.isNotEmpty(), shape = RoundedCornerShape(16.dp)) {
-                        Text(if (busy) "转发中…" else if (picked.size > 1) "转发（${picked.size}）" else "转发")
+                        Text(if (busy) ExChat.forwarding else if (picked.size > 1) ExChat.forward(picked.size) else Ex.forward)
                     }
                 }
             }
@@ -533,14 +533,14 @@ private fun ForwardOptionsMenu(options: ForwardOptions, asCopy: Boolean, onChang
         leadingIcon = { if (on) Icon(ExpressiveIcons.Check, null, Modifier.size(20.dp)) }
     )
     Box {
-        BarButton(ExpressiveIcons.MoreVert, "转发选项") { open = true }
+        BarButton(ExpressiveIcons.MoreVert, ExChat.forwardOptions) { open = true }
         // Stays open: more than one of them can be wanted.
         PageMenu(open, { open = false }) {
             if (!asCopy) {
-                choice("不显示发送人", options.hideSender, options.copy(hideSender = !options.hideSender, hideCaptions = false))
-                choice("不带说明文字", options.hideCaptions, options.copy(hideCaptions = !options.hideCaptions, hideSender = options.hideSender || !options.hideCaptions))
+                choice(ExChat.hideSenderName, options.hideSender, options.copy(hideSender = !options.hideSender, hideCaptions = false))
+                choice(ExChat.hideCaption, options.hideCaptions, options.copy(hideCaptions = !options.hideCaptions, hideSender = options.hideSender || !options.hideCaptions))
             }
-            choice("静音发送", options.silent, options.copy(silent = !options.silent))
+            choice(ExChat.sendWithoutSound, options.silent, options.copy(silent = !options.silent))
         }
     }
 }

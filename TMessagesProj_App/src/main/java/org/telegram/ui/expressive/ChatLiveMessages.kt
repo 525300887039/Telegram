@@ -167,7 +167,7 @@ internal fun shortCount(count: Int): String {
     fun tenths(value: Int) = if (value % 10 == 0) "${value / 10}" else "${value / 10}.${value % 10}"
     return when {
         count < 10_000 -> count.toString()
-        count < 100_000_000 -> tenths(count / 1_000) + "万"
-        else -> tenths(count / 10_000_000) + "亿"
+        count < 100_000_000 -> tenths(count / 1_000) + ExChat.n0k
+        else -> tenths(count / 10_000_000) + ExChat.n00m
     }
 }

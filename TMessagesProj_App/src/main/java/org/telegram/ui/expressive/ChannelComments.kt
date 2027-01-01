@@ -35,9 +35,9 @@ internal class ChannelCommentsLoader(
 
 internal fun nativeChannelCommentsLoader(): ChannelCommentsLoader = ChannelCommentsLoader { selection, channelMessageId ->
     val key = ChatKey(selection.account, selection.dialogId)
-    check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开评论区。" }
+    check(permissionIdentityValid(key)) { ExGroup.accountOrLockStateChangedPlease }
     val controller = MessagesController.getInstance(selection.account.slot)
-    val peer = checkNotNull(controller.inputPeerOrNull(selection.dialogId)) { "频道地址尚未就绪。" }
+    val peer = checkNotNull(controller.inputPeerOrNull(selection.dialogId)) { ExGroup.channelPeerIsnTReadyYet }
     val req = TLRPC.TL_messages_getDiscussionMessage().apply {
         this.peer = peer
         this.msg_id = channelMessageId
@@ -55,8 +55,8 @@ internal fun nativeChannelCommentsLoader(): ChannelCommentsLoader = ChannelComme
                         if (continuation.isActive) {
                             if (!permissionIdentityValid(key)) continuation.cancel()
                             else if (err != null || res !is TLRPC.TL_messages_discussionMessage) {
-                                val detail = err?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                                continuation.resumeWithException(IllegalStateException("评论区加载失败$detail，请重试。"))
+                                val detail = err?.text?.takeIf { it.isNotBlank() }?.let { "（${it}）" }.orEmpty()
+                                continuation.resumeWithException(IllegalStateException(ExGroup.failedToLoadCommentsPleaseTry(detail)))
                             } else {
                                 continuation.resume(res)
                             }
@@ -67,16 +67,16 @@ internal fun nativeChannelCommentsLoader(): ChannelCommentsLoader = ChannelComme
             }
         }
     } catch (_: TimeoutCancellationException) {
-        error("评论区加载超时，请重试。")
+        error(ExGroup.loadingCommentsTimedOutPleaseTry)
     } catch (c: CancellationException) { throw c }
     currentCoroutineContext().ensureActive()
-    check(permissionIdentityValid(key)) { "账号或锁定状态已变化。" }
+    check(permissionIdentityValid(key)) { ExGroup.accountOrLockStateChanged }
     controller.putUsers(response.users, false)
     controller.putChats(ArrayList(response.chats.filter { it !is TLRPC.TL_community }), false)
     val root = response.messages.firstOrNull { it !is TLRPC.TL_messageEmpty && it.id > 0 }
-        ?: error("未找到关联讨论消息，原帖可能已删除。")
+        ?: error(ExGroup.linkedDiscussionMessageNotFoundThe)
     val discussionDialogId = DialogObject.getPeerDialogId(root.peer_id)
-    check(discussionDialogId != 0L) { "关联讨论群地址无效。" }
+    check(discussionDialogId != 0L) { ExGroup.invalidLinkedDiscussionGroupPeer }
     val safe = cachedMessage(root, root.id, root.date, root.out, root.ttl_period, ignoredRestrictionReasonsForAccount(selection.account.slot))
     DiscussionAnchor(
         discussionDialogId = discussionDialogId,
@@ -110,21 +110,21 @@ internal fun ColumnScope.ChannelCommentsScreen(
             val account = destination.selection.account
             val channel = ChatKey(account, destination.selection.dialogId)
             fun current() = account.isActive()
-            check(current()) { "账号或锁定状态已变化，请重新打开评论区。" }
+            check(current()) { ExGroup.accountOrLockStateChangedPlease }
             // A return to these comments also works offline. A new visit resolves the association afresh.
             val resolved = destination.visit.discussion ?: loader.resolveDiscussion(destination.selection, destination.channelMessageId)
             currentCoroutineContext().ensureActive()
-            check(current()) { "账号或锁定状态已变化，请重新打开评论区。" }
-            check(resolved.matches(destination)) { "关联讨论已变化或原帖已失效，请从频道重新打开。" }
+            check(current()) { ExGroup.accountOrLockStateChangedPlease }
+            check(resolved.matches(destination)) { ExGroup.linkedDiscussionChangedOrTheOriginal }
             destination.visit.discussion = resolved
             anchor = resolved
         } catch (c: CancellationException) { throw c }
-        catch (e: Exception) { error = failureText(e, "评论没有加载出来") }
+        catch (e: Exception) { error = failureText(e, ExGroup.couldnTLoadComments) }
         finally { loading = false }
     }
 
     val previewText = anchor?.postPreview?.takeIf { it.isNotBlank() }
-        ?: destination.postPreview.ifBlank { "频道帖子" }
+        ?: destination.postPreview.ifBlank { ExGroup.channelPost2 }
 
     val post = CommentPost(destination.selection.dialogId, destination.channelMessageId, previewText)
     if (loading || error != null) CommentPostHeader(post, onOpenPeer)
@@ -181,7 +181,7 @@ internal fun ColumnScope.ChannelCommentsScreen(
         position = position,
         business = remember(target, destination.channelMessageId) {
             nativeChatBusiness(target, metadata, permissions,
-                commentPost = "${destination.selection.name} 的评论区\n${previewText.take(96)}")
+                commentPost = ExGroup.commentsOn(destination.selection.name, previewText.take(96)))
         },
         cloudHistory = cloudHistory,
         onLoadCloudLatest = { scope.launch { if (cloudHistory.load(0, 100)) history.refresh() } },
@@ -215,12 +215,12 @@ internal fun CommentPostHeader(post: CommentPost, onOpenPeer: ((Long, Int) -> Un
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
         modifier = Modifier.fillMaxWidth()
-            .clickable(enabled = onOpenPeer != null && post.id > 0, onClickLabel = "查看频道原帖") {
+            .clickable(enabled = onOpenPeer != null && post.id > 0, onClickLabel = ExGroup.viewChannelPost) {
                 onOpenPeer?.invoke(post.dialogId, post.id)
             }
     ) {
         Row(Modifier.padding(horizontal = 14.dp, vertical = 7.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-            Text("频道原帖", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            Text(ExGroup.channelPost, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
             Text(post.preview.replace('\n', ' '), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }

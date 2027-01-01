@@ -102,7 +102,7 @@ internal class CloudSearch(private val view: DialogListView, private val server:
         } catch (gone: CancellationException) {
             throw gone
         } catch (failure: Exception) {
-            error = failureText(failure, "搜索没有成功")
+            error = failureText(failure, ExDialogs.searchFailed)
         } finally {
             if (lookingFor == tab) lookingFor = null
         }
@@ -118,7 +118,7 @@ internal class CloudSearch(private val view: DialogListView, private val server:
         } catch (gone: CancellationException) {
             throw gone
         } catch (failure: Exception) {
-            error = failureText(failure, "搜索没有成功")
+            error = failureText(failure, ExDialogs.searchFailed)
         }
     }
 
@@ -156,8 +156,8 @@ internal fun LazyListScope.foundPeers(
 ) {
     if (found.isEmpty()) return
     val first = found.firstOnes(few, all)
-    item("section:$title") { ListSection(title, "全部 ${found.size} 个".takeIf { first.size < found.size }, onAll) }
-    items(first, key = { "$title:${it.dialogId}" }) { peer ->
+    item("section:${title}") { ListSection(title, ExDialogs.all(found.size).takeIf { first.size < found.size }, onAll) }
+    items(first, key = { "${title}:${it.dialogId}" }) { peer ->
         FoundRow(peer.name, "", Snippet(peer.subtitle, emptyList()), peer.dialogId, peer.kind, peer.avatarFile) { onOpen(peer) }
     }
 }
@@ -170,13 +170,13 @@ internal fun LazyListScope.cloudResults(
     if (search.offline) {
         item("global-offline") {
             Row(Modifier.fillMaxWidth().padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("离线，只搜索了本机的会话", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(ExDialogs.offlineSearchedLocalChatsOnly, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 TextButton(onClick = search::retry) { Text(Ex.retry) }
             }
         }
         return
     }
-    foundPeers("公开频道与其他人", others, few, view.allOthersFor == query, { view.allOthersFor = query }) { if (search.isCurrent()) onPeer(it) }
+    foundPeers(ExDialogs.publicChannelsOtherUsers, others, few, view.allOthersFor == query, { view.allOthersFor = query }) { if (search.isCurrent()) onPeer(it) }
     val tab = view.searchTab
     val page = search.messages(tab)
     item("section-cloud-messages") {
@@ -194,7 +194,7 @@ internal fun LazyListScope.cloudResults(
     when {
         error != null -> item("global-error") { PageNote(error, onRetry = search::retry) }
         page == null -> if (search.looks(tab)) item("global-loading") { PageLoading() }
-        page.items.isEmpty() -> item("global-messages-empty") { PageNote("没有匹配的${tab.label}") }
+        page.items.isEmpty() -> item("global-messages-empty") { PageNote(ExDialogs.noMatching(tab.label)) }
         page.nextCursor != null -> item("global-more") {
             LaunchedEffect(page) { search.more(tab) }
             PageLoading()

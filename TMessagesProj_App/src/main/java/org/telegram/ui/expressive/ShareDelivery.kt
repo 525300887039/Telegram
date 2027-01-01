@@ -22,7 +22,7 @@ internal class ShareTargetFiles(val owner: ChatKey) : AbstractCoroutineContextEl
     private var pending = true
 
     fun handOff() {
-        check(pending) { "分享已取消或提交，请核对原消息状态。" }
+        check(pending) { ExMedia.shareWasCancelledOrSubmittedPlease }
         pending = false
     }
 
@@ -86,11 +86,11 @@ internal class ShareSession(pending: ExpressivePendingShare, val owner: DialogAc
                     results[key] = ShareResult(ShareStatus.Uncertain)
                     if (submit(target)) results[key] = ShareResult(ShareStatus.Submitted)
                 } catch (cancelled: CancellationException) {
-                    if (!started) results[key] = ShareResult(ShareStatus.Failed, "核对已中断")
+                    if (!started) results[key] = ShareResult(ShareStatus.Failed, ExMedia.verificationInterrupted)
                     throw cancelled
                 } catch (failure: Exception) {
                     results[key] = ShareResult(if (started) ShareStatus.Uncertain else ShareStatus.Failed,
-                        ownWords(failure) ?: "请检查目标和附件")
+                        ownWords(failure) ?: ExMedia.pleaseCheckTargetAndAttachments)
                 } finally {
                     files.releaseIfUnsent()
                 }
@@ -107,7 +107,7 @@ internal fun validateStagedFiles(files: List<StagedShareFile>, maxBytes: Long) {
         val file = File(item.path)
         check(item.bytes in 1 until maxBytes && file.isFile && file.length() == item.bytes && file.canRead() &&
             runCatching { file.inputStream().use { it.read() >= 0 } }.getOrDefault(false)) {
-            "「${item.name}」缺失、无法读取、大小已变化或超限，请重新准备。"
+            ExMedia.isMissingUnreadableChangedSizeOr(item.name)
         }
     }
 }
@@ -118,17 +118,17 @@ internal suspend fun copyShareFilesForTarget(
 ): List<DraftAttachment> {
     if (files.isEmpty()) return emptyList()
     validateStagedFiles(files, maxBytes)
-    check(directory.mkdirs() || directory.isDirectory) { "无法创建独立发送副本。" }
+    check(directory.mkdirs() || directory.isDirectory) { ExMedia.couldnTCreateAnIndependentCopy }
     val created = ArrayList<File>(files.size)
     return try {
         files.map { item ->
             val copy = File(directory, UUID.randomUUID().toString())
-            check(copy.createNewFile()) { "无法创建独立发送副本。" }
+            check(copy.createNewFile()) { ExMedia.couldnTCreateAnIndependentCopy }
             created += copy
             File(item.path).inputStream().use { input ->
                 copy.outputStream().use { output ->
-                    val total = input.copySynced(output) { soFar -> check(soFar <= item.bytes) { "共享文件大小已变化，请重新准备。" } }
-                    check(total == item.bytes) { "共享文件复制未完成，请重新准备。" }
+                    val total = input.copySynced(output) { soFar -> check(soFar <= item.bytes) { ExMedia.sharedFileSizeChangedPleasePrepare } }
+                    check(total == item.bytes) { ExMedia.sharedFileCopyDidnTFinish }
                 }
             }
             DraftAttachment(copy.absolutePath, item.name, item.mime, item.kind, item.bytes)
@@ -141,9 +141,9 @@ internal suspend fun copyShareFilesForTarget(
 
 private fun checkShareOwner(key: ChatKey, account: DialogAccount) {
     check(key.account == account && account.isActive()) {
-        "账号或锁定状态已变化，请重新打开分享。"
+        ExMedia.accountOrLockStateChangedPlease
     }
-    check(!isSecretDialog(key.dialogId)) { "此会话不支持系统分享。" }
+    check(!isSecretDialog(key.dialogId)) { ExMedia.systemSharingIsnTSupportedFor }
 }
 
 internal suspend fun prepareShareTarget(
@@ -160,7 +160,7 @@ internal suspend fun prepareShareTarget(
         }
         true
     } ?: false
-    check(loaded) { "权限核对超时。" }
+    check(loaded) { ExMedia.permissionCheckTimedOut }
     return prepareShareMessages(context, key, caption, files, metadata, current)
 }
 
@@ -171,10 +171,10 @@ internal suspend fun prepareShareMessages(
     val account = key.account
     val controller = MessagesController.getInstance(account.slot)
     fun validate() {
-        check(current()) { "分享已被替换，请重新确认。" }
+        check(current()) { ExMedia.shareWasReplacedPleaseConfirmAgain }
         checkShareOwner(key, account)
         val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
-        check((chat != null && ChatObject.isForum(chat)) == (key.topicId > 0)) { "话题已变化，请重新选择。" }
+        check((chat != null && ChatObject.isForum(chat)) == (key.topicId > 0)) { ExMedia.topicChangedPleaseSelectAgain }
         nativeForwardRestriction(account, key.dialogId, key.topicId)?.let { error(it) }
     }
     validate()
@@ -184,7 +184,7 @@ internal suspend fun prepareShareMessages(
     val top = resolveForwardTopMessage(controller, account.slot, ForwardTarget(key.dialogId, "", topicId = key.topicId))?.messageOwner
     val token = UUID.randomUUID().toString()
     val targetFiles = currentCoroutineContext()[ShareTargetFiles] ?: ShareTargetFiles(key)
-    check(targetFiles.owner == key && targetFiles.copies.isEmpty()) { "分享目标已变化，请重新确认。" }
+    check(targetFiles.owner == key && targetFiles.copies.isEmpty()) { ExMedia.shareTargetChangedPleaseConfirmAgain }
     val copies = targetFiles.copies
     try {
         withContext(Dispatchers.IO) {
@@ -196,14 +196,14 @@ internal suspend fun prepareShareMessages(
         val plain = if (copies.isEmpty() || separate) textSendParams(key, LocalChatDraft(text), null, top,
             UUID.randomUUID().toString(), options) else null
         validate()
-        check(arguments.confirmedSenderId == key.outgoingArguments().confirmedSenderId) { "发言身份已变化，请重新核对。" }
+        check(arguments.confirmedSenderId == key.outgoingArguments().confirmedSenderId) { ExMedia.sendAsIdentityChangedPleaseCheck }
         val messages = media + listOfNotNull(plain)
         messages.forEach { message ->
             nativeSendRestriction(key, MediaKind.fromLabel(message.params["expressive_media_kind"]), metadata)?.let { error(it) }
             message.params["expressive_keep_draft"] = "1"
             message.sendMessageChatArguments = arguments
         }
-        check(key.sendableAtOnce(messages)) { "慢速模式下一次只能分享一条消息或一组相册。" }
+        check(key.sendableAtOnce(messages)) { ExMedia.inSlowModeYouCanOnly }
         currentCoroutineContext().ensureActive()
         return PreparedShare(key, media, plain, metadata, targetFiles)
     } catch (failure: Throwable) {

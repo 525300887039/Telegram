@@ -17,7 +17,7 @@ import org.telegram.tgnet.tl.TL_account
 
 /** All the server tells about an unconfirmed login: the device and a rough location. */
 internal fun loginSourceText(device: String?, location: String?): String =
-    listOf(device, location).filter { !it.isNullOrBlank() }.joinToString("，").ifEmpty { "未知设备" }
+    listOf(device, location).filter { !it.isNullOrBlank() }.joinToString("，").ifEmpty { ExSettings.unknownDevice }
 
 /** Tells the server that the login with this hash is the owner's own. */
 internal suspend fun confirmLogin(slot: Int, hash: Long) =
@@ -43,8 +43,8 @@ internal suspend fun answerUnconfirmedLogin(slot: Int, login: UnconfirmedAuthCon
 private suspend fun sendLoginAnswer(slot: Int, hash: Long, request: TLObject) {
     val controller = MessagesController.getInstance(slot)
     try {
-        val response = sendTimedExpressiveRpc(slot, request, "网络超时，请稍后重试。")
-        check(response !is TLRPC.TL_boolFalse) { "服务器没有接受这次操作，请稍后重试。" }
+        val response = sendTimedExpressiveRpc(slot, request, ExChat.networkTimedOutPleaseTryAgain)
+        check(response !is TLRPC.TL_boolFalse) { ExAuth.serverRejectedThisRequestPleaseTry }
         (response as? TLRPC.Updates)?.let { controller.processUpdates(it, false) }
     } catch (e: ExpressiveRpcException) {
         // HASH_INVALID: that login has already ended, so nothing is left to answer.
@@ -78,11 +78,11 @@ internal fun UnconfirmedLoginCard(account: DialogAccount) {
             error = null
             scope.launch {
                 try {
-                    check(dialogAccountIdentityValid(account)) { "账号或锁定状态已变化，请重试。" }
+                    check(dialogAccountIdentityValid(account)) { ExAuth.accountOrLockStateChangedPlease }
                     answerUnconfirmedLogin(account.slot, login, mine)
                     if (!mine && !login.bot) endedSource = source
                 } catch (c: CancellationException) { throw c }
-                catch (e: Exception) { error = failureText(e, if (mine) "确认失败" else "终止失败") }
+                catch (e: Exception) { error = failureText(e, if (mine) ExAuth.confirmationFailed else ExSettings.terminationFailed) }
                 finally { busy = false }
             }
         }
@@ -94,14 +94,14 @@ internal fun UnconfirmedLoginCard(account: DialogAccount) {
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    (if (login.bot) "有机器人连接了你的账号" else "有新设备登录了你的账号") +
-                        (if (logins.size > 1) "（共 ${logins.size} 条待确认）" else ""),
+                    (if (login.bot) ExAuth.aBotConnectedToYourAccount else ExAuth.newDeviceLoggedIntoYourAccount) +
+                        (if (logins.size > 1) ExAuth.pendingConfirmation(logins.size) else ""),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
-                val bot = if (login.bot) DialogObject.getDialogTitle(controller.getUser(login.hash)).ifBlank { "未知机器人" } + "\n" else ""
+                val bot = if (login.bot) DialogObject.getDialogTitle(controller.getUser(login.hash)).ifBlank { ExAuth.unknownBot } + "\n" else ""
                 Text(
-                    bot + source + (if (time.isBlank()) "" else "\n$time") + "\n是你本人操作的吗？",
+                    bot + source + (if (time.isBlank()) "" else "\n${time}") + ExAuth.wasThisYou,
                     style = MaterialTheme.typography.bodySmall
                 )
                 error?.let { Text(it, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold) }
@@ -114,7 +114,7 @@ internal fun UnconfirmedLoginCard(account: DialogAccount) {
                         enabled = !busy,
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onErrorContainer),
                         onClick = { answer(mine = true) }
-                    ) { Text("是我本人") }
+                    ) { Text(ExSettings.yesItSMe) }
                     Button(
                         enabled = !busy,
                         colors = ButtonDefaults.buttonColors(
@@ -122,7 +122,7 @@ internal fun UnconfirmedLoginCard(account: DialogAccount) {
                             contentColor = MaterialTheme.colorScheme.onError
                         ),
                         onClick = { answer(mine = false) }
-                    ) { Text(if (busy) "处理中…" else if (login.bot) "不是我，断开" else "不是我，终止登录") }
+                    ) { Text(if (busy) ExSettings.processing else if (login.bot) ExAuth.notMeDisconnect else ExAuth.notMeTerminateLogin) }
                 }
             }
         }
@@ -131,8 +131,8 @@ internal fun UnconfirmedLoginCard(account: DialogAccount) {
         AlertDialog(
             onDismissRequest = { endedSource = null },
             shape = RoundedCornerShape(24.dp),
-            title = { Text("已终止该登录") },
-            text = { Text("来自 $source 的登录已失效。\n\n登录验证码不要告诉任何人，也不要扫描别人发来的登录二维码，否则账号可能被盗。") },
+            title = { Text(ExAuth.loginTerminated) },
+            text = { Text(ExAuth.loginFromHasExpiredNeverShare(source)) },
             confirmButton = { TextButton(onClick = { endedSource = null }) { Text(Ex.gotIt) } }
         )
     }

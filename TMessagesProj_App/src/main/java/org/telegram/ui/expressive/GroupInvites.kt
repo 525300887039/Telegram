@@ -29,7 +29,7 @@ private const val DAY = 86_400
 private suspend fun loadInvites(selection: ChatSelection): List<TLRPC.TL_chatInviteExported> = coroutineScope {
     val slot = selection.account.slot
     val controller = MessagesController.getInstance(slot)
-    val me = UserConfig.getInstance(slot).currentUser ?: error("账号未就绪。")
+    val me = UserConfig.getInstance(slot).currentUser ?: error(ExGroup.accountIsnTReady)
     suspend fun ask(revoked: Boolean) = sendExpressiveRpc(slot, TLRPC.TL_messages_getExportedChatInvites().apply {
         peer = controller.getInputPeer(selection.dialogId)
         admin_id = controller.getInputUser(me)
@@ -37,7 +37,7 @@ private suspend fun loadInvites(selection: ChatSelection): List<TLRPC.TL_chatInv
         limit = 50
     }) as? TLRPC.TL_messages_exportedChatInvites
     val revoked = async { runCatching { ask(revoked = true) }.getOrNull() }
-    val active = ask(revoked = false) ?: error("邀请链接格式异常。")
+    val active = ask(revoked = false) ?: error(ExGroup.invalidInviteLinkResponse)
     listOfNotNull(active, revoked.await()).flatMap { answer ->
         controller.putUsers(answer.users, false)
         answer.invites.filterIsInstance<TLRPC.TL_chatInviteExported>()
@@ -102,13 +102,13 @@ private suspend fun deleteInvite(selection: ChatSelection, link: String) {
 internal fun ColumnScope.InvitesSection(selection: ChatSelection, task: PageTask) {
     val links = rememberPageData(selection) { loadInvites(selection) }
     var creating by remember { mutableStateOf(false) }
-    ChatBarTools { BarButton(ExpressiveIcons.Add, "新建链接") { creating = true } }
+    ChatBarTools { BarButton(ExpressiveIcons.Add, ExGroup.newLink) { creating = true } }
     Box(Modifier.weight(1f)) {
         PageContent(links) { known ->
             InviteRows(known, task, onEdit = { link, terms -> editInvite(selection, link, terms); links.again() }, onRevoke = { link ->
-                task.run("没有吊销成功") { revokeInvite(selection, link); links.again(); null }
+                task.run(ExGroup.couldnTRevoke) { revokeInvite(selection, link); links.again(); null }
             }, onDelete = { link ->
-                task.run("没有删除成功") { deleteInvite(selection, link); links.again(); null }
+                task.run(ExChat.couldnTDelete) { deleteInvite(selection, link); links.again(); null }
             })
         }
     }
@@ -124,12 +124,12 @@ internal fun InviteRows(
     var managed by remember { mutableStateOf<TLRPC.TL_chatInviteExported?>(null) }
     var edited by remember { mutableStateOf<TLRPC.TL_chatInviteExported?>(null) }
     var revoked by remember { mutableStateOf<TLRPC.TL_chatInviteExported?>(null) }
-    if (links.isEmpty()) PageNote("没有邀请链接")
+    if (links.isEmpty()) PageNote(ExGroup.noInviteLinks)
     LazyColumn(Modifier.fillMaxSize()) {
         items(links, { it.link }) { invite ->
             val facts = inviteFacts(invite)
             Row(
-                Modifier.fillMaxWidth().clickable(onClickLabel = if (invite.revoked) "管理" else "复制链接") { if (invite.revoked) managed = invite else task.copy(context, invite.link) }
+                Modifier.fillMaxWidth().clickable(onClickLabel = if (invite.revoked) ExGroup.manage else ExGroup.copyLink) { if (invite.revoked) managed = invite else task.copy(context, invite.link) }
                     .heightIn(min = 56.dp).padding(start = PAGE_EDGE, top = 6.dp, end = 4.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -137,25 +137,25 @@ internal fun InviteRows(
                     Text(invite.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (facts.isNotEmpty()) Text(facts, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if (!invite.revoked) BarButton(ExpressiveIcons.Copy, "复制链接") { task.copy(context, invite.link) }
-                BarButton(ExpressiveIcons.MoreVert, "管理链接 ${invite.name}", enabled = !task.busy) { managed = invite }
+                if (!invite.revoked) BarButton(ExpressiveIcons.Copy, ExGroup.copyLink) { task.copy(context, invite.link) }
+                BarButton(ExpressiveIcons.MoreVert, ExGroup.manageLink(invite.name), enabled = !task.busy) { managed = invite }
             }
         }
     }
     managed?.let { invite ->
         val red = MaterialTheme.colorScheme.error
         ActionMenu(invite.name, { managed = null }) {
-            if (!invite.revoked && !invite.permanent) ActionItem(ExpressiveIcons.Edit, "编辑") { managed = null; edited = invite }
-            if (invite.revoked) ActionItem(ExpressiveIcons.Delete, "删除", red) { managed = null; onDelete(invite.link) }
-            else ActionItem(ExpressiveIcons.Block, "吊销", red) { managed = null; revoked = invite }
+            if (!invite.revoked && !invite.permanent) ActionItem(ExpressiveIcons.Edit, Ex.edit) { managed = null; edited = invite }
+            if (invite.revoked) ActionItem(ExpressiveIcons.Delete, Ex.delete, red) { managed = null; onDelete(invite.link) }
+            else ActionItem(ExpressiveIcons.Block, ExGroup.revoke, red) { managed = null; revoked = invite }
         }
     }
     edited?.let { invite ->
         InviteDialog(invite, onSave = { onEdit(invite.link, it); edited = null }) { edited = null }
     }
     revoked?.let { invite ->
-        AskDialog("吊销这个链接？", "吊销", onAction = { revoked = null; onRevoke(invite.link) }, onDismiss = { revoked = null }, dangerous = true) {
-            Text("别人不能再用它加入。${if (invite.permanent) "会自动换成一个新的主链接。" else ""}")
+        AskDialog(ExGroup.revokeThisLink, ExGroup.revoke, onAction = { revoked = null; onRevoke(invite.link) }, onDismiss = { revoked = null }, dangerous = true) {
+            Text(ExGroup.othersCanNoLongerJoinUsing(if (invite.permanent) ExGroup.aNewPrimaryLinkWillBe else ""))
         }
     }
 }
@@ -163,11 +163,11 @@ internal fun InviteRows(
 private val TLRPC.TL_chatInviteExported.name: String get() = title?.takeIf { it.isNotBlank() } ?: link.substringAfter("://")
 
 private fun inviteFacts(invite: TLRPC.TL_chatInviteExported): String = listOfNotNull(
-    "主链接".takeIf { invite.permanent },
-    "已吊销".takeIf { invite.revoked },
-    "需审批".takeIf { invite.request_needed },
-    if (invite.usage_limit > 0) "已用 ${invite.usage}/${invite.usage_limit}" else if (invite.usage > 0) "已用 ${invite.usage}" else null,
-    if (invite.expire_date > 0) "到期 ${formatDialogTime(invite.expire_date)}" else null
+    ExGroup.primaryLink.takeIf { invite.permanent },
+    ExGroup.revoked.takeIf { invite.revoked },
+    ExGroup.approvalRequired.takeIf { invite.request_needed },
+    if (invite.usage_limit > 0) ExGroup.used2(invite.usage, invite.usage_limit) else if (invite.usage > 0) ExGroup.used(invite.usage) else null,
+    if (invite.expire_date > 0) ExGroup.expires(formatDialogTime(invite.expire_date)) else null
 ).joinToString(" · ")
 
 /** What is to be true of a link: of [known], or of a new one. */
@@ -178,31 +178,31 @@ private fun InviteDialog(known: TLRPC.TL_chatInviteExported?, onSave: suspend (I
     val most = known?.usage_limit?.takeIf { it > 0 }?.toString().orEmpty()
     val asks = known?.request_needed == true
     // Of a link that is there already it stays the same, unless something else is chosen.
-    val validity = listOfNotNull((null to "保持不变").takeIf { known != null }, 0 to "永久", 1 to "1 天", 7 to "7 天", 30 to "30 天")
+    val validity = listOfNotNull((null to ExGroup.keepUnchanged).takeIf { known != null }, 0 to ExSettings.forever, 1 to ExGroup.n1Day, 7 to ExGroup.n7Days, 30 to ExGroup.n30Days)
     var title by remember { mutableStateOf(name) }
     var days by remember { mutableStateOf(validity.first().first) }
     var limit by remember { mutableStateOf(most) }
     var approval by remember { mutableStateOf(asks) }
     val changed = title != name || days != validity.first().first || limit != most || approval != asks
     AskDialog(
-        title = if (known == null) "新建邀请链接" else "编辑邀请链接",
-        action = if (known == null) "新建" else "保存",
+        title = if (known == null) ExGroup.createInviteLink else ExGroup.editInviteLink,
+        action = if (known == null) ExGroup.createNew else Ex.save,
         onAction = {
-            task.run(if (known == null) "没有新建成功" else "没有保存成功") { onSave(InviteTerms(title.trim(), days, limit.toIntOrNull() ?: 0, approval)); null }
+            task.run(if (known == null) ExGroup.couldnTCreate else ExGroup.couldnTSave) { onSave(InviteTerms(title.trim(), days, limit.toIntOrNull() ?: 0, approval)); null }
         },
         onDismiss = askingToLeave(changed) { if (!task.busy) onDismiss() },
         enabled = !task.busy && (changed || known == null)
     ) {
         Column(Modifier.verticalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(title, { title = it.take(32) }, Modifier.fillMaxWidth(), label = { Text("名称（可选）") }, singleLine = true, shape = RoundedCornerShape(16.dp))
-            SettingsChoices("有效期") {
+            OutlinedTextField(title, { title = it.take(32) }, Modifier.fillMaxWidth(), label = { Text(ExGroup.nameOptional) }, singleLine = true, shape = RoundedCornerShape(16.dp))
+            SettingsChoices(ExGroup.expiration) {
                 validity.forEach { (choice, label) -> FilterChip(days == choice, { days = choice }, { Text(label) }, shape = RoundedCornerShape(14.dp)) }
             }
             OutlinedTextField(
-                limit, { limit = it.filter(Char::isDigit).take(5) }, Modifier.fillMaxWidth(), label = { Text("人数上限（留空不限）") }, singleLine = true,
+                limit, { limit = it.filter(Char::isDigit).take(5) }, Modifier.fillMaxWidth(), label = { Text(ExGroup.memberLimitLeaveEmptyForUnlimited) }, singleLine = true,
                 enabled = !approval, shape = RoundedCornerShape(16.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
             )
-            SettingsSwitchRow("需管理员审批", checked = approval, onCheckedChange = { approval = it })
+            SettingsSwitchRow(ExGroup.adminApprovalRequired, checked = approval, onCheckedChange = { approval = it })
             task.note?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         }
     }

@@ -113,7 +113,7 @@ private class StreamEnd(private val slot: Int, private val document: TLRPC.Docum
 /** How long the controls stay on top of a video that plays. */
 private const val CONTROLS_TIME_MS = 3_000L
 
-private const val VIDEO_LABEL = "视频画面"
+private val VIDEO_LABEL: String get() = ExMedia.videoFrame
 
 /**
  * A video on a page of its own. It plays as soon as the page is in view, which is what it was opened for. It stops when the app is left, and
@@ -150,7 +150,7 @@ internal fun ExpressiveExoVideo(
         else {
             ViewerStage(viewer, VIDEO_LABEL, width = row.media?.width ?: 0, height = row.media?.height ?: 0) { row.media?.let { MediaPoster(it, Modifier.fillMaxSize()) } }
             if (uri == null) PageDownload(
-                row, slot, if (SharedConfig.streamMedia) "视频尚未下载" else "视频尚未下载（边下边播已关闭）", start = false, Modifier.align(Alignment.Center)
+                row, slot, if (SharedConfig.streamMedia) ExMedia.videoNotDownloadedYet else ExMedia.videoNotDownloadedYetStreamingDisabled, start = false, Modifier.align(Alignment.Center)
             )
             ViewerFooter(viewer, row.caption)
         }
@@ -200,7 +200,7 @@ private fun VideoPlayer(
     fun togglePlay() {
         when {
             !latestPlayable || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter -> player.pause()
-            file != null && !file.isFile -> { player.pause(); error = "文件已移除，恢复后重试" }
+            file != null && !file.isFile -> { player.pause(); error = ExMedia.fileWasRemovedRestoreItAnd }
             error != null -> {
                 // Read it again from scratch, and go on where it broke off, unless that is (nearly) the end: then start over.
                 error = null
@@ -235,7 +235,7 @@ private fun VideoPlayer(
                 if (isPlaying) pauseOtherAudio()
             }
             override fun onPlayerError(failure: PlaybackException) {
-                error = if (file != null && !file.isFile) "文件已移除，恢复后重试" else "播放失败，可重试"
+                error = if (file != null && !file.isFile) ExMedia.fileWasRemovedRestoreItAnd else ExMedia.playbackFailedTapToRetry
                 if (latestPlayable) viewer.controls = true
             }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
@@ -291,7 +291,7 @@ private fun VideoPlayer(
     }
 
     Box(Modifier.fillMaxSize()) {
-        ViewerStage(viewer, VIDEO_LABEL, width = (ratio * 1000).roundToInt(), height = 1000, state = if (canPause) "正在播放" else "已停止") {
+        ViewerStage(viewer, VIDEO_LABEL, width = (ratio * 1000).roundToInt(), height = 1000, state = if (canPause) ExMedia.playing else ExMedia.stopped) {
             Box(Modifier.aspectRatio(ratio)) {
                 AndroidView(
                     // A frame that is not there in time leaves the page black. An opaque view would cut a hole through it, down to the chat.
@@ -306,7 +306,7 @@ private fun VideoPlayer(
         }
         VideoButton(
             viewer, waiting = canPause && buffering, playing = canPause, enabled = playable, error = error,
-            label = if (error != null) "重试播放" else if (canPause) "暂停播放" else if (started) "继续播放" else "播放视频", onClick = ::togglePlay
+            label = if (error != null) ExMedia.retryPlayback else if (canPause) ExMedia.pausePlayback else if (started) ExMedia.resumePlayback else ExMedia.playVideo, onClick = ::togglePlay
         )
         ViewerFooter(viewer, row.caption) {
             VideoProgress(
@@ -351,7 +351,7 @@ private fun VideoProgress(positionMs: Long, durationMs: Long, dragging: Float?, 
             value = dragging ?: if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f,
             onValueChange = onDrag,
             onValueChangeFinished = onRelease,
-            modifier = Modifier.weight(1f).semantics { contentDescription = "播放进度" },
+            modifier = Modifier.weight(1f).semantics { contentDescription = ExMedia.playbackProgress },
             colors = colors,
             thumb = { Box(Modifier.size(16.dp).background(Color.White, CircleShape)) },
             track = { SliderDefaults.Track(it, Modifier.height(4.dp), colors = colors, drawStopIndicator = null, thumbTrackGapSize = 0.dp) }

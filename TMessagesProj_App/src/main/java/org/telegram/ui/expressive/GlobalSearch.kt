@@ -18,9 +18,9 @@ import kotlin.coroutines.resumeWithException
 internal fun cloudDialogQueryAllowed(query: String): Boolean = query.trim().let { Character.codePointCount(it, 0, it.length) >= 2 }
 
 internal enum class GlobalSearchTab(val label: String) {
-    Messages("消息"),
-    Media("媒体"),
-    Links("链接")
+    Messages(Ex.tabChats),
+    Media(ExCommon.media),
+    Links(ExChat.link)
 }
 
 internal data class GlobalSearchPeer(
@@ -81,7 +81,7 @@ internal class GlobalSearchProvider(
 )
 
 private suspend fun sendGlobalSearchRequest(account: DialogAccount, request: TLObject, timeoutMillis: Long = 20_000): TLObject =
-    sendGuardedRpc(account.slot, request, "云端搜索失败", "账号或锁定状态已变化，请重新搜索。", { account.isActive() }, timeoutMillis)
+    sendGuardedRpc(account.slot, request, ExCommon.cloudSearchFailed, ExCommon.accountOrLockStateChangedPlease, { account.isActive() }, timeoutMillis)
 
 internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchProvider {
     val controller = MessagesController.getInstance(account.slot)
@@ -106,14 +106,14 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
             }
             val response = try {
                 sendGlobalSearchRequest(account, req) as? TLRPC.TL_contacts_found
-                    ?: error("联系人搜索结果格式异常。")
+                    ?: error(ExCommon.invalidContactSearchResponse)
             } catch (timeout: TimeoutCancellationException) {
-                error("全局联系人搜索超时，请重试。")
+                error(ExCommon.globalContactSearchTimedOutPlease)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             }
             currentCoroutineContext().ensureActive()
-            check(account.isActive()) { "账号或锁定状态已变化。" }
+            check(account.isActive()) { ExGroup.accountOrLockStateChanged }
             putSafePeers(response.users, response.chats)
             val seen = HashSet<Long>()
             val peers = (response.my_results + response.results)
@@ -131,13 +131,13 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
                     chat != null -> PeerKind.Group
                     else -> PeerKind.User
                 }
-                val title = if (kind == PeerKind.Self) "收藏消息" else DialogObject.getDialogTitle(obj).ifBlank { "会话 $did" }
-                val username = (UserObject.getPublicUsername(user) ?: ChatObject.getPublicUsername(chat))?.let { "@$it" }
+                val title = if (kind == PeerKind.Self) Ex.savedMessages else DialogObject.getDialogTitle(obj).ifBlank { ExCommon.chat(did) }
+                val username = (UserObject.getPublicUsername(user) ?: ChatObject.getPublicUsername(chat))?.let { "@${it}" }
                     ?: when (kind) {
-                        PeerKind.Channel -> "公开频道"
-                        PeerKind.Group -> "群组"
-                        PeerKind.Self -> "个人云端收藏"
-                        PeerKind.User -> "用户"
+                        PeerKind.Channel -> ExCommon.publicChannel
+                        PeerKind.Group -> ExSettings.group
+                        PeerKind.Self -> ExCommon.personalCloudStorage
+                        PeerKind.User -> ExCommon.user
                     }
                 GlobalSearchPeer(
                     dialogId = did,
@@ -165,14 +165,14 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
             }
             val response = try {
                 sendGlobalSearchRequest(account, req) as? TLRPC.messages_Messages
-                    ?: error("云端消息搜索结果格式异常。")
+                    ?: error(ExCommon.invalidCloudMessageSearchResponse)
             } catch (timeout: TimeoutCancellationException) {
-                error("云端消息搜索超时，请重试。")
+                error(ExCommon.cloudMessageSearchTimedOutPlease)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             }
             currentCoroutineContext().ensureActive()
-            check(account.isActive()) { "账号或锁定状态已变化。" }
+            check(account.isActive()) { ExGroup.accountOrLockStateChanged }
             putSafePeers(response.users, response.chats)
             val ignoredRestrictions = ignoredRestrictionReasonsForAccount(account.slot)
             val hidden = LocalAdFilter.getInstance(account.slot).hiddenInBatch(0L, response.messages, false)
@@ -190,7 +190,7 @@ internal fun nativeGlobalSearchProvider(account: DialogAccount): GlobalSearchPro
                     chat != null -> PeerKind.Group
                     else -> PeerKind.User
                 }
-                val title = if (kind == PeerKind.Self) "收藏消息" else DialogObject.getDialogTitle(obj).ifBlank { "会话 $did" }
+                val title = if (kind == PeerKind.Self) Ex.savedMessages else DialogObject.getDialogTitle(obj).ifBlank { ExCommon.chat(did) }
                 val safe = cachedMessage(msg, msg.id, msg.date, msg.out, msg.ttl_period, ignoredRestrictions)
                 GlobalSearchMessage(
                     dialogId = did,

@@ -82,15 +82,15 @@ internal fun parseInputAssistTrigger(text: String, cursor: Int): InputAssistTrig
 }
 
 internal enum class ComposerFormatStyle(val label: String) {
-    Bold("加粗"),
-    Italic("斜体"),
-    Underline("下划线"),
-    Strike("删除线"),
-    Code("代码"),
-    Spoiler("剧透"),
-    Quote("引用"),
-    Link("链接"),
-    MentionName("提及用户")
+    Bold(ExChat.bold),
+    Italic(ExChat.italic),
+    Underline(ExChat.underline),
+    Strike(ExChat.strikethrough),
+    Code(ExChat.code),
+    Spoiler(ExChat.spoiler),
+    Quote(ExChat.quote),
+    Link(ExChat.link),
+    MentionName(ExChat.mentionUser)
 }
 
 internal data class ComposerEntitySpan(
@@ -327,7 +327,7 @@ internal suspend fun loadMentionCandidates(key: ChatKey, query: String): List<Me
     fun addUser(u: TLRPC.User?) {
         if (u == null || UserObject.isDeleted(u) || u is TLRPC.TL_userEmpty || u.self) return
         val username = UserObject.getPublicUsername(u)
-        val name = ContactsController.formatName(u.first_name, u.last_name).trim().ifBlank { username?.let { "@$it" } ?: return }
+        val name = ContactsController.formatName(u.first_name, u.last_name).trim().ifBlank { username?.let { "@${it}" } ?: return }
         collected.putIfAbsent(u.id, MentionCandidate(u.id, name, username.orEmpty()))
     }
 
@@ -454,7 +454,7 @@ internal suspend fun loadInlineBotResults(
             queryId = res.query_id,
             kind = inlineResultSendKind(r),
             id = r.id.orEmpty(),
-            title = r.title.orEmpty().ifBlank { r.type.orEmpty().ifBlank { "行内结果" } },
+            title = r.title.orEmpty().ifBlank { r.type.orEmpty().ifBlank { ExChat.inlineResults } },
             description = r.description.orEmpty()
         )
     }
@@ -470,12 +470,12 @@ internal suspend fun sendInlineAssistResult(
     business: ChatBusiness,
     replyToId: Int
 ) {
-    check(!isSecretDialog(key.dialogId)) { "私密聊天不支持在线行内查询。" }
+    check(!isSecretDialog(key.dialogId)) { ExChat.secretChatsDonTSupportInline }
     check(key.account.isActive()) {
-        "当前账号已切换或锁定，请重新打开会话。"
+        ExChat.activeAccountSwitchedOrLockedPlease
     }
     val controller = MessagesController.getInstance(key.account.slot)
-    val peer = controller.getInputPeer(key.dialogId) ?: error("会话地址尚未加载。")
+    val peer = controller.getInputPeer(key.dialogId) ?: error(ExChat.chatPeerIsNotLoadedYet)
     val req = TLRPC.TL_messages_sendInlineBotResult().apply {
         this.peer = peer
         random_id = Utilities.random.nextLong()
@@ -529,17 +529,17 @@ internal fun ChatInputAssistStrip(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                onError(failureText(failure, "这个结果没有发送"))
+                onError(failureText(failure, ExChat.thisResultWasnTSent))
             } finally {
                 inlineSending = false
             }
         }
     }
     review?.let { (item, destination) ->
-        AskDialog("发送这个结果？", Ex.send, onAction = {
+        AskDialog(ExChat.sendThisResult, Ex.send, onAction = {
             review = null
-            if (destination == confirmTarget?.invoke()) submitInline(item) else onError("发言身份已变化，请重新核对。")
-        }, onDismiss = { review = null }) { Text("$destination\n${item.title}") }
+            if (destination == confirmTarget?.invoke()) submitInline(item) else onError(ExMedia.sendAsIdentityChangedPleaseCheck)
+        }, onDismiss = { review = null }) { Text("${destination}\n${item.title}") }
     }
 
     LaunchedEffect(trigger, key) {
@@ -590,7 +590,7 @@ internal fun ChatInputAssistStrip(
         if (inlineBusy && inlineResults.isEmpty()) {
             Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-                Text("正在查询行内机器人…", style = MaterialTheme.typography.labelMedium)
+                Text(ExChat.queryingInlineBot, style = MaterialTheme.typography.labelMedium)
             }
         } else {
             Row(
@@ -681,8 +681,8 @@ internal fun ComposerFormatBar(
                 label = { Text(style.label) }
             )
         }
-        AssistChip(onClick = { linked = selection.min to selection.max }, label = { Text("链接") })
-        if (spans.isNotEmpty()) TextButton(onClick = onClearAll) { Text("清除格式") }
+        AssistChip(onClick = { linked = selection.min to selection.max }, label = { Text(ExChat.link) })
+        if (spans.isNotEmpty()) TextButton(onClick = onClearAll) { Text(ExChat.clearFormatting) }
     }
     linked?.let { (from, to) ->
         LinkDialog(onLink = { linked = null; onToggleStyle(TextRange(from, to), ComposerFormatStyle.Link, it) }, onDismiss = { linked = null })
@@ -693,11 +693,11 @@ internal fun ComposerFormatBar(
 private fun LinkDialog(onLink: (String) -> Unit, onDismiss: () -> Unit) {
     var address by rememberSaveable { mutableStateOf("https://") }
     AskDialog(
-        "添加链接", "添加", onAction = { onLink(address) }, onDismiss = askingToLeave(address != "https://", onDismiss),
+        ExChat.addLink, Ex.add, onAction = { onLink(address) }, onDismiss = askingToLeave(address != "https://", onDismiss),
         enabled = listOf("http://", "https://", "tg://").any { address.startsWith(it) && address.length > it.length }
     ) {
         OutlinedTextField(
-            value = address, onValueChange = { address = it.trim() }, label = { Text("网址") }, singleLine = true,
+            value = address, onValueChange = { address = it.trim() }, label = { Text(ExChat.url) }, singleLine = true,
             shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()
         )
     }

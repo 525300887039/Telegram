@@ -43,9 +43,9 @@ internal fun secretChatState(chat: TLRPC.EncryptedChat?): SecretChatState = when
 
 internal fun secretChatRestriction(state: SecretChatState): String? = when (state) {
     SecretChatState.Ready -> null
-    SecretChatState.Waiting -> "正在等待对方上线以完成密钥交换…"
-    SecretChatState.Discarded -> "此私密聊天已结束，无法继续发送。"
-    SecretChatState.Missing -> "私密聊天资料尚未加载。"
+    SecretChatState.Waiting -> ExChat.waitingForTheOtherUserTo
+    SecretChatState.Discarded -> ExChat.thisSecretChatHasEndedAnd
+    SecretChatState.Missing -> ExChat.secretChatInfoIsNotLoaded
 }
 
 /** Upper-case hex of the key visualisation hash, in groups of 8 hex chars, 4 groups per line. */
@@ -59,16 +59,16 @@ internal fun formatSecretKeyFingerprint(keyHash: ByteArray?): String {
 internal val SECRET_TTL_CHOICES = listOf(0, 1, 2, 3, 5, 10, 15, 30, 60, 3600, 86_400, 604_800)
 
 internal fun formatSecretTtl(seconds: Int): String = when {
-    seconds <= 0 -> "关闭"
-    seconds < 60 -> "${seconds} 秒"
-    seconds < 3600 -> "${seconds / 60} 分钟"
-    seconds < 86_400 -> "${seconds / 3600} 小时"
-    seconds < 604_800 -> "${seconds / 86_400} 天"
-    else -> "${seconds / 604_800} 周"
+    seconds <= 0 -> Ex.close
+    seconds < 60 -> ExCommon.s(seconds)
+    seconds < 3600 -> ExSettings.min(seconds / 60)
+    seconds < 86_400 -> ExSettings.hr(seconds / 3600)
+    seconds < 604_800 -> ExSettings.days(seconds / 86_400)
+    else -> ExChat.wk(seconds / 604_800)
 }
 
 internal fun secretChatTitle(slot: Int, dialogId: Long): String =
-    "🔒 " + DialogObject.getDialogTitle(secretChatUser(slot, dialogId)).ifBlank { "私密聊天" }
+    "🔒 " + DialogObject.getDialogTitle(secretChatUser(slot, dialogId)).ifBlank { Ex.secretChat }
 
 /** Applies a new self-destruct timer and notifies the peer with a service message. */
 internal fun applySecretChatTtl(slot: Int, chat: TLRPC.EncryptedChat, seconds: Int) {
@@ -125,33 +125,33 @@ internal fun SecretChatInfoDialog(slot: Int, dialogId: Long, onFeedback: (String
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(24.dp),
-        title = { Text("私密聊天 · ${DialogObject.getDialogTitle(user).ifBlank { "对方" }}") },
+        title = { Text(ExChat.secretChat(DialogObject.getDialogTitle(user).ifBlank { ExChat.otherParty })) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     when (state) {
-                        SecretChatState.Ready -> "端到端加密已建立，消息仅保存在双方设备上。"
+                        SecretChatState.Ready -> ExChat.endToEndEncryptionEstablishedMessages
                         else -> secretChatRestriction(state).orEmpty()
                     },
                     style = MaterialTheme.typography.bodySmall
                 )
                 val fingerprint = formatSecretKeyFingerprint(chat?.key_hash)
                 if (fingerprint.isNotEmpty()) {
-                    Text("加密密钥指纹（与对方设备上显示的一致即表示未被窃听）", style = MaterialTheme.typography.labelMedium)
+                    Text(ExChat.encryptionKeyFingerprintIfItMatches, style = MaterialTheme.typography.labelMedium)
                     Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                         Text(fingerprint, Modifier.padding(10.dp), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                     }
                 }
                 if (state == SecretChatState.Ready && chat != null) {
-                    Text("消息自毁计时器：${formatSecretTtl(chat.ttl)}", style = MaterialTheme.typography.labelMedium)
+                    Text(ExChat.selfDestructTimer(formatSecretTtl(chat.ttl)), style = MaterialTheme.typography.labelMedium)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         SECRET_TTL_CHOICES.forEach { sec ->
                             FilterChip(
                                 selected = chat.ttl == sec,
                                 onClick = {
                                     runCatching { applySecretChatTtl(slot, chat, sec) }
-                                        .onSuccess { onFeedback("自毁计时器已设为 ${formatSecretTtl(sec)}"); revision++ }
-                                        .onFailure { onFeedback(failureText(it, "没有设好")) }
+                                        .onSuccess { onFeedback(ExChat.selfDestructTimerSetTo(formatSecretTtl(sec))); revision++ }
+                                        .onFailure { onFeedback(failureText(it, ExChat.couldnTSave)) }
                                 },
                                 label = { Text(formatSecretTtl(sec)) }
                             )

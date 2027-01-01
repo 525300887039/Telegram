@@ -36,8 +36,8 @@ internal fun storedChatsByName(database: SQLiteDatabase, query: String, limit: I
         val cursor = database.queryFinalized(sql, pattern, limit)
         try { while (cursor.next()) dates.getOrPut(cursor.longValue(0)) { cursor.intValue(1) } } finally { cursor.dispose() }
     }
-    collect("SELECT d.did, d.date $STORED_USER_DIALOGS ORDER BY d.date DESC LIMIT ?")
-    collect("SELECT d.did, d.date $STORED_CHAT_DIALOGS ORDER BY d.date DESC LIMIT ?")
+    collect("SELECT d.did, d.date ${STORED_USER_DIALOGS} ORDER BY d.date DESC LIMIT ?")
+    collect("SELECT d.did, d.date ${STORED_CHAT_DIALOGS} ORDER BY d.date DESC LIMIT ?")
     collect("SELECT u.uid, 0 FROM contacts AS c INNER JOIN users AS u ON u.uid = c.uid WHERE u.name LIKE ? ESCAPE '\\' LIMIT ?")
     return dates.entries.sortedByDescending { it.value }.map { it.key }.take(limit)
 }

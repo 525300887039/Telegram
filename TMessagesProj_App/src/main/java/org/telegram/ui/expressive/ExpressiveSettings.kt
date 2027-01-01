@@ -29,9 +29,9 @@ import org.telegram.messenger.*
 import java.io.File
 
 internal enum class ExpressiveThemeMode(val label: String) {
-    System("跟随系统"),
-    Light("浅色"),
-    Dark("深色")
+    System(ExSettings.followSystem),
+    Light(ExSettings.light),
+    Dark(ExSettings.dark)
 }
 
 /** The system draws the first moment of the app and its windows for dates and times, and goes by what it is told here. It remembers it. */
@@ -61,14 +61,14 @@ internal fun readNativeSettingsAccounts(): List<SettingsAccountInfo> {
     return (0 until UserConfig.MAX_ACCOUNT_COUNT).mapNotNull { slot ->
         val config = UserConfig.getInstance(slot)
         val user = config.currentUser ?: return@mapNotNull null
-        val username = UserObject.getPublicUsername(user)?.let { "@$it" }.orEmpty()
+        val username = UserObject.getPublicUsername(user)?.let { "@${it}" }.orEmpty()
         val displayName = ContactsController.formatName(user.first_name, user.last_name).trim()
-            .ifBlank { username.ifEmpty { "账号 ${slot + 1}" } }
+            .ifBlank { username.ifEmpty { ExSettings.account(slot + 1) } }
         SettingsAccountInfo(
             slot = slot,
             userId = user.id,
             name = displayName,
-            phone = user.phone?.takeIf { it.isNotBlank() }?.let { "+$it" }.orEmpty(),
+            phone = user.phone?.takeIf { it.isNotBlank() }?.let { "+${it}" }.orEmpty(),
             username = username,
             avatarFile = localAvatarFile(slot, user),
             active = slot == activeSlot
@@ -207,7 +207,7 @@ internal fun <T : Any> MenuLine(title: String, choices: List<T>, chosen: T?, lab
                     choices.forEach { choice ->
                         DropdownMenuItem(
                             text = { Text(label(choice)) },
-                            trailingIcon = if (choice == chosen) ({ Icon(ExpressiveIcons.Check, contentDescription = "当前选择", Modifier.size(18.dp)) }) else null,
+                            trailingIcon = if (choice == chosen) ({ Icon(ExpressiveIcons.Check, contentDescription = ExSettings.currentSelection, Modifier.size(18.dp)) }) else null,
                             onClick = { open = false; if (choice != chosen) onChoose(choice) }
                         )
                     }

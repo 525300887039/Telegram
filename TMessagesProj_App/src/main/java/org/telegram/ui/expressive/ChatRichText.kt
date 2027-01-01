@@ -45,7 +45,7 @@ internal class RichMessageText(message: TL_iv.RichMessage) {
             }
             is TL_iv.pageBlockOrderedList -> block.items.forEachIndexed { index, item ->
                 val number = item.num?.trim()?.trimEnd('.')?.ifEmpty { null } ?: "${(if (block.start > 0) block.start else 1) + index}"
-                item(sign(item.checkbox, item.checked, "$number. ")) {
+                item(sign(item.checkbox, item.checked, "${number}. ")) {
                     when (item) {
                         is TL_iv.TL_pageListOrderedItemText -> add(item.text)
                         is TL_iv.TL_pageListOrderedItemBlocks -> blocks(item.blocks)
@@ -60,11 +60,11 @@ internal class RichMessageText(message: TL_iv.RichMessage) {
             }
             is TL_iv.pageBlockDetails -> { add(block.title, TLRPC.TL_messageEntityBold()); blocks(block.blocks) }
             is TL_iv.pageBlockDivider -> add("———")
-            is TL_iv.pageBlockPhoto -> media("[图片]", block)
-            is TL_iv.pageBlockVideo -> media("[视频]", block)
-            is TL_iv.pageBlockAudio -> media("[音频]", block)
-            is TL_iv.pageBlockDocument -> media("[文件]", block)
-            is TL_iv.pageBlockMap -> media("[位置]", block)
+            is TL_iv.pageBlockPhoto -> media(ExChat.photo2, block)
+            is TL_iv.pageBlockVideo -> media(ExChat.video2, block)
+            is TL_iv.pageBlockAudio -> media(ExChat.audio, block)
+            is TL_iv.pageBlockDocument -> media(ExChat.file2, block)
+            is TL_iv.pageBlockMap -> media(ExChat.location2, block)
             is TL_iv.pageBlockCollage -> { blocks(block.items); caption(block) }
             is TL_iv.pageBlockSlideshow -> { blocks(block.items); caption(block) }
             else -> add(block.text)

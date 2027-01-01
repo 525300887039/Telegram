@@ -114,14 +114,14 @@ internal object ChatAutoDownloadCoordinator {
     private fun ask(account: Int, name: String?): Boolean {
         if (name.isNullOrBlank()) return false
         observe(account)
-        return requests.add("$account:$name")
+        return requests.add("${account}:${name}")
     }
 
     private fun observe(account: Int) {
         synchronized(observedAccounts) { if (!observedAccounts.add(account)) return }
         AndroidUtilities.runOnUIThread {
             val observer = NotificationCenter.NotificationCenterDelegate { id, _, args ->
-                val name = "$account:${args.firstOrNull() as? String ?: return@NotificationCenterDelegate}"
+                val name = "${account}:${args.firstOrNull() as? String ?: return@NotificationCenterDelegate}"
                 if (id == NotificationCenter.fileLoaded) requests.loaded(name, args.getOrNull(1) as? File)
                 else requests.failed(name, canceled = (args.getOrNull(1) as? Int) == 1)
             }

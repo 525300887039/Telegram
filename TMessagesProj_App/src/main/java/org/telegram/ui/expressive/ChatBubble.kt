@@ -186,7 +186,7 @@ internal fun MessageBody(
     BubbleLayout(words) {
         TouchBesideWords {
             if (sender.isNotEmpty()) PeerName(sender, onSender, onHold)
-            if (message.forwarded.isNotBlank()) PeerName("转发自 ${message.forwarded}", onOrigin, onHold)
+            if (message.forwarded.isNotBlank()) PeerName(ExChat.forwardedFrom(message.forwarded), onOrigin, onHold)
             if (message.replyPreview.isNotBlank()) {
                 val quote = !message.source?.reply_to?.quote_text.isNullOrBlank()
                 ReplyBar(message.replySender, message.replyPreview, if (quote) 3 else 1, onReplied, onHold, Modifier.layoutId(BubblePart.Fill))
@@ -249,7 +249,7 @@ private fun ReplyBar(sender: String, text: String, lines: Int, onOpen: (() -> Un
     Row(
         modifier.widthIn(max = 280.dp).clip(RoundedCornerShape(6.dp)).background(accent.copy(alpha = 0.1f))
             .drawBehind { drawRect(accent, Offset(if (layoutDirection == LayoutDirection.Ltr) 0f else size.width - 3.dp.toPx(), 0f), Size(3.dp.toPx(), size.height)) }
-            .then(if (onOpen == null) Modifier else Modifier.combinedClickable(onClickLabel = "跳转到原消息", onLongClick = onHold, onClick = onOpen))
+            .then(if (onOpen == null) Modifier else Modifier.combinedClickable(onClickLabel = ExChat.jumpToOriginalMessage, onLongClick = onHold, onClick = onOpen))
             .padding(start = 9.dp, end = 8.dp, top = 3.dp, bottom = 3.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -268,15 +268,15 @@ internal fun MessageStats(message: CachedMessage, members: List<CachedMessage>, 
     val style = MaterialTheme.typography.labelSmall
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
         if (message.views > 0) {
-            Icon(ExpressiveIcons.Eye, contentDescription = "浏览", modifier = Modifier.size(13.dp), tint = ink)
+            Icon(ExpressiveIcons.Eye, contentDescription = ExChat.views2, modifier = Modifier.size(13.dp), tint = ink)
             Text(shortCount(message.views), Modifier.padding(end = 3.dp), style = style, color = ink, maxLines = 1)
         }
         Text(
             listOfNotNull(
-                "已防撤回".takeIf { message.antiDeleted },
+                ExChat.antiDeleted.takeIf { message.antiDeleted },
                 // In other chats it is the same for every message, and the chat says so when it is set.
-                "自动删除 ${formatTtlDuration(message.autoDeleteSeconds)}".takeIf { secret && message.autoDeleteSeconds > 0 },
-                "已编辑".takeIf { message.edited },
+                ExChat.autoDelete(formatTtlDuration(message.autoDeleteSeconds)).takeIf { secret && message.autoDeleteSeconds > 0 },
+                ExChat.edited.takeIf { message.edited },
                 formatMessageTime(message.date)
             ).joinToString(" "),
             style = style, color = ink, maxLines = 1
@@ -311,10 +311,10 @@ internal fun messageChips(
     return {
         ReactionChips(account, reactions, onReact)
         if (onComments != null) MessageChip(
-            if (message.commentsCount > 0) "${shortCount(message.commentsCount)} 条评论" else "评论", ExpressiveIcons.Comment, onClick = onComments
+            if (message.commentsCount > 0) ExChat.comments(shortCount(message.commentsCount)) else ExCommon.comments, ExpressiveIcons.Comment, onClick = onComments
         )
         failed.forEach { member ->
-            val label = if (members.size > 1) "重试第 ${members.indexOf(member) + 1} 项" else "重试"
+            val label = if (members.size > 1) ExChat.retryItem(members.indexOf(member) + 1) else Ex.retry
             MessageChip(label, ExpressiveIcons.Refresh, warning = true, enabled = retryEnabled) { onRetry?.invoke(member) }
         }
     }
@@ -343,12 +343,12 @@ internal fun ServiceNote(item: ChatDisplayItem, marked: Boolean, maxWidth: Dp) {
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Surface(
             Modifier.widthIn(max = maxWidth).clip(shape)
-                .then(if (notes.size > 1) Modifier.clickable(onClickLabel = if (open) "收起" else "全部显示") { open = !open } else Modifier),
+                .then(if (notes.size > 1) Modifier.clickable(onClickLabel = if (open) ExSettings.collapse else ExChat.showAll) { open = !open } else Modifier),
             shape = shape, color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.9f), contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
             border = if (marked) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null
         ) {
             Text(
-                if (open) notes.joinToString("\n") { it.text } else notes.last().text + if (notes.size > 1) " · 另有 ${notes.size - 1} 条" else "",
+                if (open) notes.joinToString("\n") { it.text } else notes.last().text + if (notes.size > 1) ExChat.more(notes.size - 1) else "",
                 Modifier.padding(horizontal = 10.dp, vertical = 3.dp), style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center
             )
         }

@@ -12,12 +12,12 @@ import org.telegram.tgnet.TLRPC
 import org.telegram.tgnet.Vector
 
 internal enum class SharedMediaTab(val label: String) {
-    Media("图片与视频"),
-    Files("文件"),
-    Links("链接"),
-    Voice("语音"),
+    Media(ExMedia.photosVideos),
+    Files(ExChat.file),
+    Links(ExChat.link),
+    Voice(ExMedia.voiceMessage),
     /** P2-B7 */
-    Music("音乐"),
+    Music(ExMedia.music),
     Gif("GIF")
 }
 
@@ -87,7 +87,7 @@ private fun filterForTab(tab: SharedMediaTab): TLRPC.MessagesFilter = when (tab)
 }
 
 private suspend fun sendSharedMediaRequest(key: ChatKey, request: TLObject, timeoutMillis: Long = 20_000): TLObject =
-    sendGuardedRpc(key.account.slot, request, "共享媒体加载失败", "账号或锁定状态已变化，请重新打开资料页。", { permissionIdentityValid(key) }, timeoutMillis)
+    sendGuardedRpc(key.account.slot, request, ExMedia.failedToLoadSharedMedia, ExProfile.accountOrLockStateChangedPlease, { permissionIdentityValid(key) }, timeoutMillis)
 
 internal fun nativeSharedMediaRepository(account: DialogAccount, dialogId: Long): SharedMediaRepository {
     val key = ChatKey(account, dialogId)
@@ -104,12 +104,12 @@ internal fun nativeSharedMediaRepository(account: DialogAccount, dialogId: Long)
             val response = try {
                 sendSharedMediaRequest(key, req)
             } catch (_: TimeoutCancellationException) {
-                error("共享媒体统计超时，请重试。")
+                error(ExMedia.loadingSharedMediaCountsTimedOut)
             } catch (c: CancellationException) {
                 throw c
             }
             currentCoroutineContext().ensureActive()
-            check(permissionIdentityValid(key)) { "账号或锁定状态已变化。" }
+            check(permissionIdentityValid(key)) { ExGroup.accountOrLockStateChanged }
             val result = LinkedHashMap<SharedMediaTab, Int>()
             if (response is Vector<*>) {
                 response.objects.forEachIndexed { idx, obj ->
@@ -124,7 +124,7 @@ internal fun nativeSharedMediaRepository(account: DialogAccount, dialogId: Long)
         },
         loadPage = { tab, offsetId, limit ->
             if (isSecretDialog(dialogId)) return@SharedMediaRepository SharedMediaPage(reachedEnd = true)
-            val peer = checkNotNull(controller.inputPeerOrNull(dialogId)) { "会话地址尚未就绪，请返回列表重试。" }
+            val peer = checkNotNull(controller.inputPeerOrNull(dialogId)) { ExMedia.chatPeerIsnTReadyYet }
             val req = TLRPC.TL_messages_search().apply {
                 this.peer = peer
                 this.q = ""
@@ -134,14 +134,14 @@ internal fun nativeSharedMediaRepository(account: DialogAccount, dialogId: Long)
             }
             val response = try {
                 sendSharedMediaRequest(key, req) as? TLRPC.messages_Messages
-                    ?: error("共享媒体结果格式异常。")
+                    ?: error(ExMedia.invalidSharedMediaResponse)
             } catch (_: TimeoutCancellationException) {
-                error("共享媒体加载超时，请重试。")
+                error(ExMedia.loadingSharedMediaTimedOutPlease)
             } catch (c: CancellationException) {
                 throw c
             }
             currentCoroutineContext().ensureActive()
-            check(permissionIdentityValid(key)) { "账号或锁定状态已变化。" }
+            check(permissionIdentityValid(key)) { ExGroup.accountOrLockStateChanged }
             controller.putUsers(response.users, false)
             controller.putChats(ArrayList(response.chats.filter { it !is TLRPC.TL_community }), false)
             val ignoredRestrictions = ignoredRestrictionReasonsForAccount(account.slot)

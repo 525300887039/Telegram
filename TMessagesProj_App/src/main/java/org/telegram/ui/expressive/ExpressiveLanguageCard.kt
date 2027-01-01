@@ -70,12 +70,12 @@ internal fun LanguageCard(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
     ) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("通知也可以显示中文", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text(ExSettings.notificationsCanAlsoShowInChinese, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             Text(
                 when {
-                    loading -> "正在下载「${language.name}」，完成后自动切换。"
-                    failed -> "没有下载成功。下次打开应用时会自动再试，也可以现在重试。"
-                    else -> "换成 Telegram 官方的「${language.name}」后，通知等仍是英文的文字会变成中文。需要下载不到 1 MB 的语言包，以后也可以在「设置 → 语言」里换。"
+                    loading -> ExSettings.downloadingWillSwitchAutomaticallyWhenDone(language.name)
+                    failed -> ExSettings.downloadFailedWillRetryNextLaunch
+                    else -> ExSettings.switchingToTelegramSOfficialPack(language.name)
                 },
                 style = MaterialTheme.typography.bodySmall
             )
@@ -87,7 +87,7 @@ internal fun LanguageCard(
                 TextButton(onClick = {
                     closed = true
                     settings.edit().putBoolean(LANGUAGE_CARD_CLOSED, true).apply()
-                }) { Text(if (loading || failed) "关闭" else "不用了") }
+                }) { Text(if (loading || failed) Ex.close else ExSettings.noThanks) }
                 Button(
                     enabled = !loading,
                     onClick = {
@@ -96,10 +96,10 @@ internal fun LanguageCard(
                         choose(language) {
                             loading = false
                             failed = language.version == 0
-                            if (!failed) Toast.makeText(ApplicationLoader.applicationContext, "已切换到「${language.name}」", Toast.LENGTH_SHORT).show()
+                            if (!failed) Toast.makeText(ApplicationLoader.applicationContext, ExSettings.switchedTo(language.name), Toast.LENGTH_SHORT).show()
                         }
                     }
-                ) { Text(if (loading) "正在下载…" else if (failed) "重试" else "切换") }
+                ) { Text(if (loading) ExSettings.downloading else if (failed) Ex.retry else ExSettings.switch) }
             }
         }
     }

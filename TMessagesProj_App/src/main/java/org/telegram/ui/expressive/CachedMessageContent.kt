@@ -39,7 +39,7 @@ internal fun normalizeEntityUrl(raw: String): String? {
     if (url.isEmpty()) return null
     val schemeEnd = url.indexOf("://")
     val hasScheme = schemeEnd > 0 && url.substring(0, schemeEnd).all { it.isLetterOrDigit() || it == '+' || it == '-' || it == '.' }
-    if (!hasScheme && !url.startsWith("tg:", ignoreCase = true)) url = "https://$url"
+    if (!hasScheme && !url.startsWith("tg:", ignoreCase = true)) url = "https://${url}"
     val encoded = buildString {
         for (ch in url) {
             when {
@@ -125,17 +125,17 @@ internal fun pollInteraction(poll: CachedPoll, canAct: Boolean): PollInteraction
 
 /** Validates the option set about to be sent; empty = retract. Returns an error message or null. */
 internal fun validatePollVote(poll: CachedPoll, selected: List<ByteArray>): String? {
-    if (poll.closed) return "该投票已截止。"
+    if (poll.closed) return ExChat.thisPollIsClosed
     if (selected.isEmpty()) {
         return when {
-            !poll.hasVoted -> "尚未投票，无需撤回。"
-            poll.isQuiz -> "测验投票提交后不可撤回。"
-            poll.revotingDisabled -> "该投票不允许修改选择。"
+            !poll.hasVoted -> ExChat.youHavenTVotedYet
+            poll.isQuiz -> ExChat.quizVotesCannotBeRetracted
+            poll.revotingDisabled -> ExChat.thisPollDoesnTAllowChanging
             else -> null
         }
     }
-    if (poll.hasVoted && (poll.isQuiz || poll.revotingDisabled)) return "你已经投过票。"
-    if (selected.size > 1 && (!poll.multipleChoice || poll.isQuiz)) return "该投票只能选择一个选项。"
+    if (poll.hasVoted && (poll.isQuiz || poll.revotingDisabled)) return ExChat.youHaveAlreadyVoted
+    if (selected.size > 1 && (!poll.multipleChoice || poll.isQuiz)) return ExChat.thisPollAllowsOnlyOneChoice
     return null
 }
 
@@ -196,7 +196,7 @@ internal fun isOutgoingMessageRead(id: Int, readState: Int, outboxMaxId: Int, en
     else id > 0 && ((readState and 1) != 0 || (outboxMaxId > 0 && id <= outboxMaxId))
 
 internal enum class OutgoingStatus(val label: String) {
-    Pending("待核对"), Sending("发送中"), Editing("编辑中"), Failed("发送失败"), Sent("已发送"), Read("已读")
+    Pending(ExChat.pendingCheck2), Sending(ExDialogs.sending), Editing(ExChat.editing2), Failed(ExDialogs.failed), Sent(ExDialogs.sent), Read(ExSettings.read)
 }
 
 internal fun CachedMessage.outgoingStatus(secret: Boolean): OutgoingStatus = when (sendState) {
@@ -215,13 +215,13 @@ internal fun CachedMessage.outgoingStatus(secret: Boolean): OutgoingStatus = whe
 internal fun outgoingLabel(rows: List<CachedMessage>, secret: Boolean, waitingForNetwork: Boolean): String {
     val states = rows.map { it.outgoingStatus(secret) }
     if (states.size == 1) {
-        return if (waitingForNetwork && states.first() == OutgoingStatus.Sending) "等待网络" else states.first().label
+        return if (waitingForNetwork && states.first() == OutgoingStatus.Sending) ExChat.waitingForNetwork2 else states.first().label
     }
     val parts = listOfNotNull(
-        states.count { it == OutgoingStatus.Failed }.takeIf { it > 0 }?.let { "$it 项失败" },
-        states.count { it == OutgoingStatus.Pending }.takeIf { it > 0 }?.let { "$it 项待核对" },
-        states.count { it == OutgoingStatus.Sending }.takeIf { it > 0 }?.let { if (waitingForNetwork) "$it 项等待网络" else "$it 项发送中" },
-        states.count { it == OutgoingStatus.Editing }.takeIf { it > 0 }?.let { "$it 项编辑中" }
+        states.count { it == OutgoingStatus.Failed }.takeIf { it > 0 }?.let { ExChat.failed(it) },
+        states.count { it == OutgoingStatus.Pending }.takeIf { it > 0 }?.let { ExChat.pendingCheck(it) },
+        states.count { it == OutgoingStatus.Sending }.takeIf { it > 0 }?.let { if (waitingForNetwork) ExChat.waitingForNetwork(it) else ExChat.sending(it) },
+        states.count { it == OutgoingStatus.Editing }.takeIf { it > 0 }?.let { ExChat.editing(it) }
     )
     return when {
         parts.isNotEmpty() -> parts.joinToString(" · ")
@@ -295,7 +295,7 @@ internal fun resolveEffectiveRestrictionReason(
             platform == "android-all" ||
             (platform == "android" && enforcePlayStoreAndroid)
         if (applies) {
-            return entry.text?.trim()?.takeIf { it.isNotEmpty() } ?: "此消息受限"
+            return entry.text?.trim()?.takeIf { it.isNotEmpty() } ?: ExChat.thisMessageIsRestricted
         }
     }
     return null
@@ -303,13 +303,13 @@ internal fun resolveEffectiveRestrictionReason(
 
 internal fun formatTtlDuration(seconds: Int): String = when {
     seconds <= 0 -> ""
-    seconds % 86400 == 0 -> "${seconds / 86400}天"
-    seconds >= 86400 -> "${seconds / 86400}天"
-    seconds % 3600 == 0 -> "${seconds / 3600}小时"
-    seconds >= 3600 -> "${seconds / 3600}小时${(seconds % 3600) / 60}分钟"
-    seconds % 60 == 0 -> "${seconds / 60}分钟"
-    seconds >= 60 -> "${seconds / 60}分${seconds % 60}秒"
-    else -> "${seconds}秒"
+    seconds % 86400 == 0 -> ExChat.d(seconds / 86400)
+    seconds >= 86400 -> ExChat.d(seconds / 86400)
+    seconds % 3600 == 0 -> ExGroup.hr(seconds / 3600)
+    seconds >= 3600 -> ExChat.hM(seconds / 3600, (seconds % 3600) / 60)
+    seconds % 60 == 0 -> ExGroup.min(seconds / 60)
+    seconds >= 60 -> ExChat.mS(seconds / 60, seconds % 60)
+    else -> ExGroup.s(seconds)
 }
 
 internal fun isExpiredSecretMedia(media: TLRPC.MessageMedia?): Boolean {
@@ -416,96 +416,96 @@ internal fun describeMediaFallback(media: TLRPC.MessageMedia?): String {
     val ttlSec = media.ttl_seconds
     return when (media) {
         is TLRPC.TL_messageMediaPhoto -> when {
-            isExpiredSecretMedia(media) -> "限时图片已过期"
-            ttlSec == Int.MAX_VALUE -> "阅后即焚图片"
-            ttlSec > 0 -> "限时图片 (${formatTtlDuration(ttlSec)})"
-            else -> "图片"
+            isExpiredSecretMedia(media) -> ExChat.timedPhotoExpired
+            ttlSec == Int.MAX_VALUE -> ExChat.selfDestructingPhoto
+            ttlSec > 0 -> ExChat.timedPhoto(formatTtlDuration(ttlSec))
+            else -> ExChat.photo
         }
         is TLRPC.TL_messageMediaDocument -> if (isExpiredSecretMedia(media)) {
-            "限时媒体已过期"
+            ExChat.timedMediaExpired
         } else {
             val doc = media.document
             val meta = doc?.let(::inspectDocumentMedia)
             val base = when {
-                meta?.isSticker == true -> if (meta.stickerEmoji.isNotBlank()) "贴纸 ${meta.stickerEmoji}" else "贴纸"
-                meta?.isGif == true -> "GIF 动图"
-                meta?.isVoice == true -> "语音"
-                meta?.isVideo == true -> "视频"
+                meta?.isSticker == true -> if (meta.stickerEmoji.isNotBlank()) ExMedia.sticker2(meta.stickerEmoji) else ExMedia.sticker
+                meta?.isGif == true -> ExChat.gif
+                meta?.isVoice == true -> ExMedia.voiceMessage
+                meta?.isVideo == true -> ExChat.video
                 else -> runCatching { FileLoader.getDocumentFileName(doc) }.getOrNull().orEmpty()
                     .ifBlank { meta?.rawFileName.orEmpty() }
-                    .ifBlank { "文件" }
+                    .ifBlank { ExChat.file }
             }
             when {
-                ttlSec == Int.MAX_VALUE -> "阅后即焚$base"
-                ttlSec > 0 -> "限时$base (${formatTtlDuration(ttlSec)})"
+                ttlSec == Int.MAX_VALUE -> ExChat.selfDestructing(base)
+                ttlSec > 0 -> ExChat.timed(base, formatTtlDuration(ttlSec))
                 else -> base
             }
         }
         is TLRPC.TL_messageMediaContact -> {
             val fullName = listOfNotNull(media.first_name?.takeIf { it.isNotBlank() }, media.last_name?.takeIf { it.isNotBlank() }).joinToString(" ")
-            if (fullName.isNotBlank()) "联系人：$fullName" else "联系人"
+            if (fullName.isNotBlank()) ExChat.contact(fullName) else Ex.tabContacts
         }
-        is TLRPC.TL_messageMediaGeoLive -> media.title?.takeIf { it.isNotBlank() } ?: "实时位置"
-        is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaVenue -> media.title?.takeIf { it.isNotBlank() } ?: "位置"
+        is TLRPC.TL_messageMediaGeoLive -> media.title?.takeIf { it.isNotBlank() } ?: ExChat.liveLocation
+        is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaVenue -> media.title?.takeIf { it.isNotBlank() } ?: ExChat.location
         is TLRPC.TL_messageMediaWebPage -> media.webpage?.let { wp ->
             wp.title?.takeIf { it.isNotBlank() } ?: wp.site_name?.takeIf { it.isNotBlank() }
-        } ?: "网页链接"
+        } ?: ExChat.webLink
         is TLRPC.TL_messageMediaPoll -> {
-            val kindLabel = if (media.poll?.quiz == true) "测验" else "投票"
-            val q = media.poll?.question?.text.orEmpty().ifBlank { "未命名" }
-            "$kindLabel：$q"
+            val kindLabel = if (media.poll?.quiz == true) ExChat.quiz else ExChat.poll
+            val q = media.poll?.question?.text.orEmpty().ifBlank { ExChat.untitled }
+            "${kindLabel}：${q}"
         }
         is TLRPC.TL_messageMediaDice -> {
             val emoji = media.emoticon?.takeIf { it.isNotBlank() } ?: "🎲"
-            if (media.value > 0) "$emoji 掷出 ${media.value}" else "$emoji 动态表情"
+            if (media.value > 0) ExChat.rolled(emoji, media.value) else ExChat.animatedEmoji(emoji)
         }
-        is TLRPC.TL_messageMediaStory -> "动态"
-        is TLRPC.TL_messageMediaGiveaway -> "抽奖赠品（${media.quantity} 份）"
-        is TLRPC.TL_messageMediaGiveawayResults -> "抽奖结果（${media.winners_count} 位中奖）"
-        is TLRPC.TL_messageMediaPaidMedia -> "付费内容（${media.stars_amount} Stars）"
-        is TLRPC.TL_messageMediaGame -> "小游戏：${media.game?.title.orEmpty().ifBlank { "未命名" }}"
-        is TLRPC.TL_messageMediaInvoice -> "账单：${media.title.orEmpty().ifBlank { "支付详情" }}"
-        is TLRPC.TL_messageMediaToDo -> "待办清单：${media.todo?.title?.text.orEmpty().ifBlank { "未命名" }}"
-        else -> "媒体消息"
+        is TLRPC.TL_messageMediaStory -> ExChat.story
+        is TLRPC.TL_messageMediaGiveaway -> ExChat.giveawayPrizes(media.quantity)
+        is TLRPC.TL_messageMediaGiveawayResults -> ExChat.giveawayResultsWinners(media.winners_count)
+        is TLRPC.TL_messageMediaPaidMedia -> ExChat.paidMediaStars(media.stars_amount)
+        is TLRPC.TL_messageMediaGame -> ExChat.game(media.game?.title.orEmpty().ifBlank { ExChat.untitled })
+        is TLRPC.TL_messageMediaInvoice -> ExChat.invoice(media.title.orEmpty().ifBlank { ExChat.paymentDetails })
+        is TLRPC.TL_messageMediaToDo -> ExChat.checklist(media.todo?.title?.text.orEmpty().ifBlank { ExChat.untitled })
+        else -> ExChat.mediaMessage
     }
 }
 
 internal fun formatServiceActionFallback(action: TLRPC.MessageAction?): String = when (action) {
-    is TLRPC.TL_messageActionTopicCreate -> "创建话题：${action.title.orEmpty().ifBlank { "新话题" }}"
+    is TLRPC.TL_messageActionTopicCreate -> ExChat.createdTopic(action.title.orEmpty().ifBlank { ExChat.newTopic })
     is TLRPC.TL_messageActionTopicEdit -> listOfNotNull(
-        if (action.flags and 1 != 0) "话题改名为 ${action.title}" else null,
-        if (action.flags and 2 != 0) "话题图标已更新" else null,
-        if (action.flags and 4 != 0) if (action.closed) "话题已关闭" else "话题已重新打开" else null,
-        if (action.flags and 8 != 0) if (action.hidden) "话题已隐藏" else "话题已显示" else null
-    ).joinToString(" · ").ifBlank { "话题已更新" }
-    is TLRPC.TL_messageActionBoostApply -> "为群组助力了 ${action.boosts} 次"
-    is TLRPC.TL_messageActionGiveawayLaunch -> "发起了抽奖活动"
-    is TLRPC.TL_messageActionGiveawayResults -> "公布了抽奖结果（${action.winners_count} 位中奖）"
-    is TLRPC.TL_messageActionGiftPremium -> if (action.months > 0) "赠送了 ${action.months} 个月 Telegram Premium" else "赠送了 Telegram Premium 会员"
-    is TLRPC.TL_messageActionGiftCode -> "赠送了 Telegram Premium 会员"
-    is TLRPC.TL_messageActionGiftStars -> "赠送了 ${action.stars} Stars"
-    is TLRPC.TL_messageActionPrizeStars -> "获得 ${action.stars} Stars 奖励"
-    is TLRPC.TL_messageActionStarGift, is TLRPC.TL_messageActionStarGiftUnique -> "赠送了星币礼物"
-    is TLRPC.TL_messageActionGiftTon -> "赠送了 TON 礼物"
-    is TLRPC.TL_messageActionSetChatWallPaper, is TLRPC.TL_messageActionSetSameChatWallPaper -> "更改了聊天背景"
-    is TLRPC.TL_messageActionSetChatTheme -> "更改了聊天主题"
-    is TLRPC.TL_messageActionTTLChange -> if (action.ttl > 0) "已开启消息自动删除（${formatTtlDuration(action.ttl)}）" else "已关闭消息自动删除"
-    is TLRPC.TL_messageActionSetMessagesTTL -> if (action.period > 0) "已开启消息自动删除（${formatTtlDuration(action.period)}）" else "已关闭消息自动删除"
-    is TLRPC.TL_messageActionSuggestProfilePhoto -> "建议了新头像"
-    is TLRPC.TL_messageActionSuggestBirthday -> "建议了生日日期"
-    is TLRPC.TL_messageActionGeoProximityReached -> "附近位置提醒（${action.distance} 米内）"
-    is TLRPC.TL_messageActionGameScore -> "小游戏得分：${action.score}"
-    is TLRPC.TL_messageActionPaymentSent, is TLRPC.TL_messageActionPaymentSentMe -> "已完成支付${action.currency?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()}"
-    is TLRPC.TL_messageActionPaymentRefunded, is TLRPC.TL_messageActionSuggestedPostRefund -> "已退款${action.currency?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()}"
-    is TLRPC.TL_messageActionSuggestedPostSuccess -> "推广帖已生效"
-    is TLRPC.TL_messageActionBotAllowed -> "已授权机器人访问"
-    is TLRPC.TL_messageActionWebViewDataSent, is TLRPC.TL_messageActionWebViewDataSentMe -> "向小程序发送了数据"
-    is TLRPC.TL_messageActionRequestedPeer -> "已分享所选会话"
-    is TLRPC.TL_messageActionNewCreatorPending, is TLRPC.TL_messageActionChangeCreator -> "群主权限已变更"
-    is TLRPC.TL_messageActionManagedBotCreated -> "已创建托管机器人"
-    is TLRPC.TL_messageActionChatJoinedViaCommunity -> "通过社区加入群组"
-    is TLRPC.TL_messageActionLoginUnknownLocation -> "新设备登录提醒"
-    else -> "系统通知"
+        if (action.flags and 1 != 0) ExChat.renamedTopicTo(action.title) else null,
+        if (action.flags and 2 != 0) ExChat.topicIconUpdated else null,
+        if (action.flags and 4 != 0) if (action.closed) ExChat.topicClosed else ExChat.topicReopened else null,
+        if (action.flags and 8 != 0) if (action.hidden) ExChat.topicHidden else ExChat.topicShown else null
+    ).joinToString(" · ").ifBlank { ExChat.topicUpdated }
+    is TLRPC.TL_messageActionBoostApply -> ExChat.boostedGroupTimes(action.boosts)
+    is TLRPC.TL_messageActionGiveawayLaunch -> ExChat.startedAGiveaway
+    is TLRPC.TL_messageActionGiveawayResults -> ExChat.giveawayResultsAnnouncedWinners(action.winners_count)
+    is TLRPC.TL_messageActionGiftPremium -> if (action.months > 0) ExChat.giftedMonthsOfTelegramPremium(action.months) else ExChat.giftedTelegramPremium
+    is TLRPC.TL_messageActionGiftCode -> ExChat.giftedTelegramPremium
+    is TLRPC.TL_messageActionGiftStars -> ExChat.giftedStars(action.stars)
+    is TLRPC.TL_messageActionPrizeStars -> ExChat.receivedStarsReward(action.stars)
+    is TLRPC.TL_messageActionStarGift, is TLRPC.TL_messageActionStarGiftUnique -> ExChat.giftedAStarsGift
+    is TLRPC.TL_messageActionGiftTon -> ExChat.giftedATonGift
+    is TLRPC.TL_messageActionSetChatWallPaper, is TLRPC.TL_messageActionSetSameChatWallPaper -> ExChat.changedChatBackground
+    is TLRPC.TL_messageActionSetChatTheme -> ExChat.changedChatTheme
+    is TLRPC.TL_messageActionTTLChange -> if (action.ttl > 0) ExChat.autoDeleteEnabled(formatTtlDuration(action.ttl)) else ExChat.autoDeleteDisabled
+    is TLRPC.TL_messageActionSetMessagesTTL -> if (action.period > 0) ExChat.autoDeleteEnabled(formatTtlDuration(action.period)) else ExChat.autoDeleteDisabled
+    is TLRPC.TL_messageActionSuggestProfilePhoto -> ExChat.suggestedANewPhoto
+    is TLRPC.TL_messageActionSuggestBirthday -> ExChat.suggestedABirthday
+    is TLRPC.TL_messageActionGeoProximityReached -> ExChat.proximityAlertWithinM(action.distance)
+    is TLRPC.TL_messageActionGameScore -> ExChat.gameScore(action.score)
+    is TLRPC.TL_messageActionPaymentSent, is TLRPC.TL_messageActionPaymentSentMe -> ExChat.paymentCompleted(action.currency?.takeIf { it.isNotBlank() }?.let { "（${it}）" }.orEmpty())
+    is TLRPC.TL_messageActionPaymentRefunded, is TLRPC.TL_messageActionSuggestedPostRefund -> ExChat.refunded2(action.currency?.takeIf { it.isNotBlank() }?.let { "（${it}）" }.orEmpty())
+    is TLRPC.TL_messageActionSuggestedPostSuccess -> ExChat.sponsoredPostIsActive
+    is TLRPC.TL_messageActionBotAllowed -> ExChat.authorizedBotAccess
+    is TLRPC.TL_messageActionWebViewDataSent, is TLRPC.TL_messageActionWebViewDataSentMe -> ExChat.sentDataToMiniApp
+    is TLRPC.TL_messageActionRequestedPeer -> ExChat.sharedSelectedChat
+    is TLRPC.TL_messageActionNewCreatorPending, is TLRPC.TL_messageActionChangeCreator -> ExChat.ownerPermissionsChanged
+    is TLRPC.TL_messageActionManagedBotCreated -> ExChat.createdManagedBot
+    is TLRPC.TL_messageActionChatJoinedViaCommunity -> ExChat.joinedGroupViaCommunity
+    is TLRPC.TL_messageActionLoginUnknownLocation -> ExChat.newDeviceLoginAlert
+    else -> ExChat.systemNotification
 }
 
 internal fun cachedMessage(
@@ -519,7 +519,7 @@ internal fun cachedMessage(
     val restrictionText = resolveEffectiveRestrictionReason(message.restriction_reason, ignoredRestrictionReasons)
     val hidden = when {
         restrictionText != null -> restrictionText
-        message is TLRPC.TL_messageEmpty -> "消息不可用"
+        message is TLRPC.TL_messageEmpty -> ExChat.messageUnavailable
         else -> null
     }
     val service = message is TLRPC.TL_messageService
@@ -529,7 +529,7 @@ internal fun cachedMessage(
     val rich = if (message.message.isNullOrBlank()) message.rich_message?.let(::RichMessageText)?.takeIf { it.text.isNotBlank() } else null
     val hasTextSpoiler = (rich?.entities ?: message.entities.orEmpty()).any { it is TLRPC.TL_messageEntitySpoiler }
     val hasMediaSpoiler = message.media?.spoiler == true
-    val fallback = describeMediaFallback(message.media).ifBlank { if (service) "服务消息" else "消息" }
+    val fallback = describeMediaFallback(message.media).ifBlank { if (service) ExChat.serviceMessage else Ex.tabChats }
     val bodyText = rich?.text ?: message.message.orEmpty().ifBlank { if (service) formatServiceActionFallback(message.action) else fallback }
     val replies = if (!service) message.replies else null
     val hasComments = replies != null && replies.comments && replies.channel_id != 0L
@@ -587,7 +587,7 @@ internal fun serviceMessageText(account: Int, source: TLRPC.Message, prepared: M
 internal fun enrichCachedMessage(row: CachedMessage, account: Int): CachedMessage {
     val controller = MessagesController.getInstance(account)
     fun title(id: Long): String = DialogObject.getDialogTitle(if (id > 0) controller.getUser(id) else controller.getChat(-id))
-    fun name(id: Long): String = title(id).ifBlank { if (id > 0) "用户 $id" else if (id < 0) "会话 ${-id}" else "未加载姓名" }
+    fun name(id: Long): String = title(id).ifBlank { if (id > 0) ExGroup.user(id) else if (id < 0) ExCommon.chat(-id) else ExChat.nameNotLoaded }
     val source = row.source
     val forwarded = source?.fwd_from?.let { header ->
         header.from_name?.takeIf { it.isNotBlank() } ?: name(DialogObject.getPeerDialogId(header.from_id))
@@ -600,9 +600,9 @@ internal fun enrichCachedMessage(row: CachedMessage, account: Int): CachedMessag
         ?: listOf(DialogObject.getPeerDialogId(from?.from_id), row.replySenderId, if (elsewhere) row.replyToDialogId else 0L)
             // A channel does not have to say that it quotes itself.
             .filter { it != 0L && !(source?.post == true && it == source.dialog_id) }
-            .firstNotNullOfOrNull { id -> (if (id == UserConfig.getInstance(account).clientUserId) "我" else title(id)).ifBlank { null } }
-        ?: if (elsewhere) "其他会话" else ""
-    return row.copy(text = text, sender = if (row.mine) "我" else name(row.senderId), forwarded = forwarded, replySender = replySender)
+            .firstNotNullOfOrNull { id -> (if (id == UserConfig.getInstance(account).clientUserId) ExChat.me else title(id)).ifBlank { null } }
+        ?: if (elsewhere) ExChat.otherChats else ""
+    return row.copy(text = text, sender = if (row.mine) ExChat.me else name(row.senderId), forwarded = forwarded, replySender = replySender)
 }
 
 /** Resolve the selected account's path database explicitly: getPathToAttach uses selectedAccount internally. */
@@ -630,8 +630,8 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
     if (isExpiredSecretMedia(media)) {
         return CachedMedia(
             kind = MediaKind.Expired,
-            title = "限时媒体已过期",
-            detail = "该阅后即焚或限时媒体已失效",
+            title = ExChat.timedMediaExpired,
+            detail = ExChat.thisSelfDestructingOrTimedMedia,
             secretTtlSeconds = media.ttl_seconds.coerceAtLeast(0)
         )
     }
@@ -651,10 +651,10 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             // A smaller copy, which another page has loaded, stands in for the photo but does not replace it.
             val file = local?.takeIf { (size, _) -> wanted == null || maxOf(size.w, size.h) >= maxOf(wanted.w, wanted.h) }?.second ?: attached()
             val title = when {
-                secretTtl == Int.MAX_VALUE -> "阅后即焚图片"
-                secretTtl > 0 -> "限时图片 (${formatTtlDuration(secretTtl)})"
-                message.grouped_id != 0L -> "相册图片"
-                else -> "图片"
+                secretTtl == Int.MAX_VALUE -> ExChat.selfDestructingPhoto
+                secretTtl > 0 -> ExChat.timedPhoto(formatTtlDuration(secretTtl))
+                message.grouped_id != 0L -> ExChat.albumPhoto
+                else -> ExChat.photo
             }
             CachedMedia(
                 kind = MediaKind.Photo,
@@ -669,7 +669,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             )
         }
         is TLRPC.TL_messageMediaDocument -> {
-            val document = media.document ?: return CachedMedia(MediaKind.Document, "文件信息不可用")
+            val document = media.document ?: return CachedMedia(MediaKind.Document, ExChat.fileInfoIsUnavailable)
             val meta = inspectDocumentMedia(document)
             val audio = document.attributes.firstOrNull { it is TLRPC.TL_documentAttributeAudio } as? TLRPC.TL_documentAttributeAudio
             val fileDir = when {
@@ -680,9 +680,9 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             val file = localAttachment(account, document, fileDir) ?: attached()
             val docName = FileLoader.getDocumentFileName(document).ifBlank { meta.rawFileName }
             val title = when {
-                meta.isSticker -> if (meta.stickerEmoji.isNotBlank()) "贴纸 ${meta.stickerEmoji}" else "贴纸"
-                meta.isGif -> "GIF 动图"
-                meta.isRound -> "圆形视频"
+                meta.isSticker -> if (meta.stickerEmoji.isNotBlank()) ExMedia.sticker2(meta.stickerEmoji) else ExMedia.sticker
+                meta.isGif -> ExChat.gif
+                meta.isRound -> ExMedia.videoMessage
                 else -> docName.ifBlank { meta.kind.label }
             }
             val detail = when {
@@ -725,11 +725,11 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 pictureFile = pictureFile
             )
         }
-        is TLRPC.TL_messageMediaContact -> sharedContact(media)!!.let { CachedMedia(MediaKind.Contact, it.name.ifBlank { "联系人" }, it.phone) }
+        is TLRPC.TL_messageMediaContact -> sharedContact(media)!!.let { CachedMedia(MediaKind.Contact, it.name.ifBlank { Ex.tabContacts }, it.phone) }
         is TLRPC.TL_messageMediaGeoLive ->
-            CachedMedia(MediaKind.Location, media.title?.takeIf { it.isNotBlank() } ?: "实时位置", media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
+            CachedMedia(MediaKind.Location, media.title?.takeIf { it.isNotBlank() } ?: ExChat.liveLocation, media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
         is TLRPC.TL_messageMediaGeo, is TLRPC.TL_messageMediaVenue ->
-            CachedMedia(MediaKind.Location, media.title?.takeIf { it.isNotBlank() } ?: "位置", media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
+            CachedMedia(MediaKind.Location, media.title?.takeIf { it.isNotBlank() } ?: ExChat.location, media.address?.takeIf { it.isNotBlank() } ?: media.geo?.let { "${it.lat}, ${it._long}" }.orEmpty())
         is TLRPC.TL_messageMediaWebPage -> media.webpage?.let { linkPreview(media, it, account) }
         is TLRPC.TL_messageMediaPoll -> {
             val poll = media.poll ?: return null
@@ -746,7 +746,7 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 )
             }
             val model = CachedPoll(
-                question = poll.question?.text.orEmpty().ifBlank { "投票" },
+                question = poll.question?.text.orEmpty().ifBlank { ExChat.poll },
                 isQuiz = poll.quiz,
                 closed = poll.closed,
                 multipleChoice = poll.multiple_choice,
@@ -759,53 +759,53 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
                 kind = MediaKind.Poll,
                 title = model.question,
                 detail = listOfNotNull(
-                    if (model.isQuiz) "测验" else "投票",
-                    if (model.closed) "已截止" else null,
-                    "${model.totalVoters} 票"
+                    if (model.isQuiz) ExChat.quiz else ExChat.poll,
+                    if (model.closed) ExChat.closed else null,
+                    ExChat.votes(model.totalVoters)
                 ).joinToString(" · "),
                 poll = model
             )
         }
         is TLRPC.TL_messageMediaDice -> {
             val emoji = media.emoticon?.takeIf { it.isNotBlank() } ?: "🎲"
-            CachedMedia(MediaKind.Dice, if (media.value > 0) "$emoji 掷出 ${media.value}" else "$emoji 动态表情")
+            CachedMedia(MediaKind.Dice, if (media.value > 0) ExChat.rolled(emoji, media.value) else ExChat.animatedEmoji(emoji))
         }
         is TLRPC.TL_messageMediaStory -> CachedMedia(
             kind = MediaKind.Story,
-            title = "动态",
-            detail = if (media.via_mention) "提到了这个会话" else ""
+            title = ExChat.story,
+            detail = if (media.via_mention) ExChat.mentionedThisChat else ""
         )
         is TLRPC.TL_messageMediaGiveaway -> CachedMedia(
             kind = MediaKind.Giveaway,
-            title = "抽奖赠品（${media.quantity} 份）",
+            title = ExChat.giveawayPrizes(media.quantity),
             detail = listOfNotNull(
-                if (media.months > 0) "${media.months} 个月 Premium" else null,
+                if (media.months > 0) ExChat.monthsPremium(media.months) else null,
                 if (media.stars > 0) "${media.stars} Stars" else null
             ).joinToString(" · "),
             extraLines = listOfNotNull(media.prize_description?.takeIf { it.isNotBlank() })
         )
         is TLRPC.TL_messageMediaGiveawayResults -> CachedMedia(
             kind = MediaKind.GiveawayResults,
-            title = "抽奖开奖：${media.winners_count} 位中奖",
+            title = ExChat.giveawayDrawWinners(media.winners_count),
             detail = listOfNotNull(
-                if (media.unclaimed_count > 0) "待领 ${media.unclaimed_count} 份" else null,
-                if (media.refunded) "已退款" else null
+                if (media.unclaimed_count > 0) ExChat.unclaimed(media.unclaimed_count) else null,
+                if (media.refunded) ExChat.refunded else null
             ).joinToString(" · "),
             extraLines = listOfNotNull(media.prize_description?.takeIf { it.isNotBlank() })
         )
         is TLRPC.TL_messageMediaPaidMedia -> CachedMedia(
             kind = MediaKind.PaidMedia,
-            title = "付费内容（${media.stars_amount} Stars）",
-            detail = "包含 ${media.extended_media.orEmpty().size} 项媒体"
+            title = ExChat.paidMediaStars(media.stars_amount),
+            detail = ExChat.containsMediaItems(media.extended_media.orEmpty().size)
         )
         is TLRPC.TL_messageMediaGame -> CachedMedia(
             kind = MediaKind.Game,
-            title = media.game?.title.orEmpty().ifBlank { "小游戏" },
+            title = media.game?.title.orEmpty().ifBlank { ExMedia.game },
             detail = media.game?.description.orEmpty()
         )
         is TLRPC.TL_messageMediaInvoice -> CachedMedia(
             kind = MediaKind.Invoice,
-            title = media.title.orEmpty().ifBlank { "账单详情" },
+            title = media.title.orEmpty().ifBlank { ExChat.invoiceDetails },
             detail = listOfNotNull(
                 media.currency?.takeIf { it.isNotBlank() },
                 media.description?.takeIf { it.isNotBlank() }
@@ -815,12 +815,12 @@ internal fun cachedMedia(message: TLRPC.Message, account: Int): CachedMedia? {
             val doneIds = media.completions.orEmpty().mapTo(HashSet()) { it.id }
             val lines = media.todo?.list.orEmpty().map { item ->
                 val mark = if (item.id in doneIds) "☑" else "☐"
-                "$mark ${item.title?.text.orEmpty()}"
+                "${mark} ${item.title?.text.orEmpty()}"
             }
             CachedMedia(
                 kind = MediaKind.Todo,
-                title = media.todo?.title?.text.orEmpty().ifBlank { "待办清单" },
-                detail = "已完成 ${doneIds.size} / ${lines.size} 项",
+                title = media.todo?.title?.text.orEmpty().ifBlank { ExMedia.checklist },
+                detail = ExChat.completedItems(doneIds.size, lines.size),
                 extraLines = lines
             )
         }
@@ -867,7 +867,7 @@ internal fun cachedRichText(
                 val url = normalizeEntityUrl(raw)
                 if (url != null) {
                     if (onEntityClick != null) {
-                        addLink(LinkAnnotation.Clickable("url:$url") { onEntityClick(MessageEntityClick.Url(url)) }, start, stop)
+                        addLink(LinkAnnotation.Clickable("url:${url}") { onEntityClick(MessageEntityClick.Url(url)) }, start, stop)
                     } else if (!url.startsWith("tg:", ignoreCase = true)) {
                         addLink(LinkAnnotation.Url(url), start, stop)
                     }
@@ -875,39 +875,39 @@ internal fun cachedRichText(
             }
             is TLRPC.TL_messageEntityEmail -> if (onEntityClick != null) {
                 val address = text.substring(start, stop).trim()
-                if (address.isNotEmpty()) addLink(LinkAnnotation.Clickable("email:$address") { onEntityClick(MessageEntityClick.Email(address)) }, start, stop)
+                if (address.isNotEmpty()) addLink(LinkAnnotation.Clickable("email:${address}") { onEntityClick(MessageEntityClick.Email(address)) }, start, stop)
             }
             is TLRPC.TL_messageEntityPhone -> if (onEntityClick != null) {
                 val number = text.substring(start, stop).trim()
-                if (number.isNotEmpty()) addLink(LinkAnnotation.Clickable("phone:$number") { onEntityClick(MessageEntityClick.Phone(number)) }, start, stop)
+                if (number.isNotEmpty()) addLink(LinkAnnotation.Clickable("phone:${number}") { onEntityClick(MessageEntityClick.Phone(number)) }, start, stop)
             }
             is TLRPC.TL_messageEntityMentionName -> if (onEntityClick != null && entity.user_id > 0L) {
                 addLink(LinkAnnotation.Clickable("mentionname:${entity.user_id}") { onEntityClick(MessageEntityClick.MentionUser(entity.user_id)) }, start, stop)
             }
             is TLRPC.TL_inputMessageEntityMentionName -> if (onEntityClick != null) {
                 val uid = (entity.user_id as? TLRPC.TL_inputUser)?.user_id ?: 0L
-                if (uid > 0L) addLink(LinkAnnotation.Clickable("mentionname:$uid") { onEntityClick(MessageEntityClick.MentionUser(uid)) }, start, stop)
+                if (uid > 0L) addLink(LinkAnnotation.Clickable("mentionname:${uid}") { onEntityClick(MessageEntityClick.MentionUser(uid)) }, start, stop)
             }
             is TLRPC.TL_messageEntityCode, is TLRPC.TL_messageEntityPre -> if (onEntityClick != null) {
                 val code = text.substring(start, stop)
-                if (code.isNotBlank()) addLink(LinkAnnotation.Clickable("code:$start") { onEntityClick(MessageEntityClick.CopyCode(code)) }, start, stop)
+                if (code.isNotBlank()) addLink(LinkAnnotation.Clickable("code:${start}") { onEntityClick(MessageEntityClick.CopyCode(code)) }, start, stop)
             }
             is TLRPC.TL_messageEntityMention -> if (onEntityClick != null) {
                 val username = text.substring(start, stop).removePrefix("@").trim()
                 if (username.isNotEmpty()) {
-                    addLink(LinkAnnotation.Clickable("mention:$username") { onEntityClick(MessageEntityClick.Username(username)) }, start, stop)
+                    addLink(LinkAnnotation.Clickable("mention:${username}") { onEntityClick(MessageEntityClick.Username(username)) }, start, stop)
                 }
             }
             is TLRPC.TL_messageEntityHashtag -> if (onEntityClick != null) {
                 val tag = text.substring(start, stop).trim()
                 if (tag.isNotEmpty()) {
-                    addLink(LinkAnnotation.Clickable("hashtag:$tag") { onEntityClick(MessageEntityClick.Hashtag(tag)) }, start, stop)
+                    addLink(LinkAnnotation.Clickable("hashtag:${tag}") { onEntityClick(MessageEntityClick.Hashtag(tag)) }, start, stop)
                 }
             }
             is TLRPC.TL_messageEntityBotCommand -> if (onEntityClick != null) {
                 val cmd = text.substring(start, stop).trim()
                 if (cmd.isNotEmpty()) {
-                    addLink(LinkAnnotation.Clickable("command:$cmd") { onEntityClick(MessageEntityClick.BotCommand(cmd)) }, start, stop)
+                    addLink(LinkAnnotation.Clickable("command:${cmd}") { onEntityClick(MessageEntityClick.BotCommand(cmd)) }, start, stop)
                 }
             }
         }

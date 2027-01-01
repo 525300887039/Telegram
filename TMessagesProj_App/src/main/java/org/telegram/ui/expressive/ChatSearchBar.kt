@@ -95,8 +95,8 @@ internal fun ChatSearchField(key: ChatKey, state: ChatSearchState, words: () -> 
         val actions = ChatSearchActions(key, state, query, onChange, hide)
         LaunchedEffect(key) { if (query.isEmpty()) focus.requestFocus() else hide() } // A tapped hashtag is complete.
         Row(verticalAlignment = Alignment.CenterVertically) {
-            BareSearchField(query, actions::input, Modifier.weight(1f).padding(start = 6.dp).focusRequester(focus), "搜索聊天内容")
-            if (query.isNotEmpty()) BarButton(ExpressiveIcons.Close, "清除搜索") { actions.input("") }
+            BareSearchField(query, actions::input, Modifier.weight(1f).padding(start = 6.dp).focusRequester(focus), ExChat.searchInChat)
+            if (query.isNotEmpty()) BarButton(ExpressiveIcons.Close, ExDialogs.clearSearch) { actions.input("") }
         }
     }
 }
@@ -140,7 +140,7 @@ internal fun ChatSearchRow(
             state.error?.let { error ->
                 Row(Modifier.fillMaxWidth().padding(start = PAGE_EDGE, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(error, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    TextButton(onClick = actions::load) { Text("重试") }
+                    TextButton(onClick = actions::load) { Text(Ex.retry) }
                 }
             }
             Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 10.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -149,13 +149,13 @@ internal fun ChatSearchRow(
                 }
                 if (asking) {
                     if (state.pending != null) CircularProgressIndicator(
-                        Modifier.padding(horizontal = 8.dp).size(18.dp).semantics { contentDescription = "正在搜索" }, strokeWidth = 2.dp
+                        Modifier.padding(horizontal = 8.dp).size(18.dp).semantics { contentDescription = ExChat.searching }, strokeWidth = 2.dp
                     )
                     val label = searchCount(state, found, isSecretDialog(key.dialogId))
                     if (label != null) Text(label, Modifier.padding(horizontal = 6.dp), style = MaterialTheme.typography.labelLarge, maxLines = 1)
                     val further = found.next(older = true) != null || state.leavesOut(null)
-                    BarButton(ExpressiveIcons.ArrowUp, "更早的结果", enabled = further && !state.goesOn) { actions.perform { onStep(true) } }
-                    BarButton(ExpressiveIcons.ArrowDown, "较新的结果", enabled = found.next(older = false) != null) { actions.perform { onStep(false) } }
+                    BarButton(ExpressiveIcons.ArrowUp, ExChat.olderResults, enabled = further && !state.goesOn) { actions.perform { onStep(true) } }
+                    BarButton(ExpressiveIcons.ArrowDown, ExChat.newerResults, enabled = found.next(older = false) != null) { actions.perform { onStep(false) } }
                 }
             }
         }
@@ -167,11 +167,11 @@ internal fun searchCount(state: ChatSearchState, found: FoundMessages, secret: B
     val count = if (state.hasMore) maxOf(found.ids.size, state.total ?: 0) else found.ids.size
     val shown = found.ids.getOrNull(found.focused)
     return when {
-        count > 0 && shown != null && !state.leavesOut(shown) -> "${found.focused + 1} / $count"
-        count > 0 -> "$count 条"
+        count > 0 && shown != null && !state.leavesOut(shown) -> "${found.focused + 1} / ${count}"
+        count > 0 -> ExChat.messages(count)
         state.pending != null || state.error != null -> null
-        secret -> "已加载的消息里没有"
-        !state.hasMore -> "没有找到"
+        secret -> ExChat.notFoundInLoadedMessages
+        !state.hasMore -> ExChat.notFound
         else -> null
     }
 }
@@ -191,10 +191,10 @@ private fun ChatSearchFilterChips(
     fun chip(label: String, chosen: String?, onClear: () -> Unit, onPick: () -> Unit) = FilterChip(
         selected = chosen != null, onClick = if (chosen != null) onClear else onPick, shape = RoundedCornerShape(12.dp),
         label = { Text(chosen ?: label, Modifier.widthIn(max = 140.dp), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        trailingIcon = if (chosen == null) null else ({ Icon(ExpressiveIcons.Close, contentDescription = "不限$label", modifier = Modifier.size(16.dp)) })
+        trailingIcon = if (chosen == null) null else ({ Icon(ExpressiveIcons.Close, contentDescription = ExChat.unlimited(label), modifier = Modifier.size(16.dp)) })
     )
-    chip("发送人", filters.sender?.name, { onChange(filters.copy(sender = null)) }) { senders = true }
-    chip("日期", filters.day?.let { formatChatDatePill(it.start) }, { onChange(filters.copy(day = null)) }) { calendar = true }
+    chip(ExChat.sender, filters.sender?.name, { onChange(filters.copy(sender = null)) }) { senders = true }
+    chip(ExChat.date, filters.day?.let { formatChatDatePill(it.start) }, { onChange(filters.copy(day = null)) }) { calendar = true }
     if (calendar) {
         val context = LocalContext.current
         val change by rememberUpdatedState(onChange)
@@ -213,13 +213,13 @@ private fun ChatSearchFilterChips(
     }
     if (senders) {
         val choices = remember(key, messages, hits) {
-            val names = linkedMapOf(key.account.userId to "我")
+            val names = linkedMapOf(key.account.userId to ExChat.me)
             fun include(id: Long, label: String) {
-                if (id != 0L && id !in names) names[id] = label.ifBlank { "发送人 $id" }
+                if (id != 0L && id !in names) names[id] = label.ifBlank { ExChat.sender2(id) }
             }
             hits.forEach { include(it.senderId, it.sender) }
             messages.forEach { include(it.searchSenderId(key), it.sender) }
-            if (key.dialogId > 0L && !isSecretDialog(key.dialogId)) include(key.dialogId, "对方")
+            if (key.dialogId > 0L && !isSecretDialog(key.dialogId)) include(key.dialogId, ExChat.otherParty)
             names.map { ChatSearchSender(it.key, it.value) }
         }
         SenderPicker(choices, onPick = { senders = false; onChange(filters.copy(sender = it)) }, onClose = { senders = false })
@@ -232,15 +232,15 @@ private fun SenderPicker(choices: List<ChatSearchSender>, onPick: (ChatSearchSen
     var term by remember { mutableStateOf("") }
     val matching = remember(choices, term) { choices.filter { it.name.contains(term.trim(), true) } }
     val twice = remember(choices) { choices.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys }
-    PickWindow("发送人", onClose) {
+    PickWindow(ExChat.sender, onClose) {
         SearchField(term, { term = it }, Modifier.padding(horizontal = PAGE_EDGE))
-        if (matching.isEmpty()) PageNote("没有找到")
+        if (matching.isEmpty()) PageNote(ExChat.notFound)
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), rememberFoundPosition(term), PaddingValues(horizontal = 6.dp, vertical = 6.dp)) {
             items(matching, key = { it.id }) { sender ->
                 PeerRow(
                     sender.name, sender.id, if (sender.id < 0) PeerKind.Channel else PeerKind.User,
                     // Two people can have the same name.
-                    about = if (sender.name in twice) "编号 ${sender.id}" else "", onClick = { onPick(sender) }
+                    about = if (sender.name in twice) ExChat.no(sender.id) else "", onClick = { onPick(sender) }
                 )
             }
         }

@@ -26,7 +26,7 @@ private const val LINK_PATIENCE_MS = 12_000L
 internal suspend fun <T> inTime(failed: String, ask: suspend () -> T): T = try {
     withTimeout(LINK_PATIENCE_MS) { ask() }
 } catch (_: TimeoutCancellationException) {
-    error("$failed。网络不好，请稍后重试。")
+    error(ExCommon.poorConnectionPleaseTryAgainLater(failed))
 } catch (gone: CancellationException) {
     throw gone
 } catch (failure: Exception) {
@@ -67,13 +67,13 @@ internal fun InviteDialog(account: DialogAccount, invite: ExpressiveInvitePrevie
     var busy by remember(invite) { mutableStateOf(false) }
     var failure by remember(invite) { mutableStateOf<String?>(null) }
     AskDialog(
-        invite.title, if (invite.requestNeeded) "申请加入" else "加入", enabled = !busy, onDismiss = onDismiss,
+        invite.title, if (invite.requestNeeded) ExCommon.requestToJoin else ExCommon.join, enabled = !busy, onDismiss = onDismiss,
         onAction = {
             busy = true
             failure = null
             scope.launch {
                 try {
-                    onJoined(inTime("没有加入成功") { joinOrAsk(account, invite.hash) })
+                    onJoined(inTime(ExCommon.couldnTJoin) { joinOrAsk(account, invite.hash) })
                 } catch (failed: IllegalStateException) {
                     if (failed is CancellationException) throw failed
                     failure = failed.message
@@ -82,9 +82,9 @@ internal fun InviteDialog(account: DialogAccount, invite: ExpressiveInvitePrevie
         }
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("${if (invite.isChannel && invite.isBroadcast) "频道" else "群组"} · ${invite.participantsCount} 位成员")
+            Text(ExCommon.members(if (invite.isChannel && invite.isBroadcast) ExSettings.channel else ExSettings.group, invite.participantsCount))
             if (invite.about.isNotBlank()) Text(invite.about)
-            if (invite.requestNeeded) Text("管理员同意后才能加入。")
+            if (invite.requestNeeded) Text(ExCommon.adminApprovalIsRequiredToJoin)
             failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             BusyLine(busy)
         }
@@ -119,7 +119,7 @@ internal fun StickerSetLinkDialog(
     val input = remember(shortName, overrideKey) { inputOverride ?: TLRPC.TL_inputStickerSetShortName().apply { short_name = shortName } }
     val data = rememberPageData(input) {
         withTimeout(LINK_PATIENCE_MS) { sendExpressiveRpc(accountSlot, TLRPC.TL_messages_getStickerSet().apply { stickerset = input; hash = 0 }) } as? TLRPC.TL_messages_stickerSet
-            ?: error("贴纸包不存在或已被删除。")
+            ?: error(ExCommon.stickerPackDoesnTExistOr)
     }
     val pack = data.value
     var installed by remember(pack) { mutableStateOf(pack != null && MediaDataController.getInstance(accountSlot).isStickerPackInstalled(pack.set.id)) }
@@ -128,14 +128,14 @@ internal fun StickerSetLinkDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(24.dp),
-        title = { Text(pack?.set?.title ?: if (emoji) "表情包" else "贴纸包", fontWeight = FontWeight.SemiBold) },
+        title = { Text(pack?.set?.title ?: if (emoji) ExCommon.stickerPack else ExMedia.stickerPack, fontWeight = FontWeight.SemiBold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 PageContent(data) { loaded ->
-                    Text("${loaded.documents.size} 个${if (emoji || loaded.set.emojis) "自定义表情" else "贴纸"} · @${loaded.set.short_name ?: shortName}", style = MaterialTheme.typography.bodySmall)
+                    Text(ExCommon.str(loaded.documents.size, if (emoji || loaded.set.emojis) ExCommon.customEmoji else ExMedia.sticker, loaded.set.short_name ?: shortName), style = MaterialTheme.typography.bodySmall)
                     val emojis = loaded.packs.orEmpty().mapNotNull { it.emoticon?.takeIf { e -> e.isNotBlank() } }.distinct().take(40)
                     if (emojis.isNotEmpty()) Text(emojis.joinToString(" "), style = MaterialTheme.typography.titleMedium)
-                    if (installed) Text("已添加到你的贴纸面板。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    if (installed) Text(ExCommon.addedToYourStickerPanel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
@@ -160,19 +160,19 @@ internal fun StickerSetLinkDialog(
                         } catch (c: CancellationException) {
                             throw c
                         } catch (e: Exception) {
-                            error = failureText(e, if (installed) "没有移除" else "没有添加")
+                            error = failureText(e, if (installed) ExCommon.notRemoved else ExCommon.notAdded)
                         } finally {
                             busy = false
                         }
                     }
                 }
-            ) { Text(if (busy) "处理中…" else if (installed) "移除" else "添加") }
+            ) { Text(if (busy) ExSettings.processing else if (installed) ExCommon.remove else Ex.add) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(Ex.close) } }
     )
 }
 
-private const val UNSURE_LOGIN = "没有等到结果，新设备可能已经登录。请到「已登录的设备」里核对。"
+private val UNSURE_LOGIN: String get() = ExCommon.noResponseReceivedTheNewDevice
 
 /**
  * P2-B1: confirm and accept a desktop / web login whose QR code was just scanned (auth.acceptLoginToken).
@@ -193,7 +193,7 @@ internal fun LoginTokenConfirmDialog(accountSlot: Int, token: ByteArray, onDismi
     AlertDialog(
         onDismissRequest = ::leave,
         shape = RoundedCornerShape(24.dp),
-        title = { Text(if (result != null) "已登录新设备" else "登录电脑版或网页版？", fontWeight = FontWeight.SemiBold) },
+        title = { Text(if (result != null) ExCommon.loggedInOnNewDevice else ExCommon.logInOnDesktopOrWeb, fontWeight = FontWeight.SemiBold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 val auth = result
@@ -202,7 +202,7 @@ internal fun LoginTokenConfirmDialog(accountSlot: Int, token: ByteArray, onDismi
                     Text(listOf(auth.device_model, auth.platform, auth.system_version).filter { !it.isNullOrBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
                     Text(listOf(auth.country, auth.region, auth.ip).filter { !it.isNullOrBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
                 } else {
-                    Text("确认后该设备将登录你的 Telegram 账号，可读取全部消息。仅在你本人扫描了自己电脑上的二维码时才确认。", style = MaterialTheme.typography.bodySmall)
+                    Text(ExCommon.confirmingWillLogThatDeviceInto, style = MaterialTheme.typography.bodySmall)
                 }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
@@ -219,20 +219,20 @@ internal fun LoginTokenConfirmDialog(accountSlot: Int, token: ByteArray, onDismi
                         scope.launch {
                             try {
                                 result = withTimeout(LINK_PATIENCE_MS) { sendExpressiveRpc(accountSlot, TLRPC.TL_auth_acceptLoginToken().apply { this.token = token }) } as? TLRPC.TL_authorization
-                                    ?: error("服务器返回格式异常。")
+                                    ?: error(ExCommon.unexpectedServerResponseFormat)
                                 NotificationCenter.getInstance(accountSlot).postNotificationName(NotificationCenter.newSessionReceived)
                             } catch (_: TimeoutCancellationException) {
                                 error = UNSURE_LOGIN
                             } catch (c: CancellationException) {
                                 throw c
                             } catch (e: Exception) {
-                                error = if (e is ExpressiveRpcException) formatExpressiveRpcError(e, "没有登录成功，二维码可能已过期，请刷新后重新扫描") else failureText(e, "没有登录成功")
+                                error = if (e is ExpressiveRpcException) formatExpressiveRpcError(e, ExCommon.loginFailedQrCodeMayHave) else failureText(e, ExCommon.loginFailed)
                             } finally {
                                 busy = false
                             }
                         }
                     }
-                ) { Text(if (busy) "正在登录…" else "登录") }
+                ) { Text(if (busy) ExCommon.loggingIn else ExAuth.logIn) }
             }
         },
         dismissButton = { if (result == null) TextButton(onClick = ::leave) { Text(Ex.cancel) } }

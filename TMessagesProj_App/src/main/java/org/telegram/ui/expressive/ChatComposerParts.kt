@@ -38,9 +38,9 @@ import org.telegram.messenger.NotificationCenter
 // A call that takes many parameters, such as the colors of a text field, costs the most.
 
 internal fun SendOptions.summary(): String = buildList {
-    if (!notify) add("静音发送")
-    if (!linkPreview) add("无网页预览")
-    if (scheduleDate > 0) add("定时 · ${formatScheduleLabel(scheduleDate)}")
+    if (!notify) add(ExChat.sendWithoutSound)
+    if (!linkPreview) add(ExChat.noWebPreview)
+    if (scheduleDate > 0) add(ExChat.scheduled(formatScheduleLabel(scheduleDate)))
 }.joinToString(" · ")
 
 /** A draft with more than plain text in it is not taken over by itself, since the rest of it would be lost. */
@@ -53,13 +53,13 @@ internal fun CloudDraftBanner(enabled: Boolean, onTake: () -> Unit, onDismiss: (
     ) {
         Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "云端有一份带格式的草稿，放进输入框会去掉格式",
+                ExChat.cloudDraftHasFormattingThatWill,
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSecondaryContainer
             )
-            TextButton(enabled = enabled, onClick = onTake) { Text("放进输入框") }
-            BarButton(ExpressiveIcons.Close, "关闭提示", onClick = onDismiss)
+            TextButton(enabled = enabled, onClick = onTake) { Text(ExChat.insertIntoComposer) }
+            BarButton(ExpressiveIcons.Close, ExChat.dismissNotice, onClick = onDismiss)
         }
     }
 }
@@ -117,11 +117,11 @@ internal fun UnconfirmedSendCard(
     val uncertainFiles = review.needsDiscardConfirmation(draft)
     var confirming by remember(key, draft, review, allowCopy) { mutableStateOf(false) }
     if (confirming) AskDialog(
-        "移除这 ${draft.allAttachments.size} 个附件？", "移除附件",
+        ExChat.removeTheseAttachments(draft.allAttachments.size), ExChat.removeAttachments,
         onAction = { confirming = false; onArrived(draft) }, onDismiss = { confirming = false }, dangerous = true
     ) {
         Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
-            Text("不能确定它们都已经发出。没有发出的，移除后可能找不回来" + if (allowCopy) "，只会留下文字和文件名。" else "。")
+            Text(ExChat.cannotConfirmAllItemsWereSent + if (allowCopy) ExChat.keepingOnlyTextAndFileNames else "。")
             draft.allAttachments.forEachIndexed { index, file -> Text("${index + 1}. ${file.name}") }
         }
     }
@@ -131,7 +131,7 @@ internal fun UnconfirmedSendCard(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
     ) {
         Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 6.dp)) {
-            Text("这条可能没有发出", style = MaterialTheme.typography.labelLarge)
+            Text(ExChat.thisMessageMayNotHaveBeen, style = MaterialTheme.typography.labelLarge)
             review.hint(failed)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             if (draft.text.isNotBlank()) {
                 Text(draft.text, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
@@ -139,10 +139,10 @@ internal fun UnconfirmedSendCard(
             val padding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
             @OptIn(ExperimentalLayoutApi::class)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = { if (uncertainFiles) confirming = true else onArrived(null) }, contentPadding = padding) { Text("已经发出") }
+                TextButton(onClick = { if (uncertainFiles) confirming = true else onArrived(null) }, contentPadding = padding) { Text(ExChat.alreadySent) }
                 if (review.canRestore) {
-                    TextButton(onClick = onPutBack, contentPadding = padding) { Text("放回输入框") }
-                    if (onSendAgain != null) TextButton(onClick = onSendAgain, contentPadding = padding) { Text("再发一次") }
+                    TextButton(onClick = onPutBack, contentPadding = padding) { Text(ExChat.restoreToComposer) }
+                    if (onSendAgain != null) TextButton(onClick = onSendAgain, contentPadding = padding) { Text(ExChat.sendAgain) }
                 }
             }
         }
@@ -167,9 +167,9 @@ internal fun VoiceRecordButton(key: ChatKey, controller: VoiceRecorderController
         modifier = Modifier
             .size(44.dp)
             .semantics {
-                contentDescription = "录制语音"
+                contentDescription = ExChat.recordVoice
                 role = Role.Button
-                onClick(label = "录制语音") { controller.requestAndStartRecording(); true }
+                onClick(label = ExChat.recordVoice) { controller.requestAndStartRecording(); true }
             }
             .then(
                 if (!enabled) Modifier.pointerInput(key) { detectTapGestures { controller.requestAndStartRecording() } }
@@ -239,31 +239,31 @@ internal fun UnsentDialog(
     var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("没有发出的内容") },
+        title = { Text(ExChat.unsentItems) },
         text = {
             Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()), Arrangement.spacedBy(6.dp)) {
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 cloud?.let { written ->
-                    Text("云端草稿", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                    SelectionContainer { Text(written.text.ifEmpty { "没有文字" }) }
-                    if (!written.simple) Text("放进输入框会去掉格式", style = MaterialTheme.typography.bodySmall)
+                    Text(ExChat.cloudDraft, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    SelectionContainer { Text(written.text.ifEmpty { ExChat.noText }) }
+                    if (!written.simple) Text(ExChat.insertingIntoTheComposerWillStrip, style = MaterialTheme.typography.bodySmall)
                     Row {
                         TextButton(enabled = draft.submission.isEmpty(), onClick = {
                             runCatching {
                                 business.checkDraft(written)
                                 mergeNativeDraft(draft, written, allowPlainTextFallback = !written.simple)
-                            }.onSuccess { onDraft(it); onDismiss() }.onFailure { error = failureText(it, "没有放进输入框") }
-                        }) { Text("放进输入框") }
+                            }.onSuccess { onDraft(it); onDismiss() }.onFailure { error = failureText(it, ExChat.couldnTInsertIntoComposer) }
+                        }) { Text(ExChat.insertIntoComposer) }
                         business.clearNativeDraft?.let { clear ->
                             TextButton(onClick = {
                                 runCatching { business.checkDraft(written); clear() }
-                                    .onSuccess { cloud = null; if (copies.isEmpty()) onDismiss() }.onFailure { error = failureText(it, "没有删除") }
-                            }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                                    .onSuccess { cloud = null; if (copies.isEmpty()) onDismiss() }.onFailure { error = failureText(it, ExChat.notDeleted) }
+                            }) { Text(Ex.delete, color = MaterialTheme.colorScheme.error) }
                         }
                     }
                 }
                 if (copies.isNotEmpty()) {
-                    Text("没有确认发出的消息，保留 7 天", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    Text(ExChat.unconfirmedOutgoingMessagesAreKeptFor, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                     copies.forEachIndexed { index, copy ->
                         if (index > 0) HorizontalDivider()
                         SelectionContainer { Text(copy) }
@@ -276,7 +276,7 @@ internal fun UnsentDialog(
                 store.clearSubmittedCopies(key)
                 copies = emptyList()
                 if (cloud == null) onDismiss()
-            }) { Text("全部删除", color = MaterialTheme.colorScheme.error) }
+            }) { Text(ExChat.deleteAll, color = MaterialTheme.colorScheme.error) }
         }),
         confirmButton = { TextButton(onClick = onDismiss) { Text(Ex.close) } }
     )
@@ -295,9 +295,9 @@ internal fun ConfirmSendDialog(
     onDismiss: () -> Unit
 ) {
     val attachments = draft.allAttachments
-    val (title, action) = if (key.isCommentThread) "发布这条评论？" to "发布" else "发送这条消息？" to Ex.send
+    val (title, action) = if (key.isCommentThread) ExChat.postThisComment to ExChat.post else ExChat.sendThisMessage to Ex.send
     AskDialog(
-        title, if (options.scheduleDate > 0) "定时发送" else action, onAction = onConfirm, onDismiss = { if (!busy) onDismiss() },
+        title, if (options.scheduleDate > 0) ExChat.scheduleMessage else action, onAction = onConfirm, onDismiss = { if (!busy) onDismiss() },
         enabled = !busy && restriction == null && review.blockingReason == null
     ) {
         Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -308,12 +308,12 @@ internal fun ConfirmSendDialog(
             if (attachments.size == 1) {
                 CachedMediaContent(attachments.first().media(review[attachments.first().path] ?: PhotoQuality.Standard), audioEnabled = false)
             } else if (attachments.size > 1) {
-                Text("共 ${attachments.size} 个媒体附件：${attachments.joinToString("、") { it.name }}", style = MaterialTheme.typography.bodySmall)
+                Text(ExChat.mediaAttachments(attachments.size, attachments.joinToString("、") { it.name }), style = MaterialTheme.typography.bodySmall)
             }
             if (restriction != null) Text(restriction, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             else attachmentNote(attachments, review)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             if (draft.text.isNotEmpty()) Text(draft.text)
-            if (draft.replyId != 0) Text("作为回复发送", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            if (draft.replyId != 0) Text(ExChat.sendAsReply, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
         }
     }
 }

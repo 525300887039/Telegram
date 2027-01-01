@@ -24,7 +24,7 @@ internal fun LockedReplyBanner(
     val sameTopic = first.topicId == key.topicId
     var opened by remember(key, store) { mutableStateOf(false) }
     var error by remember(first) { mutableStateOf<String?>(null) }
-    TextButton(onClick = { opened = true }) { Text("有 ${replies.size} 条通知回复未发送，点击查看") }
+    TextButton(onClick = { opened = true }) { Text(ExChat.unsentNotificationRepliesTapToView(replies.size)) }
     if (!opened) return
     fun remove() {
         store.removeLockedReply(key.copy(topicId = first.topicId), first)
@@ -34,36 +34,36 @@ internal fun LockedReplyBanner(
     }
     AlertDialog(
         onDismissRequest = { opened = false },
-        title = { Text("未发送的通知回复") },
+        title = { Text(ExChat.unsentNotificationReply) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!sameTopic) Text("这是另一个话题的回复，在这里只能复制。")
+                if (!sameTopic) Text(ExChat.thisReplyBelongsToAnotherTopic)
                 SelectionContainer { Text(first.text) }
-                if (replies.size > 1) TextButton(onClick = { index = (index + 1) % replies.size }) { Text("下一条") }
-                if (draft.hasInput) Text("当前已有草稿。可长按复制，或处理完草稿再放入输入框。")
+                if (replies.size > 1) TextButton(onClick = { index = (index + 1) % replies.size }) { Text(ExChat.next) }
+                if (draft.hasInput) Text(ExChat.youAlreadyHaveADraftLong)
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
         confirmButton = {
             TextButton(enabled = sameTopic && !draft.hasInput, onClick = {
                 runCatching {
-                    check(!store.read(key).hasInput && first in store.lockedReplies(key)) { "草稿或回复已变化，请重新查看。" }
+                    check(!store.read(key).hasInput && first in store.lockedReplies(key)) { ExChat.draftOrReplyChangedPleaseCheck }
                     val restored = draft.copy(text = first.text, replyId = first.replyId, synced = false)
                     onDraft(restored)
-                    check(store.read(key).sameContent(restored) && store.flush()) { "保存失败，通知回复仍在。" }
+                    check(store.read(key).sameContent(restored) && store.flush()) { ExChat.saveFailedNotificationReplyKept }
                     remove()
-                }.onFailure { error = failureText(it, "没有放进输入框") }
-            }) { Text("放入输入框") }
+                }.onFailure { error = failureText(it, ExChat.couldnTInsertIntoComposer) }
+            }) { Text(ExChat.insertIntoComposer2) }
         },
         dismissButton = { Row {
-            TextButton(onClick = ::remove) { Text("丢弃此条") }
-            TextButton(onClick = { opened = false }) { Text("稍后处理") }
+            TextButton(onClick = ::remove) { Text(ExChat.discardThisItem) }
+            TextButton(onClick = { opened = false }) { Text(ExMedia.handleLater) }
         } }
     )
 }
 
 internal fun LocalChatDraft.forInlineQuery(query: String): LocalChatDraft {
-    check(submission.isEmpty() && nextText.isEmpty()) { "目标有待核对的提交，请先处理。" }
+    check(submission.isEmpty() && nextText.isEmpty()) { ExChat.targetHasAPendingSubmissionPlease }
     return LocalChatDraft(text = query, anchor = anchor, offset = offset)
 }
 
@@ -82,14 +82,14 @@ internal fun InlineQueryReplacement(
         else nativeDraftSnapshot(MediaDataController.getInstance(target.account.slot).getDraft(target.dialogId, target.topicId))
     val snapshots = remember(source, request) { runCatching { store.read(target) to cloud() } }
     val (before, native) = snapshots.getOrNull() ?: run {
-        LaunchedEffect(Unit) { onClose("无法读取目标草稿，未替换。") }
+        LaunchedEffect(Unit) { onClose(ExChat.couldnTReadTargetDraftNot) }
         return
     }
     fun applyQuery() {
         runCatching {
-            check(target.account.isActive()) { "账号或锁定状态已变化。" }
+            check(target.account.isActive()) { ExGroup.accountOrLockStateChanged }
             val current = store.read(target)
-            check(current.sameContent(before) && cloud() == native) { "目标草稿已变化，请重新选择。" }
+            check(current.sameContent(before) && cloud() == native) { ExChat.targetDraftChangedPleaseSelectAgain }
             val next = current.forInlineQuery(request.query)
             if (here) onApplyHere(next) else {
                 val destination = checkNotNull(peer)
@@ -97,24 +97,24 @@ internal fun InlineQueryReplacement(
                 store.write(target, next)
                 if (!store.flush()) {
                     store.write(target, current)
-                    error("保存失败，已保留原稿。")
+                    error(ExChat.saveFailedOriginalDraftKept)
                 }
                 open(ChatSelection(source.account, destination.dialogId, destination.name, destination.kind,
                     destination.avatarFile, initialTopicId = destination.topicId))
             }
-        }.fold({ onClose("已填入行内查询内容") }, { onClose(failureText(it, "没有替换草稿")) })
+        }.fold({ onClose(ExChat.insertedInlineQuery) }, { onClose(failureText(it, ExChat.couldnTReplaceDraft)) })
     }
     if (before.submission.isNotEmpty() || before.nextText.isNotEmpty()) {
-        LaunchedEffect(Unit) { onClose("目标有待核对的提交，请先处理。") }
+        LaunchedEffect(Unit) { onClose(ExChat.targetHasAPendingSubmissionPlease) }
     } else if (!before.hasInput && native.empty) {
         LaunchedEffect(Unit) { applyQuery() }
     } else {
         AlertDialog(
             onDismissRequest = { onClose(null) },
-            title = { Text("替换已有草稿？") },
-            text = { Text("${peer?.name ?: "当前会话"}已有输入。替换后只填入以下查询，原有格式、附件和引用将移除。\n${request.query.take(180)}") },
-            confirmButton = { TextButton(onClick = ::applyQuery) { Text("替换草稿") } },
-            dismissButton = { TextButton(onClick = { onClose(null) }) { Text("保留原稿") } }
+            title = { Text(ExChat.replaceExistingDraft) },
+            text = { Text(ExChat.alreadyHasInputReplacingItWill(peer?.name ?: ExChat.currentChat, request.query.take(180))) },
+            confirmButton = { TextButton(onClick = ::applyQuery) { Text(ExChat.replaceDraft) } },
+            dismissButton = { TextButton(onClick = { onClose(null) }) { Text(ExChat.keepDraft) } }
         )
     }
 }

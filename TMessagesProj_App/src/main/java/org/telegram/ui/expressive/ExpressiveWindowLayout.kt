@@ -142,13 +142,13 @@ internal fun ExpressiveNavRail(
         header?.invoke()
         // A phone that lies on its side has less height than the items take.
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), Arrangement.spacedBy(4.dp), Alignment.CenterHorizontally) {
-            if (onSearch != null) item(searching, ExpressiveIcons.Search, "搜索", onClick = onSearch)
+            if (onSearch != null) item(searching, ExpressiveIcons.Search, Ex.search, onClick = onSearch)
             item(selected == HomeTab.Chats, ExpressiveIcons.Chat, HomeTab.Chats.label, enabled = tabsEnabled || selected == HomeTab.Chats) { onSelectTab(HomeTab.Chats) }
             item(selected == HomeTab.Contacts, ExpressiveIcons.Contacts, HomeTab.Contacts.label, enabled = tabsEnabled || selected == HomeTab.Contacts) { onSelectTab(HomeTab.Contacts) }
             item(selected == HomeTab.Settings, ExpressiveIcons.Settings, HomeTab.Settings.label, enabled = tabsEnabled || selected == HomeTab.Settings) { onSelectTab(HomeTab.Settings) }
             if (onOpenSavedMessages != null) {
                 HorizontalDivider(Modifier.padding(vertical = 6.dp).width(36.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-                item(savedMessagesSelected, ExpressiveIcons.Bookmark, "收藏", about = "收藏消息", onClick = onOpenSavedMessages)
+                item(savedMessagesSelected, ExpressiveIcons.Bookmark, ExDialogs.saved, about = Ex.savedMessages, onClick = onOpenSavedMessages)
             }
         }
         if (note != null) Text(

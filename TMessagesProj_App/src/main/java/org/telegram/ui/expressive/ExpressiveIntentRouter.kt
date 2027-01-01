@@ -446,15 +446,15 @@ internal fun parseExpressiveUri(uri: Uri?): ExpressiveIncomingAction? {
 
 /** P1-5: resolves t.me/+<phone> links through contacts.resolvePhone. */
 internal suspend fun resolvePhoneSelection(account: DialogAccount, phone: String): ChatSelection {
-    check(account.isCurrent()) { "当前账号状态已切换，请重试。" }
+    check(account.isCurrent()) { ExCommon.accountStateChangedPleaseTryAgain }
     val res = sendExpressiveRpc(account.slot, TLRPC.TL_contacts_resolvePhone().apply { this.phone = phone }) as? TLRPC.TL_contacts_resolvedPeer
-        ?: error("未找到该手机号对应的 Telegram 用户。")
+        ?: error(ExCommon.noTelegramUserFoundForThis)
     val controller = MessagesController.getInstance(account.slot)
     controller.putUsers(res.users, false)
     controller.putChats(res.chats, false)
-    val userId = (res.peer as? TLRPC.TL_peerUser)?.user_id ?: error("未找到该手机号对应的 Telegram 用户。")
+    val userId = (res.peer as? TLRPC.TL_peerUser)?.user_id ?: error(ExCommon.noTelegramUserFoundForThis)
     val user = controller.getUser(userId)
-    return buildSelectionFromPeer(account, userId, user, "用户 $userId")
+    return buildSelectionFromPeer(account, userId, user, ExGroup.user(userId))
 }
 
 private fun buildSelectionFromPeer(
@@ -472,7 +472,7 @@ private fun buildSelectionFromPeer(
         else -> PeerKind.Group
     }
     val title = if (kind == PeerKind.Self) {
-        "收藏消息"
+        Ex.savedMessages
     } else {
         DialogObject.getDialogTitle(peer).ifBlank { fallbackTitle }
     }
@@ -513,7 +513,7 @@ private suspend fun resolveDialogSelectionByIdInternal(
 ): ChatSelection? {
     if (dialogId == 0L || !account.isCurrent()) return null
     if (dialogId == account.userId) {
-        return ChatSelection(account, account.userId, "收藏消息", PeerKind.Self, null, initialAnchorId = anchorMessageId)
+        return ChatSelection(account, account.userId, Ex.savedMessages, PeerKind.Self, null, initialAnchorId = anchorMessageId)
     }
     val controller = MessagesController.getInstance(account.slot)
     if (isSecretDialog(dialogId)) {
@@ -540,7 +540,7 @@ private suspend fun resolveDialogSelectionByIdInternal(
     }
     if (peer == null) peer = fetchMissingPeer(account, dialogId)
     if (peer == null) return null
-    val fallback = if (dialogId > 0L) "用户 $dialogId" else "会话 ${-dialogId}"
+    val fallback = if (dialogId > 0L) ExGroup.user(dialogId) else ExCommon.chat(-dialogId)
     return buildSelectionFromPeer(account, dialogId, peer, fallback, anchorMessageId)
 }
 
@@ -548,26 +548,26 @@ internal suspend fun checkExpressiveInvite(
     account: DialogAccount,
     hash: String
 ): Pair<ChatSelection?, ExpressiveInvitePreview?> {
-    check(account.isCurrent()) { "当前账号状态已切换，请重试。" }
+    check(account.isCurrent()) { ExCommon.accountStateChangedPleaseTryAgain }
     val cleanHash = hash.trim()
-    require(cleanHash.isNotEmpty()) { "无效的邀请链接。" }
+    require(cleanHash.isNotEmpty()) { ExCommon.invalidInviteLink }
     val req = TLRPC.TL_messages_checkChatInvite().apply { this.hash = cleanHash }
     val res = sendExpressiveRpc(account.slot, req)
     val controller = MessagesController.getInstance(account.slot)
     if (res is TLRPC.TL_chatInviteAlready) {
-        val chat = res.chat ?: error("未能获取群组或频道信息。")
+        val chat = res.chat ?: error(ExCommon.couldnTFetchGroupOrChannel)
         controller.putChat(chat, false)
-        return buildSelectionFromPeer(account, -chat.id, chat, chat.title.orEmpty().ifBlank { "会话 ${chat.id}" }) to null
+        return buildSelectionFromPeer(account, -chat.id, chat, chat.title.orEmpty().ifBlank { ExCommon.chat(chat.id) }) to null
     }
     if (res is TLRPC.TL_chatInvitePeek) {
-        val chat = res.chat ?: error("未能获取预览信息。")
+        val chat = res.chat ?: error(ExCommon.couldnTFetchPreviewInfo)
         controller.putChat(chat, false)
-        return buildSelectionFromPeer(account, -chat.id, chat, chat.title.orEmpty().ifBlank { "会话 ${chat.id}" }) to null
+        return buildSelectionFromPeer(account, -chat.id, chat, chat.title.orEmpty().ifBlank { ExCommon.chat(chat.id) }) to null
     }
     if (res is TLRPC.TL_chatInvite) {
         return null to ExpressiveInvitePreview(
             hash = cleanHash,
-            title = res.title.orEmpty().ifBlank { "群组/频道" },
+            title = res.title.orEmpty().ifBlank { ExCommon.groupChannel },
             about = res.about.orEmpty(),
             participantsCount = res.participants_count,
             isChannel = res.channel,
@@ -575,19 +575,19 @@ internal suspend fun checkExpressiveInvite(
             requestNeeded = res.request_needed
         )
     }
-    error("无法识别的邀请链接响应。")
+    error(ExCommon.unrecognizedInviteLinkResponse)
 }
 
 internal suspend fun importExpressiveInvite(
     account: DialogAccount,
     hash: String
 ): ChatSelection? {
-    check(account.isCurrent()) { "当前账号状态已切换，请重试。" }
+    check(account.isCurrent()) { ExCommon.accountStateChangedPleaseTryAgain }
     val req = TLRPC.TL_messages_importChatInvite().apply { this.hash = hash.trim() }
     val res = sendExpressiveRpc(account.slot, req)
-    if (res is TLRPC.TL_chatInviteJoinResultWebView) error("需要先在机器人的小程序里完成验证，暂时不能在这里加入。")
+    if (res is TLRPC.TL_chatInviteJoinResultWebView) error(ExCommon.verificationInTheBotSMini)
     val chat = takeJoinedChat(account.slot, (res as? TLRPC.TL_chatInviteJoinResultOk)?.updates ?: res as? TLRPC.Updates) ?: return null
-    return buildSelectionFromPeer(account, -chat.id, chat, chat.title.orEmpty().ifBlank { "会话 ${chat.id}" })
+    return buildSelectionFromPeer(account, -chat.id, chat, chat.title.orEmpty().ifBlank { ExCommon.chat(chat.id) })
 }
 
 /** Takes the chat that [updates] say was joined into the list of chats. Null if they name none. */

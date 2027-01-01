@@ -81,7 +81,7 @@ internal fun nativeDownload(key: ChatKey, message: CachedMessage): MediaTransfer
     val loader = FileLoader.getInstance(key.account.slot)
     val name = FileLoader.getAttachFileName(attachment)
     fun checkIdentity() {
-        check(key.account.isActive()) { "请先解锁或重新打开账号。" }
+        check(key.account.isActive()) { ExChat.pleaseUnlockOrReopenYourAccount }
     }
     return MediaTransfer(
         state = {
@@ -92,7 +92,7 @@ internal fun nativeDownload(key: ChatKey, message: CachedMessage): MediaTransfer
             checkIdentity()
             val fresh = loadCachedMessage(key, message.id)
             checkIdentity()
-            check(fresh != null && downloadAttachment(fresh, key.account.slot)?.let { FileLoader.getAttachFileName(it) } == name) { "媒体已变化或不可用，请刷新。" }
+            check(fresh != null && downloadAttachment(fresh, key.account.slot)?.let { FileLoader.getAttachFileName(it) } == name) { ExChat.mediaChangedOrIsUnavailablePlease }
             val freshSource = fresh.source!!
             val parent = resolveFileRefParent(key.account.slot, freshSource)
             // P1-8: view-once / timed media lands in the cache dir instead of the persistent media dirs.
@@ -122,11 +122,11 @@ internal suspend fun cancelActiveUpload(
 ) {
     val fresh = reload()
     check(fresh != null && sameOutgoingSubmission(message, fresh, MessageObject.MESSAGE_SEND_STATE_SENDING)) {
-        "发送状态已变化，请刷新核对。"
+        ExChat.sendStatusChangedPleaseRefreshTo
     }
     val source = checkNotNull(fresh.source)
     check(!attempt.isUploaded && !attempt.isFailed && sender.getUploadAttempt(fresh.id, key.dialogId, source.random_id) === attempt) {
-        "本次上传已结束，请核对消息状态。"
+        ExChat.uploadFinishedPleaseVerifyMessageStatus
     }
     sender.cancelSendingMessage(MessageObject(key.account.slot, source, false, false))
 }
@@ -145,14 +145,14 @@ internal suspend fun cancelActiveUpload(
     val state = remember(attempt, revision) {
         when {
             attempt.isUploaded -> TransferState(uploaded = true)
-            attempt.isFailed -> TransferState(error = "上传已停止，请核对原消息的发送状态。")
+            attempt.isFailed -> TransferState(error = ExChat.uploadStoppedPleaseVerifyTheOriginal)
             else -> TransferState(true, attempt.progress.takeIf { it > 0f })
         }
     }
     key(attempt) {
         val transfer = MediaTransfer({ state }, {}, {
             fun checkIdentity() {
-                check(key.account.isActive()) { "请先解锁或重新打开账号。" }
+                check(key.account.isActive()) { ExChat.pleaseUnlockOrReopenYourAccount }
             }
             checkIdentity()
             cancelActiveUpload(key, message, sender, attempt) {
@@ -198,7 +198,7 @@ internal val LocalTransferTap = compositionLocalOf<TransferTap?> { null }
         scope.launch {
             try { if (cancel) latest.cancel() else latest.start() }
             catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-            catch (failure: Exception) { failed = true; onFailure(failureText(failure, if (cancel) "没有停下来" else "没有开始")) }
+            catch (failure: Exception) { failed = true; onFailure(failureText(failure, if (cancel) ExChat.couldnTStop else ExChat.notStarted)) }
             finally { busy = false; confirm = false; onRefresh() }
         }
     }
@@ -211,8 +211,8 @@ internal val LocalTransferTap = compositionLocalOf<TransferTap?> { null }
         if (upload) confirm = true else action(cancel = state.running)
     }
     if (confirm && state.running) AskDialog(
-        "停止发送？", "停止发送", onAction = { action(true) }, onDismiss = { if (!busy) confirm = false }, dangerous = true, enabled = !busy
-    ) { Text("这条消息会删除。如果已经交给了服务器，可能停不下来。") }
+        ExChat.stopSending2, ExChat.stopSending, onAction = { action(true) }, onDismiss = { if (!busy) confirm = false }, dangerous = true, enabled = !busy
+    ) { Text(ExChat.thisMessageWillBeDeletedIf) }
 }
 
 @Composable
@@ -225,14 +225,14 @@ private fun TransferOnPicture(state: TransferState, badge: TransferBadge, upload
     val percent = state.fraction?.takeUnless { upload && it <= 0f }?.let { "${(it * 100).toInt()}%" }.orEmpty()
     val label = when {
         state.running -> percent
-        failed -> "重试"
+        failed -> Ex.retry
         else -> badge.size
     }
     val description = when {
-        state.uploaded -> "等待确认"
-        state.running -> transferLabel(upload, state.fraction) + " · 点按取消"
-        failed -> "下载失败，点按重试"
-        else -> "下载 ${badge.size}"
+        state.uploaded -> ExChat.waitingForConfirmation
+        state.running -> transferLabel(upload, state.fraction) + ExChat.tapToCancel
+        failed -> ExChat.downloadFailedTapToRetry
+        else -> ExChat.download(badge.size)
     }.trim()
     val ink = if (badge.onPicture) Color.White else MaterialTheme.colorScheme.onPrimary
     Surface(
@@ -270,7 +270,7 @@ private data class ResolvedTransferTarget(
                     val total = (args.getOrNull(2) as? Number)?.toLong() ?: 0
                     TransferState(true, if (total > 0) (done.toDouble() / total).toFloat().coerceIn(0f, 1f) else null)
                 }
-                NotificationCenter.fileLoadFailed -> if (args.getOrNull(1) == 1) TransferState() else TransferState(error = "下载已停止，可重试下载。")
+                NotificationCenter.fileLoadFailed -> if (args.getOrNull(1) == 1) TransferState() else TransferState(error = ExChat.downloadStoppedTapToRetry)
                 else -> TransferState()
             }
         }
@@ -281,10 +281,10 @@ private data class ResolvedTransferTarget(
 }
 
 internal fun transferLabel(upload: Boolean, fraction: Float?): String = when {
-    upload && (fraction == null || fraction <= 0f) -> "等待上传进度"
-    upload && fraction != null && fraction >= 1f -> "等待上传确认"
-    fraction == null -> "下载中 · 等待进度"
-    else -> (if (upload) "上传中" else "下载中") + " ${(fraction * 100).toInt()}%"
+    upload && (fraction == null || fraction <= 0f) -> ExChat.waitingForUploadProgress
+    upload && fraction != null && fraction >= 1f -> ExChat.waitingForUploadConfirmation
+    fraction == null -> ExChat.downloadingWaitingForProgress
+    else -> (if (upload) ExChat.uploading else ExMedia.downloading) + " ${(fraction * 100).toInt()}%"
 }
 
 @Composable internal fun NativeMessageTransfer(

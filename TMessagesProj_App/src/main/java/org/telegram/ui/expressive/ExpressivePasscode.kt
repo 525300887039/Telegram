@@ -98,9 +98,9 @@ internal fun ExpressivePasscodeGate(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !biometrics) return
         runCatching {
             val prompt = android.hardware.biometrics.BiometricPrompt.Builder(ctx)
-                .setTitle("解锁 Telegram Expressive")
-                .setSubtitle("验证生物识别以继续使用")
-                .setNegativeButton("使用密码", ctx.mainExecutor) { _, _ -> }
+                .setTitle(ExSettings.unlockTelegramExpressive)
+                .setSubtitle(ExSettings.verifyBiometricsToContinue)
+                .setNegativeButton(ExSettings.usePassword, ctx.mainExecutor) { _, _ -> }
                 .build()
             prompt.authenticate(
                 CancellationSignal(),
@@ -129,7 +129,7 @@ internal fun ExpressivePasscodeGate(
         input = ""
         SharedConfig.increaseBadPasscodeTries()
         wait = currentPasscodeRetrySeconds()
-        error = "密码错误，请重试"
+        error = ExSettings.incorrectPasswordPleaseTryAgain
     }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -139,21 +139,21 @@ internal fun ExpressivePasscodeGate(
                 Arrangement.spacedBy(14.dp), Alignment.CenterHorizontally
             ) {
                 Icon(ExpressiveIcons.Shield, contentDescription = null, Modifier.size(36.dp), tint = MaterialTheme.colorScheme.primary)
-                Text("应用已锁定", style = MaterialTheme.typography.titleLarge)
+                Text(ExSettings.appLocked, style = MaterialTheme.typography.titleLarge)
                 SecretField(
                     input, { next ->
                         input = if (pin) next.filter(Char::isDigit).take(PIN_LENGTH) else next.take(64)
                         error = null
                         if (pin && input.length == PIN_LENGTH) submit()
                     },
-                    if (pin) "PIN 码" else "密码", Modifier.focusRequester(rememberTypingFocus(wait == 0)), digits = pin, enabled = wait == 0, onDone = ::submit
+                    if (pin) ExSettings.pin else ExSettings.password, Modifier.focusRequester(rememberTypingFocus(wait == 0)), digits = pin, enabled = wait == 0, onDone = ::submit
                 )
-                (if (wait > 0) "密码错误次数过多，请 ${waitText(wait)}后再试。" else error)?.let {
+                (if (wait > 0) ExSettings.tooManyIncorrectPasswordAttemptsTry(waitText(wait)) else error)?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
                 // Digits are tried as soon as there are enough of them.
-                if (!pin) Button(::submit, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = wait == 0 && input.isNotEmpty(), shape = RoundedCornerShape(16.dp)) { Text("解锁") }
-                if (biometrics && wait == 0) TextButton({ triggerBiometric(context) }) { Text("使用生物识别解锁") }
+                if (!pin) Button(::submit, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = wait == 0 && input.isNotEmpty(), shape = RoundedCornerShape(16.dp)) { Text(ExSettings.unlock) }
+                if (biometrics && wait == 0) TextButton({ triggerBiometric(context) }) { Text(ExSettings.unlockWithBiometrics) }
             }
         }
     }

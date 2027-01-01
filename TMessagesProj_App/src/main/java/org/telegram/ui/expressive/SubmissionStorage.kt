@@ -28,7 +28,7 @@ internal fun hasStoredSubmission(
     val secret = DialogObject.isEncryptedDialog(key.dialogId)
     for (table in outgoingTables) {
         val cursor = db.queryFinalized(
-            "SELECT mid, send_state, data FROM $table WHERE uid = ? AND (mid IN (?, ?) OR " +
+            "SELECT mid, send_state, data FROM ${table} WHERE uid = ? AND (mid IN (?, ?) OR " +
                 "mid IN (SELECT mid FROM randoms_v2 WHERE random_id = ? AND uid = ? AND mid > 0))",
             key.dialogId, localId, serverId.takeIf { it > 0 } ?: localId, randomId, key.dialogId
         )
@@ -71,7 +71,7 @@ internal fun submissionFailure(db: SQLiteDatabase, key: ChatKey, token: String, 
 
     var failed: SubmissionFailure? = null
     for (table in outgoingTables) {
-        val cursor = db.queryFinalized("SELECT send_state, data FROM $table WHERE uid = ? AND mid = ?", key.dialogId, entry.localId)
+        val cursor = db.queryFinalized("SELECT send_state, data FROM ${table} WHERE uid = ? AND mid = ?", key.dialogId, entry.localId)
         try {
             if (!cursor.next()) continue
             if (failed != null || cursor.intValue(0) != MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) return null
@@ -106,7 +106,7 @@ internal suspend fun submissionFailures(key: ChatKey, token: String, entries: Li
 /** A queued upload or failed, retryable message still owns its recording or document. */
 internal fun queuedAttachmentPaths(db: SQLiteDatabase, userId: Long): Set<String> = buildSet {
     for (table in outgoingTables) {
-        val cursor = db.queryFinalized("SELECT data FROM $table WHERE mid < 0 AND send_state != 0")
+        val cursor = db.queryFinalized("SELECT data FROM ${table} WHERE mid < 0 AND send_state != 0")
         try {
             while (cursor.next()) {
                 val row = cursor.outgoingMessage(0, userId)

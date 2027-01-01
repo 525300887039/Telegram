@@ -78,7 +78,7 @@ internal fun ChosenNames(names: List<String>, modifier: Modifier = Modifier, ena
         InputChip(
             selected = true, onClick = { onRemove(index) }, enabled = enabled, shape = RoundedCornerShape(12.dp),
             label = { Text(name, Modifier.widthIn(max = 160.dp), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            trailingIcon = { Icon(ExpressiveIcons.Close, contentDescription = "移除 $name", modifier = Modifier.size(16.dp)) }
+            trailingIcon = { Icon(ExpressiveIcons.Close, contentDescription = ExMedia.remove(name), modifier = Modifier.size(16.dp)) }
         )
     }
 }

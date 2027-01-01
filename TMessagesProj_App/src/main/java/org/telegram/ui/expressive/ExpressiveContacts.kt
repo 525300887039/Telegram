@@ -28,8 +28,8 @@ import java.text.Collator
 import java.util.Locale
 
 internal enum class ContactSort(val label: String) {
-    LastSeen("最近上线"),
-    Name("姓名")
+    LastSeen(ExProfile.lastSeen),
+    Name(ExProfile.name)
 }
 
 /** [status] says in words when they were here last, and [lastSeen] as a number to compare. */
@@ -46,7 +46,7 @@ internal data class ContactRow(
     val last: String = "",
     val avatarFile: File? = null
 ) {
-    val about: String get() = if (lastSeen == 0 && username.isNotEmpty()) "@$username" else status
+    val about: String get() = if (lastSeen == 0 && username.isNotEmpty()) "@${username}" else status
 
     /** As one of those that a search of the chats finds. */
     fun found() = GlobalSearchPeer(userId, name, about, PeerKind.User, avatarFile)
@@ -104,7 +104,7 @@ private fun readContacts(account: DialogAccount, contacts: List<TLRPC.TL_contact
         // First of all, because it is what turns "recently" into a number.
         val status = LocaleController.formatUserStatus(account.slot, user, online)
         ContactRow(
-            user.id, DialogObject.getDialogTitle(user).ifBlank { "没有名字" }, UserObject.getPublicUsername(user).orEmpty(), user.phone.orEmpty(),
+            user.id, DialogObject.getDialogTitle(user).ifBlank { ExProfile.noName }, UserObject.getPublicUsername(user).orEmpty(), user.phone.orEmpty(),
             status, lastSeenOrder(user.status?.expires ?: 0, online[0]), online[0], user.first_name.orEmpty(), user.last_name.orEmpty(), localAvatarFile(account.slot, user)
         )
     }
@@ -169,7 +169,7 @@ internal fun ExpressiveContactsTab(
     onAddContact: () -> Unit,
     onOpen: (ChatSelection) -> Unit
 ) {
-    if (account == null) PageNote("登录后，联系人会显示在这里。")
+    if (account == null) PageNote(ExProfile.yourContactsWillAppearHereAfter)
     else key(account.key) { AccountContacts(account, views.getOrPut(account.key) { ContactListView() }, onAddContact, onOpen) }
 }
 
@@ -187,7 +187,7 @@ private fun AccountContacts(account: DialogAccount, view: ContactListView, onAdd
     val contacts = rememberContacts(account, view.known)
     SideEffect { view.known = contacts }
 
-    syncing?.let { ChatNote(if (it) "正在同步通讯录…" else "没有读取通讯录的权限，不能同步。", failed = !it) { syncing = null } }
+    syncing?.let { ChatNote(if (it) ExProfile.syncingContacts else ExProfile.contactsPermissionDeniedCannotSync, failed = !it) { syncing = null } }
     ExpressiveContactsBody(
         contacts = contacts,
         view = view,
@@ -250,12 +250,12 @@ internal fun ExpressiveContactsBody(
         ) {
             if (sorted.isEmpty()) item("none") {
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                    PageNote("还没有联系人")
-                    FilledTonalButton(onAddContact, shape = RoundedCornerShape(16.dp)) { Text("添加联系人") }
+                    PageNote(ExProfile.noContactsYet)
+                    FilledTonalButton(onAddContact, shape = RoundedCornerShape(16.dp)) { Text(ExProfile.addContact) }
                 }
             }
             items(sorted, key = { it.userId }) { contact ->
-                ContactLine(contact, Modifier.combinedClickable(onLongClickLabel = "联系人操作", onLongClick = { heldId = contact.userId }) { onOpen(contact) })
+                ContactLine(contact, Modifier.combinedClickable(onLongClickLabel = ExProfile.contactActions, onLongClick = { heldId = contact.userId }) { onOpen(contact) })
             }
         }
     }
@@ -290,7 +290,7 @@ private fun HeldContact(contact: ContactRow, actions: ContactActions, onClose: (
     var step by rememberSaveable { mutableStateOf(HeldStep.Menu) }
     when (step) {
         HeldStep.Menu -> ActionMenu(contact.name, onClose) {
-            ActionItem(ExpressiveIcons.Shield, "发起私密聊天") { onClose(); actions.secretChat(contact) }
+            ActionItem(ExpressiveIcons.Shield, ExProfile.startSecretChat) { onClose(); actions.secretChat(contact) }
             ActionItem(ExpressiveIcons.Edit, Ex.edit) { step = HeldStep.Edit }
             ActionItem(ExpressiveIcons.Delete, Ex.delete, MaterialTheme.colorScheme.error) { step = HeldStep.Delete }
         }
@@ -300,17 +300,17 @@ private fun HeldContact(contact: ContactRow, actions: ContactActions, onClose: (
             val name = splitContactName(first, last)
             val changed = first != contact.first || last != contact.last
             AskDialog(
-                "编辑联系人", Ex.save, enabled = changed && name != null, onDismiss = askingToLeave(changed, onClose),
+                ExProfile.editContact, Ex.save, enabled = changed && name != null, onDismiss = askingToLeave(changed, onClose),
                 onAction = { name?.let { actions.rename(contact, it.first, it.second) }; onClose() }
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FormField("名字", first, { first = it.take(64) })
-                    FormField("姓氏（可选）", last, { last = it.take(64) })
+                    FormField(ExProfile.firstName, first, { first = it.take(64) })
+                    FormField(ExProfile.lastNameOptional, last, { last = it.take(64) })
                 }
             }
         }
         HeldStep.Delete -> AskDialog(
-            "删除「${contact.name}」？", Ex.delete, onAction = { onClose(); actions.delete(contact) }, onDismiss = onClose, dangerous = true
-        ) { Text("聊天记录会保留。") }
+            ExProfile.delete(contact.name), Ex.delete, onAction = { onClose(); actions.delete(contact) }, onDismiss = onClose, dangerous = true
+        ) { Text(ExProfile.chatHistoryWillBeKept) }
     }
 }

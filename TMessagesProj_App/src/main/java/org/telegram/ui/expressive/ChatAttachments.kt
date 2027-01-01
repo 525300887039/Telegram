@@ -87,8 +87,8 @@ internal data class DraftAttachment(
         title = name,
         detail = AndroidUtilities.formatFileSize(bytes) + " · " + when (kind) {
             MediaKind.Photo -> quality.label
-            MediaKind.Gif -> "动图"
-            else -> "原文件"
+            MediaKind.Gif -> ExMedia.gif
+            else -> ExMedia.originalFile2
         },
         file = File(path),
         image = if (kind == MediaKind.Photo || kind == MediaKind.Gif) File(path) else null,
@@ -166,14 +166,14 @@ internal suspend fun importAttachment(context: Context, key: ChatKey, uri: Uri, 
     } catch (error: Throwable) {
         file.delete()
         if (error is java.io.IOException && AndroidUtilities.isENOSPC(error)) {
-            throw IllegalStateException("设备存储空间不足，原草稿已保留。请释放空间后重试。", error)
+            throw IllegalStateException(ExMedia.notEnoughStorageSpaceOriginalDraft, error)
         }
         throw error
     }
 }
 
 private suspend fun copyAttachment(context: Context, key: ChatKey, uri: Uri, kind: MediaKind, file: File): DraftAttachment {
-    require(uri.scheme == "content") { "请选择系统文件提供器中的文件。" }
+    require(uri.scheme == "content") { ExMedia.selectAFileFromTheSystem }
     require(kind in listOf(MediaKind.Photo, MediaKind.Video, MediaKind.Gif, MediaKind.Document))
     val resolver = context.contentResolver
     val mime = resolver.getType(uri)?.takeIf { it.length <= 128 && it.matches(Regex("[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+")) }
@@ -184,25 +184,25 @@ private suspend fun copyAttachment(context: Context, key: ChatKey, uri: Uri, kin
         MediaKind.Video -> "video/"
         else -> ""
     }
-    require(mime.startsWith(type)) { "所选文件类型不匹配。" }
+    require(mime.startsWith(type)) { ExMedia.selectedFileTypeDoesnTMatch }
     val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
         if (it.moveToFirst()) it.getString(0) else null
-    }.orEmpty().replace(Regex("[\\p{Cntrl}/\\\\]"), "_").take(200).ifBlank { "附件" }
+    }.orEmpty().replace(Regex("[\\p{Cntrl}/\\\\]"), "_").take(200).ifBlank { ExMedia.attachment2 }
     val dir = checkNotNull(file.parentFile)
-    check(dir.mkdirs() || dir.isDirectory) { "无法创建附件目录，请检查设备存储空间后重试。" }
+    check(dir.mkdirs() || dir.isDirectory) { ExMedia.couldnTCreateAttachmentsDirectoryCheck }
     val maxBytes = maxAttachmentBytesForAccount(key.account.slot)
     resolver.openInputStream(uri)?.use { input -> file.outputStream().use { output ->
-        input.copySynced(output) { soFar -> require(soFar < maxBytes) { "附件超过当前账号上限（${maxBytes / (1024L * 1024L)} MiB），请压缩后重试。" } }
-    } } ?: error("无法读取所选文件。")
-    require(file.length() > 0) { "不能发送空文件。" }
+        input.copySynced(output) { soFar -> require(soFar < maxBytes) { ExMedia.attachmentExceedsThisAccountSLimit(maxBytes / (1024L * 1024L)) } }
+    } } ?: error(ExMedia.couldnTReadSelectedFile)
+    require(file.length() > 0) { ExMedia.cannotSendAnEmptyFile }
     return DraftAttachment(file.absolutePath, name, mime, kind, file.length())
 }
 
 internal fun validateAttachment(context: Context, key: ChatKey, attachment: DraftAttachment) {
     val file = File(attachment.path)
     val maxBytes = maxAttachmentBytesForAccount(key.account.slot)
-    require(file.canonicalFile.parentFile == attachmentDirectory(context, key).canonicalFile) { "附件不属于当前会话。" }
-    require(file.isFile && file.length() == attachment.bytes && attachment.bytes in 1 until maxBytes) { "附件已移除或超出大小限制，请重新选择。" }
+    require(file.canonicalFile.parentFile == attachmentDirectory(context, key).canonicalFile) { ExMedia.attachmentDoesnTBelongToThe }
+    require(file.isFile && file.length() == attachment.bytes && attachment.bytes in 1 until maxBytes) { ExMedia.attachmentWasRemovedOrExceedsSize }
     require(attachment.kind in listOf(MediaKind.Photo, MediaKind.Video, MediaKind.Gif, MediaKind.Document, MediaKind.Voice))
 }
 
@@ -277,7 +277,7 @@ internal suspend fun attachmentSendParams(
     if (attachment.kind == MediaKind.Photo) photoSendProblem(quality, files)?.let { error(it) }
     val kind = if (quality == PhotoQuality.Original) MediaKind.Document else attachment.kind
     val captionLimit = serverCaptionLimit(key.account.slot)
-    require(draft.text.length <= captionLimit) { "媒体说明最多 $captionLimit 字符，草稿保留。" }
+    require(draft.text.length <= captionLimit) { ExMedia.captionCanBeAtMostCharacters(captionLimit) }
     val result = withContext(Dispatchers.Main) { textSendParams(key, draft, reply, top, token, options) }
     result.message = null
     result.caption = draft.text
@@ -291,15 +291,15 @@ internal suspend fun attachmentSendParams(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: OutOfMemoryError) {
-            throw IllegalStateException("内存不足，原草稿已保留。请稍后重试。", failure)
+            throw IllegalStateException(ExMedia.outOfMemoryOriginalDraftKept, failure)
         } catch (failure: Exception) {
             val reason = if (AndroidUtilities.isENOSPC(failure)) {
-                "设备存储空间不足，原草稿已保留。请释放空间后重试。"
+                ExMedia.notEnoughStorageSpaceOriginalDraft
             } else {
-                "无法保存图片，原草稿已保留。请检查设备存储空间后重试。"
+                ExMedia.couldnTSavePhotoOriginalDraft
             }
             throw IllegalStateException(reason, failure)
-        } ?: error("图片无法解码，原草稿已保留。请重新选择图片。")
+        } ?: error(ExMedia.couldnTDecodeImageOriginalDraft)
         result.sendingHighQuality = sharp
     } else {
         result.document = TLRPC.TL_document().apply {
@@ -322,7 +322,7 @@ internal suspend fun attachmentSendParams(
                     duration = durationSec
                     if (!isOpus) {
                         flags = flags or 1
-                        title = "语音录音"
+                        title = ExMedia.voiceRecording
                     }
                     if (wf != null) {
                         flags = flags or 4
@@ -336,7 +336,7 @@ internal suspend fun attachmentSendParams(
                     val width = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                     val height = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
                     val millis = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0
-                    require(width > 0 && height > 0 && millis > 0) { "无法识别视频，请作为文件发送。" }
+                    require(width > 0 && height > 0 && millis > 0) { ExMedia.couldnTRecognizeVideoPleaseSend }
                     val rotation = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
                     attributes.add(TLRPC.TL_documentAttributeVideo().apply {
                         w = if (rotation % 180 == 0) width else height; h = if (rotation % 180 == 0) height else width
@@ -408,12 +408,12 @@ internal fun LocalChatDraft.canAppendSelection(kind: MediaKind): Boolean = when 
 
 /** What to say if more was picked than there is [room] for. */
 internal fun tooManyPicked(picked: Int, room: Int): String? =
-    if (picked <= room) null else "一次最多发送 $MAX_DRAFT_ATTACHMENTS 个附件，已加入前 $room 个。"
+    if (picked <= room) null else ExMedia.atMostAttachmentsCanBeSent(MAX_DRAFT_ATTACHMENTS, room)
 
 @Composable
 internal fun ConfirmAttachmentReplacement(original: LocalChatDraft, onReplace: () -> Unit, onCancel: () -> Unit) =
-    AskDialog("替换已选的附件？", "替换", onAction = onReplace, onDismiss = onCancel) {
-        Text("会移除已选的 ${original.allAttachments.size} 个附件，文字和回复会保留。\n" +
+    AskDialog(ExMedia.replaceSelectedAttachments, ExMedia.replace, onAction = onReplace, onDismiss = onCancel) {
+        Text(ExMedia.thisWillRemoveSelectedAttachmentsText(original.allAttachments.size) +
             original.allAttachments.joinToString("、") { it.name }.take(180))
     }
 
@@ -461,8 +461,8 @@ internal fun rememberAttachmentPickerController(
         selecting = true
         error = null
         try {
-            val drafts = checkNotNull(store) { "无法保存草稿，拍摄原件已保留。" }
-            val name = checkNotNull(capture.uri.lastPathSegment) { "无法识别拍摄文件。" }
+            val drafts = checkNotNull(store) { ExMedia.couldnTSaveDraftCapturedOriginal }
+            val name = checkNotNull(capture.uri.lastPathSegment) { ExMedia.couldnTRecognizeCapturedFile }
             if (drafts.hasCaptureReceipt(key.cameraTarget, name)) {
                 capture.onConsumed()
                 return
@@ -471,7 +471,7 @@ internal fun rememberAttachmentPickerController(
             val imported = importAttachment(context, key, capture.uri, kind)
             val next = try {
                 currentCoroutineContext().ensureActive()
-                check(captureAllowed() && unchanged(original)) { "账号或草稿已变化，拍摄内容未加入。" }
+                check(captureAllowed() && unchanged(original)) { ExMedia.accountOrDraftChangedCapturedMedia }
                 drafts.commitCapture(key, original, name, imported)
             } catch (failure: Exception) {
                 // Only this attempt's private copy can be released. The camera owns the original.
@@ -488,7 +488,7 @@ internal fun rememberAttachmentPickerController(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            error = failureText(failure, "没有加入拍摄的内容")
+            error = failureText(failure, ExMedia.capturedMediaWasnTAdded)
         } finally {
             selecting = false
         }
@@ -500,28 +500,28 @@ internal fun rememberAttachmentPickerController(
     if (recoveredCapture != null && recoveredCapture.needsDecision && !selecting) {
         var later by remember(recoveredCapture) { mutableStateOf(false) }
         if (later || !draft.canAddCapture()) {
-            TextButton(enabled = draft.canAddCapture(), onClick = { later = false }) { Text("有拍摄内容待处理") }
+            TextButton(enabled = draft.canAddCapture(), onClick = { later = false }) { Text(ExMedia.capturedMediaPending) }
         } else AlertDialog(
             onDismissRequest = { later = true },
-            title = { Text("将拍摄内容加入当前草稿？") },
-            text = { Text((error ?: "拍摄期间草稿或页面已变化，请核对后再加入。") + "\n" + draft.text.take(120)) },
-            confirmButton = { TextButton(onClick = { scope.launch { addCapture(recoveredCapture, draft) } }) { Text("加入草稿") } },
+            title = { Text(ExMedia.addCapturedMediaToTheCurrent) },
+            text = { Text((error ?: ExMedia.draftOrScreenChangedDuringCapture) + "\n" + draft.text.take(120)) },
+            confirmButton = { TextButton(onClick = { scope.launch { addCapture(recoveredCapture, draft) } }) { Text(ExMedia.addToDraft) } },
             dismissButton = { Row {
-                TextButton(onClick = recoveredCapture.onConsumed) { Text("丢弃拍摄内容") }
-                TextButton(onClick = { later = true }) { Text("稍后处理") }
+                TextButton(onClick = recoveredCapture.onConsumed) { Text(ExMedia.discardCapture) }
+                TextButton(onClick = { later = true }) { Text(ExMedia.handleLater) }
             } }
         )
     }
     fun choose(kind: MediaKind, original: LocalChatDraft) {
         val pick = picker ?: return
         if (!unchanged(original) || original.submission.isNotEmpty()) {
-            error = "草稿已变化，请重新选择。"
+            error = ExMedia.draftChangedPleaseSelectAgain
             return
         }
         val existing = if (original.canAppendSelection(kind)) original.allAttachments else emptyList()
         val room = MAX_DRAFT_ATTACHMENTS - existing.size
         if (room <= 0) {
-            say("一次最多发送 $MAX_DRAFT_ATTACHMENTS 个附件。")
+            say(ExMedia.youCanSendAtMostAttachments(MAX_DRAFT_ATTACHMENTS))
             return
         }
         selecting = true
@@ -531,18 +531,18 @@ internal fun rememberAttachmentPickerController(
             try {
                 val picked = pick(kind)
                 if (picked.isEmpty()) return@launch
-                check(unchanged(original)) { "草稿已变化，所选附件未加入。" }
+                check(unchanged(original)) { ExMedia.draftChangedSelectedAttachmentsWerenT }
                 for (uri in picked.take(room)) {
                     imported.add(importAttachment(context, key, uri, pickedKind(kind, context.contentResolver.getType(uri))))
                 }
-                check(unchanged(original)) { "草稿已变化，所选附件未加入。" }
+                check(unchanged(original)) { ExMedia.draftChangedSelectedAttachmentsWerenT }
                 update(current.withAttachments(existing + imported))
                 imported.clear() // The draft owns these files now.
                 tooManyPicked(picked.size, room)?.let(say)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                error = failureText(failure, "没有读出所选的文件")
+                error = failureText(failure, ExMedia.couldnTReadSelectedFile2)
             } finally {
                 releaseDraftAttachmentFiles(imported)
                 selecting = false
@@ -570,14 +570,14 @@ internal fun rememberAttachmentPickerController(
                 scope.launch {
                     try {
                         check(current.canAddCapture()) {
-                            if (current.allAttachments.size >= MAX_DRAFT_ATTACHMENTS) "一次最多发送 $MAX_DRAFT_ATTACHMENTS 个附件。"
-                            else "拍的内容不能和文件或录音一起发，请先移除它们。"
+                            if (current.allAttachments.size >= MAX_DRAFT_ATTACHMENTS) ExMedia.youCanSendAtMostAttachments(MAX_DRAFT_ATTACHMENTS)
+                            else ExMedia.capturedMediaCanTBeSent
                         }
                         cameraCapturer(key, isVideo, current)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
-                        error = failureText(failure, "没有拍成")
+                        error = failureText(failure, ExMedia.captureFailed)
                     } finally {
                         selecting = false
                     }
@@ -594,7 +594,7 @@ internal fun rememberAttachmentPickerController(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    error = failureText(failure, "没有打开这个文件")
+                    error = failureText(failure, ExChat.couldnTOpenThisFile)
                 }
             }
         },

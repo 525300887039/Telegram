@@ -23,7 +23,7 @@ internal data class DialogFolder(
 /** Folder chip text. The number is the count of chats with unread messages, so say so ("全部 · 95 未读"). */
 internal fun folderChipLabel(folder: DialogFolder): String =
     (if (folder.locked) "🔒 " else "") +
-        if (folder.unreadCount > 0) "${folder.title} · ${folder.unreadCount} 未读" else folder.title
+        if (folder.unreadCount > 0) ExDialogs.unread(folder.title, folder.unreadCount) else folder.title
 
 internal fun formatDialogPreview(
     message: TLRPC.Message,
@@ -47,7 +47,7 @@ internal fun shownDraft(draft: TLRPC.DraftMessage?, lastDate: Int, unread: Int, 
 }
 
 internal data class DialogAccount(val slot: Int, val userId: Long, val loginTime: Int = 0) {
-    val key: String get() = "$slot:$userId:$loginTime"
+    val key: String get() = "${slot}:${userId}:${loginTime}"
     fun isCurrent(): Boolean = UserConfig.getInstance(slot).let { it.clientUserId == userId && it.loginTime == loginTime }
 
     companion object {
@@ -83,19 +83,19 @@ internal data class DialogRow(
     val forum: Boolean get() = badgeUnit == DialogBadgeUnit.Topics
     val pendingForum: Boolean get() = badgeUnit == DialogBadgeUnit.UnknownTopics
     val unreadBadgeDescription: String get() = when (badgeUnit) {
-        DialogBadgeUnit.Items -> "$count 条未读"
-        DialogBadgeUnit.Topics -> "$count 个话题未读"
-        DialogBadgeUnit.UnknownTopics -> "有未读消息，话题尚未加载完整"
+        DialogBadgeUnit.Items -> ExDialogs.unread2(count)
+        DialogBadgeUnit.Topics -> ExDialogs.unreadTopics(count)
+        DialogBadgeUnit.UnknownTopics -> ExDialogs.unreadMessagesTopicsNotFullyLoaded
     }
     val mentionBadgeDescription: String get() = when (badgeUnit) {
-        DialogBadgeUnit.Items -> "$mentions 条提及"
-        DialogBadgeUnit.Topics -> "$mentions 个话题提到你"
-        DialogBadgeUnit.UnknownTopics -> "有消息提到你，话题尚未加载完整"
+        DialogBadgeUnit.Items -> ExDialogs.mentions(mentions)
+        DialogBadgeUnit.Topics -> ExDialogs.topicsMentionYou(mentions)
+        DialogBadgeUnit.UnknownTopics -> ExDialogs.mentionsYouTopicsNotFullyLoaded
     }
     val reactionBadgeDescription: String get() = when (badgeUnit) {
-        DialogBadgeUnit.Items -> "$unreadReactions 个未读回应"
-        DialogBadgeUnit.Topics -> "$unreadReactions 个话题有新回应"
-        DialogBadgeUnit.UnknownTopics -> "有新回应，话题尚未加载完整"
+        DialogBadgeUnit.Items -> ExDialogs.unreadReactions(unreadReactions)
+        DialogBadgeUnit.Topics -> ExDialogs.topicsHaveNewReactions(unreadReactions)
+        DialogBadgeUnit.UnknownTopics -> ExDialogs.newReactionsTopicsNotFullyLoaded
     }
 
     /** True while the row carries any badge that marking the chat as read takes away. */
@@ -110,7 +110,7 @@ internal data class DialogSubtitle(val text: String, val highlight: Boolean, val
 internal fun buildDialogSubtitle(row: DialogRow): DialogSubtitle = when {
     row.typing.isNotBlank() -> DialogSubtitle(row.typing, highlight = true)
     row.draft.isNotBlank() -> DialogSubtitle(row.draft.replace('\n', ' '), highlight = false, prefix = Ex.draftPrefix)
-    else -> DialogSubtitle(row.preview, highlight = false, prefix = row.senderPrefix.takeIf { it.isNotBlank() }?.let { "$it：" }.orEmpty())
+    else -> DialogSubtitle(row.preview, highlight = false, prefix = row.senderPrefix.takeIf { it.isNotBlank() }?.let { "${it}：" }.orEmpty())
 }
 
 internal fun resolveDialogOutState(

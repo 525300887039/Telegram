@@ -168,10 +168,10 @@ internal class ChatSearchState {
             throw cancelled
         } catch (failure: Exception) {
             if (pending === request) {
-                val label = if (request.pinnedOnly) "置顶列表加载失败" else "搜索没有成功"
+                val label = if (request.pinnedOnly) ExChat.failedToLoadPinnedMessages else ExDialogs.searchFailed
                 error = when ((failure as? ExpressiveRpcException)?.rpcText) {
-                    "CHAT_ADMIN_REQUIRED", "CHANNEL_PRIVATE", "CHAT_FORBIDDEN", "USER_BANNED_IN_CHANNEL" -> "当前账号无权查看这些消息。"
-                    "FROM_PEER_INVALID", "USER_ID_INVALID" -> "发送人资料不可用，请重新选择。"
+                    "CHAT_ADMIN_REQUIRED", "CHANNEL_PRIVATE", "CHAT_FORBIDDEN", "USER_BANNED_IN_CHANNEL" -> ExChat.thisAccountDoesnTHavePermission
+                    "FROM_PEER_INVALID", "USER_ID_INVALID" -> ExChat.senderInfoIsUnavailablePleaseSelect
                     else -> failureText(failure, label)
                 }
             }

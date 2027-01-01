@@ -21,9 +21,9 @@ import java.io.IOException
 
 /** The networks that files come by themselves on, each with a switch of its own. DownloadController keeps them under [key] and [chosenKey]. */
 internal enum class DownloadNetwork(val label: String, private val key: String, private val chosenKey: String) {
-    Mobile("移动网络", "mobilePreset", "currentMobilePreset"),
+    Mobile(ExSettings.mobileData, "mobilePreset", "currentMobilePreset"),
     Wifi("Wi-Fi", "wifiPreset", "currentWifiPreset"),
-    Roaming("漫游", "roamingPreset", "currentRoamingPreset");
+    Roaming(ExSettings.roaming, "roamingPreset", "currentRoamingPreset");
 
     fun preset(controller: DownloadController): DownloadController.Preset = when (this) {
         Mobile -> controller.mobilePreset
@@ -76,22 +76,22 @@ internal fun ExpressiveDataStorageScreen(accountSlot: Int, onOpenProxy: () -> Un
         CacheLine(accountSlot, note)
         CacheLimitLine()
         val proxy = SharedConfig.currentProxy
-        SettingsLine("代理", value = if (SharedConfig.isProxyEnabled() && proxy != null) "${proxy.address}:${proxy.port}" else "关闭", onClick = onOpenProxy)
-        SettingsHeading("保留时间")
+        SettingsLine(ExSettings.proxy, value = if (SharedConfig.isProxyEnabled() && proxy != null) "${proxy.address}:${proxy.port}" else Ex.close, onClick = onOpenProxy)
+        SettingsHeading(ExSettings.retentionPeriod)
         KeepMediaLines(accountSlot)
         AutoDownloadLines(accountSlot)
-        SettingsHeading("播放和下载")
+        SettingsHeading(ExSettings.playbackDownloads)
         var stream by remember { mutableStateOf(SharedConfig.streamMedia) }
-        SwitchLine("边下边播", stream) { SharedConfig.toggleStreamMedia(); stream = SharedConfig.streamMedia }
+        SwitchLine(ExSettings.streamWhileDownloading, stream) { SharedConfig.toggleStreamMedia(); stream = SharedConfig.streamMedia }
         var boost by remember { mutableIntStateOf(SharedConfig.downloadSpeedBoostMode) }
-        MenuLine("下载加速", DOWNLOAD_BOOSTS.keys.toList(), boost, { DOWNLOAD_BOOSTS[it].orEmpty() }) { SharedConfig.setDownloadSpeedBoostMode(it); boost = it }
+        MenuLine(ExSettings.downloadAcceleration, DOWNLOAD_BOOSTS.keys.toList(), boost, { DOWNLOAD_BOOSTS[it].orEmpty() }) { SharedConfig.setDownloadSpeedBoostMode(it); boost = it }
     }
 }
 
 private val DOWNLOAD_BOOSTS = linkedMapOf(
-    SharedConfig.DOWNLOAD_SPEED_BOOST_NONE to "关闭",
-    SharedConfig.DOWNLOAD_SPEED_BOOST_AVERAGE to "均衡",
-    SharedConfig.DOWNLOAD_SPEED_BOOST_EXTREME to "极速"
+    SharedConfig.DOWNLOAD_SPEED_BOOST_NONE to Ex.close,
+    SharedConfig.DOWNLOAD_SPEED_BOOST_AVERAGE to ExSettings.balanced,
+    SharedConfig.DOWNLOAD_SPEED_BOOST_EXTREME to ExSettings.extreme
 )
 
 /** What the files of all chats take up, and the way to give it back. */
@@ -117,17 +117,17 @@ private fun CacheLine(accountSlot: Int, note: MutableState<ActionNote?>) {
     val total = known?.values?.sum() ?: 0L
     val clearable = !busy && !shared && total > 0L
     SettingsLine(
-        "缓存",
+        ExSettings.cache,
         about = when {
-            shared -> "登录了多个账号时不能清理，以免删掉其他账号的文件。"
-            !busy && known == null -> "没能统计大小"
+            shared -> ExSettings.cannotClearWhileMultipleAccountsAre
+            !busy && known == null -> ExSettings.couldnTCalculateSize
             else -> ""
         },
         value = if (known != null) AndroidUtilities.formatFileSize(total) else "",
         end = {
             if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
             else if (known == null) TextButton({ busy = true; scope.launch { scan() } }) { Text(Ex.retry) }
-            else TextButton({ asking = true }, enabled = clearable) { Text("清理") }
+            else TextButton({ asking = true }, enabled = clearable) { Text(ExSettings.clear) }
         },
         onClick = if (clearable) ({ asking = true }) else null
     )
@@ -140,7 +140,7 @@ private fun CacheLine(accountSlot: Int, note: MutableState<ActionNote?>) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                note.value = ActionNote(failureText(failure, "缓存没有清理完"), failed = true)
+                note.value = ActionNote(failureText(failure, ExSettings.cacheCleanupIncomplete), failed = true)
             }
             scan()
         }
@@ -153,7 +153,7 @@ private fun ClearCacheDialog(sizes: Map<CacheBucket, Long>, onDismiss: () -> Uni
     val there = remember(sizes) { CacheBucket.entries.filter { (sizes[it] ?: 0L) > 0L } }
     var chosen by remember(there) { mutableStateOf(there.toSet()) }
     val bytes = chosen.sumOf { sizes[it] ?: 0L }
-    AskDialog("清理缓存", "清理 ${AndroidUtilities.formatFileSize(bytes)}", onAction = { onClear(chosen) }, onDismiss = onDismiss, dangerous = true, enabled = bytes > 0L) {
+    AskDialog(ExSettings.clearCache, ExSettings.clear2(AndroidUtilities.formatFileSize(bytes)), onAction = { onClear(chosen) }, onDismiss = onDismiss, dangerous = true, enabled = bytes > 0L) {
         Column {
             there.forEach { bucket ->
                 val on = bucket in chosen
@@ -166,7 +166,7 @@ private fun ClearCacheDialog(sizes: Map<CacheBucket, Long>, onDismiss: () -> Uni
                     Text(AndroidUtilities.formatFileSize(sizes[bucket] ?: 0L), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            Text("待发送的文件和正在下载的文件不会动。清理后，有的文件可能无法重新下载。", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
+            Text(ExSettings.pendingUploadsAndActiveDownloadsWon, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -183,17 +183,17 @@ private fun AutoDownloadLines(accountSlot: Int) {
     ChatBarTools {
         Box {
             var open by remember { mutableStateOf(false) }
-            BarButton(ExpressiveIcons.MoreVert, "更多") { open = true }
-            PageMenu(open, { open = false }) { DropdownMenuItem({ Text("恢复自动下载的默认设置") }, { open = false; resetting = true }) }
+            BarButton(ExpressiveIcons.MoreVert, ExSettings.more) { open = true }
+            PageMenu(open, { open = false }) { DropdownMenuItem({ Text(ExSettings.resetAutoDownloadDefaults) }, { open = false; resetting = true }) }
         }
     }
-    SettingsHeading("自动下载")
+    SettingsHeading(ExSettings.autoDownload)
     DownloadNetwork.entries.forEach { network ->
         SwitchLine(network.label, on.getValue(network)) { network.turn(accountSlot, it); changes++ }
     }
-    if (resetting) AskDialog("恢复自动下载的默认设置？", Ex.reset, onAction = {
+    if (resetting) AskDialog(ExSettings.resetAutoDownloadSettingsToDefaults, Ex.reset, onAction = {
         resetting = false
         DownloadNetwork.entries.forEach { it.reset(accountSlot) }
         changes++
-    }, onDismiss = { resetting = false }) { Text("移动网络、Wi-Fi 和漫游时自动下载什么，都会恢复默认。") }
+    }, onDismiss = { resetting = false }) { Text(ExSettings.autoDownloadSettingsForMobileData) }
 }

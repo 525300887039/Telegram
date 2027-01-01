@@ -19,27 +19,27 @@ internal enum class HomeTab {
 }
 
 internal enum class ManageSection(val label: String) {
-    Members("成员"),
-    Requests("加入申请"),
-    Topics("话题"),
+    Members(ExProfile.members),
+    Requests(ExCommon.joinRequests),
+    Topics(ExCommon.topics),
     /** P2-B4: title / about / username / slow mode / auto-delete / default rights / delete. */
-    Settings("资料与设置"),
+    Settings(Ex.groupSettings),
     /** P2-B4: exported invite links. */
-    Invites("邀请链接")
+    Invites(Ex.inviteLinks)
 }
 
 internal enum class SettingsSubSection(val title: String) {
-    Notifications("通知与声音"),
-    Privacy("隐私与安全"),
+    Notifications(ExCommon.notificationsAndSounds),
+    Privacy(ExCommon.privacyAndSecurity),
     /** How the app looks as well. */
-    Chat("外观与聊天"),
-    AdFilter("广告过滤管理"),
-    DataStorage("数据与存储"),
-    Sessions("已登录的设备"),
-    Proxy("代理"),
-    Folders("文件夹"),
-    EditProfile("编辑个人资料"),
-    Language("语言")
+    Chat(ExCommon.appearanceChats),
+    AdFilter(ExSettings.adFilterManagement),
+    DataStorage(ExCommon.dataAndStorage),
+    Sessions(ExCommon.activeSessions),
+    Proxy(ExSettings.proxy),
+    Folders(ExCommon.folders),
+    EditProfile(ExCommon.editProfile),
+    Language(ExCommon.language)
 }
 
 /** One visit to a chat. The message or the search that it begins with is for the arrival: whoever comes back finds the chat as they left it. */

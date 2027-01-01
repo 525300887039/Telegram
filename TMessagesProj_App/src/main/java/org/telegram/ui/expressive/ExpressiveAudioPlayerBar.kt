@@ -60,11 +60,11 @@ private fun readGlobalAudioState(): GlobalAudioState {
     val obj = mc.playingMessageObject ?: return GlobalAudioState()
     val voice = obj.isVoice || obj.isRoundVideo
     val title = when {
-        obj.isMusic -> listOf(obj.musicTitle, obj.musicAuthor).filter { !it.isNullOrBlank() }.joinToString(" · ").ifBlank { "音频" }
+        obj.isMusic -> listOf(obj.musicTitle, obj.musicAuthor).filter { !it.isNullOrBlank() }.joinToString(" · ").ifBlank { ExMedia.audio }
         else -> {
             val c = MessagesController.getInstance(obj.currentAccount)
             val from = obj.fromChatId.let { id -> if (id > 0) c.getUser(id) else c.getChat(-id) }
-            "语音 · " + DialogObject.getDialogTitle(from).ifBlank { "未知发送者" }
+            ExMedia.voice + DialogObject.getDialogTitle(from).ifBlank { ExMedia.unknownSender }
         }
     }
     return GlobalAudioState(
@@ -172,7 +172,7 @@ internal fun NativeMessageAudioPlayer(accountSlot: Int, source: TLRPC.Message, m
     val total = formatClock(if (isThis) global.durationSec else messageObject.duration.toInt())
     val bars = remember(media.waveform, source.id) { if (isVoice) decodeTelegramWaveform(media.waveform, source.id) else emptyList() }
     PlayerRow(
-        label = if (isThis && global.playing) "暂停" else "播放",
+        label = if (isThis && global.playing) ExMedia.pause else ExMedia.play,
         playing = isThis && global.playing,
         onToggle = {
             if (isThis && global.playing) mc.pauseMessage(mc.playingMessageObject)
@@ -180,7 +180,7 @@ internal fun NativeMessageAudioPlayer(accountSlot: Int, source: TLRPC.Message, m
             else playWithQueue(accountSlot, messageObject, queue)
         },
         title = if (isVoice) null else media.title,
-        time = if (isThis) "${formatClock(global.positionSec)} / $total" else total,
+        time = if (isThis) "${formatClock(global.positionSec)} / ${total}" else total,
         modifier = Modifier.widthIn(max = 280.dp),
         speed = if (isThis) formatPlaybackSpeed(global.speed) else null,
         onSpeed = { mc.setPlaybackSpeed(!isVoice, nextPlaybackSpeed(global.speed)) },
@@ -219,14 +219,14 @@ internal fun ExpressiveAudioPlayerBar(modifier: Modifier = Modifier, onOpenMessa
     if (!state.active) return
     val mc = MediaController.getInstance()
     Column {
-        OngoingBar(MaterialTheme.colorScheme.secondaryContainer, "回到这条消息", { onOpenMessage(state.accountSlot, state.dialogId, state.messageId) }, modifier) {
-            BarButton(if (state.playing) ExpressiveIcons.Pause else ExpressiveIcons.Play, if (state.playing) "暂停" else "播放") {
+        OngoingBar(MaterialTheme.colorScheme.secondaryContainer, ExMedia.jumpToMessage, { onOpenMessage(state.accountSlot, state.dialogId, state.messageId) }, modifier) {
+            BarButton(if (state.playing) ExpressiveIcons.Pause else ExpressiveIcons.Play, if (state.playing) ExMedia.pause else ExMedia.play) {
                 mc.playingMessageObject?.let { if (state.playing) mc.pauseMessage(it) else mc.playMessage(it) }
             }
             Text(state.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
-            if (state.hasNext) BarButton(ExpressiveIcons.SkipNext, "下一首") { mc.playNextMessage() }
+            if (state.hasNext) BarButton(ExpressiveIcons.SkipNext, ExMedia.nextTrack) { mc.playNextMessage() }
             TextButton(onClick = { mc.setPlaybackSpeed(!state.isVoice, nextPlaybackSpeed(state.speed)) }) { Text(formatPlaybackSpeed(state.speed), color = LocalContentColor.current) }
-            BarButton(ExpressiveIcons.Close, "停止播放") { mc.cleanupPlayer(true, true) }
+            BarButton(ExpressiveIcons.Close, ExMedia.stopPlayback) { mc.cleanupPlayer(true, true) }
         }
         LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth().height(2.dp))
     }

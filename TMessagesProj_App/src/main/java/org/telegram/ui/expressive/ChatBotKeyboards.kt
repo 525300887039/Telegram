@@ -82,10 +82,10 @@ internal fun extractInlineKeyboard(markup: TLRPC.ReplyMarkup?): List<List<Inline
                 )
                 is TL_keyboard.TL_inlineButtonTypeCopy -> InlineButtonAction.CopyText(t.copy_text.orEmpty())
                 is TL_keyboard.TL_inlineButtonTypeUserProfile -> InlineButtonAction.UserProfile(t.user_id)
-                is TL_keyboard.TL_inlineButtonTypeGame -> InlineButtonAction.Unsupported("暂不支持内置游戏按钮")
-                is TL_keyboard.TL_inlineButtonTypeBuy -> InlineButtonAction.Unsupported("当前独立版暂不支持应用内支付按钮")
-                is TL_keyboard.TL_inlineButtonTypeDisabled -> InlineButtonAction.Unsupported("该按钮当前不可用")
-                else -> InlineButtonAction.Unsupported("暂不支持该内联按钮类型")
+                is TL_keyboard.TL_inlineButtonTypeGame -> InlineButtonAction.Unsupported(ExChat.inlineGameButtonsArenTSupported)
+                is TL_keyboard.TL_inlineButtonTypeBuy -> InlineButtonAction.Unsupported(ExChat.inAppPaymentButtonsArenT)
+                is TL_keyboard.TL_inlineButtonTypeDisabled -> InlineButtonAction.Unsupported(ExChat.thisButtonIsCurrentlyUnavailable)
+                else -> InlineButtonAction.Unsupported(ExChat.thisInlineButtonTypeIsnT)
             }
             InlineKeyboardButtonItem(label, action)
         }
@@ -112,16 +112,16 @@ internal fun resolveActiveReplyKeyboard(messages: List<CachedMessage>): ActiveRe
                     when (btn.type) {
                         null, is TL_keyboard.TL_buttonTypeDefault -> ReplyKeyboardButtonItem(label, isSupported = true)
                         is TL_keyboard.TL_buttonTypeRequestPhone ->
-                            ReplyKeyboardButtonItem(label, isSupported = false, unsupportedHint = "暂不支持一键发送手机号")
+                            ReplyKeyboardButtonItem(label, isSupported = false, unsupportedHint = ExChat.oneTapPhoneNumberSharingIsn)
                         is TL_keyboard.TL_buttonTypeRequestGeoLocation ->
-                            ReplyKeyboardButtonItem(label, isSupported = false, unsupportedHint = "暂不支持发送实时定位")
+                            ReplyKeyboardButtonItem(label, isSupported = false, unsupportedHint = ExChat.liveLocationSharingIsnTSupported)
                         is TL_keyboard.TL_buttonTypeRequestPoll ->
-                            ReplyKeyboardButtonItem(label, isSupported = false, unsupportedHint = "暂不支持创建投票快捷按钮")
+                            ReplyKeyboardButtonItem(label, isSupported = false, unsupportedHint = ExChat.pollCreationKeyboardButtonsArenT)
                         is TL_keyboard.TL_buttonTypeRequestPeer ->
-                            ReplyKeyboardButtonItem(label, isSupported = false, unsupportedHint = "暂不支持选择对话分享给机器人")
+                            ReplyKeyboardButtonItem(label, isSupported = false, unsupportedHint = ExChat.selectingChatsToShareWithBots)
                         is TL_keyboard.TL_buttonTypeSimpleWebView ->
-                            ReplyKeyboardButtonItem(label, isSupported = false, unsupportedHint = "暂不支持内置网页快捷按钮")
-                        else -> ReplyKeyboardButtonItem(label, isSupported = false, unsupportedHint = "暂不支持该快捷键盘按钮")
+                            ReplyKeyboardButtonItem(label, isSupported = false, unsupportedHint = ExChat.webAppKeyboardButtonsArenT)
+                        else -> ReplyKeyboardButtonItem(label, isSupported = false, unsupportedHint = ExChat.thisKeyboardButtonIsnTSupported)
                     }
                 }
                 buttons.takeIf { it.isNotEmpty() }
@@ -147,7 +147,7 @@ internal sealed interface UrlAuthOutcome {
 }
 
 internal suspend fun nativeRequestUrlAuth(target: ChatKey, messageId: Int, buttonId: Int, url: String): UrlAuthOutcome {
-    check(permissionIdentityValid(target)) { "账号已切换，请重试。" }
+    check(permissionIdentityValid(target)) { ExChat.accountSwitchedPleaseTryAgain }
     val controller = MessagesController.getInstance(target.account.slot)
     val peer = controller.getInputPeer(target.dialogId) ?: return UrlAuthOutcome.Open(url)
     val req = TLRPC.TL_messages_requestUrlAuth().apply {
@@ -175,7 +175,7 @@ internal suspend fun nativeRequestUrlAuth(target: ChatKey, messageId: Int, butto
 }
 
 internal suspend fun nativeAcceptUrlAuth(target: ChatKey, messageId: Int, ask: UrlAuthOutcome.Ask, allowWrite: Boolean): String {
-    check(permissionIdentityValid(target)) { "账号已切换，请重试。" }
+    check(permissionIdentityValid(target)) { ExChat.accountSwitchedPleaseTryAgain }
     val controller = MessagesController.getInstance(target.account.slot)
     val peer = controller.getInputPeer(target.dialogId) ?: return ask.url
     val req = TLRPC.TL_messages_acceptUrlAuth().apply {
@@ -191,7 +191,7 @@ internal suspend fun nativeAcceptUrlAuth(target: ChatKey, messageId: Int, ask: U
 
 /** P1-6: SwitchInline query text; prefers the via_bot that produced the message. */
 internal fun buildSwitchInlineQuery(botUsername: String?, query: String): String =
-    if (!botUsername.isNullOrBlank()) "@$botUsername $query" else query
+    if (!botUsername.isNullOrBlank()) "@${botUsername} ${query}" else query
 
 internal fun determineChatBottomBarMode(
     isUnjoinedPublicChannel: Boolean,
@@ -218,9 +218,9 @@ internal suspend fun nativeSendBotCallback(
     messageId: Int,
     data: ByteArray
 ): BotCallbackResult {
-    check(permissionIdentityValid(target)) { "账号已切换，请重试。" }
+    check(permissionIdentityValid(target)) { ExChat.accountSwitchedPleaseTryAgain }
     val controller = MessagesController.getInstance(target.account.slot)
-    val peer = controller.getInputPeer(target.dialogId) ?: error("会话目标不可用。")
+    val peer = controller.getInputPeer(target.dialogId) ?: error(ExChat.chatTargetIsUnavailable)
     val req = TLRPC.TL_messages_getBotCallbackAnswer().apply {
         this.peer = peer
         this.msg_id = messageId
@@ -231,7 +231,7 @@ internal suspend fun nativeSendBotCallback(
     }
     val res = withTimeout(12_000L) { sendExpressiveRpc(target.account.slot, req) }
     val answer = res as? TLRPC.TL_messages_botCallbackAnswer
-        ?: error("未能解析机器人响应。")
+        ?: error(ExChat.couldnTParseBotResponse)
     return BotCallbackResult(
         message = answer.message?.trim()?.takeIf { it.isNotEmpty() },
         alert = answer.alert,
@@ -240,23 +240,23 @@ internal suspend fun nativeSendBotCallback(
 }
 
 internal suspend fun nativeJoinPublicChannel(target: ChatKey): String {
-    check(permissionIdentityValid(target)) { "账号已切换，请重试。" }
-    check(target.dialogId < 0L) { "当前不是群组或频道会话。" }
+    check(permissionIdentityValid(target)) { ExChat.accountSwitchedPleaseTryAgain }
+    check(target.dialogId < 0L) { ExChat.notAGroupOrChannelChat }
     val controller = MessagesController.getInstance(target.account.slot)
     val channelId = -target.dialogId
-    val inputChannel = controller.getInputChannel(channelId) ?: error("频道参数不可用。")
+    val inputChannel = controller.getInputChannel(channelId) ?: error(ExChat.channelParametersUnavailable)
     val req = TLRPC.TL_channels_joinChannel().apply { channel = inputChannel }
     val wasMegagroup = controller.getChat(channelId)?.megagroup == true
     val res = try {
         withTimeout(15_000L) { sendExpressiveRpc(target.account.slot, req) }
     } catch (err: ExpressiveRpcException) {
         when {
-            err.rpcText.contains("INVITE_REQUEST_SENT") -> return "已提交加入申请，请等待管理员审批"
+            err.rpcText.contains("INVITE_REQUEST_SENT") -> return ExChat.joinRequestSentPleaseWaitFor
             err.rpcText.contains("USER_ALREADY_PARTICIPANT") -> {
                 runCatching { controller.loadFullChat(channelId, 0, true) }
-                return "你已加入该会话"
+                return ExChat.youJoinedThisChat
             }
-            else -> throw IllegalStateException(failureText(err, "加入失败"))
+            else -> throw IllegalStateException(failureText(err, ExChat.failedToJoin))
         }
     }
     when (res) {
@@ -265,7 +265,7 @@ internal suspend fun nativeJoinPublicChannel(target: ChatKey): String {
         }
         is TLRPC.TL_chatInviteJoinResultWebView -> {
             controller.putUsers(res.users, false)
-            return "该频道需要通过小程序验证后加入"
+            return ExChat.thisChannelRequiresVerificationViaA
         }
         is TLRPC.Updates -> {
             controller.processUpdates(res, false)
@@ -275,7 +275,7 @@ internal suspend fun nativeJoinPublicChannel(target: ChatKey): String {
     val center = NotificationCenter.getInstance(target.account.slot)
     center.postNotificationName(NotificationCenter.dialogsNeedReload)
     center.postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_CHAT)
-    return if (wasMegagroup) "已加入群组" else "已订阅频道"
+    return if (wasMegagroup) ExChat.joinedGroup else ExChat.subscribedToChannel
 }
 
 /** An allowed media send may still be in a chat that forbids plain text. */
@@ -310,14 +310,14 @@ internal fun inlineResultSendKind(result: TLRPC.BotInlineResult): MediaKind? = w
 internal suspend fun nativeSendBotStart(target: ChatKey, startParam: String?, business: ChatBusiness) {
     currentCoroutineContext().ensureActive()
     check(target.dialogId > 0L && !isSecretDialog(target.dialogId) && target.topicId == 0L && !target.isCommentThread) {
-        "仅私聊机器人支持开始对话。"
+        ExChat.onlyPrivateBotsSupportStartingA
     }
     business.requireSendPermission()
     check(target.account.isActive()) {
-        "当前账号已切换或锁定，请重新打开会话。"
+        ExChat.activeAccountSwitchedOrLockedPlease
     }
     val controller = MessagesController.getInstance(target.account.slot)
-    val user = controller.getUser(target.dialogId)?.takeIf { it.bot } ?: error("机器人资料已变化，请重新打开会话。")
+    val user = controller.getUser(target.dialogId)?.takeIf { it.bot } ?: error(ExChat.botInfoChangedPleaseReopenThis)
     val cleanParam = startParam?.trim()?.takeIf { it.isNotEmpty() }
     if (cleanParam != null) {
         val req = TLRPC.TL_messages_startBot().apply {
@@ -326,8 +326,8 @@ internal suspend fun nativeSendBotStart(target: ChatKey, startParam: String?, bu
             start_param = cleanParam
             random_id = Utilities.random.nextLong()
         }
-        val res = sendTimedExpressiveRpc(target.account.slot, req, "启动结果尚未确认，请先核对聊天记录。", 12_000L)
-            as? TLRPC.Updates ?: error("启动结果尚未确认，请先核对聊天记录。")
+        val res = sendTimedExpressiveRpc(target.account.slot, req, ExChat.startStatusIsUnconfirmedPleaseCheck, 12_000L)
+            as? TLRPC.Updates ?: error(ExChat.startStatusIsUnconfirmedPleaseCheck)
         if (target.account.isCurrent()) controller.processUpdates(res, false)
     } else {
         val params = SendMessagesHelper.SendMessageParams.of(
@@ -348,7 +348,7 @@ internal suspend fun nativeSendBotStart(target: ChatKey, startParam: String?, bu
         )
         params.sendMessageChatArguments = target.outgoingArguments { business.permission() == null }
         check(SendMessagesHelper.getInstance(target.account.slot).sendPreparedMessages(listOf(params))) {
-            "启动机器人未完成，请先核对聊天记录。"
+            ExChat.startingBotDidnTFinishPlease
         }
     }
 }
@@ -371,10 +371,10 @@ internal fun InlineKeyboardGrid(
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 row.forEachIndexed { colIdx, item ->
-                    val btnKey = "$messageId:$rowIdx:$colIdx"
+                    val btnKey = "${messageId}:${rowIdx}:${colIdx}"
                     val isBusy = pendingKey == btnKey
                     val isExplicitlyDisabled = item.action is InlineButtonAction.Unsupported &&
-                        item.action.reason == "该按钮当前不可用"
+                        item.action.reason == ExChat.thisButtonIsCurrentlyUnavailable
                     FilledTonalButton(
                         onClick = { onButtonClick(rowIdx, colIdx, item) },
                         enabled = pendingKey == null && !isExplicitlyDisabled,
@@ -448,9 +448,9 @@ internal fun ChatSpecialBottomBar(
     onBotStart: () -> Unit
 ) {
     val label = when (mode) {
-        ChatBottomBarMode.JoinChannel -> "订阅频道"
-        ChatBottomBarMode.JoinGroup -> "加入群组"
-        ChatBottomBarMode.BotStart -> "开始 (/start)"
+        ChatBottomBarMode.JoinChannel -> ExChat.subscribeToChannel
+        ChatBottomBarMode.JoinGroup -> ExChat.joinGroup
+        ChatBottomBarMode.BotStart -> ExChat.startStart
         ChatBottomBarMode.Normal -> return
     }
     Surface(

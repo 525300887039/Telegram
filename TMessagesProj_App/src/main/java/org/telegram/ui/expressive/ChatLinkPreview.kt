@@ -87,7 +87,7 @@ internal fun LinkPreviewCard(media: CachedMedia, onOpen: (() -> Unit)?, onLongPr
     ) {
         Column(
             Modifier
-                .then(if (onOpen == null) Modifier else Modifier.combinedClickable(onClickLabel = "打开网页", onLongClick = onLongPress, onClick = onOpen))
+                .then(if (onOpen == null) Modifier else Modifier.combinedClickable(onClickLabel = ExChat.openWebpage, onLongClick = onLongPress, onClick = onOpen))
                 .drawBehind { drawRect(accent, size = Size(3.dp.toPx(), size.height)) }
                 .padding(start = 11.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -105,7 +105,7 @@ internal fun LinkPreviewCard(media: CachedMedia, onOpen: (() -> Unit)?, onLongPr
     }
 }
 
-private const val LINK_PICTURE = "链接预览图"
+private val LINK_PICTURE: String get() = ExChat.linkPreviewImage
 
 @Composable
 private fun SmallLinkPicture(media: CachedMedia) {

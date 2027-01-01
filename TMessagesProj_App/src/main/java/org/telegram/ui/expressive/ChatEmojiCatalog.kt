@@ -11,8 +11,8 @@ internal class EmojiSection(val name: String, val sign: String, val emoji: List<
 
 /** In the order of the lists of the core. */
 private val EMOJI_KINDS = listOf(
-    "表情与人物" to "😀", "动物与自然" to "🐻", "食物与饮料" to "🍎", "活动" to "⚽",
-    "旅行与地点" to "🚗", "物品" to "💡", "符号" to "❤️", "旗帜" to "🏁"
+    ExMedia.smileysPeople to "😀", ExMedia.animalsNature to "🐻", ExMedia.foodDrink to "🍎", ExMedia.activities to "⚽",
+    ExMedia.travelPlaces to "🚗", ExMedia.objects to "💡", ExMedia.symbols to "❤️", ExMedia.flags to "🏁"
 )
 
 /** All that the core knows, except what [drawable] refuses: the fonts of an older system would show a box in its place. */

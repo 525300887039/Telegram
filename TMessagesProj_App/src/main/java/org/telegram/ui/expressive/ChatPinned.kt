@@ -62,7 +62,7 @@ internal fun readPinnedMessage(database: SQLiteDatabase, key: ChatKey, named: In
     }
     var newest: PinnedMessage? = null
     var known = 0
-    val pins = database.queryFinalized("SELECT mid, data FROM chat_pinned_v2 WHERE uid = ? ORDER BY mid DESC LIMIT $FORUM_PINS", key.dialogId)
+    val pins = database.queryFinalized("SELECT mid, data FROM chat_pinned_v2 WHERE uid = ? ORDER BY mid DESC LIMIT ${FORUM_PINS}", key.dialogId)
     try {
         while (newest == null && pins.next()) {
             val id = pins.intValue(0)
@@ -80,7 +80,7 @@ internal fun readPinnedMessage(database: SQLiteDatabase, key: ChatKey, named: In
 
 private fun storedName(database: SQLiteDatabase, key: ChatKey): Int? {
     val details = if (key.dialogId > 0) "user_settings" else "chat_settings_v2"
-    val cursor = database.queryFinalized("SELECT pinned FROM $details WHERE uid = ?", abs(key.dialogId))
+    val cursor = database.queryFinalized("SELECT pinned FROM ${details} WHERE uid = ?", abs(key.dialogId))
     return try { if (cursor.next()) cursor.intValue(0) else null } finally { cursor.dispose() }
 }
 
@@ -171,16 +171,16 @@ internal fun PinnedMessageBar(text: String?, onJump: () -> Unit, onShowAll: (() 
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "跳转到置顶消息", onClick = onJump)
+        modifier = Modifier.fillMaxWidth().clickable(onClickLabel = ExChat.jumpToPinnedMessage, onClick = onJump)
     ) {
         Row(
             Modifier.fillMaxWidth().height(IntrinsicSize.Min).heightIn(min = 40.dp).padding(start = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(ExpressiveIcons.Pin, contentDescription = "置顶消息", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+            Icon(ExpressiveIcons.Pin, contentDescription = ExGroup.pin, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
             Text(
-                text?.replace('\n', ' ') ?: "置顶消息",
+                text?.replace('\n', ' ') ?: ExGroup.pin,
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.bodySmall,
                 maxLines = 1,
@@ -188,7 +188,7 @@ internal fun PinnedMessageBar(text: String?, onJump: () -> Unit, onShowAll: (() 
             )
             // As high as the bar, so that a finger finds it although the bar is low.
             if (onShowAll != null) Box(Modifier.fillMaxHeight().clickable(role = Role.Button, onClick = onShowAll).padding(horizontal = 14.dp), Alignment.Center) {
-                Text("全部", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                Text(Ex.all, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             }
         }
     }

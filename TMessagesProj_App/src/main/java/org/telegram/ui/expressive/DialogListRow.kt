@@ -70,9 +70,9 @@ internal fun BoxScope.RowAvatar(
     ExpressiveAvatar(name, dialogId, kind, file, size = AVATAR)
     val edge = BorderStroke(2.dp, behind.takeOrElse { colors.background })
     if (chosen) Surface(Modifier.size(20.dp).align(Alignment.BottomEnd), CircleShape, colors.primary, border = edge) {
-        Icon(ExpressiveIcons.Check, contentDescription = "已选中", Modifier.padding(4.dp), tint = colors.onPrimary)
+        Icon(ExpressiveIcons.Check, contentDescription = ExDialogs.selected, Modifier.padding(4.dp), tint = colors.onPrimary)
     } else if (online) Surface(
-        Modifier.size(13.dp).align(Alignment.BottomEnd).semantics { contentDescription = "在线" }, CircleShape, Color(0xFF34C759), border = edge
+        Modifier.size(13.dp).align(Alignment.BottomEnd).semantics { contentDescription = Ex.online }, CircleShape, Color(0xFF34C759), border = edge
     ) {}
 }
 
@@ -88,13 +88,13 @@ internal fun DialogListRow(row: DialogRow, selected: Boolean, open: Boolean, mod
         modifier = modifier,
         behind = behind,
         avatar = { RowAvatar(row.name, row.id, row.kind, row.avatarFile, selected, row.online, behind) },
-        afterName = { if (row.muted) RowMark(ExpressiveIcons.Mute, "已静音") },
+        afterName = { if (row.muted) RowMark(ExpressiveIcons.Mute, ExSettings.muted) },
         beforeTime = {
             when (row.outState) {
-                DialogOutState.Read -> RowMark(ExpressiveIcons.DoneAll, "已读", 15.dp, colors.primary)
-                DialogOutState.Sent -> RowMark(ExpressiveIcons.Check, "已发送", 13.dp)
-                DialogOutState.Sending -> RowMark(ExpressiveIcons.Clock, "发送中", 13.dp)
-                DialogOutState.Failed -> RowBadge("!", "发送失败", colors.error, colors.onError)
+                DialogOutState.Read -> RowMark(ExpressiveIcons.DoneAll, ExSettings.read, 15.dp, colors.primary)
+                DialogOutState.Sent -> RowMark(ExpressiveIcons.Check, ExDialogs.sent, 13.dp)
+                DialogOutState.Sending -> RowMark(ExpressiveIcons.Clock, ExDialogs.sending, 13.dp)
+                DialogOutState.Failed -> RowBadge("!", ExDialogs.failed, colors.error, colors.onError)
                 DialogOutState.None -> Unit
             }
         }
@@ -118,8 +118,8 @@ internal fun DialogListRow(row: DialogRow, selected: Boolean, open: Boolean, mod
             // How many it is of a large forum is known only once all of its topics are here.
             row.pendingForum && row.count > 0 -> RowBadge(null, row.unreadBadgeDescription, container)
             row.count > 0 -> RowBadge(row.count.toString(), row.unreadBadgeDescription, container, if (row.muted) colors.onSurfaceVariant else colors.onPrimary)
-            row.marked -> RowBadge(null, "已标为未读", container)
-            row.pinned && !row.hasUnread -> RowMark(ExpressiveIcons.Pin, "已置顶")
+            row.marked -> RowBadge(null, ExDialogs.markedAsUnread, container)
+            row.pinned && !row.hasUnread -> RowMark(ExpressiveIcons.Pin, ExDialogs.pinned)
         }
     }
 }

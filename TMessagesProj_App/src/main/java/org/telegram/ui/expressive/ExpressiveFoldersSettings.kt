@@ -29,8 +29,8 @@ internal fun allocateNextDialogFilterId(existingIds: Collection<Int>): Int {
 internal fun validateDialogFolderTitle(rawTitle: String): String? {
     val clean = rawTitle.trim()
     return when {
-        clean.isEmpty() -> "文件夹名称不能为空。"
-        clean.length > 12 -> "文件夹名称最多 12 个字符。"
+        clean.isEmpty() -> ExSettings.folderNameCannotBeEmpty
+        clean.length > 12 -> ExSettings.folderNameCanBeAtMost
         else -> null
     }
 }
@@ -123,17 +123,17 @@ internal fun buildFolderOrderWithDefault(fullOrder: List<Int>, reorderedCustom: 
 private data class FolderFlagOption(val flag: Int, val label: String)
 
 private val FOLDER_INCLUDE_OPTIONS = listOf(
-    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_CONTACTS, "联系人"),
-    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_NON_CONTACTS, "非联系人"),
-    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_GROUPS, "群组"),
-    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_CHANNELS, "频道"),
-    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_BOTS, "机器人")
+    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_CONTACTS, Ex.tabContacts),
+    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_NON_CONTACTS, ExSettings.nonContacts),
+    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_GROUPS, ExSettings.group),
+    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_CHANNELS, ExSettings.channel),
+    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_BOTS, ExChat.bot)
 )
 
 private val FOLDER_EXCLUDE_OPTIONS = listOf(
-    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_MUTED, "已静音"),
-    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_READ, "已读"),
-    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED, "已归档")
+    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_MUTED, ExSettings.muted),
+    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_READ, ExSettings.read),
+    FolderFlagOption(MessagesController.DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED, ExSettings.archived)
 )
 
 private data class FolderEditDraft(
@@ -148,10 +148,10 @@ private data class FolderEditDraft(
 /** What a folder takes in and what it leaves out, in short. */
 private fun describeFolder(filter: MessagesController.DialogFilter): String = (
     FOLDER_INCLUDE_OPTIONS.filter { (filter.flags and it.flag) != 0 }.map { it.label } +
-        FOLDER_EXCLUDE_OPTIONS.filter { (filter.flags and it.flag) != 0 }.map { "排除${it.label}" } +
+        FOLDER_EXCLUDE_OPTIONS.filter { (filter.flags and it.flag) != 0 }.map { ExSettings.exclude2(it.label) } +
         listOfNotNull(
-            "${filter.alwaysShow.size} 个会话".takeIf { filter.alwaysShow.isNotEmpty() },
-            "排除 ${filter.neverShow.size} 个会话".takeIf { filter.neverShow.isNotEmpty() }
+            ExSettings.chats(filter.alwaysShow.size).takeIf { filter.alwaysShow.isNotEmpty() },
+            ExSettings.excludeChats(filter.neverShow.size).takeIf { filter.neverShow.isNotEmpty() }
         )
 ).joinToString(" · ")
 
@@ -179,8 +179,8 @@ internal fun peerSelection(account: DialogAccount, dialogId: Long): ChatSelectio
         chat != null && ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
         else -> PeerKind.Group
     }
-    val name = if (kind == PeerKind.Self) "收藏消息"
-    else DialogObject.getDialogTitle(chat ?: controller.getUser(dialogId)).ifBlank { if (dialogId > 0) "用户 $dialogId" else "会话 $dialogId" }
+    val name = if (kind == PeerKind.Self) Ex.savedMessages
+    else DialogObject.getDialogTitle(chat ?: controller.getUser(dialogId)).ifBlank { if (dialogId > 0) ExGroup.user(dialogId) else ExCommon.chat(dialogId) }
     return ChatSelection(account, dialogId, name, kind)
 }
 
@@ -211,7 +211,7 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
         note.value = null
         scope.launch {
             try {
-                check(UserConfig.selectedAccount == accountSlot) { "当前账号已切换，请重试。" }
+                check(UserConfig.selectedAccount == accountSlot) { ExSettings.activeAccountSwitchedPleaseTryAgain }
                 change()
                 controller.loadRemoteFilters(true)
                 revision++
@@ -229,7 +229,7 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
         val target = index + delta
         if (busy || target !in customFilters.indices) return
         val reordered = customFilters.toMutableList().apply { add(target, removeAt(index)) }
-        act("调整排序失败", { note.value = ActionNote(it, failed = true) }) {
+        act(ExSettings.failedToReorder, { note.value = ActionNote(it, failed = true) }) {
             val fullOrder = controller.dialogFilters.map { it.id }
             sendExpressiveRpc(accountSlot, TLRPC.TL_messages_updateDialogFiltersOrder().apply {
                 order.addAll(buildFolderOrderWithDefault(fullOrder, reordered.map { it.id }))
@@ -240,7 +240,7 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
 
     fun save(draft: FolderEditDraft) {
         editFailure = null
-        act("保存文件夹失败", { editFailure = it }) {
+        act(ExSettings.couldnTSaveFolder, { editFailure = it }) {
             val pinnedIds = draft.existing?.pinnedDialogs?.let { sp ->
                 (0 until sp.size()).map { sp.keyAt(it) to sp.valueAt(it) }.sortedBy { it.second }.map { it.first }
             }.orEmpty()
@@ -277,21 +277,21 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
         customFilters.forEachIndexed { index, folder ->
             key(folder.id) {
                 SettingsLine(
-                    folder.name.orEmpty().ifBlank { "未命名文件夹" }, about = describeFolder(folder),
+                    folder.name.orEmpty().ifBlank { ExSettings.untitledFolder }, about = describeFolder(folder),
                     onClick = {
                         editFailure = null
                         editing = FolderEditDraft(folder, folder.id, folder.name.orEmpty(), folder.flags, folder.alwaysShow.toSet(), folder.neverShow.toSet())
                     },
                     end = if (customFilters.size < 2) null else ({
                         Row {
-                            BarButton(ExpressiveIcons.ArrowUp, "上移", enabled = index > 0 && !busy) { move(index, -1) }
-                            BarButton(ExpressiveIcons.ArrowDown, "下移", enabled = index < customFilters.lastIndex && !busy) { move(index, 1) }
+                            BarButton(ExpressiveIcons.ArrowUp, ExSettings.moveUp, enabled = index > 0 && !busy) { move(index, -1) }
+                            BarButton(ExpressiveIcons.ArrowDown, ExSettings.moveDown, enabled = index < customFilters.lastIndex && !busy) { move(index, 1) }
                         }
                     })
                 )
             }
         }
-        SettingsLine("新建文件夹", tint = MaterialTheme.colorScheme.primary) {
+        SettingsLine(ExSettings.createFolder, tint = MaterialTheme.colorScheme.primary) {
             editFailure = null
             editing = FolderEditDraft(
                 null, allocateNextDialogFilterId(customFilters.map { it.id }), "",
@@ -304,9 +304,9 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
         FolderEditor(draft, accountSlot, busy, editFailure, onDismiss = { editing = null }, onDelete = { deleting = draft.existing }, onSave = ::save)
     }
     deleting?.let { folder ->
-        AskDialog("删除文件夹「${folder.name.orEmpty()}」？", Ex.delete, onAction = {
+        AskDialog(ExSettings.deleteFolder2(folder.name.orEmpty()), Ex.delete, onAction = {
             deleting = null
-            act("删除文件夹失败", { editFailure = it }) {
+            act(ExSettings.failedToDeleteFolder, { editFailure = it }) {
                 sendExpressiveRpc(accountSlot, TLRPC.TL_messages_updateDialogFilter().apply {
                     flags = 0
                     id = folder.id
@@ -314,7 +314,7 @@ internal fun ExpressiveFoldersSettingsScreen(accountSlot: Int) {
                 })
                 editing = null
             }
-        }, onDismiss = { deleting = null }, dangerous = true) { Text("里面的会话不会删除。") }
+        }, onDismiss = { deleting = null }, dangerous = true) { Text(ExSettings.chatsInsideWonTBeDeleted) }
     }
 }
 
@@ -336,34 +336,34 @@ private fun FolderEditor(
 
     fun save() {
         problem = validateDialogFolderTitle(title)
-            ?: "请至少选一种会话，或者加上总是包含的会话。".takeIf { (flags and MessagesController.DIALOG_FILTER_FLAG_ALL_CHATS) == 0 && includes.isEmpty() }
+            ?: ExSettings.selectAtLeastOneChatType.takeIf { (flags and MessagesController.DIALOG_FILTER_FLAG_ALL_CHATS) == 0 && includes.isEmpty() }
         if (problem == null) onSave(next)
     }
 
     AlertDialog(
         onDismissRequest = { if (!busy) leave() },
-        title = { Text(if (draft.existing == null) "新建文件夹" else "编辑文件夹") },
+        title = { Text(if (draft.existing == null) ExSettings.createFolder else ExSettings.editFolder) },
         text = {
             // A new one has no name yet. An existing one is mostly opened for its chats.
             val nameField = if (draft.existing == null) Modifier.focusRequester(rememberTypingFocus()) else Modifier
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 OutlinedTextField(
-                    title, { title = it.take(12); problem = null }, nameField.fillMaxWidth(), label = { Text("名称（最多 12 字）") },
+                    title, { title = it.take(12); problem = null }, nameField.fillMaxWidth(), label = { Text(ExSettings.nameMax12Chars) },
                     singleLine = true, shape = RoundedCornerShape(16.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done)
                 )
-                FolderKinds("包含", FOLDER_INCLUDE_OPTIONS, flags) { flags = it; problem = null }
-                FolderKinds("排除", FOLDER_EXCLUDE_OPTIONS, flags) { flags = it }
-                SettingsLine("总是包含", value = pickedChats(includes)) { pickingShown = true }
-                SettingsLine("总是排除", value = pickedChats(excludes)) { pickingShown = false }
-                if (draft.existing != null) TextButton(onDelete, enabled = !busy) { Text("删除文件夹", color = MaterialTheme.colorScheme.error) }
+                FolderKinds(ExSettings.include, FOLDER_INCLUDE_OPTIONS, flags) { flags = it; problem = null }
+                FolderKinds(ExSettings.exclude, FOLDER_EXCLUDE_OPTIONS, flags) { flags = it }
+                SettingsLine(ExSettings.alwaysInclude, value = pickedChats(includes)) { pickingShown = true }
+                SettingsLine(ExSettings.alwaysExclude, value = pickedChats(excludes)) { pickingShown = false }
+                if (draft.existing != null) TextButton(onDelete, enabled = !busy) { Text(ExSettings.deleteFolder, color = MaterialTheme.colorScheme.error) }
                 (problem ?: failure)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             }
         },
-        confirmButton = { TextButton(::save, enabled = !busy) { Text(if (busy) "保存中…" else Ex.save) } },
+        confirmButton = { TextButton(::save, enabled = !busy) { Text(if (busy) ExMedia.saving else Ex.save) } },
         dismissButton = { TextButton(leave, enabled = !busy) { Text(Ex.cancel) } }
     )
     pickingShown?.let { shown ->
-        FolderChatPicker(if (shown) "总是包含" else "总是排除", accountSlot, if (shown) includes else excludes, onClose = { pickingShown = null }) { picked ->
+        FolderChatPicker(if (shown) ExSettings.alwaysInclude else ExSettings.alwaysExclude, accountSlot, if (shown) includes else excludes, onClose = { pickingShown = null }) { picked ->
             pickingShown = null
             problem = null
             // A chat is either always shown or never.
@@ -372,7 +372,7 @@ private fun FolderEditor(
     }
 }
 
-private fun pickedChats(chats: Set<Long>): String = if (chats.isEmpty()) "选择" else "${chats.size} 个会话"
+private fun pickedChats(chats: Set<Long>): String = if (chats.isEmpty()) ExSettings.select else ExSettings.chats(chats.size)
 
 /** Kinds of chats that a folder takes in or leaves out, more than one at a time. */
 @Composable
@@ -400,13 +400,13 @@ private fun FolderChatPicker(title: String, accountSlot: Int, chosen: Set<Long>,
             { onDone(picked) }, Modifier.fillMaxWidth().padding(horizontal = PAGE_EDGE, vertical = 8.dp).heightIn(min = 48.dp), shape = RoundedCornerShape(16.dp)
         ) { Text(if (picked.isEmpty()) Ex.done else "${Ex.done}（${picked.size}）") }
     }) {
-        SearchField(query, { query = it }, Modifier.padding(horizontal = PAGE_EDGE), "搜索会话")
+        SearchField(query, { query = it }, Modifier.padding(horizontal = PAGE_EDGE), ExSettings.searchChats)
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), rememberFoundPosition(query), PaddingValues(horizontal = 6.dp, vertical = 6.dp)) {
             items(shown, key = { it.dialogId }) { chat ->
                 val on = chat.dialogId in picked
                 PeerRow(chat.name, chat.dialogId, chat.kind, "", { picked = if (on) picked - chat.dialogId else picked + chat.dialogId }, chosen = on)
             }
-            if (shown.isEmpty()) item("none") { PageNote("没有找到会话。") }
+            if (shown.isEmpty()) item("none") { PageNote(ExSettings.noChatsFound) }
         }
     }
 }

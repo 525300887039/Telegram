@@ -20,13 +20,13 @@ internal fun AccountButton(accounts: List<SettingsAccountInfo>, onSwitch: (Int) 
     @Composable
     fun face(account: SettingsAccountInfo) = ExpressiveAvatar(account.name, account.userId, PeerKind.User, account.avatarFile, size = 32.dp)
     Box {
-        IconButton(onClick = { open = true }, modifier = Modifier.semantics { contentDescription = "切换账号，现在是「${current.name}」" }) { face(current) }
+        IconButton(onClick = { open = true }, modifier = Modifier.semantics { contentDescription = ExCommon.switchAccountCurrently(current.name) }) { face(current) }
         PageMenu(open, { open = false }) {
             accounts.forEach { account ->
                 DropdownMenuItem(
                     text = { Text(account.name, Modifier.widthIn(max = 220.dp), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     leadingIcon = { face(account) },
-                    trailingIcon = if (account.active) ({ Icon(ExpressiveIcons.Check, contentDescription = "现在的账号", modifier = Modifier.size(18.dp)) }) else null,
+                    trailingIcon = if (account.active) ({ Icon(ExpressiveIcons.Check, contentDescription = ExCommon.currentAccount, modifier = Modifier.size(18.dp)) }) else null,
                     onClick = { open = false; if (!account.active) onSwitch(account.slot) }
                 )
             }

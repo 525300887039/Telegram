@@ -24,14 +24,14 @@ internal fun CachedMessage.unseenMention(opened: Boolean = false): String? {
     if (mine || id <= 0 || antiDeleted || !message.mentioned || !message.media_unread) return null
     if ((message.media?.ttl_seconds ?: 0) > 0) return null
     if (!opened && (MessageObject.isVoiceMessage(message) || MessageObject.isRoundVideoMessage(message))) return null
-    return "mention:$id"
+    return "mention:${id}"
 }
 
 /** Names the unread reactions themselves, so that one more reaction to the same message is reported again. */
 internal fun CachedMessage.unseenReactions(): String? {
     val unread = source?.reactions?.recent_reactions?.filter { it.unread }.orEmpty()
     if (id <= 0 || antiDeleted || unread.isEmpty()) return null
-    return unread.joinToString(",", "reactions:$id:") { "${MessageObject.getPeerId(it.peer_id)}@${it.date}" }
+    return unread.joinToString(",", "reactions:${id}:") { "${MessageObject.getPeerId(it.peer_id)}@${it.date}" }
 }
 
 /** What is still unseen, by list item key and then by name, [topicEnds] being messages that close an unread topic. Empty for nearly every chat. */

@@ -118,7 +118,7 @@ private class ViewerExport(private val scope: CoroutineScope) {
     fun offers(row: CachedMessage) = row.media?.file != null && allowed(row)
 
     fun handOver(row: CachedMessage, to: suspend (CachedMessage) -> Unit) {
-        scope.launch { runCatching { to(row) }.onFailure { outcome = failureText(it, "没有交给其他应用") } }
+        scope.launch { runCatching { to(row) }.onFailure { outcome = failureText(it, ExMedia.couldnTHandOffToAnother) } }
     }
 
     fun save(row: CachedMessage) {
@@ -126,7 +126,7 @@ private class ViewerExport(private val scope: CoroutineScope) {
         if (saving != null) return
         saving = row.id
         scope.launch {
-            try { outcome = save(row).getOrElse { failureText(it, "没有保存成功") } } finally { saving = null }
+            try { outcome = save(row).getOrElse { failureText(it, ExGroup.couldnTSave) } } finally { saving = null }
         }
     }
 }
@@ -185,7 +185,7 @@ private class ViewerExport(private val scope: CoroutineScope) {
             val background = if (onPicture) Color.Black else MaterialTheme.colorScheme.surface
             CompositionLocalProvider(LocalContentColor provides if (onPicture) Color.White else MaterialTheme.colorScheme.onSurface) {
                 Box(Modifier.fillMaxSize().drawBehind { drawRect(background, alpha = 1f - viewer.dismissal * 0.55f) }) {
-                    if (items.isEmpty()) Text("消息已移除，请返回聊天。", Modifier.padding(top = barHeight).padding(14.dp)) else HorizontalPager(
+                    if (items.isEmpty()) Text(ExMedia.messageWasRemovedReturnToChat, Modifier.padding(top = barHeight).padding(14.dp)) else HorizontalPager(
                         state = pagerState,
                         modifier = Modifier.fillMaxSize(),
                         key = { items[it].id },
@@ -202,8 +202,8 @@ private class ViewerExport(private val scope: CoroutineScope) {
                     }
                     AnimatedVisibility(viewer.controls || !onPicture, enter = fadeIn(), exit = fadeOut()) {
                         val leads = listOfNotNull(
-                            row?.let(onForward)?.let { "转发" to it },
-                            onShowInChat?.let { show -> row?.let { "在聊天中查看" to { show(it) } } }
+                            row?.let(onForward)?.let { Ex.forward to it },
+                            onShowInChat?.let { show -> row?.let { ExProfile.showInChat to { show(it) } } }
                         )
                         ViewerBar(row, albumPlace(items, row), viewer, export, leads, Modifier.onSizeChanged { barHeight = with(density) { it.height.toDp() } })
                     }
@@ -286,7 +286,7 @@ private fun ViewerBar(
             .padding(start = 4.dp, top = 4.dp, end = 4.dp, bottom = if (onPicture) 20.dp else 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        IconButton(onClick = viewer.close) { Icon(ExpressiveIcons.Close, contentDescription = "关闭查看器") }
+        IconButton(onClick = viewer.close) { Icon(ExpressiveIcons.Close, contentDescription = ExMedia.closeViewer) }
         if (onPicture) {
             number()
             Spacer(Modifier.weight(1f))
@@ -301,8 +301,8 @@ private fun ViewerBar(
         // The page of a file that nothing here can show has buttons of its own.
         if (row != null && (onPicture || media?.kind != MediaKind.Document)) {
             if (export.save != null && export.offers(row)) IconButton(enabled = export.saving == null, onClick = { export.save(row) }) {
-                if (export.saving == null) Icon(ExpressiveIcons.Download, contentDescription = "保存")
-                else CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = "保存中…" }, color = LocalContentColor.current, strokeWidth = 2.dp)
+                if (export.saving == null) Icon(ExpressiveIcons.Download, contentDescription = Ex.save)
+                else CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = ExMedia.saving }, color = LocalContentColor.current, strokeWidth = 2.dp)
             }
             ViewerMenu(row, viewer, export, leads)
         }
@@ -323,19 +323,19 @@ private fun ViewerMenu(row: CachedMessage, viewer: ViewerState, export: ViewerEx
     val turns = video && screen.smallestScreenWidthDp < 600 && (viewer.landscape || (media.width > media.height && screen.screenHeightDp > screen.screenWidthDp))
     DisposableEffect(row.id) { onDispose { viewer.menuOpen = false } }
     Box {
-        IconButton(onClick = { viewer.menuOpen = true }) { Icon(ExpressiveIcons.MoreVert, contentDescription = "更多") }
+        IconButton(onClick = { viewer.menuOpen = true }) { Icon(ExpressiveIcons.MoreVert, contentDescription = ExSettings.more) }
         PageMenu(viewer.menuOpen, { viewer.menuOpen = false }) {
             @Composable fun choice(label: String, run: () -> Unit) = DropdownMenuItem(text = { Text(label) }, onClick = { viewer.menuOpen = false; run() })
             if (video) {
                 // Stays open: the speed wanted can be a few taps away.
-                DropdownMenuItem(text = { Text("播放速度 ${formatPlaybackSpeed(viewer.speed)}") }, onClick = { viewer.speed = nextPlaybackSpeed(viewer.speed) })
-                choice(if (viewer.muted) "取消静音" else "静音") { viewer.muted = !viewer.muted }
-                if (turns) choice(if (viewer.landscape) "恢复竖屏" else "横屏观看") { viewer.landscape = !viewer.landscape }
+                DropdownMenuItem(text = { Text(ExMedia.playbackSpeed2(formatPlaybackSpeed(viewer.speed))) }, onClick = { viewer.speed = nextPlaybackSpeed(viewer.speed) })
+                choice(if (viewer.muted) ExProfile.unmute else ExProfile.mute) { viewer.muted = !viewer.muted }
+                if (turns) choice(if (viewer.landscape) ExMedia.exitFullscreen else ExMedia.landscapeView) { viewer.landscape = !viewer.landscape }
             }
             if (offer != null) choice(offer.label, offer.run)
             leads.forEach { (label, run) -> choice(label, run) }
-            if (share != null) choice("分享到其他应用") { export.handOver(row, share) }
-            if (open != null) choice("用其他应用打开") { export.handOver(row, open) }
+            if (share != null) choice(ExMedia.shareToAnotherApp) { export.handOver(row, share) }
+            if (open != null) choice(ExMedia.openWithAnotherApp) { export.handOver(row, open) }
             if (media.fillsPage && media.detail.isNotBlank()) {
                 HorizontalDivider(Modifier.padding(vertical = 4.dp))
                 Column(Modifier.widthIn(max = 280.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
@@ -449,14 +449,14 @@ private fun ViewerFile(row: CachedMessage, accountSlot: Int, media: CachedMedia,
                 thumb, contentDescription = media.title, modifier = Modifier.pictureBounds(pictureRatio(thumb.width, thumb.height) ?: 1f, 200.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop
             )
             if (media.file == null) {
-                Text("文件还没下载", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(ExMedia.fileNotDownloadedYet, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 ViewerFileDownload(row, accountSlot)
             } else if (export.offers(row)) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                export.open?.let { open -> FilledTonalButton(onClick = { export.handOver(row, open) }, shape = RoundedCornerShape(16.dp)) { Text("用其他应用打开") } }
+                export.open?.let { open -> FilledTonalButton(onClick = { export.handOver(row, open) }, shape = RoundedCornerShape(16.dp)) { Text(ExMedia.openWithAnotherApp) } }
                 if (export.save != null) OutlinedButton(enabled = export.saving == null, onClick = { export.save(row) }, shape = RoundedCornerShape(16.dp)) {
-                    Text(if (export.saving != null) "保存中…" else "保存")
+                    Text(if (export.saving != null) ExMedia.saving else Ex.save)
                 }
-            } else Text("这里不能预览这个文件，发送者也不允许保存。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else Text(ExMedia.thisFileCanTBePreviewed, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -466,12 +466,12 @@ private fun ViewerFile(row: CachedMessage, accountSlot: Int, media: CachedMedia,
 internal fun ViewerFileDownload(row: CachedMessage, accountSlot: Int) {
     val name = remember(row.id) { downloadAttachment(row, accountSlot)?.let { FileLoader.getAttachFileName(it) } } ?: return
     var state by rememberTransferState(accountSlot, name) { TransferState(FileLoader.getInstance(accountSlot).isLoadingFile(name)) }
-    if (state.error != null) Text("下载失败。", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+    if (state.error != null) Text(ExMedia.downloadFailed, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
     if (state.running) {
         val fraction = state.fraction
         if (fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth()) else LinearProgressIndicator({ fraction }, Modifier.fillMaxWidth())
-        Text("下载中" + fraction?.let { " ${(it * 100).toInt()}%" }.orEmpty(), style = MaterialTheme.typography.labelMedium)
-    } else FilledTonalButton(onClick = { startViewerDownload(accountSlot, row); state = TransferState(true) }) { Text("在此下载") }
+        Text(ExMedia.downloading + fraction?.let { " ${(it * 100).toInt()}%" }.orEmpty(), style = MaterialTheme.typography.labelMedium)
+    } else FilledTonalButton(onClick = { startViewerDownload(accountSlot, row); state = TransferState(true) }) { Text(ExMedia.downloadHere) }
 }
 
 /** Decodes Telegram's 5-bit packed voice waveform bytes into normalized [0.15f..1f] bar heights. */
@@ -567,16 +567,16 @@ internal fun LocalPlayback(
     fun play() {
         if (!active || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) { pause(); return }
         if (!file.isFile || file.length() == 0L) {
-            release(); error = "文件已移除，恢复后重试"; audio.abandonAudioFocus(focus); return
+            release(); error = ExMedia.fileWasRemovedRestoreItAnd; audio.abandonAudioFocus(focus); return
         }
         if (audio.requestAudioFocus(focus, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            error = "音频被占用，请重试"; return
+            error = ExMedia.audioFocusBusyPleaseTryAgain; return
         }
         runCatching {
             applySpeed(player, speed)
             player?.start()
         }.onSuccess { playing = true; error = null }
-            .onFailure { release(); error = "无法播放，请重试"; audio.abandonAudioFocus(focus) }
+            .onFailure { release(); error = ExMedia.couldnTPlayPleaseTryAgain; audio.abandonAudioFocus(focus) }
     }
     DisposableEffect(file, lifecycle) {
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) { pause(); audio.abandonAudioFocus(focus) } }
@@ -589,14 +589,14 @@ internal fun LocalPlayback(
         while (playing) {
             delay(200)
             if (org.telegram.messenger.SharedConfig.appLocked || org.telegram.messenger.SharedConfig.isWaitingForPasscodeEnter) { pause(); audio.abandonAudioFocus(focus) }
-            else if (!file.isFile) { release(); error = "文件已移除，恢复后重试"; audio.abandonAudioFocus(focus) }
+            else if (!file.isFile) { release(); error = ExMedia.fileWasRemovedRestoreItAnd; audio.abandonAudioFocus(focus) }
             else progress = runCatching { player?.currentPosition ?: progress }.getOrDefault(progress)
         }
     }
     val whole = if (duration > 0) duration else seconds * 1000
     Column(modifier) {
         PlayerRow(
-            label = if (preparing) "准备播放" else if (error != null) "重试播放" else if (playing) "暂停播放" else if (prepared) "继续播放" else "播放",
+            label = if (preparing) ExMedia.preparingPlayback else if (error != null) ExMedia.retryPlayback else if (playing) ExMedia.pausePlayback else if (prepared) ExMedia.resumePlayback else ExMedia.play,
             playing = playing,
             enabled = active && !preparing,
             onToggle = {
@@ -616,9 +616,9 @@ internal fun LocalPlayback(
                             }
                         }
                         created.setOnCompletionListener { playing = false; progress = 0; it.seekTo(0); audio.abandonAudioFocus(focus) }
-                        created.setOnErrorListener { _, _, _ -> release(); error = "无法播放，文件可能损坏或格式不受支持"; audio.abandonAudioFocus(focus); true }
+                        created.setOnErrorListener { _, _, _ -> release(); error = ExMedia.couldnTPlayFileMayBe; audio.abandonAudioFocus(focus); true }
                         java.io.FileInputStream(file).use { created.setDataSource(it.fd) }; created.prepareAsync()
-                    } catch (_: Exception) { release(); error = "无法读取文件，恢复后重试"; audio.abandonAudioFocus(focus) }
+                    } catch (_: Exception) { release(); error = ExMedia.couldnTReadFileRestoreIt; audio.abandonAudioFocus(focus) }
                 }
             },
             title = title,
@@ -652,9 +652,9 @@ private fun SecretMediaNotice(row: CachedMessage, accountSlot: Int, inView: Bool
     Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
         Text(
             when {
-                row.secretMediaTtlSeconds == Int.MAX_VALUE && SharedConfig.repeatViewOnceEnabled -> "阅后即焚媒体 · 已开启本地重复查看"
-                row.secretMediaTtlSeconds == Int.MAX_VALUE -> "阅后即焚媒体（受防截屏保护）"
-                else -> "限时媒体 · ${formatTtlDuration(row.secretMediaTtlSeconds)}"
+                row.secretMediaTtlSeconds == Int.MAX_VALUE && SharedConfig.repeatViewOnceEnabled -> ExMedia.selfDestructingMediaLocalReplayEnabled
+                row.secretMediaTtlSeconds == Int.MAX_VALUE -> ExMedia.selfDestructingMediaScreenshotProtected
+                else -> ExMedia.timedMedia2(formatTtlDuration(row.secretMediaTtlSeconds))
             },
             Modifier.padding(horizontal = 12.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer
         )
@@ -680,14 +680,14 @@ private fun SecretMediaLifecycle(row: CachedMessage, accountSlot: Int, onExpired
         }
         Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.errorContainer) {
             Text(
-                "剩余 ${remaining}s 后自动销毁",
+                ExMedia.selfDestructsInS(remaining),
                 Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onErrorContainer
             )
         }
     } else if (consume) {
-        Text("关闭查看器后此媒体将被销毁", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
+        Text(ExMedia.thisMediaWillBeDestroyedWhen, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
     }
     val latestRow by rememberUpdatedState(row)
     DisposableEffect(row.id) {

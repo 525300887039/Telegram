@@ -58,7 +58,7 @@ internal fun ExpressiveQrAuthPanel(
 ) {
     var qrImage by remember(accountSlot) { mutableStateOf<ImageBitmap?>(null) }
     var lastToken by remember(accountSlot) { mutableStateOf<ByteArray?>(null) }
-    var statusText by remember(accountSlot) { mutableStateOf("正在生成登录二维码…") }
+    var statusText by remember(accountSlot) { mutableStateOf(ExAuth.generatingLoginQrCode) }
     var errorText by remember(accountSlot) { mutableStateOf<String?>(null) }
     var refreshNonce by remember(accountSlot) { mutableIntStateOf(0) }
     var pollingStopped by remember(accountSlot) { mutableStateOf(false) }
@@ -75,7 +75,7 @@ internal fun ExpressiveQrAuthPanel(
 
     LaunchedEffect(accountSlot, refreshNonce) {
         if (isAuthSlotOccupied(accountSlot)) {
-            errorText = "该账号槽位已登录，已停止二维码登录以保护现有会话。"
+            errorText = ExAuth.thisAccountSlotIsAlreadyLogged
             return@LaunchedEffect
         }
         ConnectionsManager.getInstance(accountSlot).cleanup(false)
@@ -107,7 +107,7 @@ internal fun ExpressiveQrAuthPanel(
                             val loginUrl = encodeQrLoginUrl(tokenBytes)
                             qrImage = withContext(Dispatchers.Default) { renderQrBitmap(loginUrl) }
                         }
-                        statusText = "用手机上的 Telegram 扫描：设置 → 设备 → 关联桌面设备"
+                        statusText = ExAuth.scanWithTelegramOnYourPhone
                         errorText = null
                     }
                     is TLRPC.TL_auth_loginTokenMigrateTo -> {
@@ -146,7 +146,7 @@ internal fun ExpressiveQrAuthPanel(
                         onRequire2faPassword(pwd)
                     } else {
                         // P1-10: never spin on exportLoginToken after the scan was accepted; ask for an explicit retry.
-                        errorText = "已扫码，但获取两步验证信息失败，请点击下方按钮重试。"
+                        errorText = ExAuth.qrScannedButFetchingTwoStep
                         pollingStopped = true
                     }
                     return@LaunchedEffect
@@ -155,7 +155,7 @@ internal fun ExpressiveQrAuthPanel(
                 floodWaitSec = if (raw.startsWith("FLOOD_WAIT_")) raw.removePrefix("FLOOD_WAIT_").toIntOrNull() ?: 30 else 0
                 errorText = formatAuthError(err)
                 if (consecutiveErrors >= QR_MAX_CONSECUTIVE_ERRORS) {
-                    errorText = "${formatAuthError(err)}（已暂停自动刷新）"
+                    errorText = ExAuth.autoRefreshPaused(formatAuthError(err))
                     pollingStopped = true
                     return@LaunchedEffect
                 }
@@ -186,7 +186,7 @@ internal fun ExpressiveQrAuthPanel(
             if (qrImage != null) {
                 Image(
                     bitmap = qrImage!!,
-                    contentDescription = "Telegram 登录二维码",
+                    contentDescription = ExAuth.telegramLoginQrCode,
                     modifier = Modifier.fillMaxSize().padding(10.dp),
                     contentScale = ContentScale.Fit
                 )
@@ -225,8 +225,7 @@ internal fun ExpressiveQrAuthPanel(
 
 internal const val QR_MAX_CONSECUTIVE_ERRORS = 6
 internal const val QR_SLOW_CONNECTION_HINT_MS = 15_000L
-internal const val QR_SLOW_CONNECTION_HINT =
-    "连接 Telegram 服务器超时。请检查网络；国内网络通常需要开启 VPN，或点下面的「代理」。"
+internal val QR_SLOW_CONNECTION_HINT: String get() = ExAuth.connectingToTelegramTimedOutCheck
 private const val QR_BASE_POLL_MS = 3_000L
 private const val QR_MAX_BACKOFF_MS = 60_000L
 

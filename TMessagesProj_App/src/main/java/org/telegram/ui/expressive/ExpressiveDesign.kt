@@ -230,7 +230,7 @@ private val dialogTimeFormats = ThreadLocal<HashMap<String, SimpleDateFormat>>()
 internal fun cachedDateFormat(pattern: String): SimpleDateFormat {
     val map = dialogTimeFormats.get() ?: HashMap<String, SimpleDateFormat>().also { dialogTimeFormats.set(it) }
     val locale = dateLocale()
-    val key = "$pattern|$locale"
+    val key = "${pattern}|${locale}"
     return map.getOrPut(key) { SimpleDateFormat(pattern, locale) }
 }
 

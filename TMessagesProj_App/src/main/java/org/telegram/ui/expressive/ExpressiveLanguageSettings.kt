@@ -63,7 +63,7 @@ internal fun ExpressiveLanguageSettingsScreen(accountSlot: Int, onLanguageApplie
         }
     }
     Column(Modifier.fillMaxSize()) {
-        SearchField(query, { query = it }, Modifier.padding(horizontal = PAGE_EDGE, vertical = 6.dp), "搜索语言")
+        SearchField(query, { query = it }, Modifier.padding(horizontal = PAGE_EDGE, vertical = 6.dp), ExSettings.searchLanguages)
         val found = remember(languages, query) { languages.filter { it.matches(query.trim()) } }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), rememberFoundPosition(query), SETTINGS_PADDING) {
             // Its texts come with the app, also where the list of the server does not have it.
@@ -77,7 +77,7 @@ internal fun ExpressiveLanguageSettingsScreen(accountSlot: Int, onLanguageApplie
                     chosen = language.getKey() == shown, applying = applying == language.getKey(), enabled = applying == null
                 ) { choose(language) }
             }
-            if (found.isEmpty()) item("none") { PageNote("没有找到这种语言。") }
+            if (found.isEmpty()) item("none") { PageNote(ExSettings.languageNotFound) }
         }
     }
 }
@@ -87,6 +87,6 @@ private fun LanguageLine(name: String, english: String, chosen: Boolean, applyin
     name, about = english, onClick = if (enabled) onChoose else null,
     end = {
         if (applying) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-        else if (chosen) Icon(ExpressiveIcons.Check, contentDescription = "当前语言", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+        else if (chosen) Icon(ExpressiveIcons.Check, contentDescription = ExSettings.currentLanguage, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
     }
 )

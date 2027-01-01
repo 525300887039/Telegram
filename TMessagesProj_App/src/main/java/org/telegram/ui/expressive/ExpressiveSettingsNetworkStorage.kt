@@ -119,8 +119,8 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
         revision++
     }
 
-    SettingsPage({ ChatBarTools { if (proxies.isNotEmpty()) BarButton(ExpressiveIcons.Refresh, "全部测速") { pingAll(force = true) } } }) {
-        SwitchLine("启用代理", proxyEnabled) { want ->
+    SettingsPage({ ChatBarTools { if (proxies.isNotEmpty()) BarButton(ExpressiveIcons.Refresh, ExSettings.pingAll) { pingAll(force = true) } } }) {
+        SwitchLine(ExSettings.enableProxy, proxyEnabled) { want ->
             when {
                 !want -> { applyActiveProxyPrefs(current, false, false); revision++ }
                 current == null && proxies.isEmpty() -> adding = true
@@ -128,7 +128,7 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
             }
         }
         if (proxies.isNotEmpty() && current?.secret.isNullOrEmpty()) {
-            SwitchLine("通话使用代理", callsEnabled && proxyEnabled, about = "对方看不到你的 IP", enabled = proxyEnabled && current != null) { on ->
+            SwitchLine(ExSettings.useProxyForCalls, callsEnabled && proxyEnabled, about = ExSettings.hidesYourIpAddressFromThe, enabled = proxyEnabled && current != null) { on ->
                 applyActiveProxyPrefs(current, true, on)
                 revision++
             }
@@ -142,7 +142,7 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
                 )
             }
         }
-        SettingsLine("添加代理", tint = MaterialTheme.colorScheme.primary) { adding = true }
+        SettingsLine(ExSettings.addProxy, tint = MaterialTheme.colorScheme.primary) { adding = true }
     }
 
     if (adding || editing != null) ExpressiveProxyEditorDialog(editing, onDismiss = { adding = false; editing = null }) { host, port, username, password, secret, activate ->
@@ -163,7 +163,7 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
         editing = null
     }
     deleting?.let { victim ->
-        AskDialog("删除代理 ${victim.address}:${victim.port}？", Ex.delete, onAction = {
+        AskDialog(ExSettings.deleteProxy(victim.address, victim.port), Ex.delete, onAction = {
             deleting = null
             SharedConfig.deleteProxy(victim)
             NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
@@ -175,12 +175,12 @@ internal fun ExpressiveProxySettingsScreen(accountSlot: Int) {
 private fun proxyState(info: SharedConfig.ProxyInfo, used: Boolean, connection: Int): String {
     val ping = if (info.ping > 0) " · ${info.ping} ms" else ""
     return when {
-        used && (connection == ConnectionsManager.ConnectionStateConnected || connection == ConnectionsManager.ConnectionStateUpdating) -> "已连接$ping"
-        used -> "连接中…"
-        info.checking -> "检测中…"
-        info.available -> "可用$ping"
-        info.availableCheckTime > 0L -> "不可用"
-        else -> "未检测"
+        used && (connection == ConnectionsManager.ConnectionStateConnected || connection == ConnectionsManager.ConnectionStateUpdating) -> ExSettings.connected(ping)
+        used -> ExSettings.connecting
+        info.checking -> ExSettings.testing
+        info.available -> ExSettings.available(ping)
+        info.availableCheckTime > 0L -> ExSettings.unavailable2
+        else -> ExSettings.notTested
     }
 }
 
@@ -189,12 +189,12 @@ private fun proxyState(info: SharedConfig.ProxyInfo, used: Boolean, connection: 
 private fun ProxyLine(address: String, about: String, used: Boolean, onUse: () -> Unit, onCheck: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) = SettingsLine(
     address, about = about, onClick = onUse,
     end = {
-        if (used) Icon(ExpressiveIcons.Check, contentDescription = "当前使用", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+        if (used) Icon(ExpressiveIcons.Check, contentDescription = ExSettings.currentlyActive, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
         Box {
             var open by remember { mutableStateOf(false) }
-            BarButton(ExpressiveIcons.MoreVert, "$address 的操作") { open = true }
+            BarButton(ExpressiveIcons.MoreVert, ExSettings.actionsFor(address)) { open = true }
             PageMenu(open, { open = false }) {
-                DropdownMenuItem({ Text("测速") }, { open = false; onCheck() })
+                DropdownMenuItem({ Text(ExSettings.ping) }, { open = false; onCheck() })
                 DropdownMenuItem({ Text(Ex.edit) }, { open = false; onEdit() })
                 DropdownMenuItem({ Text(Ex.delete, color = MaterialTheme.colorScheme.error) }, { open = false; onDelete() })
             }
@@ -249,9 +249,9 @@ private fun ExpressiveProxyEditorDialog(
     fun save() {
         val port = portText.toIntOrNull()
         error = when {
-            host.isBlank() -> "请输入服务器地址。"
-            port == null || port !in 1..65535 -> "端口须在 1 至 65535 之间。"
-            isMtproto && secret.isBlank() -> "MTProto 代理必须填写 Secret 密钥。"
+            host.isBlank() -> ExSettings.enterAServerAddress
+            port == null || port !in 1..65535 -> ExSettings.portMustBeBetween1And
+            isMtproto && secret.isBlank() -> ExSettings.mtprotoProxyRequiresASecretKey
             else -> null
         }
         if (error == null && port != null) onSave(
@@ -261,22 +261,22 @@ private fun ExpressiveProxyEditorDialog(
 
     AlertDialog(
         onDismissRequest = leave,
-        title = { Text(if (existing == null) "添加代理" else "编辑代理") },
+        title = { Text(if (existing == null) ExSettings.addProxy else ExSettings.editProxy) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (existing == null) Field(linkPaste, "粘贴代理链接快速填充（可选）", onChange = ::readLink)
+                if (existing == null) Field(linkPaste, ExSettings.pasteProxyLinkToAutoFill, onChange = ::readLink)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChoiceChip("SOCKS5", !isMtproto) { isMtproto = false }
                     ChoiceChip("MTProto", isMtproto) { isMtproto = true }
                 }
-                Field(host, "服务器地址") { host = it.trim() }
-                Field(portText, "端口", KeyboardType.Number) { portText = it.filter(Char::isDigit).take(5) }
-                if (isMtproto) Field(secret, "Secret 密钥") { secret = it.trim() }
+                Field(host, ExSettings.serverAddress) { host = it.trim() }
+                Field(portText, ExSettings.port, KeyboardType.Number) { portText = it.filter(Char::isDigit).take(5) }
+                if (isMtproto) Field(secret, ExSettings.secret) { secret = it.trim() }
                 else {
-                    Field(username, "用户名（可选）") { username = it }
-                    Field(password, "密码（可选）", KeyboardType.Password, hidden = true) { password = it }
+                    Field(username, ExSettings.usernameOptional) { username = it }
+                    Field(password, ExSettings.passwordOptional, KeyboardType.Password, hidden = true) { password = it }
                 }
-                SettingsSwitchRow("保存后立即启用", checked = activateOnSave, onCheckedChange = { activateOnSave = it })
+                SettingsSwitchRow(ExSettings.enableImmediatelyAfterSaving, checked = activateOnSave, onCheckedChange = { activateOnSave = it })
                 error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             }
         },
@@ -286,12 +286,12 @@ private fun ExpressiveProxyEditorDialog(
 }
 
 internal enum class CacheBucket(val title: String) {
-    Photos("图片"),
-    Videos("视频"),
-    Documents("文档与文件"),
-    Audio("语音与音频"),
-    Stickers("贴纸与动态缓存"),
-    Other("其他缓存")
+    Photos(ExChat.photo),
+    Videos(ExChat.video),
+    Documents(ExSettings.documentsFiles),
+    Audio(ExSettings.voiceAudio),
+    Stickers(ExSettings.stickersAnimatedCache),
+    Other(ExSettings.otherCache)
 }
 
 /** Both operations enumerate the same direct files. Subdirectories can contain public albums or private app data. */
@@ -341,7 +341,7 @@ internal class MediaCacheFiles(
         !SendMessagesHelper.deleteUnusedMediaCacheFile(file) { candidate ->
             val busy = inUse(candidate)
             check(!SendMessagesHelper.isPreparingMedia() && revision == SendMessagesHelper.mediaPreparationRevision()) {
-                "有媒体正在准备或上传，已停止清理。"
+                ExSettings.mediaIsBeingPreparedOrUploaded
             }
             busy
         }
@@ -365,10 +365,10 @@ internal suspend fun clearCache(selected: Set<CacheBucket>, owner: DialogAccount
     }
     fun requireScope() {
         requireOwner(appLocked())
-        check(!hasActiveOutgoingTransfer(slot)) { "有媒体正在发送，请稍后再清理缓存。" }
+        check(!hasActiveOutgoingTransfer(slot)) { ExSettings.mediaIsCurrentlySendingClearCache }
     }
     requireScope()
-    val queued = checkNotNull(queuedAttachmentPathsForActiveAccounts()) { "无法核对待发媒体，暂不清理缓存。" }
+    val queued = checkNotNull(queuedAttachmentPathsForActiveAccounts()) { ExSettings.couldnTVerifyPendingMediaCache }
     requireScope()
     val (cache, files) = withContext(Dispatchers.IO) {
         val protectedPaths = queued.mapTo(HashSet()) { File(it).canonicalPath }
@@ -382,7 +382,7 @@ internal suspend fun clearCache(selected: Set<CacheBucket>, owner: DialogAccount
             missed += cache.delete(batch, revision) { file ->
                 ensureActive()
                 requireOwner(appLocked())
-                check(!loader.hasActiveUploads()) { "有媒体正在准备或上传，已停止清理。" }
+                check(!loader.hasActiveUploads()) { ExSettings.mediaIsBeingPreparedOrUploaded }
                 loader.isLoadingFile(file.name)
             }
         }
@@ -394,6 +394,6 @@ internal suspend fun clearCache(selected: Set<CacheBucket>, owner: DialogAccount
     ChatAutoDownloadCoordinator.clear()
     loader.fileDatabase.clearMissing()
     NotificationCenter.getInstance(slot).postNotificationName(NotificationCenter.dialogsNeedReload)
-    check(missed == 0) { "有 $missed 个缓存文件未能清理，请稍后重试。" }
+    check(missed == 0) { ExSettings.cacheFilesCouldnTBeCleared(missed) }
 }
 

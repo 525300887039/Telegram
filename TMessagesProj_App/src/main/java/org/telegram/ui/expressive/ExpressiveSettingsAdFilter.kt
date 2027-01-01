@@ -30,12 +30,12 @@ internal fun AdFilterSettingsLine(slot: Int, open: () -> Unit) {
     val revision = rememberAdFilterLogRevision(slot)
     val summary = remember(slot, revision) { LocalAdFilter.getInstance(slot).summary }
     val count = summary.hiddenCount + summary.blockedLogCount
-    SettingsLine("广告过滤管理", about = "管理本机规则和已隐藏消息",
-        value = if (SharedConfig.localAdFilterEnabled) "${summary.enabledRuleCount} 条规则 · $count 条已隐藏" else "已关闭", onClick = open)
+    SettingsLine(ExSettings.adFilterManagement, about = ExSettings.manageLocalRulesAndHiddenMessages,
+        value = if (SharedConfig.localAdFilterEnabled) ExSettings.rulesHidden(summary.enabledRuleCount, count) else ExSettings.off, onClick = open)
 }
 
-private enum class HiddenSource(val label: String) { All("全部"), Manual("手动隐藏"), Blocked("规则拦截") }
-private enum class ClearFilter(val label: String) { Rules("清空全部规则"), Messages("清空并恢复全部已隐藏消息") }
+private enum class HiddenSource(val label: String) { All(Ex.all), Manual(ExSettings.manuallyHidden), Blocked(ExSettings.blockedByRule) }
+private enum class ClearFilter(val label: String) { Rules(ExSettings.clearAllRules), Messages(ExSettings.clearRestoreAllHiddenMessages) }
 
 private class FilterActions(val account: DialogAccount, private val scope: CoroutineScope) {
     val store = LocalAdFilter.getInstance(account.slot)
@@ -60,13 +60,13 @@ private class FilterActions(val account: DialogAccount, private val scope: Corou
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                note.value = ActionNote(failureText(failure, "操作没有保存"), failed = true)
+                note.value = ActionNote(failureText(failure, ExSettings.actionWasnTSaved), failed = true)
             } finally { busy = false }
         }
     }
 
     fun restore(row: LocalAdFilter.Record, rule: Rule?) {
-        apply("已恢复显示", after = { disable = rule?.takeIf { it.enabled } }) {
+        apply(ExSettings.restored, after = { disable = rule?.takeIf { it.enabled } }) {
             if (row.ruleId == 0L) restoreHiddenMessage(row.dialogId, row.mid, row.groupedId)
             else allowBlockedMessage(row.dialogId, row.mid, row.groupedId)
         }
@@ -95,24 +95,24 @@ internal fun ExpressiveAdFilterSettingsScreen(slot: Int) {
         ActionNoteLine(actions.note)
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = SETTINGS_PADDING, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             item {
-                SwitchLine("启用广告过滤", enabled, about = "关闭后立即显示全部消息，保留本机规则和记录。", onChange = LocalAdFilter::setGlobalEnabled)
-                SwitchLine("拦截广告消息通知", blockNotifications, enabled = enabled, onChange = LocalAdFilter::setBlockNotifications)
-                SwitchLine("屏蔽官方推广与诈骗频道", official) {
+                SwitchLine(ExSettings.enableAdFilter, enabled, about = ExSettings.turningThisOffImmediatelyShowsAll, onChange = LocalAdFilter::setGlobalEnabled)
+                SwitchLine(ExSettings.blockAdMessageNotifications, blockNotifications, enabled = enabled, onChange = LocalAdFilter::setBlockNotifications)
+                SwitchLine(ExSettings.blockOfficialSponsoredAdsScamChannels, official) {
                     AdFreeController.setEnabled(it)
                     official = it
                 }
                 FlowRow(Modifier.padding(horizontal = LINE_EDGE), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChoiceChip("规则 (${rules.size})", !hidden) { hidden = false }
-                    ChoiceChip("已隐藏消息 (${records.size})", hidden) { hidden = true }
+                    ChoiceChip(ExSettings.rules(rules.size), !hidden) { hidden = false }
+                    ChoiceChip(ExSettings.hiddenMessages(records.size), hidden) { hidden = true }
                 }
             }
             if (!hidden) {
                 item {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        FilledTonalButton(onClick = { actions.add = true }) { Text("添加规则") }
+                        FilledTonalButton(onClick = { actions.add = true }) { Text(ExSettings.addRule) }
                         if (rules.isNotEmpty()) ClearButton(ClearFilter.Rules, actions)
                     }
-                    if (rules.isEmpty()) SettingsLine("暂无规则", about = "标记广告时可以选择标签、链接等特征，也可以在这里添加关键词或链接。")
+                    if (rules.isEmpty()) SettingsLine(ExSettings.noRulesYet, about = ExSettings.pickHashtagsLinksOrOtherTraits)
                 }
                 items(rules, key = { "rule/${it.id}" }) { RuleCard(it, actions) }
             } else {
@@ -121,8 +121,8 @@ internal fun ExpressiveAdFilterSettingsScreen(slot: Int) {
                         HiddenSource.entries.forEach { ChoiceChip(it.label, source == it) { source = it } }
                     }
                     if (records.isNotEmpty()) ClearButton(ClearFilter.Messages, actions)
-                    if (shown.isEmpty()) SettingsLine("暂无隐藏记录")
-                    else if (actions.store.isLogFull) Text("只列出最近 ${LocalAdFilter.LOG_LIMIT} 条，更早的可用上面的按钮一起恢复。",
+                    if (shown.isEmpty()) SettingsLine(ExSettings.noHiddenLogsYet)
+                    else if (actions.store.isLogFull) Text(ExSettings.showingTheLatestItemsUseThe(LocalAdFilter.LOG_LIMIT),
                         Modifier.padding(LINE_EDGE), style = MaterialTheme.typography.bodySmall)
                 }
                 items(shown, key = { "record/${if (it.ruleId == 0L) "m" else "b"}/${it.dialogId}/${it.mid}" }) { HiddenCard(it, byId[it.ruleId], actions) }
@@ -141,13 +141,13 @@ private fun ClearButton(what: ClearFilter, actions: FilterActions) {
 private fun RuleCard(rule: Rule, actions: FilterActions) {
     val label = adDialogTitle(actions.account.slot, rule.scopeDialogId)
     Card(Modifier.fillMaxWidth()) {
-        SwitchLine("${adRuleKind(rule.kind)} · ${rule.displayLabel}", rule.enabled, "$label · 已拦截 ${rule.hitCount} 次", enabled = !actions.busy) {
+        SwitchLine("${adRuleKind(rule.kind)} · ${rule.displayLabel}", rule.enabled, ExSettings.blockedTimes(label, rule.hitCount), enabled = !actions.busy) {
             actions.apply { setRuleEnabled(rule.id, it) }
         }
         Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(enabled = !actions.busy, onClick = { actions.changeScope = rule }) { Text("更改范围") }
-            TextButton(enabled = !actions.busy, onClick = { actions.apply("已删除规则") { deleteRule(rule.id) } }) {
-                Text("删除", color = MaterialTheme.colorScheme.error)
+            TextButton(enabled = !actions.busy, onClick = { actions.changeScope = rule }) { Text(ExSettings.changeScope) }
+            TextButton(enabled = !actions.busy, onClick = { actions.apply(ExSettings.ruleDeleted) { deleteRule(rule.id) } }) {
+                Text(Ex.delete, color = MaterialTheme.colorScheme.error)
             }
         }
     }
@@ -156,16 +156,16 @@ private fun RuleCard(rule: Rule, actions: FilterActions) {
 @Composable
 private fun HiddenCard(row: LocalAdFilter.Record, rule: Rule?, actions: FilterActions) {
     val time = remember(row.timestamp) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(row.timestamp)) }
-    val source = if (row.ruleId == 0L) "手动隐藏" else "命中规则：${rule?.let { adRuleName(it.kind, it.displayLabel) } ?: "已删除"}"
+    val source = if (row.ruleId == 0L) ExSettings.manuallyHidden else ExSettings.matchedRule(rule?.let { adRuleName(it.kind, it.displayLabel) } ?: ExSettings.deleted)
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
             Text(row.dialogTitle.ifBlank { adDialogTitle(actions.account.slot, row.dialogId) }, style = MaterialTheme.typography.titleSmall)
             Text(source, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-            Text(if (row.secret) "私密聊天消息" else row.preview.ifBlank { "媒体消息" },
+            Text(if (row.secret) ExSettings.secretChatMessages else row.preview.ifBlank { ExChat.mediaMessage },
                 maxLines = 3, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(time, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(enabled = !actions.busy, onClick = { actions.restore(row, rule) }) { Text("恢复显示") }
+                TextButton(enabled = !actions.busy, onClick = { actions.restore(row, rule) }) { Text(ExSettings.restore) }
             }
         }
     }
@@ -177,25 +177,25 @@ private fun FilterDialogs(actions: FilterActions) {
     actions.changeScope?.let { rule ->
         ScopePicker(actions.account, rule.scopeDialogId, onClose = { actions.changeScope = null }) { dialog ->
             actions.changeScope = null
-            if (dialog != rule.scopeDialogId) actions.apply("已更改范围") { setRuleScope(rule.id, dialog) }
+            if (dialog != rule.scopeDialogId) actions.apply(ExSettings.scopeUpdated) { setRuleScope(rule.id, dialog) }
         }
     }
     actions.clear?.let { what ->
-        AskDialog("${what.label}？", "确认", onAction = {
+        AskDialog("${what.label}？", ExSettings.confirm, onAction = {
             actions.clear = null
-            actions.apply(if (what == ClearFilter.Rules) "已清空规则" else "已恢复显示") {
+            actions.apply(if (what == ClearFilter.Rules) ExSettings.rulesCleared else ExSettings.restored) {
                 if (what == ClearFilter.Rules) clearAllRules() else clearAllHiddenAndLogs()
             }
         }, onDismiss = { actions.clear = null }, dangerous = true) {
-            Text(if (what == ClearFilter.Rules) "将删除本账号的所有本机规则，手动隐藏记录会保留。" else "恢复所有已隐藏的消息并清空记录，规则仍会拦截以后的广告。")
+            Text(if (what == ClearFilter.Rules) ExSettings.allLocalRulesForThisAccount else ExSettings.restoreAllHiddenMessagesAndClear)
         }
     }
     actions.disable?.let { matched ->
-        AskDialog("同时停用这条规则？", "停用", onAction = {
+        AskDialog(ExSettings.alsoDisableThisRule, ExSettings.disable, onAction = {
             actions.disable = null
-            actions.apply("已恢复显示，规则已停用") { setRuleEnabled(matched.id, false) }
+            actions.apply(ExSettings.restoredAndRuleDisabled) { setRuleEnabled(matched.id, false) }
         }, onDismiss = { actions.disable = null }) {
-            Text("消息已恢复显示。停用后，其他命中「${adRuleName(matched.kind, matched.displayLabel)}」的消息也可重新显示。")
+            Text(ExSettings.messageRestoredDisablingThisRuleWill(adRuleName(matched.kind, matched.displayLabel)))
         }
     }
 }
@@ -208,24 +208,24 @@ private fun AddRuleDialog(actions: FilterActions) {
     var picking by remember { mutableStateOf(false) }
     val pattern = if (link) AdFilterMatcher.normalizeLinkTarget(input) else AdFilterMatcher.foldForKeyword(input).trim()
     val valid = pattern.length >= 2
-    AskDialog("添加规则", "保存", onAction = {
+    AskDialog(ExSettings.addRule, Ex.save, onAction = {
         actions.add = false
-        actions.apply("已保存规则") {
+        actions.apply(ExSettings.ruleSaved) {
             if (link) addManualRule(dialog, AdFilterMatcher.KIND_LINK_TARGET, pattern, pattern)
             else addManualRule(dialog, AdFilterMatcher.KIND_KEYWORD, pattern, input.trim())
         }
     }, onDismiss = { actions.add = false }, enabled = valid && !actions.busy, typing = true) {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ChoiceChip("关键词", !link) { link = false }
-                ChoiceChip("链接", link) { link = true }
+                ChoiceChip(ExSettings.keyword, !link) { link = false }
+                ChoiceChip(ExChat.link, link) { link = true }
             }
             OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text(if (link) "域名或完整链接" else "关键词（至少两个字符）") }, isError = input.isNotBlank() && !valid)
-            if (link) Text(if (valid) "匹配 $pattern" else "公共平台链接需包含路径，例如 t.me/promo_bot", style = MaterialTheme.typography.bodySmall)
+                label = { Text(if (link) ExSettings.domainOrFullLink else ExSettings.keywordAtLeast2Characters) }, isError = input.isNotBlank() && !valid)
+            if (link) Text(if (valid) ExSettings.matches(pattern) else ExSettings.publicPlatformLinksMustIncludeA, style = MaterialTheme.typography.bodySmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ChoiceChip(adDialogTitle(actions.account.slot, 0L), dialog == 0L) { dialog = 0L }
-                ChoiceChip(if (dialog == 0L) "指定会话" else adDialogTitle(actions.account.slot, dialog), dialog != 0L) { picking = true }
+                ChoiceChip(if (dialog == 0L) ExSettings.specificChats else adDialogTitle(actions.account.slot, dialog), dialog != 0L) { picking = true }
             }
         }
     }
@@ -241,13 +241,13 @@ private fun ScopePicker(account: DialogAccount, chosen: Long, onClose: () -> Uni
         (listOf(0L, chosen) + dialogs).distinct().map { ChatSelection(account, it, adDialogTitle(account.slot, it), if (it == 0L) PeerKind.Group else peerSelection(account, it).kind) }
     }
     val shown = remember(chats, query) { chats.filter { it.name.contains(query.trim(), ignoreCase = true) } }
-    PickWindow("生效范围", onClose) {
-        SearchField(query, { query = it }, Modifier.padding(horizontal = PAGE_EDGE), "搜索会话")
+    PickWindow(ExSettings.scope, onClose) {
+        SearchField(query, { query = it }, Modifier.padding(horizontal = PAGE_EDGE), ExSettings.searchChats)
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), rememberFoundPosition(query), PaddingValues(horizontal = 6.dp, vertical = 6.dp)) {
             items(shown, key = { it.dialogId }) { chat ->
                 PeerRow(chat.name, chat.dialogId, chat.kind, "", { onPick(chat.dialogId) }, chosen = chat.dialogId == chosen)
             }
-            if (shown.isEmpty()) item("none") { PageNote("没有找到会话。") }
+            if (shown.isEmpty()) item("none") { PageNote(ExSettings.noChatsFound) }
         }
     }
 }

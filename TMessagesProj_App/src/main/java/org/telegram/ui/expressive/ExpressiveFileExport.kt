@@ -116,14 +116,14 @@ internal fun isMessageProtectedFromExport(
 
 private fun stageFileInProviderCache(context: Context, source: File, displayName: String): File {
     val cacheDir = File(context.filesDir, "cache/expressive-open").apply {
-        check(mkdirs() || isDirectory) { "无法创建系统打开缓存目录" }
+        check(mkdirs() || isDirectory) { ExCommon.couldnTCreateCacheDirectoryFor }
     }
     val existing = cacheDir.listFiles().orEmpty().sortedBy { it.lastModified() }
     if (existing.size > 20) {
         existing.take(existing.size - 20).forEach { runCatching { it.delete() } }
     }
     val safeName = sanitizeExportFileName(displayName, source.name.ifBlank { "file" })
-    val staged = File(cacheDir, "${System.currentTimeMillis()}_$safeName")
+    val staged = File(cacheDir, "${System.currentTimeMillis()}_${safeName}")
     source.inputStream().use { input ->
         staged.outputStream().use { output -> input.copyTo(output) }
     }
@@ -132,7 +132,7 @@ private fun stageFileInProviderCache(context: Context, source: File, displayName
 
 /** Where another app can read [file]. */
 private suspend fun uriForOthers(context: Context, file: File, displayName: String): Uri {
-    require(withContext(Dispatchers.IO) { file.isFile && file.length() > 0L }) { "本机文件不存在或尚未下载完成。" }
+    require(withContext(Dispatchers.IO) { file.isFile && file.length() > 0L }) { ExCommon.localFileDoesnTExistOr }
     val authority = "${context.packageName}.provider"
     return runCatching { FileProvider.getUriForFile(context, authority, file) }.getOrElse {
         // P1-8: copying a large file must not block the main thread.
@@ -159,7 +159,7 @@ internal suspend fun openFileWithSystemApp(
     try {
         context.start(Intent(Intent.ACTION_VIEW).setDataAndType(uri, resolveExportMime(displayName.ifBlank { file.name }, mimeHint, kind)))
     } catch (_: ActivityNotFoundException) {
-        error("没有应用能打开这种文件。")
+        error(ExCommon.noAppCanOpenThisFile)
     }
 }
 
@@ -191,7 +191,7 @@ internal suspend fun saveFileToLocalStorage(
         val perm = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
         val granted = androidx.core.content.ContextCompat.checkSelfPermission(context, perm) == android.content.pm.PackageManager.PERMISSION_GRANTED ||
             ((context as? ExpressiveActivity)?.let { act -> withContext(Dispatchers.Main) { act.requestPermissions(arrayOf(perm)) } } == true)
-        if (!granted) return Result.failure(IllegalStateException("需要存储权限才能保存到系统相册/下载目录，请在系统设置中授予后重试。"))
+        if (!granted) return Result.failure(IllegalStateException(ExCommon.storagePermissionIsNeededToSave))
     }
     return saveFileToLocalStorageGranted(context, file, displayName, mimeHint, kind)
 }
@@ -204,14 +204,14 @@ private suspend fun saveFileToLocalStorageGranted(
     kind: MediaKind
 ): Result<String> = withContext(Dispatchers.IO) {
     runCatching {
-        require(file.isFile && file.length() > 0L) { "本机文件不存在或尚未下载完成。" }
+        require(file.isFile && file.length() > 0L) { ExCommon.localFileDoesnTExistOr }
         val header = runCatching { file.inputStream().use { s -> ByteArray(12).also { s.read(it) } } }.getOrDefault(ByteArray(0))
         val fallbackExt = exportFallbackExt(kind, mimeHint, header)
         val safeName = sanitizeExportFileName(
             displayName.ifBlank { file.name },
-            "telegram_${System.currentTimeMillis()}.$fallbackExt"
+            "telegram_${System.currentTimeMillis()}.${fallbackExt}"
         )
-        val finalName = if ('.' in safeName) safeName else "$safeName.$fallbackExt"
+        val finalName = if ('.' in safeName) safeName else "${safeName}.${fallbackExt}"
         val mime = resolveExportMime(finalName, mimeHint, kind)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -234,17 +234,17 @@ private suspend fun saveFileToLocalStorageGranted(
                 // The system numbers files of the same name, but only up to 32.
                 values.put(MediaStore.MediaColumns.DISPLAY_NAME, "${finalName.substringBeforeLast('.')}_${System.currentTimeMillis()}.${finalName.substringAfterLast('.')}")
                 resolver.insert(collection, values)
-            } ?: error("系统没有接受这个文件，请重试。")
+            } ?: error(ExCommon.systemRejectedThisFilePleaseTry)
             try {
                 resolver.openOutputStream(inserted)?.use { out ->
                     file.inputStream().use { input -> input.copyTo(out) }
-                } ?: error("系统没有接受这个文件，请重试。")
+                } ?: error(ExCommon.systemRejectedThisFilePleaseTry)
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 resolver.update(inserted, values, null, null)
             } catch (err: Throwable) {
                 runCatching { resolver.delete(inserted, null, null) }
-                throw if (err is IOException) IllegalStateException("没有写完，请检查剩余空间后重试。", err) else err
+                throw if (err is IOException) IllegalStateException(ExCommon.writeIncompleteCheckStorageSpaceAnd, err) else err
             }
             savedNote(kind, mime)
         } else {
@@ -256,13 +256,13 @@ private suspend fun saveFileToLocalStorageGranted(
             @Suppress("DEPRECATION")
             val primaryDir = File(Environment.getExternalStoragePublicDirectory(publicType), "Telegram")
             val targetDir = primaryDir.apply {
-                check(mkdirs() || isDirectory) { "无法创建公共目录 ${primaryDir.absolutePath}，请检查存储权限。" }
+                check(mkdirs() || isDirectory) { ExCommon.couldnTCreatePublicDirectoryPlease(primaryDir.absolutePath) }
             }
             var dest = File(targetDir, finalName)
             if (dest.exists()) {
                 val base = finalName.substringBeforeLast('.')
                 val ext = finalName.substringAfterLast('.', "")
-                dest = File(targetDir, if (ext.isNotEmpty()) "${base}_${System.currentTimeMillis()}.$ext" else "${base}_${System.currentTimeMillis()}")
+                dest = File(targetDir, if (ext.isNotEmpty()) "${base}_${System.currentTimeMillis()}.${ext}" else "${base}_${System.currentTimeMillis()}")
             }
             file.inputStream().use { input ->
                 dest.outputStream().use { output -> input.copyTo(output) }
@@ -274,8 +274,8 @@ private suspend fun saveFileToLocalStorageGranted(
 }
 
 private fun savedNote(kind: MediaKind, mime: String): String =
-    if (kind == MediaKind.Photo || kind == MediaKind.Video || kind == MediaKind.Gif || mime.startsWith("image/") || mime.startsWith("video/")) "已保存到相册"
-    else "已保存到「下载/Telegram」"
+    if (kind == MediaKind.Photo || kind == MediaKind.Video || kind == MediaKind.Gif || mime.startsWith("image/") || mime.startsWith("video/")) ExCommon.savedToGallery
+    else ExCommon.savedToDownloadsTelegram
 
 /** Applies EXIF rotation (degrees) and mirroring (1 = horizontal, 2 = vertical) to a decoded bitmap. */
 internal fun applyExifOrientation(bitmap: android.graphics.Bitmap, rotation: Int, invert: Int): android.graphics.Bitmap {

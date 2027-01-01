@@ -123,8 +123,8 @@ internal suspend fun <T> readStorage(key: ChatKey, fallback: T, read: (SQLiteDat
 }
 
 private fun checkCanMarkRead(key: ChatKey) {
-    check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
-    check(UserConfig.selectedAccount == key.account.slot) { "请先在 Telegram 主界面切换到此账号，再标记已读。" }
+    check(permissionIdentityValid(key)) { ExChat.accountOrLockStateChangedPlease }
+    check(UserConfig.selectedAccount == key.account.slot) { ExChat.switchToThisAccountInTelegram3 }
 }
 
 /** Marks the whole chat as read, including what is not loaded here. */
@@ -136,13 +136,13 @@ internal fun nativeMarkDialogAsRead(key: ChatKey, newest: CachedMessage?) {
     val maxDate = maxOf(newest?.date ?: 0, dialog?.last_message_date ?: 0)
     if (isSecretDialog(key.dialogId)) {
         val maxNegativeId = minOf(dialog?.top_message ?: 0, newestId, 0)
-        check(maxNegativeId < 0 || maxDate > 0) { "尚无可标记已读的消息。" }
+        check(maxNegativeId < 0 || maxDate > 0) { ExChat.noMessagesToMarkAsRead }
         controller.markDialogAsRead(key.dialogId, 0, maxNegativeId, maxDate, false, 0L, 0, true, 0)
         return
     }
     val topic = if (key.topicId != 0L) controller.topicsController.findTopic(-key.dialogId, key.topicId) else null
     val topId = maxOf(newestId, (if (key.topicId != 0L) topic?.top_message else dialog?.top_message) ?: 0)
-    check(topId > 0) { "尚无可标记已读的消息。" }
+    check(topId > 0) { ExChat.noMessagesToMarkAsRead }
     controller.markDialogAsRead(key.dialogId, topId, topId, maxDate, false, key.topicId, 0, true, 0)
     if (key.topicId == 0L) readForumTopics(key.account.slot, key.dialogId)
     clearMentionAndReactionBadges(key.account.slot, key.dialogId, key.topicId)
@@ -265,6 +265,6 @@ internal fun UnreadDivider() {
         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
         contentColor = MaterialTheme.colorScheme.onPrimaryContainer
     ) {
-        Text("以下为新消息", Modifier.padding(vertical = 2.dp), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
+        Text(ExChat.newMessagesBelow, Modifier.padding(vertical = 2.dp), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
     }
 }

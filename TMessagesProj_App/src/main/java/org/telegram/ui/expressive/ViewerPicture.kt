@@ -105,7 +105,7 @@ internal fun PicturePage(row: CachedMessage, accountSlot: Int, viewer: ViewerSta
     }
     Box(Modifier.fillMaxSize()) {
         PictureStage(original.file ?: media.file ?: media.image, media, viewer)
-        if (media.file == null && photo != null) PageDownload(row, accountSlot, "图片还没下载", start = inView && !timed, Modifier.align(Alignment.Center))
+        if (media.file == null && photo != null) PageDownload(row, accountSlot, ExCommon.imageNotDownloadedYet, start = inView && !timed, Modifier.align(Alignment.Center))
         val size = original.size
         val progress = if (size != null && original.file == null && media.file != null) offerOriginal(row, accountSlot, size, viewer, inView) else null
         ViewerFooter(viewer, row.caption, progress?.let { { Text(it, style = MaterialTheme.typography.labelMedium) } })
@@ -117,13 +117,13 @@ internal fun PicturePage(row: CachedMessage, accountSlot: Int, viewer: ViewerSta
 private fun offerOriginal(row: CachedMessage, accountSlot: Int, size: TLRPC.PhotoSize, viewer: ViewerState, inView: Boolean): String? {
     val name = remember(size) { FileLoader.getAttachFileName(size) }
     var state by rememberTransferState(accountSlot, name) { TransferState(FileLoader.getInstance(accountSlot).isLoadingFile(name)) }
-    if (inView && !state.running) OfferInMenu(viewer, "加载原图" + if (size.size > 0) " · ${AndroidUtilities.formatFileSize(size.size.toLong())}" else "") {
+    if (inView && !state.running) OfferInMenu(viewer, ExCommon.loadOriginalPhoto + if (size.size > 0) " · ${AndroidUtilities.formatFileSize(size.size.toLong())}" else "") {
         startOriginalPhotoDownload(accountSlot, row)
         state = TransferState(true)
     }
     return when {
-        state.running -> "正在加载原图" + (state.fraction?.let { " ${(it * 100).toInt()}%" } ?: "…")
-        state.error != null -> "原图加载失败，可在菜单里重试"
+        state.running -> ExCommon.loadingOriginalPhoto + (state.fraction?.let { " ${(it * 100).toInt()}%" } ?: "…")
+        state.error != null -> ExCommon.failedToLoadOriginalPhotoRetry
         else -> null
     }
 }
@@ -144,11 +144,11 @@ private fun PictureStage(file: File?, media: CachedMedia, viewer: ViewerState) {
     val preview = rememberInlinePreview(media.preview)
     val inChat = remember(file) { ExpressiveBitmapCache.getCached(file?.absolutePath, 1024) }
     val bitmap = remember(picture) { picture?.asImageBitmap() } ?: if (failed) null else inChat ?: preview
-    ViewerStage(viewer, label = if (bitmap != null) "全屏本机图片" else null, width = bitmap?.width ?: 0, height = bitmap?.height ?: 0) {
+    ViewerStage(viewer, label = if (bitmap != null) ExCommon.fullscreenLocalImage else null, width = bitmap?.width ?: 0, height = bitmap?.height ?: 0) {
         if (bitmap != null) Image(bitmap, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
         else if (failed) Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("图片文件已移除或损坏。恢复本机文件后可重试。")
-            TextButton(onClick = { attempt++ }) { Text("重新读取图片") }
+            Text(ExCommon.imageFileWasRemovedOrCorrupted)
+            TextButton(onClick = { attempt++ }) { Text(ExCommon.reloadImage) }
         } else if (file != null) CircularProgressIndicator()
     }
 }
@@ -167,8 +167,8 @@ internal fun GifPage(row: CachedMessage, accountSlot: Int, active: Boolean, view
                 modifier = Modifier.aspectRatio(ratio).clearAndSetSemantics {}
             )
         }
-        if (file == null) PageDownload(row, accountSlot, "动图还没下载", start = false, Modifier.align(Alignment.Center))
-        else if (inView) OfferInMenu(viewer, if (stopped) "继续播放动图" else "暂停动图") { stopped = !stopped }
+        if (file == null) PageDownload(row, accountSlot, ExCommon.gifNotDownloadedYet, start = false, Modifier.align(Alignment.Center))
+        else if (inView) OfferInMenu(viewer, if (stopped) ExCommon.resumeGif else ExCommon.pauseGif) { stopped = !stopped }
         ViewerFooter(viewer, row.caption)
     }
 }

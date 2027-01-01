@@ -59,7 +59,7 @@ internal fun ListBar(tabs: (@Composable () -> Unit)?, search: BarContent?, chose
 }
 
 @Composable
-private fun SearchButton(onSearch: () -> Unit) = BarButton(ExpressiveIcons.Search, "搜索", onClick = onSearch)
+private fun SearchButton(onSearch: () -> Unit) = BarButton(ExpressiveIcons.Search, Ex.search, onClick = onSearch)
 
 /** The bar above a page that has the window for itself. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -150,7 +150,7 @@ internal fun BarSearchField(query: String, asked: Int, onChange: (String) -> Uni
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         BareSearchField(query, onChange, Modifier.weight(1f).focusRequester(focus))
-        if (query.isNotEmpty()) BarButton(ExpressiveIcons.Close, "清除搜索") { onChange(""); focus.requestFocus() }
+        if (query.isNotEmpty()) BarButton(ExpressiveIcons.Close, ExDialogs.clearSearch) { onChange(""); focus.requestFocus() }
     }
 }
 
@@ -180,7 +180,7 @@ internal fun FolderTabs(folders: List<DialogFolder>, selectedId: Int, onSelect: 
                     Text(if (folder.locked) "🔒 ${folder.title}" else folder.title, Modifier.widthIn(max = 160.dp),
                         style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (folder.unreadCount > 0) Text(
-                        folder.unreadCount.toString(), Modifier.semantics { contentDescription = "${folder.unreadCount} 个会话未读" },
+                        folder.unreadCount.toString(), Modifier.semantics { contentDescription = ExDialogs.unreadChats(folder.unreadCount) },
                         style = MaterialTheme.typography.labelMedium, color = if (selected) LocalContentColor.current else MaterialTheme.colorScheme.primary
                     )
                 }

@@ -263,70 +263,150 @@ internal class ChatBusiness(
     }
 }
 
-internal fun nativeSendRestriction(key: ChatKey, kind: MediaKind? = null, metadata: PermissionMetadata? = null): String? {
-    if (!key.account.isCurrent()) return "账号已退出或重新登录，请重新打开会话。"
-    if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) return "请先解锁 Telegram。"
-    if (UserConfig.selectedAccount != key.account.slot) return "请先在 Telegram 主界面切换到此账号，再发送。"
-    val controller = MessagesController.getInstance(key.account.slot)
-    val target = PermissionTarget(key, controller.permissionLoginGeneration)
-    if (metadata?.target != null) {
-        if (metadata.target != target) return "账号或会话已变化，请重新打开。"
-        if (!accountConnected(key.account.slot)) return CHAT_PERMISSION_WAITING
-    }
-    if (needsPermissionCheck(target)) return CHAT_PERMISSION_CHECKING
-    if (isSecretDialog(key.dialogId)) return secretChatRestriction(secretChatState(secretChatOf(key.account.slot, key.dialogId)))
-    if (!DialogObject.isUserDialog(key.dialogId) && !DialogObject.isChatDialog(key.dialogId)) return "此会话暂不支持发送。"
-    if (controller.blockePeers.indexOfKey(key.dialogId) >= 0) return "此会话已被屏蔽，请先解除屏蔽后再发送。"
-    if (key.dialogId > 0) {
-        val user = controller.getUser(key.dialogId) ?: return "用户资料尚未加载。"
-        if (UserObject.isDeleted(user) || user is TLRPC.TL_userEmpty) return "用户已不可用。"
-        val current = controller.getUserFull(key.dialogId)?.takeIf { it.id == key.dialogId }
-        val full = if (metadata == null) current else metadata.fullFor(key.dialogId, current)
-        if (key.dialogId != key.account.userId && full == null) return "发送权限资料尚未加载。"
-        val premium = UserConfig.getInstance(key.account.slot).isPremium
-        userFullRestriction(full, current, premium)?.let { return it }
-        if (!premium && (user.contact_require_premium || DialogObject.isPremiumBlocked(controller.isUserContactBlocked(key.dialogId, true))))
-            return "对方仅接收联系人或 Telegram Premium 用户的消息。"
-        if (user.bot && key.topicId != 0L) return "当前独立版暂不支持机器人话题内发送。"
-    } else {
-        val chat = controller.getChat(-key.dialogId) ?: return "群组资料尚未加载。"
-        val full = controller.getChatFull(chat.id) ?: return "发送权限资料尚未加载。"
-        if (full.blocked) return "此会话已被屏蔽，请先解除屏蔽后再发送。"
-        // The group behind a channel takes comments from everybody, unless it asks them to join first (canSendMessages).
-        val commenting = key.isCommentThread && chat.left && !chat.kicked && !chat.deactivated
-        if (ChatObject.isNotInChat(chat) && !commenting || !ChatObject.canSendMessages(chat) || !(when (kind) {
-                MediaKind.Photo -> ChatObject.canSendPhoto(chat)
-                MediaKind.Video -> ChatObject.canSendVideo(chat)
-                MediaKind.Document -> ChatObject.canSendDocument(chat)
-                MediaKind.Voice -> ChatObject.canSendVoice(chat)
-                MediaKind.Audio -> ChatObject.canSendMusic(chat)
-                MediaKind.Sticker, MediaKind.Gif, MediaKind.Game -> ChatObject.canSendStickers(chat)
-                MediaKind.Poll, MediaKind.Todo -> ChatObject.canSendPolls(chat)
-                else -> ChatObject.canSendPlain(chat)
-            }) ||
-            ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.canPost(chat)) return "当前没有发送${kind ?: "文字"}的权限。"
-        if (ChatObject.isMonoForum(chat)) return "当前独立版暂不支持频道私信发送。"
-        val remaining = slowmodeRemainingSeconds(
-            slowmodeEnabled = chat.slowmode_enabled,
-            isAdmin = ChatObject.hasAdminRights(chat),
-            nextSendDate = full.slowmode_next_send_date,
-            currentTimeSeconds = ConnectionsManager.getInstance(key.account.slot).currentTime
-        )
-        formatSlowmodeNotice(remaining, "发送")?.let { return it }
-        if (ChatObject.isForum(chat) && key.topicId == 0L && !key.isCommentThread) return "请先选择具体话题。"
-        if (key.topicId != 0L && !key.isCommentThread) {
-            val topic = controller.topicsController.findTopic(chat.id, key.topicId) ?: return "话题资料尚未加载。"
-            if (topic.closed || topic.hidden) return "该话题已关闭或隐藏，暂无法发送消息。"
+internal enum class DialogRestrictionMode { Send, Forward }
+
+internal fun nativeSendRestriction(key: ChatKey, kind: MediaKind? = null, metadata: PermissionMetadata? = null): String? =
+    evaluateDialogRestriction(key, DialogRestrictionMode.Send, kind = kind, metadata = metadata)
+
+internal fun evaluateDialogRestriction(
+    key: ChatKey,
+    mode: DialogRestrictionMode,
+    kind: MediaKind? = null,
+    metadata: PermissionMetadata? = null,
+    isAccountCurrent: () -> Boolean = { key.account.isCurrent() },
+    isAppLocked: () -> Boolean = { SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter },
+    selectedAccount: () -> Int = { UserConfig.selectedAccount },
+    permissionLoginGeneration: () -> Long = { MessagesController.getInstance(key.account.slot).permissionLoginGeneration },
+    isConnected: () -> Boolean = { accountConnected(key.account.slot) },
+    pendingPermissionCheck: (PermissionTarget) -> Boolean = ::needsPermissionCheck,
+    secretRestriction: () -> String? = { secretChatRestriction(secretChatState(secretChatOf(key.account.slot, key.dialogId))) },
+    isPeerBlocked: () -> Boolean = { MessagesController.getInstance(key.account.slot).blockePeers.indexOfKey(key.dialogId) >= 0 },
+    userLookup: () -> TLRPC.User? = { MessagesController.getInstance(key.account.slot).getUser(key.dialogId) },
+    userFullLookup: () -> TLRPC.UserFull? = { MessagesController.getInstance(key.account.slot).getUserFull(key.dialogId) },
+    isPremium: () -> Boolean = { UserConfig.getInstance(key.account.slot).isPremium },
+    contactRequirement: () -> org.telegram.tgnet.tl.TL_account.RequirementToContact? = {
+        MessagesController.getInstance(key.account.slot).isUserContactBlocked(key.dialogId, true)
+    },
+    chatLookup: () -> TLRPC.Chat? = { MessagesController.getInstance(key.account.slot).getChat(-key.dialogId) },
+    chatFullLookup: (Long) -> TLRPC.ChatFull? = { MessagesController.getInstance(key.account.slot).getChatFull(it) },
+    canSendMessages: (TLRPC.Chat) -> Boolean = ChatObject::canSendMessages,
+    canSendMedia: (TLRPC.Chat, MediaKind?) -> Boolean = { chat, mediaKind ->
+        when (mediaKind) {
+            MediaKind.Photo -> ChatObject.canSendPhoto(chat)
+            MediaKind.Video -> ChatObject.canSendVideo(chat)
+            MediaKind.Document -> ChatObject.canSendDocument(chat)
+            MediaKind.Voice -> ChatObject.canSendVoice(chat)
+            MediaKind.Audio -> ChatObject.canSendMusic(chat)
+            MediaKind.Sticker, MediaKind.Gif, MediaKind.Game -> ChatObject.canSendStickers(chat)
+            MediaKind.Poll, MediaKind.Todo -> ChatObject.canSendPolls(chat)
+            else -> ChatObject.canSendPlain(chat)
         }
-        // The helper uses this same loaded send-as profile; show its identity in the confirmation below.
-        if (full.default_send_as != null && controller.getInputPeer(full.default_send_as) == null) return "发送身份尚未加载。"
+    },
+    currentTimeSeconds: () -> Int = { ConnectionsManager.getInstance(key.account.slot).currentTime },
+    topicLookup: (Long, Long) -> TLRPC.TL_forumTopic? = { chatId, topicId ->
+        MessagesController.getInstance(key.account.slot).topicsController.findTopic(chatId, topicId)
+    },
+    hasSendAsInputPeer: (TLRPC.Peer) -> Boolean = { MessagesController.getInstance(key.account.slot).getInputPeer(it) != null },
+    paidMessagesStars: () -> Long = { MessagesController.getInstance(key.account.slot).getSendPaidMessagesStars(key.dialogId) },
+    hasInputPeer: () -> Boolean = { MessagesController.getInstance(key.account.slot).inputPeerOrNull(key.dialogId) != null }
+): String? {
+    val send = mode == DialogRestrictionMode.Send
+    val actionLabel = if (send) "发送" else "转发"
+    if (!isAccountCurrent()) return "账号已退出或重新登录，请重新打开会话。"
+    if (isAppLocked()) return "请先解锁 Telegram。"
+    if (selectedAccount() != key.account.slot) return "请先在 Telegram 主界面切换到此账号，再$actionLabel。"
+    if (send) {
+        val target = PermissionTarget(key, permissionLoginGeneration())
+        if (metadata?.target != null) {
+            if (metadata.target != target) return "账号或会话已变化，请重新打开。"
+            if (!isConnected()) return CHAT_PERMISSION_WAITING
+        }
+        if (pendingPermissionCheck(target)) return CHAT_PERMISSION_CHECKING
+        if (isSecretDialog(key.dialogId)) return secretRestriction()
+    }
+    if (!DialogObject.isUserDialog(key.dialogId) && !DialogObject.isChatDialog(key.dialogId)) {
+        return if (send) "此会话暂不支持发送。" else "目标会话不支持转发。"
+    }
+    if (isPeerBlocked()) {
+        return if (send) "此会话已被屏蔽，请先解除屏蔽后再发送。" else "目标会话已被屏蔽，无法转发。"
+    }
+    if (key.dialogId > 0) {
+        val user = userLookup() ?: return if (send) "用户资料尚未加载。" else "目标用户资料尚未加载。"
+        if (UserObject.isDeleted(user) || user is TLRPC.TL_userEmpty) {
+            return if (send) "用户已不可用。" else "目标用户已不可用。"
+        }
+        val current = userFullLookup()?.let { if (send) it.takeIf { full -> full.id == key.dialogId } else it }
+        val full = if (!send || metadata == null) current else metadata.fullFor(key.dialogId, current)
+        if (send && key.dialogId != key.account.userId && full == null) return "发送权限资料尚未加载。"
+        val premium = isPremium()
+        userFullRestriction(full, current, premium)?.let { return it }
+        if (send) {
+            if (!premium && (user.contact_require_premium || DialogObject.isPremiumBlocked(contactRequirement()))) {
+                return "对方仅接收联系人或 Telegram Premium 用户的消息。"
+            }
+            if (user.bot && key.topicId != 0L) return "当前独立版暂不支持机器人话题内发送。"
+        }
+    } else {
+        val chat = chatLookup() ?: return if (send) "群组资料尚未加载。" else "目标群组资料尚未加载。"
+        fun checkChatPermissions(): String? {
+            // The group behind a channel takes comments from everybody, unless it asks them to join first (canSendMessages).
+            val commenting = send && key.isCommentThread && chat.left && !chat.kicked && !chat.deactivated
+            if (ChatObject.isNotInChat(chat) && !commenting || !canSendMessages(chat) ||
+                (send && !canSendMedia(chat, kind)) ||
+                ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.canPost(chat)) {
+                return if (send) "当前没有发送${kind ?: "文字"}的权限。" else "当前没有向该目标发送消息的权限。"
+            }
+            return null
+        }
+        fun checkSlowmode(full: TLRPC.ChatFull): String? {
+            val remaining = slowmodeRemainingSeconds(
+                slowmodeEnabled = chat.slowmode_enabled,
+                isAdmin = ChatObject.hasAdminRights(chat),
+                nextSendDate = full.slowmode_next_send_date,
+                currentTimeSeconds = currentTimeSeconds()
+            )
+            return formatSlowmodeNotice(remaining, actionLabel)
+        }
+        fun checkForumTopic(): String? {
+            if (send) {
+                if (ChatObject.isForum(chat) && key.topicId == 0L && !key.isCommentThread) return "请先选择具体话题。"
+                if (key.topicId != 0L && !key.isCommentThread) {
+                    val topic = topicLookup(chat.id, key.topicId) ?: return "话题资料尚未加载。"
+                    if (topic.closed || topic.hidden) return "该话题已关闭或隐藏，暂无法发送消息。"
+                }
+            } else if (ChatObject.isForum(chat) && key.topicId != 0L) {
+                val topic = topicLookup(chat.id, key.topicId)
+                if (topic != null && (topic.closed || topic.hidden)) return "目标话题已关闭或隐藏，无法转发。"
+            }
+            return null
+        }
+        if (send) {
+            val full = chatFullLookup(chat.id) ?: return "发送权限资料尚未加载。"
+            if (full.blocked) return "此会话已被屏蔽，请先解除屏蔽后再发送。"
+            checkChatPermissions()?.let { return it }
+            if (ChatObject.isMonoForum(chat)) return "当前独立版暂不支持频道私信发送。"
+            checkSlowmode(full)?.let { return it }
+            checkForumTopic()?.let { return it }
+            // The helper uses this same loaded send-as profile; show its identity in the confirmation below.
+            if (full.default_send_as != null && !hasSendAsInputPeer(full.default_send_as)) return "发送身份尚未加载。"
+        } else {
+            checkChatPermissions()?.let { return it }
+            if (ChatObject.isMonoForum(chat)) return "当前独立版暂不支持向频道私信转发。"
+            checkForumTopic()?.let { return it }
+            val full = chatFullLookup(chat.id)
+            if (full?.blocked == true) return "目标会话已被屏蔽。"
+            if (full != null) checkSlowmode(full)?.let { return it }
+        }
     }
     val stars = maxOf(
-        controller.getSendPaidMessagesStars(key.dialogId),
-        DialogObject.getMessagesStarsPrice(controller.isUserContactBlocked(key.dialogId, true))
+        paidMessagesStars(),
+        DialogObject.getMessagesStarsPrice(contactRequirement())
     )
-    if (stars > 0) return "此会话发送消息需支付 $stars Stars，当前独立版暂不支持付费消息确认。"
-    val peer = controller.inputPeerOrNull(key.dialogId) ?: return "会话地址尚未加载。"
+    if (stars > 0) {
+        return if (send) "此会话发送消息需支付 $stars Stars，当前独立版暂不支持付费消息确认。"
+        else "目标会话需支付 $stars Stars，当前独立版暂不支持付费转发。"
+    }
+    if (!hasInputPeer()) return if (send) "会话地址尚未加载。" else "目标会话地址尚未就绪。"
     return null
 }
 

@@ -116,47 +116,8 @@ internal fun copyTextToClipboard(context: Context, text: String) {
     manager.setPrimaryClip(ClipData.newPlainText("Telegram", text))
 }
 
-internal fun nativeForwardRestriction(account: DialogAccount, targetDialogId: Long, targetTopicId: Long = 0L): String? {
-    if (!account.isCurrent()) return "账号已退出或重新登录，请重新打开会话。"
-    if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) return "请先解锁 Telegram。"
-    if (UserConfig.selectedAccount != account.slot) return "请先在 Telegram 主界面切换到此账号，再转发。"
-    val controller = MessagesController.getInstance(account.slot)
-    if (!DialogObject.isUserDialog(targetDialogId) && !DialogObject.isChatDialog(targetDialogId)) return "目标会话不支持转发。"
-    if (controller.blockePeers.indexOfKey(targetDialogId) >= 0) return "目标会话已被屏蔽，无法转发。"
-    if (targetDialogId > 0) {
-        val user = controller.getUser(targetDialogId) ?: return "目标用户资料尚未加载。"
-        if (UserObject.isDeleted(user) || user is TLRPC.TL_userEmpty) return "目标用户已不可用。"
-        val full = controller.getUserFull(targetDialogId)
-        userFullRestriction(full, full, UserConfig.getInstance(account.slot).isPremium)?.let { return it }
-    } else {
-        val chat = controller.getChat(-targetDialogId) ?: return "目标群组资料尚未加载。"
-        if (ChatObject.isNotInChat(chat) || !ChatObject.canSendMessages(chat) ||
-            (ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.canPost(chat))) return "当前没有向该目标发送消息的权限。"
-        if (ChatObject.isMonoForum(chat)) return "当前独立版暂不支持向频道私信转发。"
-        if (ChatObject.isForum(chat) && targetTopicId != 0L) {
-            val topic = controller.topicsController.findTopic(chat.id, targetTopicId)
-            if (topic != null && (topic.closed || topic.hidden)) return "目标话题已关闭或隐藏，无法转发。"
-        }
-        val full = controller.getChatFull(chat.id)
-        if (full?.blocked == true) return "目标会话已被屏蔽。"
-        if (full != null) {
-            val remaining = slowmodeRemainingSeconds(
-                slowmodeEnabled = chat.slowmode_enabled,
-                isAdmin = ChatObject.hasAdminRights(chat),
-                nextSendDate = full.slowmode_next_send_date,
-                currentTimeSeconds = ConnectionsManager.getInstance(account.slot).currentTime
-            )
-            formatSlowmodeNotice(remaining, "转发")?.let { return it }
-        }
-    }
-    val stars = maxOf(
-        controller.getSendPaidMessagesStars(targetDialogId),
-        DialogObject.getMessagesStarsPrice(controller.isUserContactBlocked(targetDialogId, true))
-    )
-    if (stars > 0) return "目标会话需支付 $stars Stars，当前独立版暂不支持付费转发。"
-    val peer = controller.inputPeerOrNull(targetDialogId) ?: return "目标会话地址尚未就绪。"
-    return null
-}
+internal fun nativeForwardRestriction(account: DialogAccount, targetDialogId: Long, targetTopicId: Long = 0L): String? =
+    evaluateDialogRestriction(ChatKey(account, targetDialogId, targetTopicId), DialogRestrictionMode.Forward)
 
 /** A chat, or every open topic of a forum, as something to forward to. */
 private fun nativeForwardTargets(account: DialogAccount, dialogId: Long): List<ForwardTarget> {

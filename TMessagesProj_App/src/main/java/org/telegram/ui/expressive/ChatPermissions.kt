@@ -14,7 +14,6 @@ import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 import org.telegram.tgnet.tl.TL_forum
 import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 // Updating means the transport is connected while Telegram applies account updates.
 internal fun permissionConnectionReady(state: Int): Boolean =
@@ -453,18 +452,14 @@ internal suspend fun loadMissingChatFull(key: ChatKey) {
     catch (failure: Exception) { FileLog.e(failure) }
 }
 
-internal suspend fun permissionRequest(key: ChatKey, request: TLObject): TLObject = suspendCancellableCoroutine { continuation ->
-    if (!permissionIdentityValid(key)) { continuation.cancel(); return@suspendCancellableCoroutine }
-    val manager = ConnectionsManager.getInstance(key.account.slot)
-    val id = manager.sendRequest(request, { response, error -> AndroidUtilities.runOnUIThread {
-        if (continuation.isActive) {
-            if (!permissionIdentityValid(key)) continuation.cancel()
-            else if (error != null || response == null) continuation.resumeWithException(IllegalStateException("权限资料加载失败，请检查网络或访问权限后重试。"))
-            else continuation.resume(response)
-        }
-    } })
-    continuation.invokeOnCancellation { manager.cancelRequest(id, true) }
-}
+internal suspend fun permissionRequest(key: ChatKey, request: TLObject): TLObject = sendGuardedRpc(
+    slot = key.account.slot,
+    request = request,
+    staleMessage = null,
+    isValid = { permissionIdentityValid(key) },
+    timeoutMillis = null,
+    formatError = { "权限资料加载失败，请检查网络或访问权限后重试。" }
+)
 
 /** The native full-peer loaders also sync read counters/stickers/stories; request metadata only here. */
 internal suspend fun loadPermissionMetadata(

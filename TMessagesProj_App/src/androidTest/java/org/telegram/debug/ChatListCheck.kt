@@ -135,9 +135,6 @@ internal fun ReadOnlyDialogsCheck.drag(x: Float, from: Float, to: Float, rest: B
     if (rest) settle()
 }
 
-/** Longer than pulls in a row may be apart. */
-private const val NEXT_PULL_PAUSE = 1800L
-
 /** Pulls the chat list down at its top by [distance] dp. */
 internal fun ReadOnlyDialogsCheck.pullList(distance: Int, atEnd: () -> Unit = {}) {
     val density = targetContext.resources.displayMetrics.density
@@ -156,10 +153,10 @@ private fun ReadOnlyDialogsCheck.searchInRail() = nodes().first { it.text?.toStr
 /** Opens the search of the chat list, from the bar above it or from the rail. */
 internal fun ReadOnlyDialogsCheck.openListSearch() = if (hasDescription("搜索")) tapDescription("搜索") else tap("搜索")
 
-/** The filters of the chat list are out of sight until the list is pulled down three times in a row. */
+/** Opens the filters of the chat list from the top-bar filter toggle button. */
 internal fun ReadOnlyDialogsCheck.pullFilters() {
     if (has("仅未读")) return
-    repeat(3) { pullList(60) }
+    tapDescription("筛选")
     await("the filters of the list") { has("仅未读") }
 }
 
@@ -303,56 +300,41 @@ internal fun ReadOnlyDialogsCheck.checkChatListPage(activity: Activity) {
 
     page("plain")
     val first = text("产品协作群")
-    // The hole of a camera can be higher than the bar around it.
-    val above = if (railed) checkNotNull(ViewCompat.getRootWindowInsets(activity.window.decorView)).getInsets(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()).top else described("搜索").bottom
+    // A single bar stands above the first chat: PageBar on phones, PaneBar beside a rail.
+    val above = if (railed) described("筛选").bottom else described("搜索").bottom
     check(first.top - above < 36 * density) { "There is room above the first chat: it begins at ${first.top}, what is above it ends at $above" }
-    if (railed) check(text("搜索").let { it.right < first.left && it.top > above } && here("消息") && !here("搜索")) { "The search is not in the rail: ${text("搜索")}" }
+    if (railed) check(text("搜索").let { it.right < first.left && it.top > 0 } && here("消息") && !here("搜索")) { "The search is not in the rail: ${text("搜索")}" }
+    check(hasDescription("筛选")) { "The filter toggle button is missing" }
     check(field() == null && !has("仅未读") && !has("归档 · 1 未读")) { "The search or the filters are there without being asked for" }
     val times = chats().map { it.time }.toSet()
     val ends = nodes().filter { it.isVisibleToUser && it.text?.toString() in times }.map { box(it).right }.toSet()
     check(ends.max() - ends.min() <= 1) { "The times end at $ends" }
 
-    // The third pull in a row brings the filters, and the list takes them away again. A long first one asks for news, a long
-    // second or third one does not.
-    val rest = NEXT_PULL_PAUSE
-    fun hidden(at: String) = check(!has("仅未读") && text("产品协作群") == first) { "$at: the list moved or the filters are there" }
-    pullList(60)
-    hidden("after one pull")
-    pullList(330) { keepShot("list-second"); hidden("in the second pull") }
-    hidden("after two pulls")
-    check(refreshed == 0) { "The second pull asks for news" }
-    SystemClock.sleep(rest)
-    repeat(2) { pullList(60) }
-    hidden("two pulls after a rest")
-    pullList(330) { keepShot("list-pulled") }
+    // Tapping the top-bar filter toggle expands the filter strip, and tapping again, scrolling, or pressing back collapses it.
+    tapDescription("筛选")
     await("the filters") { has("仅未读") && has("归档 · 1 未读") }
-    check(refreshed == 0) { "The third pull asks for news" }
+    keepShot("list-pulled")
     val under = text("产品协作群")
     check(under.top > first.top) { "The filters cover the first chat" }
+    tapDescription("筛选")
+    await("collapsed by second tap") { !has("仅未读") }
+    tapDescription("筛选")
+    await("re-opened") { has("仅未读") }
     drag(under.exactCenterX(), under.top + 200 * density, under.top + 100 * density)
     await("gone with the list") { !has("仅未读") }
+    tapDescription("筛选")
+    await("opened for back key") { has("仅未读") }
+    check(onMain { view.stepBack() }) { "Back did not collapse the open filter strip" }
+    await("collapsed by back key") { !has("仅未读") }
+
+    // Pulling down at the top triggers pull-to-refresh reliably on the first and subsequent pulls without opening filters.
     page("again")
     pullList(330) { keepShot("list-refreshing") }
     await("news were asked for") { refreshed == 1 }
-
-    // Three flicks as fast as a hand makes them: each begins while the line of the first one is still on its way out.
-    page("quick")
-    val chat = text("产品协作群")
-    val flick = android.view.ViewConfiguration.get(targetContext).scaledTouchSlop + 330 * density
-    // On tablets the first row can be close enough to the status bar for it to take the swipe.
-    val startY = chat.top + 60 * density
-    fun flick(atEnd: () -> Unit = {}) {
-        drag(chat.exactCenterX(), startY, startY + flick, rest = false, atEnd)
-        SystemClock.sleep(80)
-    }
-    flick()
-    flick {
-        SystemClock.sleep(700)
-        check(nodes().none { it.rangeInfo != null } && !has("仅未读") && text("产品协作群") == chat) { "The second flick shows something" }
-    }
-    flick()
-    await("the filters after three flicks") { has("仅未读") }
-    check(refreshed == 2) { "Three flicks asked for news ${refreshed - 1} times" }
+    check(!has("仅未读")) { "Pull-to-refresh opened the filter strip" }
+    pullList(330)
+    await("second pull also refreshes") { refreshed == 2 }
+    check(!has("仅未读")) { "Second pull opened the filter strip" }
 
     // A filter that is on stays in sight, and the back key turns it off.
     page("filters")

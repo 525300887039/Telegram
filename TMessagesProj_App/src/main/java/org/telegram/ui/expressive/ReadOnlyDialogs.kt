@@ -460,7 +460,7 @@ internal fun currentDialogPreview(slot: Int, message: MessageObject?, ignoredRes
         else -> formatDialogPreview(latest, ignoredRestrictions)
     }
 
-/** What narrows the list down. It is out of view until the list is pulled down, and as long as nothing of it is on. */
+/** What narrows the list down. Revealed via the top-bar filter toggle and pinned while a filter is active. */
 @Composable
 private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive: DialogFolder?, archived: Boolean, onArchived: (Boolean) -> Unit) {
     @Composable
@@ -547,6 +547,16 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
         }
     }
     val tabs = folders.filterNot { it.isArchive }
+    // A search goes through the archive as well.
+    val archive = folders.firstOrNull { it.isArchive && !view.searching }
+    val inArchive = selectedFolderId == ARCHIVE_FOLDER_ID
+    val filterActive = unread || archive != null && inArchive
+    val filters = rememberPulledRow(position, held = filterActive, pullToReveal = false)
+    LaunchedEffect(filters.isOpen) { view.filtersOpen = filters.isOpen }
+    LaunchedEffect(view.filtersOpen) {
+        if (view.filtersOpen && !filters.isOpen) filters.open()
+        else if (!view.filtersOpen && filters.isOpen) filters.close()
+    }
     ListBar(
         tabs = if (tabs.size > 1) ({ FolderTabs(tabs, selectedFolderId, onSelectFolder) }) else null,
         search = if (view.searching) BarContent(
@@ -590,7 +600,13 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                 }
             }
         ) else null,
-        onSearch = view::search
+        onSearch = view::search,
+        onFilter = {
+            filters.toggle()
+            view.filtersOpen = filters.isOpen
+        },
+        filterOpen = filters.isOpen,
+        filterActive = filterActive
     )
 
     deleteConfirm?.let { (targets, onlyHistory) ->
@@ -743,16 +759,6 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
         searched[0] = trimmedQuery
     }
     if (view.searching) HideKeyboardWhileMoving(position)
-    // A search goes through the archive as well.
-    val archive = folders.firstOrNull { it.isArchive && !view.searching }
-    val inArchive = selectedFolderId == ARCHIVE_FOLDER_ID
-    // Out of the way on purpose: one pull asks for news, the second does nothing, the third brings the filters.
-    val filters = rememberPulledRow(position, held = unread || archive != null && inArchive, pulls = 3) {
-        // Pulled again at once, the line of the first pull would stay where the finger stopped it.
-        @OptIn(ExperimentalMaterial3Api::class)
-        if (!pullRefreshing) scope.launch { pullState.animateToHidden() }
-    }
-    LaunchedEffect(activeDialogId) { filters.startOver() }
     Box(Modifier.fillMaxSize()) {
         PulledRow(filters, row = {
             DialogFilters(unread, { unread = it }, archive, inArchive) { onSelectFolder(if (it) ARCHIVE_FOLDER_ID else 0) }

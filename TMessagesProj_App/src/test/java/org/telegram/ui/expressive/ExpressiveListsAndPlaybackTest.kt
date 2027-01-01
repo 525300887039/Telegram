@@ -1,5 +1,14 @@
 package org.telegram.ui.expressive
 
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.MonotonicFrameClock
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -156,5 +165,77 @@ class ExpressiveListsAndPlaybackTest {
         assertTrue("not in this list", voicesAfter(77, rows).isEmpty())
         // The numbers of a secret chat fall.
         assertEquals(listOf(-11, -12), voicesAfter(-10, listOf(voice(-12), voice(-11), voice(-10), voice(-9))).map { it.id })
+    }
+
+    @Test
+    fun backCollapsesExpandedFilterStripAfterClearingFilters() {
+        val view = DialogListView(folderId = ARCHIVE_FOLDER_ID, unread = true)
+        view.filtersOpen = true
+        assertTrue(view.stepBack())
+        assertFalse(view.unread)
+        assertEquals(ARCHIVE_FOLDER_ID, view.folderId)
+        assertTrue(view.filtersOpen)
+
+        assertTrue(view.stepBack())
+        assertEquals(0, view.folderId)
+        assertTrue(view.filtersOpen)
+
+        assertTrue("back collapses an expanded inactive filter strip", view.stepBack())
+        assertFalse(view.filtersOpen)
+        assertFalse("now back leaves the app", view.stepBack())
+
+        view.filtersOpen = true
+        view.search()
+        assertFalse("opening search closes an unpinned filter strip", view.filtersOpen)
+        assertTrue(view.searching)
+    }
+
+    @Test
+    fun pulledRowToggleOpenCloseAndNoPullCollision() = runBlocking {
+        var now = 0L
+        val clock = object : MonotonicFrameClock {
+            override suspend fun <R> withFrameNanos(onFrame: (frameTimeNanos: Long) -> R): R {
+                now += 100_000_000L
+                return onFrame(now)
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined + clock)
+        try {
+            val state = PulledRowState(LazyListState(), scope, pullToReveal = false)
+            state.onMeasured(120)
+            assertFalse(state.isOpen)
+            assertEquals(0f, state.shown, 0.01f)
+
+            // With pullToReveal = false, downward pull does not consume scroll or open the row.
+            assertEquals(Offset.Zero, state.onPostScroll(Offset.Zero, Offset(0f, 80f), NestedScrollSource.UserInput))
+            assertFalse(state.isOpen)
+            assertEquals(0f, state.shown, 0.01f)
+
+            // Programmatic toggle opens and closes the row.
+            state.toggle()
+            assertTrue(state.isOpen)
+            assertEquals(120f, state.shown, 0.01f)
+
+            state.toggle()
+            assertFalse(state.isOpen)
+            assertEquals(0f, state.shown, 0.01f)
+
+            // While held (a filter is active), close/toggle keep the row pinned open.
+            state.hold(true)
+            assertTrue(state.isOpen)
+            state.close()
+            assertTrue(state.isOpen)
+            state.toggle()
+            assertTrue(state.isOpen)
+
+            // When unheld at top of list, row stays open until closed.
+            state.hold(false)
+            assertTrue(state.isOpen)
+            state.close()
+            assertFalse(state.isOpen)
+            assertEquals(0f, state.shown, 0.01f)
+        } finally {
+            scope.cancel()
+        }
     }
 }

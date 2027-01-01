@@ -1420,6 +1420,7 @@ public class DatabaseMigrationHelper {
             database.executeFast("CREATE INDEX IF NOT EXISTS tag_text_idx_tag_message_id ON tag_message_id(tag, text COLLATE NOCASE);").stepThis().dispose();
             database.executeFast("CREATE INDEX IF NOT EXISTS tag_topic_idx_tag_message_id ON tag_message_id(topic_id, tag);").stepThis().dispose();
             database.executeFast("CREATE INDEX IF NOT EXISTS tag_topic_text_idx_tag_message_id ON tag_message_id(topic_id, tag, text COLLATE NOCASE);").stepThis().dispose();
+            database.executeFast("CREATE INDEX IF NOT EXISTS mid_idx_tag_message_id ON tag_message_id(mid);").stepThis().dispose();
             database.executeFast("PRAGMA user_version = 142").stepThis().dispose();
             version = 142;
         }

@@ -757,6 +757,7 @@ public class MessagesStorage extends BaseController {
         database.executeFast("CREATE INDEX IF NOT EXISTS tag_text_idx_tag_message_id ON tag_message_id(tag, text COLLATE NOCASE);").stepThis().dispose();
         database.executeFast("CREATE INDEX IF NOT EXISTS tag_topic_idx_tag_message_id ON tag_message_id(topic_id, tag);").stepThis().dispose();
         database.executeFast("CREATE INDEX IF NOT EXISTS tag_topic_text_idx_tag_message_id ON tag_message_id(topic_id, tag, text COLLATE NOCASE);").stepThis().dispose();
+        database.executeFast("CREATE INDEX IF NOT EXISTS mid_idx_tag_message_id ON tag_message_id(mid);").stepThis().dispose();
 
         database.executeFast("CREATE TABLE business_replies(topic_id INTEGER PRIMARY KEY, name TEXT, order_value INTEGER, count INTEGER);").stepThis().dispose();
         database.executeFast("CREATE TABLE quick_replies_messages(mid INTEGER, topic_id INTEGER, send_state INTEGER, date INTEGER, data BLOB, ttl INTEGER, replydata BLOB, reply_to_message_id INTEGER, PRIMARY KEY(mid, topic_id))").stepThis().dispose();
@@ -810,12 +811,13 @@ public class MessagesStorage extends BaseController {
     // createTables. Every statement must work, and be no slower than before, without them.
     //
     // Each entry: a name, then the statements that build it (run in order, in one transaction, on one connection).
-    private static final String[][] DEFERRED_INDEXES = {
+    static final String[][] DEFERRED_INDEXES = {
             {"unread_idx_messages_v2", "CREATE INDEX IF NOT EXISTS unread_idx_messages_v2 ON messages_v2(uid, mid, date) WHERE out = 0 AND read_state IN(0,2);"},
             {"unread_idx_messages_topics", "CREATE INDEX IF NOT EXISTS unread_idx_messages_topics ON messages_topics(uid, topic_id, mid, date) WHERE out = 0 AND read_state IN(0,2);"},
             {"unsent_idx_messages_v2", "CREATE INDEX IF NOT EXISTS unsent_idx_messages_v2 ON messages_v2(send_state, mid) WHERE send_state IN (1,3);"},
             // The first statement removes the non-partial index of the same shape that test builds created.
             {"uid_type_date_mid_idx_media_topics_v2", "DROP INDEX IF EXISTS uid_type_date_mid_idx_media_topics;", "CREATE INDEX IF NOT EXISTS uid_type_date_mid_idx_media_topics_v2 ON media_topics(uid, topic_id, type, date DESC, mid DESC) WHERE type IS NOT NULL;"},
+            {"mid_idx_tag_message_id", "CREATE INDEX IF NOT EXISTS mid_idx_tag_message_id ON tag_message_id(mid);"},
     };
     // Put after the table name in unread counts and mark-as-read statements once the unread index is known to exist
     // (checked when the database is opened and after each build; the index is never dropped). Empty before that,
@@ -6419,6 +6421,7 @@ public class MessagesStorage extends BaseController {
             try {
                 final long selfId = getUserConfig().getClientUserId();
                 TLRPC.TL_messageReactions pastReactions = null;
+                TLRPC.Message updatedMessage = null;
                 long topicId = 0;
                 database.beginTransaction();
                 for (int i = 0; i < 2; i++) {
@@ -6455,12 +6458,7 @@ public class MessagesStorage extends BaseController {
                                 state.step();
                                 data2.reuse();
                                 state.dispose();
-                                if (selfId == dialogId) {
-                                    database.executeFast(String.format(Locale.US, "DELETE FROM tag_message_id WHERE mid = %d", message.id)).stepThis().dispose();
-                                    SQLitePreparedStatement state_tag_message = database.executeFast("REPLACE INTO tag_message_id VALUES(?, ?, ?, ?)");
-                                    bindMessageTags(state_tag_message, message);
-                                    state_tag_message.dispose();
-                                }
+                                updatedMessage = message;
                             } else {
                                 data.reuse();
                             }
@@ -6468,6 +6466,12 @@ public class MessagesStorage extends BaseController {
                     }
                     cursor.dispose();
                     cursor = null;
+                }
+                if (selfId == dialogId && updatedMessage != null) {
+                    database.executeFast(String.format(Locale.US, "DELETE FROM tag_message_id WHERE mid = %d", updatedMessage.id)).stepThis().dispose();
+                    SQLitePreparedStatement state_tag_message = database.executeFast("REPLACE INTO tag_message_id VALUES(?, ?, ?, ?)");
+                    bindMessageTags(state_tag_message, updatedMessage);
+                    state_tag_message.dispose();
                 }
                 database.commitTransaction();
                 if (dialogId == selfId && pastReactions != null) {
@@ -14075,6 +14079,7 @@ public class MessagesStorage extends BaseController {
                         }
                     }
 
+                    boolean messageWritten = false;
                     for (int i = 0; i < 2; i++) {
                         final boolean isTopic = i == 1;
                         if (threadMessageId != 0 && !isTopic) {
@@ -14168,6 +14173,7 @@ public class MessagesStorage extends BaseController {
                             statement.bindInteger(pointer++, 0);
                         }
                         statement.step();
+                        messageWritten = true;
 
                         if (repliesData != null) {
                             repliesData.reuse();
@@ -14178,16 +14184,14 @@ public class MessagesStorage extends BaseController {
                         if (storyData != null) {
                             storyData.reuse();
                         }
+                    }
 
-                        if (dialogId == selfId) {
-                            database.executeFast(String.format(Locale.US, "DELETE FROM tag_message_id WHERE mid = %d", message.id)).stepThis().dispose();
-                            if (state_messages_tags == null) {
-                                state_messages_tags = database.executeFast("REPLACE INTO tag_message_id VALUES(?, ?, ?, ?)");
-                            }
-                            state_messages_tags.requery();
-                            bindMessageTags(state_messages_tags, message);
-                            state_messages_tags.step();
+                    if (messageWritten && message.dialog_id == selfId) {
+                        database.executeFast(String.format(Locale.US, "DELETE FROM tag_message_id WHERE mid = %d", message.id)).stepThis().dispose();
+                        if (state_messages_tags == null) {
+                            state_messages_tags = database.executeFast("REPLACE INTO tag_message_id VALUES(?, ?, ?, ?)");
                         }
+                        bindMessageTags(state_messages_tags, message);
                     }
 
                     if (message.random_id != 0) {

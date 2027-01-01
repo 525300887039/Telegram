@@ -8,6 +8,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 internal data class CloudSearchResults(
     val query: String,
     val peers: List<GlobalSearchPeer> = emptyList(),
+    val peersLoaded: Boolean = false,
     /** Of each kind that was looked at. */
     val messages: Map<GlobalSearchTab, GlobalMessagesPage> = emptyMap()
 )

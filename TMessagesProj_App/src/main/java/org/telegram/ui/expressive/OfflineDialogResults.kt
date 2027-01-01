@@ -3,6 +3,7 @@ package org.telegram.ui.expressive
 import androidx.compose.runtime.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -80,7 +81,15 @@ internal class OfflineDialogResults(
     var failed by mutableStateOf(false)
     var next by mutableStateOf<OfflineDialogCursor?>(null)
     var attempt by mutableIntStateOf(0)
+    var openingDialogId by mutableStateOf<Long?>(null)
+        private set
+    var failedOpenRow by mutableStateOf<DialogRow?>(null)
+        private set
     private var opening: Job? = null
+
+    fun clearFailedOpen() {
+        failedOpenRow = null
+    }
 
     /** A new click wins. The scope belongs to the displayed search and active detail pane. */
     fun open(
@@ -94,28 +103,41 @@ internal class OfflineDialogResults(
             query.matches(search.account, view.query, view.unread)
         if (!valid()) return
         opening?.cancel()
-        opening = scope.launch {
-            val fresh = try {
-                if (loaded) search.recheckLoaded(query, row) else search.recheck(query, row)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                currentCoroutineContext().ensureActive()
-                if (valid()) {
-                    FileLog.e(failure)
-                    onError("暂时无法核对本机会话，请重试。")
+        failedOpenRow = null
+        lateinit var job: Job
+        job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val fresh = try {
+                    if (loaded) search.recheckLoaded(query, row) else search.recheck(query, row)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (valid()) {
+                        runCatching { FileLog.e(failure) }
+                        failedOpenRow = row
+                        onError("暂时无法核对本机会话，请重试。")
+                    }
+                    return@launch
                 }
-                return@launch
-            }
-            currentCoroutineContext().ensureActive()
-            if (!valid()) return@launch
-            if (fresh == null || fresh.id != row.id) {
-                rows = rows.filterNot { it.id == row.id }
-                onError("会话已变更或无法访问，请重新搜索。")
-            } else {
-                onOpen(fresh)
+                currentCoroutineContext().ensureActive()
+                if (!valid()) return@launch
+                if (fresh == null || fresh.id != row.id) {
+                    rows = rows.filterNot { it.id == row.id }
+                    onError("会话已变更或无法访问，请重新搜索。")
+                } else {
+                    onOpen(fresh)
+                }
+            } finally {
+                if (opening === job) {
+                    opening = null
+                    openingDialogId = null
+                }
             }
         }
+        opening = job
+        openingDialogId = row.id
+        job.start()
     }
 
     fun more() {

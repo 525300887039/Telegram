@@ -43,6 +43,7 @@ public class FileLoadOperation {
     long streamOffset;
 
     public static volatile DispatchQueue2 filesQueue = new DispatchQueue2("writeFileQueue");
+    public static volatile DispatchQueue2 completionQueue = new DispatchQueue2("fileCompletionQueue");
     public static ImmutableByteArrayOutputStream filesQueueByteBuffer;
     private boolean forceSmallChunk;
     private boolean useDownloadByteBudget;
@@ -65,7 +66,7 @@ public class FileLoadOperation {
         this.stream = stream;
         this.streamOffset = streamOffset;
         this.streamPriority = streamPriority;
-        Utilities.stageQueue.postRunnable(() -> {
+        Utilities.downloadQueue.postRunnable(() -> {
             if (streamListeners == null) {
                 streamListeners = new ArrayList<>();
             }
@@ -73,7 +74,7 @@ public class FileLoadOperation {
                 streamListeners.add(stream);
             }
             if (!streamListeners.isEmpty()) {
-                Utilities.stageQueue.cancelRunnable(cancelAfterNoStreamListeners);
+                Utilities.downloadQueue.cancelRunnable(cancelAfterNoStreamListeners);
             }
             if (stream != null && state != stateDownloading && state != stateIdle) {
                 stream.newDataAvailable();
@@ -641,8 +642,14 @@ public class FileLoadOperation {
                 filesQueue.postRunnable(fileWriteRunnable = () -> {
                     long time = System.currentTimeMillis();
                     try {
-                        if (filePartsStream == null) {
-                            return;
+                        final RandomAccessFile partsStream;
+                        synchronized (FileLoadOperation.this) {
+                            partsStream = filePartsStream;
+                            if (partsStream == null) {
+                                writingToFilePartsStream = false;
+                                return;
+                            }
+                            writingToFilePartsStream = true;
                         }
                         int countFinal = rangesFinal.size();
                         int bufferSize = 4 + 8 * 2 * countFinal;
@@ -657,23 +664,8 @@ public class FileLoadOperation {
                             filesQueueByteBuffer.writeLong(rangeFinal.start);
                             filesQueueByteBuffer.writeLong(rangeFinal.end);
                         }
-                        synchronized (FileLoadOperation.this) {
-                            if (filePartsStream == null) {
-                                return;
-                            }
-                            filePartsStream.seek(0);
-                            filePartsStream.write(filesQueueByteBuffer.buf, 0, bufferSize);
-                            writingToFilePartsStream = false;
-                            if (closeFilePartsStreamOnWriteEnd) {
-                                try {
-                                    filePartsStream.getChannel().close();
-                                } catch (Exception e) {
-                                    FileLog.e(e);
-                                }
-                                filePartsStream.close();
-                                filePartsStream = null;
-                            }
-                        }
+                        partsStream.seek(0);
+                        partsStream.write(filesQueueByteBuffer.buf, 0, bufferSize);
                     } catch (Exception e) {
                         FileLog.e(e, false);
                         if (AndroidUtilities.isENOSPC(e)) {
@@ -681,6 +673,8 @@ public class FileLoadOperation {
                         } else if (AndroidUtilities.isEROFS(e)) {
                             SharedConfig.checkSdCard(cacheFileFinal);
                         }
+                    } finally {
+                        finishFilePartsStreamWrite();
                     }
                     totalTime += System.currentTimeMillis() - time;
                 });
@@ -709,7 +703,7 @@ public class FileLoadOperation {
     protected File getCurrentFile() {
         final CountDownLatch countDownLatch = new CountDownLatch(1);
         final File[] result = new File[1];
-        Utilities.stageQueue.postRunnable(() -> {
+        Utilities.downloadQueue.postRunnable(() -> {
             if (state == stateFinished && !preloadFinished) {
                 result[0] = cacheFileFinal;
             } else {
@@ -779,7 +773,7 @@ public class FileLoadOperation {
     protected long[] getDownloadedLengthFromOffset(final long offset, final long length) {
         final CountDownLatch countDownLatch = new CountDownLatch(1);
         final long[] result = new long[2];
-        Utilities.stageQueue.postRunnable(() -> {
+        Utilities.downloadQueue.postRunnable(() -> {
             try {
                 result[0] = getDownloadedLengthFromOffsetInternal(notLoadedBytesRanges, offset, length);
             } catch (Throwable e) {
@@ -808,18 +802,12 @@ public class FileLoadOperation {
     }
 
     protected void removeStreamListener(final FileLoadOperationStream operation) {
-        Utilities.stageQueue.postRunnable(() -> {
+        Utilities.downloadQueue.postRunnable(() -> {
             if (streamListeners == null) {
                 return;
             }
             FileLog.e("FileLoadOperation " + getFileName() + " removing stream listener " + operation);
             streamListeners.remove(operation);
-//            if (!isStory && streamListeners.isEmpty()) {
-//                Utilities.stageQueue.cancelRunnable(cancelAfterNoStreamListeners);
-//                Utilities.stageQueue.postRunnable(cancelAfterNoStreamListeners, 1200);
-//            } else if (!streamListeners.isEmpty()) {
-//                Utilities.stageQueue.cancelRunnable(cancelAfterNoStreamListeners);
-//            }
         });
     }
 
@@ -841,7 +829,7 @@ public class FileLoadOperation {
         }
         paused = true;
         speedStartTime = 0;
-        Utilities.stageQueue.postRunnable(() -> {
+        Utilities.downloadQueue.postRunnable(() -> {
             if (isStory) {
                 if (BuildVars.LOGS_ENABLED) {
                     FileLog.d("debug_loading: " + cacheFileFinal.getName() + " pause operation, clear requests");
@@ -852,6 +840,10 @@ public class FileLoadOperation {
                     ConnectionsManager.getInstance(currentAccount).failNotRunningRequest(requestInfos.get(i).requestToken);
                 }
             }
+            forceChannel(fileOutputStream);
+            forceChannel(preloadStream);
+            forceChannel(fiv);
+            flushFilePartsStream();
         });
     }
 
@@ -904,7 +896,7 @@ public class FileLoadOperation {
         final boolean wasPaused = paused;
         paused = false;
         if (stream != null) {
-            Utilities.stageQueue.postRunnable(() -> {
+            Utilities.downloadQueue.postRunnable(() -> {
                 if (streamListeners == null) {
                     streamListeners = new ArrayList<>();
                 }
@@ -917,7 +909,7 @@ public class FileLoadOperation {
                         requestedBytesCount -= currentDownloadChunkSize;
                         removePart(notRequestedBytesRanges, priorityRequestInfo.offset, priorityRequestInfo.offset + currentDownloadChunkSize);
                         if (priorityRequestInfo.requestToken != 0) {
-                            ConnectionsManager.getInstance(currentAccount).cancelRequest(priorityRequestInfo.requestToken, true);
+                            ConnectionsManager.getInstance(currentAccount).cancelRequest(priorityRequestInfo.requestToken, true, null, Utilities.downloadQueue);
                             requestsCount--;
                         }
                         if (BuildVars.DEBUG_VERSION) {
@@ -936,7 +928,7 @@ public class FileLoadOperation {
                     FileLog.e("FileLoadOperation " + getFileName() + " start, adding stream " + stream);
                 }
                 if (!streamListeners.isEmpty()) {
-                    Utilities.stageQueue.cancelRunnable(cancelAfterNoStreamListeners);
+                    Utilities.downloadQueue.cancelRunnable(cancelAfterNoStreamListeners);
                 }
                 if (alreadyStarted) {
                     if (preloadedBytesRanges != null && getDownloadedLengthFromOffsetInternal(notLoadedBytesRanges, streamStartOffset, 1) == 0) {
@@ -952,7 +944,7 @@ public class FileLoadOperation {
                 }
             });
         } else if (alreadyStarted) {
-            Utilities.stageQueue.postRunnable(() -> {
+            Utilities.downloadQueue.postRunnable(() -> {
                 startDownloadRequest(-1);
             });
         }
@@ -1080,7 +1072,7 @@ public class FileLoadOperation {
             if (encryptFile) {
                 File keyFile = new File(FileLoader.getInternalCacheDir(), fileNameFinal + ".key");
                 try {
-                    RandomAccessFile file = new RandomAccessFile(keyFile, "rws");
+                    RandomAccessFile file = new RandomAccessFile(keyFile, "rw");
                     long len = keyFile.length();
                     encryptKey = new byte[32];
                     encryptIv = new byte[16];
@@ -1092,6 +1084,7 @@ public class FileLoadOperation {
                         Utilities.random.nextBytes(encryptIv);
                         file.write(encryptKey);
                         file.write(encryptIv);
+                        forceChannel(file);
                         newKeyGenerated = true;
                     }
                     try {
@@ -1118,7 +1111,7 @@ public class FileLoadOperation {
                 cacheFilePreload = new File(tempPath, fileNamePreload);
                 boolean closeStream = false;
                 try {
-                    preloadStream = new RandomAccessFile(cacheFilePreload, "rws");
+                    preloadStream = new RandomAccessFile(cacheFilePreload, "rw");
                     long len = preloadStream.length();
                     long readOffset = 0;
                     preloadStreamFileOffset = 1;
@@ -1195,7 +1188,7 @@ public class FileLoadOperation {
                     cacheFileParts.delete();
                 }
                 try {
-                    filePartsStream = new RandomAccessFile(cacheFileParts, "rws");
+                    filePartsStream = new RandomAccessFile(cacheFileParts, "rw");
                     long len = filePartsStream.length();
                     if (len % 8 == 4) {
                         len -= 4;
@@ -1261,7 +1254,7 @@ public class FileLoadOperation {
             if (fileNameIv != null) {
                 cacheIvTemp = new File(tempPath, fileNameIv);
                 try {
-                    fiv = new RandomAccessFile(cacheIvTemp, "rws");
+                    fiv = new RandomAccessFile(cacheIvTemp, "rw");
                     if (downloadedBytes != 0 && !newKeyGenerated) {
                         long len = cacheIvTemp.length();
                         if (len > 0 && len % 64 == 0) {
@@ -1288,7 +1281,7 @@ public class FileLoadOperation {
             }
             updateProgress();
             try {
-                fileOutputStream = new RandomAccessFile(cacheFileTemp, "rws");
+                fileOutputStream = new RandomAccessFile(cacheFileTemp, "rw");
                 if (downloadedBytes != 0) {
                     fileOutputStream.seek(downloadedBytes);
                 }
@@ -1310,7 +1303,7 @@ public class FileLoadOperation {
                 return false;
             }
             started = true;
-            Utilities.stageQueue.postRunnable(() -> {
+            Utilities.downloadQueue.postRunnable(() -> {
                 boolean videoPreloaded = isPreloadVideoOperation && preloaded[0];
                 boolean preloadedByPrefixSize = preloadPrefixSize > 0 && downloadedBytes >= preloadPrefixSize && canFinishPreload();
                 if (totalBytesCount != 0 && (videoPreloaded || downloadedBytes == totalBytesCount || preloadedByPrefixSize)) {
@@ -1372,7 +1365,7 @@ public class FileLoadOperation {
                 preloadFinished = false;
                 start();
             } else if (state == stateDownloading) {
-                Utilities.stageQueue.postRunnable(() -> {
+                Utilities.downloadQueue.postRunnable(() -> {
                     requestedBytesCount = 0;
                     clearOperation(null, true, true);
                     isPreloadVideoOperation = value;
@@ -1402,7 +1395,7 @@ public class FileLoadOperation {
     }
 
     private void cancel(boolean deleteFiles) {
-        Utilities.stageQueue.postRunnable(() -> {
+        Utilities.downloadQueue.postRunnable(() -> {
             cancelOnStage(deleteFiles);
         });
     }
@@ -1477,7 +1470,7 @@ public class FileLoadOperation {
                     if (fullyCancelled == null) {
                         requestInfo.cancelled = true;
                         FileLog.d("cancelRequests cancel " + requestInfo.requestToken);
-                        ConnectionsManager.getInstance(currentAccount).cancelRequest(requestInfo.requestToken, true);
+                        ConnectionsManager.getInstance(currentAccount).cancelRequest(requestInfo.requestToken, true, null, Utilities.downloadQueue);
                     } else {
                         requestInfo.whenCancelled = () -> {
                             requestInfo.whenCancelled = null;
@@ -1493,7 +1486,7 @@ public class FileLoadOperation {
                             if (requestInfo.whenCancelled != null) {
                                 requestInfo.whenCancelled.run();
                             }
-                        });
+                        }, Utilities.downloadQueue);
                     }
                     int index = requestInfo.connectionType >>> 16;
                     waitingDownloadSize[index] += requestInfo.chunkSize;
@@ -1509,9 +1502,80 @@ public class FileLoadOperation {
         }
     }
 
+    private static void forceChannel(RandomAccessFile file) {
+        if (file == null) {
+            return;
+        }
+        try {
+            FileChannel channel = file.getChannel();
+            if (channel != null && channel.isOpen()) {
+                channel.force(false);
+            }
+        } catch (Exception e) {
+            FileLog.e(e, false);
+        }
+    }
+
+    private static void forceAndCloseFilePartsStream(RandomAccessFile stream) {
+        if (stream == null) {
+            return;
+        }
+        try {
+            forceChannel(stream);
+            try {
+                stream.getChannel().close();
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+            stream.close();
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
+    private void finishFilePartsStreamWrite() {
+        RandomAccessFile streamToClose = null;
+        synchronized (FileLoadOperation.this) {
+            writingToFilePartsStream = false;
+            if (closeFilePartsStreamOnWriteEnd) {
+                streamToClose = filePartsStream;
+                filePartsStream = null;
+                closeFilePartsStreamOnWriteEnd = false;
+            }
+        }
+        if (streamToClose != null) {
+            forceAndCloseFilePartsStream(streamToClose);
+        }
+    }
+
+    private void flushFilePartsStream() {
+        final boolean hasStream;
+        synchronized (FileLoadOperation.this) {
+            hasStream = filePartsStream != null;
+        }
+        if (hasStream) {
+            filesQueue.postRunnable(() -> {
+                final RandomAccessFile partsStream;
+                synchronized (FileLoadOperation.this) {
+                    partsStream = filePartsStream;
+                    if (partsStream == null) {
+                        return;
+                    }
+                    writingToFilePartsStream = true;
+                }
+                try {
+                    forceChannel(partsStream);
+                } finally {
+                    finishFilePartsStreamWrite();
+                }
+            });
+        }
+    }
+
     private void cleanup() {
         try {
             if (fileOutputStream != null) {
+                forceChannel(fileOutputStream);
                 try {
                     fileOutputStream.getChannel().close();
                 } catch (Exception e) {
@@ -1525,6 +1589,7 @@ public class FileLoadOperation {
         }
         try {
             if (preloadStream != null) {
+                forceChannel(preloadStream);
                 try {
                     preloadStream.getChannel().close();
                 } catch (Exception e) {
@@ -1549,28 +1614,24 @@ public class FileLoadOperation {
         } catch (Exception e) {
             FileLog.e(e);
         }
-        try {
+        RandomAccessFile partsStreamToClose = null;
+        synchronized (FileLoadOperation.this) {
             if (filePartsStream != null) {
-                synchronized (FileLoadOperation.this) {
-                    if (!writingToFilePartsStream) {
-                        try {
-                            filePartsStream.getChannel().close();
-                        } catch (Exception e) {
-                            FileLog.e(e);
-                        }
-                        filePartsStream.close();
-                        filePartsStream = null;
-                    } else {
-                        closeFilePartsStreamOnWriteEnd = true;
-                    }
+                if (!writingToFilePartsStream) {
+                    partsStreamToClose = filePartsStream;
+                    filePartsStream = null;
+                } else {
+                    closeFilePartsStreamOnWriteEnd = true;
                 }
             }
-        } catch (Exception e) {
-            FileLog.e(e);
+        }
+        if (partsStreamToClose != null) {
+            forceAndCloseFilePartsStream(partsStreamToClose);
         }
 
         try {
             if (fiv != null) {
+                forceChannel(fiv);
                 fiv.close();
                 fiv = null;
             }
@@ -1626,12 +1687,12 @@ public class FileLoadOperation {
             final File cacheFilePartsFinal = cacheFileParts;
             final File cacheFilePreloadFinal = cacheFilePreload;
             final File cacheFileTempFinal = cacheFileTemp;
-            filesQueue.postRunnable(() -> {
+            if (cacheFilePartsFinal != null) {
+                filesQueue.postRunnable(cacheFilePartsFinal::delete);
+            }
+            completionQueue.postRunnable(() -> {
                 if (cacheIvTempFinal != null) {
                     cacheIvTempFinal.delete();
-                }
-                if (cacheFilePartsFinal != null) {
-                    cacheFilePartsFinal.delete();
                 }
                 if (cacheFilePreloadFinal != null) {
                     cacheFilePreloadFinal.delete();
@@ -1706,7 +1767,7 @@ public class FileLoadOperation {
                             renameRetryCount++;
                             if (renameRetryCount < 3) {
                                 state = stateDownloading;
-                                Utilities.stageQueue.postRunnable(() -> {
+                                Utilities.downloadQueue.postRunnable(() -> {
                                     try {
                                         onFinishLoadingFile(increment, FINISH_CODE_DEFAULT, false);
                                     } catch (Exception e) {
@@ -1724,13 +1785,13 @@ public class FileLoadOperation {
                             }
                         }
                     } else {
-                        Utilities.stageQueue.postRunnable(() -> {
+                        Utilities.downloadQueue.postRunnable(() -> {
                             onFail(false, 0);
                         });
                         return;
                     }
                 }
-                Utilities.stageQueue.postRunnable(() -> {
+                Utilities.downloadQueue.postRunnable(() -> {
                     if (BuildVars.LOGS_ENABLED) {
                         FileLog.d("finished downloading file to " + cacheFileFinal + " time = " + (System.currentTimeMillis() - startTime) + " dc = " + datacenterId + " size = " + AndroidUtilities.formatFileSize(totalBytesCount));
                     }
@@ -1826,7 +1887,7 @@ public class FileLoadOperation {
         TLRPC.TL_upload_getCdnFileHashes req = new TLRPC.TL_upload_getCdnFileHashes();
         req.file_token = cdnToken;
         req.offset = offset;
-        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> {
+        ConnectionsManager.getInstance(currentAccount).sendRequestSync(req, (response, error) -> {
             if (error != null) {
                 onFail(false, 0);
             } else if (response instanceof Vector) {
@@ -1861,7 +1922,7 @@ public class FileLoadOperation {
                     }
                 }
             }
-        }, null, null, 0, datacenterId, ConnectionsManager.ConnectionTypeGeneric, true);
+        }, null, null, 0, datacenterId, ConnectionsManager.ConnectionTypeGeneric, true, Utilities.downloadQueue);
     }
 
     protected boolean processRequestResult(RequestInfo requestInfo, TLRPC.TL_error error) {
@@ -2187,7 +2248,7 @@ public class FileLoadOperation {
             }
         }
         if (thread) {
-            Utilities.stageQueue.postRunnable(() -> {
+            Utilities.downloadQueue.postRunnable(() -> {
                 if (delegate != null) {
                     delegate.didFailedLoadingFile(FileLoadOperation.this, reason);
                 }
@@ -2228,9 +2289,9 @@ public class FileLoadOperation {
                         if (info.whenCancelled != null) {
                             info.whenCancelled.run();
                         }
-                    });
+                    }, Utilities.downloadQueue);
                 } else {
-                    ConnectionsManager.getInstance(currentAccount).cancelRequest(info.requestToken, true);
+                    ConnectionsManager.getInstance(currentAccount).cancelRequest(info.requestToken, true, null, Utilities.downloadQueue);
                     info.cancelled = true;
                 }
                 // Counted to reconnect connections held up by cancelled responses, see getMaxCancelledBytesPerConnection().
@@ -2298,9 +2359,9 @@ public class FileLoadOperation {
     }
 
     protected void startDownloadRequest(int useConnectionType) {
-        Utilities.stageQueue.cancelRunnable(pacedDownloadRequest);
+        Utilities.downloadQueue.cancelRunnable(pacedDownloadRequest);
         if (BuildVars.DEBUG_PRIVATE_VERSION) {
-            if (Utilities.stageQueue != null && Utilities.stageQueue.isReady() && Thread.currentThread() != Utilities.stageQueue) {
+            if (Utilities.downloadQueue != null && Utilities.downloadQueue.isReady() && Thread.currentThread() != Utilities.downloadQueue) {
                 throw new RuntimeException("Wrong thread!!!");
             }
         }
@@ -2331,7 +2392,7 @@ public class FileLoadOperation {
         if (downloadRequestPacer != null) {
             long delay = downloadRequestPacer.remainingDelay(SystemClock.uptimeMillis());
             if (delay > 0) {
-                Utilities.stageQueue.postRunnable(pacedDownloadRequest, delay);
+                Utilities.downloadQueue.postRunnable(pacedDownloadRequest, delay);
                 return;
             }
             count = Math.min(count, 1);
@@ -2500,7 +2561,7 @@ public class FileLoadOperation {
                         preloadStream.getChannel().read(buffer.buffer);
                         buffer.buffer.position(0);
                         requestInfo.response.bytes = buffer;
-                        Utilities.stageQueue.postRunnable(() -> {
+                        Utilities.downloadQueue.postRunnable(() -> {
                             processRequestResult(requestInfo, null);
                             requestInfo.response.freeResources();
                         });
@@ -2638,7 +2699,7 @@ public class FileLoadOperation {
                         TLRPC.TL_upload_reuploadCdnFile req = new TLRPC.TL_upload_reuploadCdnFile();
                         req.file_token = cdnToken;
                         req.request_token = res.request_token;
-                        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response1, error1) -> {
+                        ConnectionsManager.getInstance(currentAccount).sendRequestSync(req, (response1, error1) -> {
                             reuploadingCdn = false;
                             if (response1 instanceof Vector) {
                                 final Vector<TLRPC.TL_fileHash> vector = (Vector) response1;
@@ -2661,7 +2722,7 @@ public class FileLoadOperation {
                                     onFail(false, 0);
                                 }
                             }
-                        }, null, null, 0, this.datacenterId, ConnectionsManager.ConnectionTypeGeneric, true);
+                        }, null, null, 0, this.datacenterId, ConnectionsManager.ConnectionTypeGeneric, true, Utilities.downloadQueue);
                     }
                 } else {
                     if (response instanceof TLRPC.TL_upload_file) {
@@ -2697,7 +2758,7 @@ public class FileLoadOperation {
                         requestInfo.whenCancelled.run();
                     }
                 }
-            }, null, null, flags, datacenterId, connectionType, isLast);
+            }, null, null, flags, datacenterId, connectionType, isLast, Utilities.downloadQueue);
             if (BuildVars.LOGS_ENABLED) {
                 FileLog.d("debug_loading: " + cacheFileFinal.getName() + " dc=" + datacenterId + " send reqId " + requestInfo.requestToken + " offset=" + requestInfo.offset + " conType=" + connectionType + " priority=" + priority);
             }
@@ -2706,7 +2767,7 @@ public class FileLoadOperation {
             if (downloadRequestPacer != null) {
                 long now = SystemClock.uptimeMillis();
                 downloadRequestPacer.onRequestSent(now);
-                Utilities.stageQueue.postRunnable(pacedDownloadRequest, downloadRequestPacer.remainingDelay(now));
+                Utilities.downloadQueue.postRunnable(pacedDownloadRequest, downloadRequestPacer.remainingDelay(now));
             }
         }
     }

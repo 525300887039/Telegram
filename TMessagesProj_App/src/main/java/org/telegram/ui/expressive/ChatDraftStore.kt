@@ -218,15 +218,15 @@ internal fun expiredCopyKeys(dates: List<Pair<String, Long>>, now: Long): List<S
 }
 
 /** Editing remains local; submission is a separate explicit action, persisted before handoff. */
-internal class ChatDraftStore(private val prefs: SharedPreferences, private val attachments: File? = null) {
+internal open class ChatDraftStore(private val prefs: SharedPreferences, private val attachments: File? = null) {
     var writeFailed by mutableStateOf(false)
         private set
-    fun flush(): Boolean {
+    open fun flush(): Boolean {
         writeFailed = !prefs.edit().commit()
         return !writeFailed
     }
 
-    fun read(key: ChatKey): LocalChatDraft = decode(prefs.getString(key.storageKey, null))
+    open fun read(key: ChatKey): LocalChatDraft = decode(prefs.getString(key.storageKey, null))
 
     private fun decode(raw: String?): LocalChatDraft {
         if (raw == null) return LocalChatDraft()
@@ -255,7 +255,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         )
     }
 
-    fun write(key: ChatKey, draft: LocalChatDraft) {
+    open fun write(key: ChatKey, draft: LocalChatDraft) {
         prefs.edit().putString(key.storageKey, encode(draft)).apply()
     }
 

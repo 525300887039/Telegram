@@ -153,6 +153,8 @@ internal fun BubbleLayout(words: WordsLayout, modifier: Modifier = Modifier, con
     }
 }
 
+internal var onMessageBodyComposed: ((Int) -> Unit)? = null
+
 /** All that a message or an album says. [stats] tells when that was: beside the last words, or on the picture if that is all there is. */
 @Composable
 internal fun MessageBody(
@@ -174,6 +176,7 @@ internal fun MessageBody(
     stats: @Composable () -> Unit
 ) {
     val message = item.lead
+    onMessageBodyComposed?.invoke(message.id)
     val album = item as? ChatDisplayItem.Album
     val media = message.media.takeIf { album == null }
     val text = if (album == null) message.hasText else !message.source?.message.isNullOrBlank()
@@ -226,14 +229,19 @@ internal fun MessageBody(
 
 /** The text of a message. What the sender covered up in it shows at a tap. */
 @Composable
-private fun MessageText(
+internal fun MessageText(
     message: CachedMessage, onEntity: ((MessageEntityClick) -> Unit)?, onHold: (() -> Unit)?, modifier: Modifier = Modifier, words: WordsLayout? = null
 ) {
     val accent = MaterialTheme.colorScheme.primary
     var revealed by remember(message.id) { mutableStateOf(false) }
     val covered = message.hasTextSpoiler && !revealed
-    val text = remember(message.text, message.entities, accent, onEntity, covered) {
-        cachedRichText(message.text, message.entities, accent, onEntity, onReveal = if (covered) ({ revealed = true }) else null)
+    val currentOnEntity by rememberUpdatedState(onEntity)
+    val hasEntityHandler = onEntity != null
+    val text = remember(message.text, message.entities, accent, hasEntityHandler, covered) {
+        val handler: ((MessageEntityClick) -> Unit)? = if (hasEntityHandler) {
+            { click -> currentOnEntity?.invoke(click) }
+        } else null
+        cachedRichText(message.text, message.entities, accent, handler, onReveal = if (covered) ({ revealed = true }) else null)
     }
     Text(
         text, if (text.hasLinkAnnotations(0, text.length)) modifier.heldAsMessage(onHold) else modifier,

@@ -66,19 +66,33 @@ internal fun thumbSize(media: TLRPC.MessageMedia?): TLRPC.PhotoSize? = when (med
     else -> null
 }
 
+private fun isOnMainThread(): Boolean = runCatching {
+    android.os.Looper.getMainLooper() != null && android.os.Looper.myLooper() === android.os.Looper.getMainLooper()
+}.getOrDefault(false)
+
 /**
  * The files that were asked for, so that none is loaded twice, nor over and over while that fails. One that is gone again, as after the
  * cache was cleared, is asked for once more.
  */
-internal class AutoDownloadRequests {
+internal class AutoDownloadRequests(
+    private val isMainThread: () -> Boolean = ::isOnMainThread
+) {
     /** Each with its file once that is here. */
     private val requested = HashMap<String, File?>()
     private val failures = HashMap<String, Int>()
 
-    /** Whether [name] is to be loaded now. */
-    @Synchronized fun add(name: String): Boolean {
+    /**
+     * Whether [name] is to be loaded now.
+     * When [alreadyMissing] is true, the caller has already verified on IO that the file is absent on disk,
+     * so no synchronous [File.exists] check is needed. On the main thread, [File.exists] is never invoked.
+     */
+    @Synchronized fun add(name: String, alreadyMissing: Boolean = false): Boolean {
         if (requested.size > MAX_TRACKED) clear()
-        if (name in requested && requested[name]?.exists() != false) return false
+        if (name in requested) {
+            val existing = requested[name]
+            if (existing == null) return false
+            if (!alreadyMissing && (isMainThread() || existing.exists())) return false
+        }
         requested[name] = null
         return true
     }
@@ -111,10 +125,10 @@ internal object ChatAutoDownloadCoordinator {
     private val observedAccounts = HashSet<Int>()
 
     /** Whether the file [name] of [account] is to be loaded now. */
-    private fun ask(account: Int, name: String?): Boolean {
+    private fun ask(account: Int, name: String?, alreadyMissing: Boolean = false): Boolean {
         if (name.isNullOrBlank()) return false
         observe(account)
-        return requests.add("$account:$name")
+        return requests.add("$account:$name", alreadyMissing = alreadyMissing)
     }
 
     private fun observe(account: Int) {
@@ -140,17 +154,17 @@ internal object ChatAutoDownloadCoordinator {
     internal fun currentPolicy(account: Int): AutoDownloadPolicy =
         AutoDownloadPolicy(enabled = DownloadController.getInstance(account).autodownloadMask != 0, onWifi = isWifiConnected())
 
-    fun requestAvatarAutoDownload(account: Int, peer: TLObject?) {
+    fun requestAvatarAutoDownload(account: Int, peer: TLObject?, skipLocalCheck: Boolean = false) {
         if (peer == null) return
         if (!UserConfig.isValidAccount(account) || !UserConfig.getInstance(account).isClientActivated) return
-        if (localAvatarFile(account, peer) != null) return
+        if (!skipLocalCheck && localAvatarFile(account, peer) != null) return
         val small = when (peer) {
             is TLRPC.User -> peer.photo?.photo_small
             is TLRPC.Chat -> peer.photo?.photo_small
             else -> null
         } ?: return
         val fileName = FileLoader.getAttachFileName(small)
-        if (!ask(account, fileName)) return
+        if (!ask(account, fileName, alreadyMissing = skipLocalCheck)) return
         val location = ImageLocation.getForUserOrChat(account, peer, ImageLocation.TYPE_SMALL) ?: return
         val loader = FileLoader.getInstance(account)
         if (!loader.isLoadingFile(fileName)) loader.loadFile(location, peer, null, FileLoader.PRIORITY_NORMAL, 1)

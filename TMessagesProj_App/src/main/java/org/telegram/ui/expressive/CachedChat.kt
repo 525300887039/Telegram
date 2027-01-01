@@ -434,12 +434,14 @@ private fun InlineTargetDialog(screen: ChatScreenState, messageActions: ChatMess
 private fun ChatSelectionBar(
     screen: ChatScreenState, selectedMessages: List<CachedMessage>, messageActions: ChatMessageActions,
     /** The message that is selected alone, or the album. */
-    chosen: CachedMessage?, onReply: (() -> Unit)?
+    chosen: CachedMessage?, onReply: (() -> Unit)?, canMarkAd: Boolean
 ) {
     @Composable
     fun Action(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, enabled: Boolean = true, onClick: () -> Unit) {
         IconButton(enabled = enabled, onClick = onClick) { Icon(icon, contentDescription = label, modifier = Modifier.size(20.dp)) }
     }
+    val canMarkSelectedAd = canMarkAd && selectedMessages.isNotEmpty() && selectedMessages.all { !it.service && it.sendState == 0 }
+    var overflowOpen by remember { mutableStateOf(false) }
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 3.dp) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Action("退出多选", ExpressiveIcons.Close) { screen.selectedIds = emptySet() }
@@ -451,12 +453,40 @@ private fun ChatSelectionBar(
                     .onFailure { screen.actionError = failureText(it, "没有复制") }
             }
             Action("转发", ExpressiveIcons.Forward, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canForward(it) }) { screen.batchForwardOpen = true }
-            Action("标记广告", ExpressiveIcons.Block, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { !it.service && it.sendState == 0 }) {
-                screen.markAdTarget = selectedMessages
-                screen.selectedIds = emptySet()
-            }
             Action("删除", ExpressiveIcons.Delete, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canDelete(it) }) { screen.batchDeleteOpen = true }
-            if (chosen != null) Action("更多操作", ExpressiveIcons.MoreVert) { screen.actionTarget = chosen; screen.selectedIds = emptySet() }
+            if (canMarkAd && (canMarkSelectedAd || chosen != null)) {
+                Box {
+                    Action("更多操作", ExpressiveIcons.MoreVert) { overflowOpen = true }
+                    DropdownMenu(
+                        expanded = overflowOpen,
+                        onDismissRequest = { overflowOpen = false },
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ) {
+                        if (canMarkSelectedAd) {
+                            DropdownMenuItem(
+                                text = { Text("标记为广告") },
+                                leadingIcon = { Icon(ExpressiveIcons.Block, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    overflowOpen = false
+                                    screen.markAdTarget = selectedMessages
+                                    screen.selectedIds = emptySet()
+                                }
+                            )
+                        }
+                        if (chosen != null) {
+                            DropdownMenuItem(
+                                text = { Text("消息操作") },
+                                leadingIcon = { Icon(ExpressiveIcons.MoreVert, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    overflowOpen = false
+                                    screen.actionTarget = chosen
+                                    screen.selectedIds = emptySet()
+                                }
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -778,18 +808,24 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     }
     DisposableEffect(target) {
         onDispose {
+            screen.clearEditing()
             latestBusiness?.syncEditedDraft(draft)
             markSynced()
             store.flush()
         }
     }
 
-    // Register back press handler priority: viewer -> panel below the field -> multi-select -> in-chat search
+    // Register back press handler priority: viewer -> panel below the field -> inline edit -> multi-select -> in-chat search
     DisposableEffect(target) {
         onRegisterBackHandler {
             when {
                 viewer != null -> { viewer = null; true }
                 screen.panel != null && !searchOpen && screen.selectedIds.isEmpty() -> { screen.panel = null; true }
+                screen.isEditing -> {
+                    screen.requestCancelEditing()
+                    if (!screen.isEditing) composerCursor.pendingSelection = TextRange(draft.composerText.length)
+                    true
+                }
                 screen.selectedIds.isNotEmpty() -> { screen.selectedIds = emptySet(); true }
                 searchOpen -> { closeSearch(); true }
                 else -> screen.wayBack()
@@ -1352,6 +1388,43 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     }
     // Where one cannot write, there is no answer to begin.
     val canAnswer = bottomBarMode == ChatBottomBarMode.Normal && !isReadOnlyChannel && draft.submission.isEmpty()
+    val canMarkAd = supportsAdMarking(target.dialogId)
+    fun saveInlineEdit() {
+        val editing = screen.editingMessage ?: return
+        val actions = messageActions ?: return
+        if (screen.editBusy) return
+        val editHasMedia = screen.editingHasMedia
+        val maxLen = composerTextLimit(target.account.slot, editHasMedia)
+        val trimmed = screen.editText.trim()
+        if ((!editHasMedia && trimmed.isEmpty()) || trimmed.length > maxLen || !screen.editChanged) return
+        val editedText = screen.editText
+        val editedSpans = if (screen.editEntitiesModified) screen.editEntitySpans else null
+        screen.editBusy = true
+        screen.editError = null
+        scope.launch {
+            try {
+                actions.editMessageWithEntities(editing, editedText, editedSpans)
+                screen.clearEditing()
+                composerCursor.pendingSelection = TextRange(draft.composerText.length)
+                onRefresh()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                screen.editBusy = false
+                throw cancelled
+            } catch (failure: Exception) {
+                screen.editBusy = false
+                screen.editError = failureText(failure, "没有改好这条消息")
+            }
+        }
+    }
+    if (screen.editDiscardPrompt) {
+        InlineEditDiscardDialog(
+            onDiscard = {
+                screen.clearEditing()
+                composerCursor.pendingSelection = TextRange(draft.composerText.length)
+            },
+            onDismiss = { screen.editDiscardPrompt = false }
+        )
+    }
     if (messageActions != null) {
         val mediaCaptionLimit = serverCaptionLimit(target.account.slot)
         val actionRow = screen.actionTarget?.let { chosen -> displayItems.firstOrNull { it.containsMessage(chosen.id) }?.messages ?: listOf(chosen) }.orEmpty()
@@ -1370,7 +1443,11 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             },
             mediaCaptionLimit = mediaCaptionLimit,
             row = actionRow,
-            onMarkAd = { screen.markAdTarget = it },
+            onMarkAd = if (canMarkAd) ({ screen.markAdTarget = it }) else null,
+            onEdit = { msg ->
+                screen.startEditing(msg)
+                composerCursor.pendingSelection = TextRange(msg.words.length)
+            },
             ownReactions = ownReactions,
             onOpenPeer = openPeer?.let { open -> { id -> open(id, 0) } }
         )
@@ -1856,7 +1933,8 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             screen, selectedMessages, messageActions, chosen,
             onReply = if (canAnswer && chosen?.replyable == true) ({
                 save(draft.withReply(chosen.id)); screen.selectedIds = emptySet()
-            }) else null
+            }) else null,
+            canMarkAd = canMarkAd
         )
     } else if (searchOpen) {
         ChatSearchRow(
@@ -1885,55 +1963,64 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                             keyEvent.key == Key.Escape -> {
                                 when {
                                     screen.panel != null -> { screen.panel = null; true }
+                                    screen.isEditing -> {
+                                        screen.requestCancelEditing()
+                                        if (!screen.isEditing) composerCursor.pendingSelection = TextRange(draft.composerText.length)
+                                        true
+                                    }
                                     searchOpen -> { closeSearch(); true }
                                     screen.selectedIds.isNotEmpty() -> { screen.selectedIds = emptySet(); true }
                                     else -> false
                                 }
                             }
                             keyEvent.key == Key.Enter && keyEvent.isCtrlPressed -> {
-                                if (business != null && draft.submission.isEmpty() && (draft.text.isNotBlank() || draft.hasAttachments)) {
-                                    screen.externalDraftToSend = draft
-                                    screen.externalSendNonce++
-                                    true
-                                } else false
+                                when {
+                                    screen.isEditing -> {
+                                        saveInlineEdit()
+                                        true
+                                    }
+                                    business != null && draft.submission.isEmpty() && (draft.text.isNotBlank() || draft.hasAttachments) -> {
+                                        screen.externalDraftToSend = draft
+                                        screen.externalSendNonce++
+                                        true
+                                    }
+                                    else -> false
+                                }
                             }
                             else -> false
                         }
                     } else false
                 }
         ) {
-            if (draft.replyId != 0 && draft.submission.isEmpty()) {
-                Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-                ) {
-                    Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.width(3.dp).height(26.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.primary))
-                        Spacer(Modifier.width(8.dp))
-                        val source = messages.firstOrNull { it.id == draft.replyId }
-                        val quote = draftQuoteText(draft, source?.source?.message)
-                        val gone = source == null || !source.replyable
-                        if (!gone && source!!.sender.isNotBlank()) Text(
-                            source.sender, Modifier.widthIn(max = 120.dp).padding(end = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            if (gone) "原消息不在这一页" else if (quote != null) "「$quote」" else source!!.preview,
-                            Modifier.weight(1f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
-                        IconButton(onClick = { save(draft.withReply(0)) }, Modifier.size(32.dp)) { Icon(ExpressiveIcons.Close, contentDescription = "取消回复", modifier = Modifier.size(16.dp)) }
+            val editing = screen.editingMessage
+            if (editing != null) {
+                InlineEditBanner(
+                    message = editing,
+                    busy = screen.editBusy,
+                    onJump = { jumpToMessage(editing.id) },
+                    onCancel = {
+                        screen.requestCancelEditing()
+                        if (!screen.isEditing) composerCursor.pendingSelection = TextRange(draft.composerText.length)
                     }
-                }
+                )
+            } else if (draft.replyId != 0 && draft.submission.isEmpty()) {
+                ComposerReplyBanner(
+                    target = target,
+                    draft = draft,
+                    inMemory = messages.firstOrNull { it.id == draft.replyId },
+                    onJump = ::jumpToMessage,
+                    onClear = { save(draft.withReply(0)) }
+                )
             }
             if (store.writeFailed) TextButton(onClick = { store.flush() }, modifier = Modifier.padding(horizontal = 12.dp)) { Text("草稿保存失败，点此重试") }
             if (screen.tooLong) {
-                val activeLimit = composerTextLimit(target.account.slot, draft.hasAttachments)
-                Text("草稿最多 $activeLimit 字符，原内容已保留", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                val activeLimit = if (screen.isEditing) {
+                    composerTextLimit(target.account.slot, screen.editingHasMedia)
+                } else {
+                    composerTextLimit(target.account.slot, draft.hasAttachments)
+                }
+                val tooLongText = if (screen.isEditing) "内容最多 $activeLimit 字符，原内容已保留" else "草稿最多 $activeLimit 字符，原内容已保留"
+                Text(tooLongText, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
             screen.actionError?.let {
                 Text(it, Modifier.padding(horizontal = 12.dp, vertical = 2.dp), maxLines = 3, overflow = TextOverflow.Ellipsis,
@@ -1951,7 +2038,16 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     hasStickers = stickerProvider != null,
                     replyKeyboard = activeReplyKeyboard,
                     onDraft = ::save,
-                    onRefresh = onRefresh
+                    onRefresh = onRefresh,
+                    onSaveEdit = ::saveInlineEdit
+                )
+            } else if (screen.isEditing && messageActions != null) {
+                InlineEditComposer(
+                    key = target,
+                    screen = screen,
+                    cursor = composerCursor,
+                    hasStickers = stickerProvider != null,
+                    onSaveEdit = ::saveInlineEdit
                 )
             } else {
                 Text("本机草稿 · 不发送或同步", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

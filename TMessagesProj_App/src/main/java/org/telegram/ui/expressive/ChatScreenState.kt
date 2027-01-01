@@ -84,6 +84,82 @@ internal class ChatScreenState {
     /** 0 = no typing action outstanding. */
     var lastTypingSentMs by mutableLongStateOf(0L)
 
+    // Inline message editing (ephemeral; never overwrites LocalChatDraft in ChatDraftStore)
+    var editingMessage by mutableStateOf<CachedMessage?>(null)
+    var editText by mutableStateOf("")
+    var editEntitySpans by mutableStateOf<List<ComposerEntitySpan>>(emptyList())
+    var editInitialText by mutableStateOf("")
+    var editInitialSpans by mutableStateOf<List<ComposerEntitySpan>>(emptyList())
+    var editEntitiesModified by mutableStateOf(false)
+    var editBusy by mutableStateOf(false)
+    var editError by mutableStateOf<String?>(null)
+    var editDiscardPrompt by mutableStateOf(false)
+    var editFocusNonce by mutableIntStateOf(0)
+
+    val isEditing: Boolean get() = editingMessage != null
+    val editingHasMedia: Boolean get() = editingMessage?.let { it.media != null && it.media.kind != MediaKind.WebPage } == true
+    val editChanged: Boolean
+        get() = editingMessage != null && (
+            editText.trim() != editInitialText.trim() ||
+                (editEntitiesModified && editEntitySpans != editInitialSpans)
+            )
+
+    fun startEditing(message: CachedMessage) {
+        val initial = message.words
+        val spans = tlEntitiesToComposerSpans(message.source?.entities.orEmpty())
+        editingMessage = message
+        editInitialText = initial
+        editText = initial
+        editInitialSpans = spans
+        editEntitySpans = spans
+        editEntitiesModified = false
+        editBusy = false
+        editError = null
+        editDiscardPrompt = false
+        tooLong = false
+        if (panel == ComposerPanel.Attach || panel == ComposerPanel.Bot) panel = null
+        editFocusNonce++
+    }
+
+    fun updateEditText(nextText: String) {
+        if (!isEditing) return
+        editEntitySpans = adjustEntitySpansForTextEdit(editText, nextText, editEntitySpans)
+        editText = nextText
+        editError = null
+    }
+
+    fun toggleEditStyle(start: Int, end: Int, style: ComposerFormatStyle, url: String = "") {
+        if (!isEditing) return
+        editEntitySpans = toggleEntitySpan(editEntitySpans, start, end, style, url = url)
+        editEntitiesModified = true
+        editError = null
+    }
+
+    fun clearEditFormatting() {
+        if (!isEditing) return
+        editEntitySpans = emptyList()
+        editEntitiesModified = true
+        editError = null
+    }
+
+    fun clearEditing() {
+        editingMessage = null
+        editText = ""
+        editEntitySpans = emptyList()
+        editInitialText = ""
+        editInitialSpans = emptyList()
+        editEntitiesModified = false
+        editBusy = false
+        editError = null
+        editDiscardPrompt = false
+        tooLong = false
+    }
+
+    fun requestCancelEditing() {
+        if (!isEditing || editBusy) return
+        if (editChanged) editDiscardPrompt = true else clearEditing()
+    }
+
     var scheduledItems by mutableStateOf<List<ScheduledMessageItem>>(emptyList())
     var scheduledQueueOpen by mutableStateOf(false)
     var scheduledRefreshNonce by mutableIntStateOf(0)

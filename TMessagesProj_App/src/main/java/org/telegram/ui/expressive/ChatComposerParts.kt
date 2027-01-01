@@ -1,5 +1,7 @@
 package org.telegram.ui.expressive
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -13,12 +15,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -27,7 +34,11 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -315,5 +326,271 @@ internal fun ConfirmSendDialog(
             if (draft.text.isNotEmpty()) Text(draft.text)
             if (draft.replyId != 0) Text("作为回复发送", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
         }
+    }
+}
+
+internal fun replyBannerFallbackText(replyId: Int): String = "回复消息 #$replyId · 点此定位"
+
+@Composable
+internal fun InlineEditBanner(
+    message: CachedMessage,
+    busy: Boolean,
+    onJump: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier
+                    .width(3.dp)
+                    .height(30.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(MaterialTheme.colorScheme.primary)
+            )
+            Spacer(Modifier.width(8.dp))
+            Column(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button, onClick = onJump)
+                    .padding(vertical = 1.dp)
+            ) {
+                Text(
+                    "编辑消息",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1
+                )
+                Text(
+                    message.preview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(onClick = onCancel, enabled = !busy, modifier = Modifier.size(32.dp)) {
+                Icon(ExpressiveIcons.Close, contentDescription = "取消编辑", modifier = Modifier.size(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun InlineEditDiscardDialog(onDiscard: () -> Unit, onDismiss: () -> Unit) {
+    AskDialog(
+        "放弃修改？",
+        "放弃",
+        onAction = onDiscard,
+        onDismiss = onDismiss,
+        dangerous = true
+    )
+}
+
+@Composable
+internal fun InlineEditSaveButton(
+    enabled: Boolean,
+    busy: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = CircleShape,
+        color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
+        contentColor = if (enabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .semantics { contentDescription = "保存修改" }
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = "保存修改", onClick = onClick)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            if (busy) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary
+                )
+            } else {
+                Icon(ExpressiveIcons.Check, contentDescription = null, modifier = Modifier.size(20.dp))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ComposerReplyBanner(
+    target: ChatKey,
+    draft: LocalChatDraft,
+    inMemory: CachedMessage?,
+    onJump: (Int) -> Unit,
+    onClear: () -> Unit
+) {
+    val cachedReply by produceState<CachedMessage?>(initialValue = null, key1 = target, key2 = draft.replyId, key3 = inMemory == null) {
+        value = if (inMemory != null || draft.replyId == 0) null
+        else runCatching { loadCachedMessage(target, draft.replyId) }.getOrNull()
+    }
+    val resolved = inMemory ?: cachedReply
+    val quote = draftQuoteText(draft, resolved?.source?.message)
+    val available = resolved != null && resolved.replyable
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier
+                    .width(3.dp)
+                    .height(26.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(MaterialTheme.colorScheme.primary)
+            )
+            Spacer(Modifier.width(8.dp))
+            Row(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button) { onJump(draft.replyId) }
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (available && resolved!!.sender.isNotBlank()) {
+                    Text(
+                        resolved.sender,
+                        Modifier.widthIn(max = 120.dp).padding(end = 6.dp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Text(
+                    when {
+                        !available -> replyBannerFallbackText(draft.replyId)
+                        quote != null -> "「$quote」"
+                        else -> resolved!!.preview
+                    },
+                    Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            }
+            IconButton(onClick = onClear, modifier = Modifier.size(32.dp)) {
+                Icon(ExpressiveIcons.Close, contentDescription = "取消回复", modifier = Modifier.size(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun InlineEditComposer(
+    key: ChatKey,
+    screen: ChatScreenState,
+    cursor: ComposerCursorState,
+    hasStickers: Boolean,
+    onSaveEdit: () -> Unit
+) {
+    val editHasMedia = screen.editingHasMedia
+    val editLimit = remember(key.account.slot, editHasMedia) { composerTextLimit(key.account.slot, editHasMedia) }
+    var textFieldValue by remember(key, screen.editingMessage?.id) {
+        mutableStateOf(TextFieldValue(screen.editText, TextRange(screen.editText.length)))
+    }
+    var textSelection by remember(key, screen.editingMessage?.id) {
+        mutableStateOf(TextRange(screen.editText.length))
+    }
+    val fieldValue = syncComposerValue(textFieldValue, screen.editText, textSelection, cursor.pendingSelection)
+    if (fieldValue !== textFieldValue) {
+        SideEffect {
+            textFieldValue = fieldValue
+            textSelection = fieldValue.selection
+            cursor.pendingSelection = null
+        }
+    }
+    val clampedSelection = fieldValue.selection
+    SideEffect { cursor.selection = clampedSelection }
+    val field = remember(key) { MutableInteractionSource() }
+    val focusRequester = remember(key) { FocusRequester() }
+    OnePanelEffect(screen, field)
+    LaunchedEffect(screen.editFocusNonce) {
+        if (screen.editFocusNonce > 0 && screen.isEditing) {
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
+    ComposerFormatBar(
+        selection = clampedSelection,
+        spans = screen.editEntitySpans,
+        onToggleStyle = { range, style, url -> screen.toggleEditStyle(range.min, range.max, style, url) },
+        onClearAll = { screen.clearEditFormatting() }
+    )
+    val trimmed = screen.editText.trim()
+    val invalid = (!editHasMedia && trimmed.isEmpty()) || trimmed.length > editLimit
+    val canSave = !screen.editBusy && screen.editChanged && !invalid
+    if (trimmed.length > editLimit * 9 / 10) {
+        Text(
+            "${trimmed.length} / $editLimit",
+            Modifier.padding(horizontal = 16.dp, vertical = 1.dp),
+            color = if (trimmed.length > editLimit) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelSmall
+        )
+    }
+    screen.editError?.let { ChatNote(it, failed = true, onClose = { screen.editError = null }) }
+    val composerAccent = MaterialTheme.colorScheme.primary
+    val spoilerBg = MaterialTheme.colorScheme.surfaceVariant
+    val formatVisualTransformation = remember(screen.editEntitySpans, composerAccent, spoilerBg) {
+        if (screen.editEntitySpans.isEmpty()) VisualTransformation.None
+        else VisualTransformation { input ->
+            TransformedText(
+                buildComposerAnnotatedString(input.text, screen.editEntitySpans, composerAccent, spoilerBg),
+                OffsetMapping.Identity
+            )
+        }
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (hasStickers) PanelButton(
+            screen, ComposerPanel.Emoji, !screen.editBusy, ExpressiveIcons.Emoji,
+            open = "打开表情与贴纸面板", close = "收起表情面板"
+        )
+        ComposerField(
+            value = fieldValue,
+            onValueChange = { nextValue ->
+                if (screen.editBusy) return@ComposerField
+                val nextText = nextValue.text
+                if (nextText != screen.editText) {
+                    screen.tooLong = nextText.length > editLimit
+                    if (!screen.tooLong || nextText.length < screen.editText.length) {
+                        textFieldValue = nextValue
+                        textSelection = nextValue.selection
+                        screen.updateEditText(nextText)
+                    }
+                } else {
+                    textFieldValue = nextValue
+                    textSelection = nextValue.selection
+                }
+            },
+            visualTransformation = formatVisualTransformation,
+            interactions = field,
+            modifier = Modifier.weight(1f).focusRequester(focusRequester),
+            placeholder = if (editHasMedia) "说明文字" else "消息",
+            tooLong = screen.tooLong || invalid && trimmed.length > editLimit
+        )
+        InlineEditSaveButton(enabled = canSave, busy = screen.editBusy, onClick = onSaveEdit)
     }
 }

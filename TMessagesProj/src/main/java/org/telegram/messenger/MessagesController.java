@@ -1051,8 +1051,16 @@ public class MessagesController extends BaseController implements NotificationCe
         public volatile int pendingUnreadCount;
         public int order;
         public int flags;
-        public ArrayList<Long> alwaysShow = new ArrayList<>();
-        public ArrayList<Long> neverShow = new ArrayList<>();
+        public ArrayList<Long> alwaysShow = new TrackedLongArrayList();
+        public ArrayList<Long> neverShow = new TrackedLongArrayList();
+        private final LongSparseIntArray alwaysShowIndex = new LongSparseIntArray();
+        private final LongSparseIntArray neverShowIndex = new LongSparseIntArray();
+        private ArrayList<Long> indexedAlwaysShow = alwaysShow;
+        private int indexedAlwaysShowVersion;
+        private int indexedAlwaysShowSize;
+        private ArrayList<Long> indexedNeverShow = neverShow;
+        private int indexedNeverShowVersion;
+        private int indexedNeverShowSize;
         public LongSparseIntArray pinnedDialogs = new LongSparseIntArray();
         public ArrayList<TLRPC.Dialog> dialogs = new ArrayList<>();
         public ArrayList<TLRPC.Dialog> dialogsForward = new ArrayList<>();
@@ -1097,10 +1105,10 @@ public class MessagesController extends BaseController implements NotificationCe
         /** A forum can have mentions in cached topics even while the dialog counter is zero. */
         public boolean includesDialog(AccountInstance accountInstance, long dialogId, TLRPC.Dialog d, boolean ignoreRead, int effectiveMentions) {
             if (accountInstance.getMessagesController().isNewsOnlyDialog(dialogId)) return false;
-            if (neverShow.contains(dialogId)) {
+            if (containsNeverShow(dialogId)) {
                 return false;
             }
-            if (alwaysShow.contains(dialogId)) {
+            if (containsAlwaysShow(dialogId)) {
                 return true;
             }
             if (d.folder_id != 0 && (flags & DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED) != 0) {
@@ -1173,7 +1181,247 @@ public class MessagesController extends BaseController implements NotificationCe
                 }
             }
 
-            return alwaysShow.contains(dialogId);
+            return containsAlwaysShow(dialogId);
+        }
+
+        public boolean containsAlwaysShow(long dialogId) {
+            ArrayList<Long> list = alwaysShow;
+            if (list == null || list.isEmpty()) {
+                if (alwaysShowIndex.size() != 0) {
+                    alwaysShowIndex.clear();
+                }
+                indexedAlwaysShow = list;
+                indexedAlwaysShowSize = 0;
+                indexedAlwaysShowVersion = list instanceof TrackedLongArrayList ? ((TrackedLongArrayList) list).version : 0;
+                return false;
+            }
+            syncAlwaysShowIndexIfNeeded(list);
+            return alwaysShowIndex.indexOfKey(dialogId) >= 0;
+        }
+
+        public boolean containsNeverShow(long dialogId) {
+            ArrayList<Long> list = neverShow;
+            if (list == null || list.isEmpty()) {
+                if (neverShowIndex.size() != 0) {
+                    neverShowIndex.clear();
+                }
+                indexedNeverShow = list;
+                indexedNeverShowSize = 0;
+                indexedNeverShowVersion = list instanceof TrackedLongArrayList ? ((TrackedLongArrayList) list).version : 0;
+                return false;
+            }
+            syncNeverShowIndexIfNeeded(list);
+            return neverShowIndex.indexOfKey(dialogId) >= 0;
+        }
+
+        public void addAlwaysShow(long dialogId) {
+            if (alwaysShow == null) {
+                alwaysShow = new TrackedLongArrayList();
+            }
+            alwaysShow.add(dialogId);
+            if (alwaysShow == indexedAlwaysShow && alwaysShow instanceof TrackedLongArrayList) {
+                alwaysShowIndex.put(dialogId, 1);
+                indexedAlwaysShowSize = alwaysShow.size();
+                indexedAlwaysShowVersion = ((TrackedLongArrayList) alwaysShow).version;
+            } else {
+                rebuildAlwaysShowIndex(alwaysShow);
+            }
+        }
+
+        public void addNeverShow(long dialogId) {
+            if (neverShow == null) {
+                neverShow = new TrackedLongArrayList();
+            }
+            neverShow.add(dialogId);
+            if (neverShow == indexedNeverShow && neverShow instanceof TrackedLongArrayList) {
+                neverShowIndex.put(dialogId, 1);
+                indexedNeverShowSize = neverShow.size();
+                indexedNeverShowVersion = ((TrackedLongArrayList) neverShow).version;
+            } else {
+                rebuildNeverShowIndex(neverShow);
+            }
+        }
+
+        public void setAlwaysShow(ArrayList<Long> list) {
+            TrackedLongArrayList tracked = list == null ? new TrackedLongArrayList() : new TrackedLongArrayList(list);
+            alwaysShow = tracked;
+            rebuildAlwaysShowIndex(tracked);
+        }
+
+        public void setNeverShow(ArrayList<Long> list) {
+            TrackedLongArrayList tracked = list == null ? new TrackedLongArrayList() : new TrackedLongArrayList(list);
+            neverShow = tracked;
+            rebuildNeverShowIndex(tracked);
+        }
+
+        public void syncLookupIndexes() {
+            rebuildAlwaysShowIndex(alwaysShow);
+            rebuildNeverShowIndex(neverShow);
+        }
+
+        private void syncAlwaysShowIndexIfNeeded(ArrayList<Long> list) {
+            if (list == indexedAlwaysShow) {
+                if (list instanceof TrackedLongArrayList) {
+                    if (indexedAlwaysShowVersion == ((TrackedLongArrayList) list).version) {
+                        return;
+                    }
+                } else if (indexedAlwaysShowSize == list.size()) {
+                    return;
+                }
+            }
+            rebuildAlwaysShowIndex(list);
+        }
+
+        private void syncNeverShowIndexIfNeeded(ArrayList<Long> list) {
+            if (list == indexedNeverShow) {
+                if (list instanceof TrackedLongArrayList) {
+                    if (indexedNeverShowVersion == ((TrackedLongArrayList) list).version) {
+                        return;
+                    }
+                } else if (indexedNeverShowSize == list.size()) {
+                    return;
+                }
+            }
+            rebuildNeverShowIndex(list);
+        }
+
+        private void rebuildAlwaysShowIndex(ArrayList<Long> list) {
+            rebuildIndex(list, alwaysShowIndex);
+            indexedAlwaysShow = list;
+            indexedAlwaysShowSize = list == null ? 0 : list.size();
+            indexedAlwaysShowVersion = list instanceof TrackedLongArrayList ? ((TrackedLongArrayList) list).version : 0;
+        }
+
+        private void rebuildNeverShowIndex(ArrayList<Long> list) {
+            rebuildIndex(list, neverShowIndex);
+            indexedNeverShow = list;
+            indexedNeverShowSize = list == null ? 0 : list.size();
+            indexedNeverShowVersion = list instanceof TrackedLongArrayList ? ((TrackedLongArrayList) list).version : 0;
+        }
+
+        private static void rebuildIndex(ArrayList<Long> source, LongSparseIntArray target) {
+            target.clear();
+            if (source == null) {
+                return;
+            }
+            for (int i = 0, n = source.size(); i < n; i++) {
+                Long id = source.get(i);
+                if (id != null) {
+                    target.put(id, 1);
+                }
+            }
+        }
+
+        private static final class TrackedLongArrayList extends ArrayList<Long> {
+            int version;
+
+            TrackedLongArrayList() {
+                super();
+            }
+
+            TrackedLongArrayList(java.util.Collection<? extends Long> c) {
+                super(c);
+            }
+
+            @Override
+            public boolean add(Long e) {
+                version++;
+                return super.add(e);
+            }
+
+            @Override
+            public void add(int index, Long element) {
+                version++;
+                super.add(index, element);
+            }
+
+            @Override
+            public Long set(int index, Long element) {
+                version++;
+                return super.set(index, element);
+            }
+
+            @Override
+            public Long remove(int index) {
+                version++;
+                return super.remove(index);
+            }
+
+            @Override
+            public boolean remove(Object o) {
+                boolean removed = super.remove(o);
+                if (removed) {
+                    version++;
+                }
+                return removed;
+            }
+
+            @Override
+            public void clear() {
+                if (!isEmpty()) {
+                    version++;
+                }
+                super.clear();
+            }
+
+            @Override
+            public boolean addAll(java.util.Collection<? extends Long> c) {
+                boolean changed = super.addAll(c);
+                if (changed) {
+                    version++;
+                }
+                return changed;
+            }
+
+            @Override
+            public boolean addAll(int index, java.util.Collection<? extends Long> c) {
+                boolean changed = super.addAll(index, c);
+                if (changed) {
+                    version++;
+                }
+                return changed;
+            }
+
+            @Override
+            protected void removeRange(int fromIndex, int toIndex) {
+                version++;
+                super.removeRange(fromIndex, toIndex);
+            }
+
+            @Override
+            public boolean removeAll(java.util.Collection<?> c) {
+                boolean changed = super.removeAll(c);
+                if (changed) {
+                    version++;
+                }
+                return changed;
+            }
+
+            @Override
+            public boolean retainAll(java.util.Collection<?> c) {
+                boolean changed = super.retainAll(c);
+                if (changed) {
+                    version++;
+                }
+                return changed;
+            }
+
+            @Override
+            public boolean removeIf(java.util.function.Predicate<? super Long> filter) {
+                boolean changed = super.removeIf(filter);
+                if (changed) {
+                    version++;
+                }
+                return changed;
+            }
+
+            @Override
+            public void replaceAll(java.util.function.UnaryOperator<Long> operator) {
+                if (!isEmpty()) {
+                    version++;
+                }
+                super.replaceAll(operator);
+            }
         }
 
         public boolean isDefault() {
@@ -1385,6 +1633,43 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     private DialogFilter sortingDialogFilter;
+    private final LongSparseLongArray sortingDialogDates = new LongSparseLongArray();
+    private boolean sortingDialogDatesActive;
+
+    private void prepareSortDialogDates(ArrayList<TLRPC.Dialog> dialogs) {
+        sortingDialogDates.clear();
+        if (dialogs == null || dialogs.isEmpty()) {
+            sortingDialogDatesActive = false;
+            return;
+        }
+        MediaDataController mediaDataController = getMediaDataController();
+        for (int a = 0, N = dialogs.size(); a < N; a++) {
+            TLRPC.Dialog d = dialogs.get(a);
+            if (d != null && !(d instanceof TLRPC.TL_dialogFolder)) {
+                long sortDate = DialogObject.getLastMessageOrDraftDate(d, mediaDataController.getDraft(d.id, 0));
+                if (sortDate != d.last_message_date) {
+                    sortingDialogDates.put(d.id, sortDate);
+                }
+            }
+        }
+        sortingDialogDatesActive = true;
+    }
+
+    private void clearSortDialogDates() {
+        sortingDialogDatesActive = false;
+        sortingDialogDates.clear();
+    }
+
+    private long getDialogSortDate(TLRPC.Dialog dialog) {
+        if (sortingDialogDatesActive) {
+            if (sortingDialogDates.size() == 0) {
+                return dialog.last_message_date;
+            }
+            return sortingDialogDates.get(dialog.id, dialog.last_message_date);
+        }
+        return DialogObject.getLastMessageOrDraftDate(dialog, getMediaDataController().getDraft(dialog.id, 0));
+    }
+
     private final Comparator<TLRPC.Dialog> dialogDateComparator = (dialog1, dialog2) -> {
         int pinnedNum1 = sortingDialogFilter == null ? Integer.MIN_VALUE : sortingDialogFilter.pinnedDialogs.get(dialog1.id, Integer.MIN_VALUE);
         int pinnedNum2 = sortingDialogFilter == null ? Integer.MIN_VALUE : sortingDialogFilter.pinnedDialogs.get(dialog2.id, Integer.MIN_VALUE);
@@ -1405,9 +1690,8 @@ public class MessagesController extends BaseController implements NotificationCe
                 return 0;
             }
         }
-        MediaDataController mediaDataController = getMediaDataController();
-        long date1 = DialogObject.getLastMessageOrDraftDate(dialog1, mediaDataController.getDraft(dialog1.id, 0));
-        long date2 = DialogObject.getLastMessageOrDraftDate(dialog2, mediaDataController.getDraft(dialog2.id, 0));
+        long date1 = getDialogSortDate(dialog1);
+        long date2 = getDialogSortDate(dialog2);
         if (date1 < date2) {
             return 1;
         } else if (date1 > date2) {
@@ -1420,7 +1704,12 @@ public class MessagesController extends BaseController implements NotificationCe
         if (dialogs == null) {
             return;
         }
-        Collections.sort(dialogs, dialogComparator);
+        prepareSortDialogDates(dialogs);
+        try {
+            Collections.sort(dialogs, dialogComparator);
+        } finally {
+            clearSortDialogDates();
+        }
     }
 
     private Comparator<TLRPC.Dialog> dialogComparator = (dialog1, dialog2) -> {
@@ -1441,9 +1730,8 @@ public class MessagesController extends BaseController implements NotificationCe
                 return 0;
             }
         }
-        MediaDataController mediaDataController = getMediaDataController();
-        long date1 = DialogObject.getLastMessageOrDraftDate(dialog1, mediaDataController.getDraft(dialog1.id, 0));
-        long date2 = DialogObject.getLastMessageOrDraftDate(dialog2, mediaDataController.getDraft(dialog2.id, 0));
+        long date1 = getDialogSortDate(dialog1);
+        long date2 = getDialogSortDate(dialog2);
         if (date1 < date2) {
             return 1;
         } else if (date1 > date2) {
@@ -1544,6 +1832,13 @@ public class MessagesController extends BaseController implements NotificationCe
 
     public static SharedPreferences getGlobalEmojiSettings() {
         return getInstance(0).emojiPreferences;
+    }
+
+    protected MessagesController(AccountInstance accountInstance) {
+        super(accountInstance);
+        notificationsPreferences = null;
+        mainPreferences = null;
+        emojiPreferences = null;
     }
 
     public MessagesController(int num) {
@@ -20076,12 +20371,6 @@ public class MessagesController extends BaseController implements NotificationCe
         ArrayList<TLRPC.Dialog> dialogsForward = filter.dialogsForward;
         dialogs.clear();
         dialogsForward.clear();
-        sortingDialogFilter = filter;
-        try {
-            Collections.sort(allDialogs, dialogDateComparator);
-        } catch (Exception e) {
-            FileLog.e(e);
-        }
         for (int a = 0, N = allDialogs.size(); a < N; a++) {
             TLRPC.Dialog d = allDialogs.get(a);
             final boolean isCommunity = d instanceof TLRPC.TL_dialogCommunity;
@@ -20100,17 +20389,27 @@ public class MessagesController extends BaseController implements NotificationCe
                     }
                 }
                 if (filter.includesDialog(getAccountInstance(), dialogId, d)) {
-                    if (canAddToForward(d)) {
-                        dialogsForward.add(d);
-                    }
                     dialogs.add(d);
                 }
             }
         }
-        maybeSaveFilterCache(filter, dialogs);
+        sortingDialogFilter = filter;
+        prepareSortDialogDates(dialogs);
         try {
-            Collections.sort(allDialogs, dialogComparator);
-        } catch (Exception e) {}
+            Collections.sort(dialogs, dialogDateComparator);
+        } catch (Exception e) {
+            FileLog.e(e);
+        } finally {
+            sortingDialogFilter = null;
+            clearSortDialogDates();
+        }
+        for (int a = 0, N = dialogs.size(); a < N; a++) {
+            TLRPC.Dialog d = dialogs.get(a);
+            if (canAddToForward(d)) {
+                dialogsForward.add(d);
+            }
+        }
+        maybeSaveFilterCache(filter, dialogs);
     }
 
     private void maybeSaveFilterCache(DialogFilter filter, ArrayList<TLRPC.Dialog> dialogs) {
@@ -20302,57 +20601,66 @@ public class MessagesController extends BaseController implements NotificationCe
         unreadUnmutedDialogs = 0;
         boolean selfAdded = false;
         long selfId = getUserConfig().getClientUserId();
-        if (selectedDialogFilter[0] != null || selectedDialogFilter[1] != null) {
-            for (int b = 0; b < selectedDialogFilter.length; b++) {
-                sortingDialogFilter = selectedDialogFilter[b];
-                if (sortingDialogFilter == null) {
-                    continue;
-                }
-                ArrayList<TLRPC.Dialog> dialogs = sortingDialogFilter.dialogs;
-                ArrayList<TLRPC.Dialog> dialogsForward = sortingDialogFilter.dialogsForward;
-                dialogs.clear();
-                dialogsForward.clear();
-                final boolean hidesRead = filterHidesRead(sortingDialogFilter);
-                try {
-                    Collections.sort(allDialogs, dialogDateComparator);
-                } catch (Exception e) {
-                    FileLog.e(e);
-                }
-                for (int a = 0, N = allDialogs.size(); a < N; a++) {
-                    final TLRPC.Dialog d = allDialogs.get(a);
-                    final boolean isCommunity = d instanceof TLRPC.TL_dialogCommunity;
-                    if (d instanceof TLRPC.TL_dialog || isCommunity) {
-                        long dialogId = d.id;
-                        if (isCommunity) {
-                            TLRPC.Chat community = getChat(-dialogId);
-                            if (community != null && !community.collapsed_in_dialogs) {
-                                continue;
-                            }
-                        }
+        prepareSortDialogDates(allDialogs);
+        try {
+            try {
+                Collections.sort(allDialogs, dialogComparator);
+            } catch (Exception e) {}
 
-                        if (DialogObject.isEncryptedDialog(dialogId)) {
-                            TLRPC.EncryptedChat encryptedChat = getEncryptedChat(DialogObject.getEncryptedChatId(dialogId));
-                            if (encryptedChat != null) {
-                                dialogId = encryptedChat.user_id;
+            if (selectedDialogFilter[0] != null || selectedDialogFilter[1] != null) {
+                for (int b = 0; b < selectedDialogFilter.length; b++) {
+                    sortingDialogFilter = selectedDialogFilter[b];
+                    if (sortingDialogFilter == null) {
+                        continue;
+                    }
+                    ArrayList<TLRPC.Dialog> dialogs = sortingDialogFilter.dialogs;
+                    ArrayList<TLRPC.Dialog> dialogsForward = sortingDialogFilter.dialogsForward;
+                    dialogs.clear();
+                    dialogsForward.clear();
+                    final boolean hidesRead = filterHidesRead(sortingDialogFilter);
+                    for (int a = 0, N = allDialogs.size(); a < N; a++) {
+                        final TLRPC.Dialog d = allDialogs.get(a);
+                        final boolean isCommunity = d instanceof TLRPC.TL_dialogCommunity;
+                        if (d instanceof TLRPC.TL_dialog || isCommunity) {
+                            long dialogId = d.id;
+                            if (isCommunity) {
+                                TLRPC.Chat community = getChat(-dialogId);
+                                if (community != null && !community.collapsed_in_dialogs) {
+                                    continue;
+                                }
                             }
-                        }
-                        final boolean kept = hidesRead && isKeptInUnreadList(d, dialogId);
-                        if (sortingDialogFilter.includesDialog(getAccountInstance(), dialogId, d, kept)) {
-                            if (canAddToForward(d)) {
-                                dialogsForward.add(d);
+
+                            if (DialogObject.isEncryptedDialog(dialogId)) {
+                                TLRPC.EncryptedChat encryptedChat = getEncryptedChat(DialogObject.getEncryptedChatId(dialogId));
+                                if (encryptedChat != null) {
+                                    dialogId = encryptedChat.user_id;
+                                }
                             }
-                            // the "Show Unread" mode drops read dialogs at the end, once the community lists are built
-                            dialogs.add(d);
+                            final boolean kept = hidesRead && isKeptInUnreadList(d, dialogId);
+                            if (sortingDialogFilter.includesDialog(getAccountInstance(), dialogId, d, kept)) {
+                                // the "Show Unread" mode drops read dialogs at the end, once the community lists are built
+                                dialogs.add(d);
+                            }
                         }
                     }
+                    try {
+                        Collections.sort(dialogs, dialogDateComparator);
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    }
+                    for (int a = 0, N = dialogs.size(); a < N; a++) {
+                        final TLRPC.Dialog d = dialogs.get(a);
+                        if (canAddToForward(d)) {
+                            dialogsForward.add(d);
+                        }
+                    }
+                    maybeSaveFilterCache(sortingDialogFilter, dialogs);
                 }
-                maybeSaveFilterCache(sortingDialogFilter, dialogs);
             }
+        } finally {
+            sortingDialogFilter = null;
+            clearSortDialogDates();
         }
-
-        try {
-            Collections.sort(allDialogs, dialogComparator);
-        } catch (Exception e) {}
         isLeftPromoChannel = true;
         if (promoDialog != null && promoDialog.id < 0) {
             TLRPC.Chat chat = getChat(-promoDialog.id);

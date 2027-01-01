@@ -3660,7 +3660,7 @@ public class MessagesStorage extends BaseController {
                             long did = cursor2.longValue(0);
                             if (a == 0) {
                                 if (!DialogObject.isEncryptedDialog(did)) {
-                                    filter.alwaysShow.add(did);
+                                    filter.addAlwaysShow(did);
                                 }
                                 int pin = cursor2.intValue(1);
                                 if (pin != Integer.MIN_VALUE) {
@@ -3671,7 +3671,7 @@ public class MessagesStorage extends BaseController {
                                 }
                             } else {
                                 if (!DialogObject.isEncryptedDialog(did)) {
-                                    filter.neverShow.add(did);
+                                    filter.addNeverShow(did);
                                 }
                             }
                             if (DialogObject.isChatDialog(did)) {
@@ -4495,7 +4495,8 @@ public class MessagesStorage extends BaseController {
                             boolean isDifferent = fromArray.size() != toArray.size();
                             if (!isDifferent) {
                                 for (int i = 0; i < fromArrayCount; ++i) {
-                                    if (!toArray.contains(fromArray.get(i))) {
+                                    long peerId = fromArray.get(i);
+                                    if (c == 0 ? !filter.containsAlwaysShow(peerId) : !filter.containsNeverShow(peerId)) {
                                         isDifferent = true;
                                         break;
                                     }
@@ -4506,9 +4507,9 @@ public class MessagesStorage extends BaseController {
                                 unreadChanged = true;
                                 changed = true;
                                 if (c == 0) {
-                                    filter.alwaysShow = fromArray;
+                                    filter.setAlwaysShow(fromArray);
                                 } else {
-                                    filter.neverShow = fromArray;
+                                    filter.setNeverShow(fromArray);
                                 }
                             }
                         }
@@ -4541,8 +4542,8 @@ public class MessagesStorage extends BaseController {
                                     } else {
                                         id = -(peer.chat_id != 0 ? peer.chat_id : peer.channel_id);
                                     }
-                                    if (!filter.alwaysShow.contains(id)) {
-                                        filter.alwaysShow.add(id);
+                                    if (!filter.containsAlwaysShow(id)) {
+                                        filter.addAlwaysShow(id);
                                     }
                                     filter.pinnedDialogs.put(id, filter.pinnedDialogs.size() + 1);
                                     if (!dialogsToLoadMap.containsKey(id)) {
@@ -4552,23 +4553,34 @@ public class MessagesStorage extends BaseController {
                                 }
                             }
                             ArrayList<TLRPC.InputPeer> fromArray = c == 0 ? newFilter.include_peers : newFilter.exclude_peers;
-                            ArrayList<Long> toArray = c == 0 ? filter.alwaysShow : filter.neverShow;
                             for (int b = 0, N2 = fromArray.size(); b < N2; b++) {
                                 TLRPC.InputPeer peer = fromArray.get(b);
                                 if (peer.user_id != 0) {
-                                    Long uid = peer.user_id;
-                                    if (!toArray.contains(uid)) {
-                                        toArray.add(uid);
+                                    long uid = peer.user_id;
+                                    if (c == 0) {
+                                        if (!filter.containsAlwaysShow(uid)) {
+                                            filter.addAlwaysShow(uid);
+                                        }
+                                    } else {
+                                        if (!filter.containsNeverShow(uid)) {
+                                            filter.addNeverShow(uid);
+                                        }
                                     }
                                     if (!usersToLoadMap.containsKey(uid)) {
                                         usersToLoad.add(uid);
                                         usersToLoadMap.put(uid, peer);
                                     }
                                 } else {
-                                    Long chatId = peer.chat_id != 0 ? peer.chat_id : peer.channel_id;
-                                    Long dialogId = -chatId;
-                                    if (!toArray.contains(dialogId)) {
-                                        toArray.add(dialogId);
+                                    long chatId = peer.chat_id != 0 ? peer.chat_id : peer.channel_id;
+                                    long dialogId = -chatId;
+                                    if (c == 0) {
+                                        if (!filter.containsAlwaysShow(dialogId)) {
+                                            filter.addAlwaysShow(dialogId);
+                                        }
+                                    } else {
+                                        if (!filter.containsNeverShow(dialogId)) {
+                                            filter.addNeverShow(dialogId);
+                                        }
                                     }
                                     if (!chatsToLoadMap.containsKey(chatId)) {
                                         chatsToLoad.add(chatId);
@@ -7772,7 +7784,7 @@ public class MessagesStorage extends BaseController {
                                         continue;
                                     }
                                 }
-                                if (mutedDialogs.indexOfKey(did) >= 0 && filter.alwaysShow.contains(did)) {
+                                if (mutedDialogs.indexOfKey(did) >= 0 && filter.containsAlwaysShow(did)) {
                                     unreadCount--;
                                 }
                             }

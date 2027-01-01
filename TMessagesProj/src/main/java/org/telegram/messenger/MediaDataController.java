@@ -140,6 +140,11 @@ public class MediaDataController extends BaseController {
         return localInstance;
     }
 
+    protected MediaDataController(AccountInstance accountInstance) {
+        super(accountInstance);
+        ringtoneDataStore = null;
+    }
+
     public MediaDataController(int num) {
         super(num);
 

@@ -259,6 +259,10 @@ public class ContactsController extends BaseController {
         return localInstance;
     }
 
+    protected ContactsController(AccountInstance accountInstance) {
+        super(accountInstance);
+    }
+
     public ContactsController(int instance) {
         super(instance);
         SharedPreferences preferences = MessagesController.getMainSettings(currentAccount);

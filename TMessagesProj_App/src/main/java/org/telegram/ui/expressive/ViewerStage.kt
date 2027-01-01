@@ -20,6 +20,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -98,6 +99,8 @@ internal fun ViewerStage(
     height: Int,
     /** What it is doing, if it does anything. */
     state: String? = null,
+    /** Optional override for double-tap (receives tap offset and stage size). Defaults to zoom toggle. */
+    onDoubleTap: ((Offset, IntSize) -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
     val zoom = remember { PictureZoom() }
@@ -105,6 +108,7 @@ internal fun ViewerStage(
     LaunchedEffect(page, width, height) { if (page != IntSize.Zero) zoom.fit(page.toSize(), width, height) }
     var dragged by remember { mutableFloatStateOf(0f) }
     val threshold = with(LocalDensity.current) { 140.dp.toPx() }
+    val latestOnDoubleTap by rememberUpdatedState(onDoubleTap)
     fun tap() { viewer.controls = !viewer.controls }
     DisposableEffect(viewer) { onDispose { viewer.dismissal = 0f } }
     Box(
@@ -112,7 +116,15 @@ internal fun ViewerStage(
             .fillMaxSize()
             .onSizeChanged { page = it }
             .clipToBounds()
-            .pointerInput(zoom, viewer) { detectTapGestures(onDoubleTap = zoom::toggle, onTap = { tap() }) }
+            .pointerInput(zoom, viewer) {
+                detectTapGestures(
+                    onDoubleTap = { offset ->
+                        val custom = latestOnDoubleTap
+                        if (custom != null) custom(offset, page) else zoom.toggle(offset)
+                    },
+                    onTap = { tap() }
+                )
+            }
             .pointerInput(zoom, viewer, threshold) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)

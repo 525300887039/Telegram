@@ -875,4 +875,44 @@ internal object ExpressiveIcons {
             )
         }
     }
+    val Warning: ImageVector by lazy {
+        stroke("Warning") {
+            linePath(
+                { moveTo(12f, 3.5f); lineTo(21f, 19.5f); lineTo(3f, 19.5f); close() },
+                { moveTo(12f, 9.5f); lineTo(12f, 13.8f) },
+                { moveTo(12f, 16.8f); lineTo(12.05f, 16.8f) }
+            )
+        }
+    }
+    val Replay10: ImageVector by lazy {
+        stroke("Replay10") {
+            linePath(
+                { moveTo(12f, 5f); arcTo(7.5f, 7.5f, 0f, true, true, 5.2f, 9.2f) },
+                { moveTo(12f, 2.5f); lineTo(9f, 5f); lineTo(12f, 7.5f) },
+                { moveTo(9.5f, 11f); lineTo(9.5f, 15.5f) },
+                { moveTo(12.3f, 11f); lineTo(15f, 11f); lineTo(15f, 15.5f); lineTo(12.3f, 15.5f); close() }
+            )
+        }
+    }
+    val Forward10: ImageVector by lazy {
+        stroke("Forward10") {
+            linePath(
+                { moveTo(12f, 5f); arcTo(7.5f, 7.5f, 0f, true, false, 18.8f, 9.2f) },
+                { moveTo(12f, 2.5f); lineTo(15f, 5f); lineTo(12f, 7.5f) },
+                { moveTo(9.5f, 11f); lineTo(9.5f, 15.5f) },
+                { moveTo(12.3f, 11f); lineTo(15f, 11f); lineTo(15f, 15.5f); lineTo(12.3f, 15.5f); close() }
+            )
+        }
+    }
+    val ScreenRotation: ImageVector by lazy {
+        stroke("ScreenRotation") {
+            linePath(
+                { moveTo(10.2f, 5.8f); lineTo(18.2f, 13.8f); lineTo(13.8f, 18.2f); lineTo(5.8f, 10.2f); close() },
+                { moveTo(14.5f, 3.8f); curveTo(17.8f, 4.6f, 20.1f, 7.2f, 20.4f, 10.5f) },
+                { moveTo(18.4f, 9.2f); lineTo(20.4f, 10.8f); lineTo(21.4f, 8.5f) },
+                { moveTo(9.5f, 20.2f); curveTo(6.2f, 19.4f, 3.9f, 16.8f, 3.6f, 13.5f) },
+                { moveTo(5.6f, 14.8f); lineTo(3.6f, 13.2f); lineTo(2.6f, 15.5f) }
+            )
+        }
+    }
 }

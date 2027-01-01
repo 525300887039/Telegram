@@ -7,9 +7,11 @@ import android.view.accessibility.AccessibilityManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -17,9 +19,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalAccessibilityManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -38,6 +43,7 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import kotlinx.coroutines.delay
+import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.FileLoader
 import org.telegram.messenger.FileStreamLoadOperation
 import org.telegram.messenger.ImageLocation
@@ -83,6 +89,47 @@ internal fun formatVideoTime(ms: Long): String {
 internal fun canPauseVideo(playWhenReady: Boolean, state: Int): Boolean =
     playWhenReady && (state == Player.STATE_BUFFERING || state == Player.STATE_READY)
 
+internal const val VIDEO_SEEK_STEP_MS = 10_000L
+
+internal fun describeVideoPlaybackError(errorCode: Int, isStream: Boolean, fileMissing: Boolean = false): String = when {
+    fileMissing || errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "文件已移除，恢复后重试"
+    errorCode == PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> "无法读取视频文件，请检查权限"
+    errorCode == PlaybackException.ERROR_CODE_TIMEOUT ||
+        errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+        errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+        errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+        errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+        errorCode == PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED ||
+        errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
+        errorCode in 2000..2999 ->
+        if (isStream) "流媒体加载失败，网络不稳定" else "视频读取失败，网络或存储异常"
+    errorCode in 3000..5999 -> "暂不支持此视频格式或编码"
+    isStream -> "流媒体播放失败，可重试或下载到本地"
+    else -> "播放失败，可重试"
+}
+
+internal fun shouldKeepPlaybackSource(scheme: String?, fileExists: Boolean, localFallback: Boolean): Boolean =
+    if (scheme == "file") fileExists else !localFallback
+
+internal fun computeSeekTargetMs(positionMs: Long, durationMs: Long, deltaMs: Long): Long {
+    val target = (positionMs + deltaMs).coerceAtLeast(0L)
+    return if (durationMs > 0L) target.coerceAtMost(durationMs) else target
+}
+
+internal fun doubleTapSeekDeltaMs(tapX: Float, widthPx: Int, stepMs: Long = VIDEO_SEEK_STEP_MS): Long? {
+    if (widthPx <= 0) return null
+    return if (tapX < widthPx / 2f) -stepMs else stepMs
+}
+
+internal fun canRotateVideo(
+    smallestScreenWidthDp: Int,
+    screenWidthDp: Int,
+    screenHeightDp: Int,
+    videoWidth: Int,
+    videoHeight: Int,
+    landscape: Boolean
+): Boolean = smallestScreenWidthDp < 600 && (landscape || (videoWidth > videoHeight && screenHeightDp > screenWidthDp))
+
 /**
  * A video keeps the source it opened with for as long as that can be read. Moving from the stream to the finished
  * download would build a new player, which starts over at 0:00; the stream reads the finished file by itself.
@@ -96,14 +143,19 @@ internal fun <T : Any> keepPlaybackSource(opened: T?, stillReadable: (T) -> Bool
  */
 private class StreamEnd(private val slot: Int, private val document: TLRPC.Document) : TransferListener {
     @Volatile private var released = false
+    @Volatile private var detached = false
+
+    fun detach() {
+        detached = true
+    }
 
     fun release() {
         released = true
-        FileLoader.getInstance(slot).cancelLoadFile(document)
+        if (!detached) FileLoader.getInstance(slot).cancelLoadFile(document)
     }
 
     override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
-        if (released) FileLoader.getInstance(slot).cancelLoadFile(document)
+        if (released && !detached) FileLoader.getInstance(slot).cancelLoadFile(document)
     }
     override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
     override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
@@ -134,10 +186,11 @@ internal fun ExpressiveExoVideo(
 ) {
     val dialog = row.source?.dialog_id
     val document = row.source?.media?.document?.id
+    var localFallback by remember(slot, dialog, row.id, document) { mutableStateOf(false) }
     val opened = remember(slot, dialog, row.id, document) { arrayOfNulls<Uri>(1) }
-    val uri = remember(slot, dialog, row.id, document, row.media?.file, SharedConfig.streamMedia) {
-        keepPlaybackSource(opened[0], { it.scheme != "file" || File(it.path.orEmpty()).isFile }) {
-            resolveVideoPlaybackUri(slot, row, SharedConfig.streamMedia)
+    val uri = remember(slot, dialog, row.id, document, row.media?.file, SharedConfig.streamMedia, localFallback) {
+        keepPlaybackSource(opened[0], { shouldKeepPlaybackSource(it.scheme, it.path?.let(::File)?.isFile == true, localFallback) }) {
+            resolveVideoPlaybackUri(slot, row, SharedConfig.streamMedia && !localFallback)
         }.also { opened[0] = it }
     }
     /** It has started by itself. That happens once until the page is left, and not again when the app is restored. */
@@ -146,11 +199,24 @@ internal fun ExpressiveExoVideo(
     val seen = remember(slot, dialog, row.id, document) { booleanArrayOf(false) }
     if (inView) seen[0] = true
     Box(modifier.fillMaxSize()) {
-        if (uri != null && seen[0]) key(slot, dialog, row.id, document, uri) { VideoPlayer(slot, row, uri, active, viewer, inView, settled, begun) }
-        else {
+        if (uri != null && seen[0]) key(slot, dialog, row.id, document, uri) {
+            val canDownloadLocal = uri.scheme == "tg" && downloadAttachment(row, slot) != null
+            VideoPlayer(
+                slot, row, uri, active, viewer, inView, settled, begun,
+                onDownloadLocal = if (canDownloadLocal) {
+                    {
+                        begun.value = false
+                        startViewerDownload(slot, row)
+                        localFallback = true
+                    }
+                } else null
+            )
+        } else {
             ViewerStage(viewer, VIDEO_LABEL, width = row.media?.width ?: 0, height = row.media?.height ?: 0) { row.media?.let { MediaPoster(it, Modifier.fillMaxSize()) } }
             if (uri == null) PageDownload(
-                row, slot, if (SharedConfig.streamMedia) "视频尚未下载" else "视频尚未下载（边下边播已关闭）", start = false, Modifier.align(Alignment.Center)
+                row, slot,
+                if (localFallback) "正在下载到本地" else if (SharedConfig.streamMedia) "视频尚未下载" else "视频尚未下载（边下边播已关闭）",
+                start = localFallback, Modifier.align(Alignment.Center)
             )
             ViewerFooter(viewer, row.caption)
         }
@@ -165,7 +231,15 @@ private fun pauseOtherAudio() {
 
 @Composable
 private fun VideoPlayer(
-    slot: Int, row: CachedMessage, uri: Uri, active: Boolean, viewer: ViewerState, inView: Boolean, settled: Boolean, begun: MutableState<Boolean>
+    slot: Int,
+    row: CachedMessage,
+    uri: Uri,
+    active: Boolean,
+    viewer: ViewerState,
+    inView: Boolean,
+    settled: Boolean,
+    begun: MutableState<Boolean>,
+    onDownloadLocal: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val media = row.media
@@ -196,6 +270,16 @@ private fun VideoPlayer(
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf((media?.durationSeconds ?: 0) * 1000L) }
     var dragging by remember { mutableStateOf<Float?>(null) }
+    var controlPulse by remember { mutableIntStateOf(0) }
+    val downloadSizeBytes = remember(row.id) { (downloadAttachment(row, slot) as? TLRPC.Document)?.size ?: 0L }
+
+    fun seekBy(deltaMs: Long) {
+        if (!latestPlayable || error != null) return
+        val target = computeSeekTargetMs(player.currentPosition, durationMs, deltaMs)
+        player.seekTo(target)
+        positionMs = target
+        controlPulse++
+    }
 
     fun togglePlay() {
         when {
@@ -235,7 +319,11 @@ private fun VideoPlayer(
                 if (isPlaying) pauseOtherAudio()
             }
             override fun onPlayerError(failure: PlaybackException) {
-                error = if (file != null && !file.isFile) "文件已移除，恢复后重试" else "播放失败，可重试"
+                error = describeVideoPlaybackError(
+                    errorCode = failure.errorCode,
+                    isStream = uri.scheme == "tg",
+                    fileMissing = file != null && !file.isFile
+                )
                 if (latestPlayable) viewer.controls = true
             }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
@@ -283,15 +371,29 @@ private fun VideoPlayer(
         }
     }
     val accessibility = LocalAccessibilityManager.current
-    LaunchedEffect(playing, playable, viewer.controls, viewer.menuOpen, dragging != null) {
+    LaunchedEffect(playing, playable, viewer.controls, viewer.menuOpen, dragging != null, controlPulse) {
         if (!playing || !playable || !viewer.controls || viewer.menuOpen || dragging != null) return@LaunchedEffect
         delay(accessibility?.calculateRecommendedTimeoutMillis(CONTROLS_TIME_MS, containsIcons = true, containsText = true, containsControls = true) ?: CONTROLS_TIME_MS)
         // Who has the screen read out goes through the controls one by one.
         if ((context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager)?.isTouchExplorationEnabled != true) viewer.controls = false
     }
 
+    val screen = LocalConfiguration.current
+    val turns = canRotateVideo(
+        smallestScreenWidthDp = screen.smallestScreenWidthDp,
+        screenWidthDp = screen.screenWidthDp,
+        screenHeightDp = screen.screenHeightDp,
+        videoWidth = (ratio * 1000).roundToInt(),
+        videoHeight = 1000,
+        landscape = viewer.landscape
+    )
+
     Box(Modifier.fillMaxSize()) {
-        ViewerStage(viewer, VIDEO_LABEL, width = (ratio * 1000).roundToInt(), height = 1000, state = if (canPause) "正在播放" else "已停止") {
+        ViewerStage(
+            viewer, VIDEO_LABEL, width = (ratio * 1000).roundToInt(), height = 1000,
+            state = if (canPause) "正在播放" else "已停止",
+            onDoubleTap = { offset, size -> doubleTapSeekDeltaMs(offset.x, size.width)?.let(::seekBy) }
+        ) {
             Box(Modifier.aspectRatio(ratio)) {
                 AndroidView(
                     // A frame that is not there in time leaves the page black. An opaque view would cut a hole through it, down to the chat.
@@ -305,8 +407,17 @@ private fun VideoPlayer(
             }
         }
         VideoButton(
-            viewer, waiting = canPause && buffering, playing = canPause, enabled = playable, error = error,
-            label = if (error != null) "重试播放" else if (canPause) "暂停播放" else if (started) "继续播放" else "播放视频", onClick = ::togglePlay
+            viewer = viewer,
+            waiting = canPause && buffering,
+            playing = canPause,
+            enabled = playable,
+            error = error,
+            label = if (error != null) "重试播放" else if (canPause) "暂停播放" else if (started) "继续播放" else "播放视频",
+            onClick = ::togglePlay,
+            onSeekBack = { seekBy(-VIDEO_SEEK_STEP_MS) },
+            onSeekForward = { seekBy(VIDEO_SEEK_STEP_MS) },
+            downloadSizeBytes = downloadSizeBytes,
+            onDownloadLocal = onDownloadLocal?.let { action -> { stream?.detach(); action() } }
         )
         ViewerFooter(viewer, row.caption) {
             VideoProgress(
@@ -317,26 +428,200 @@ private fun VideoPlayer(
                     dragging = null
                 }
             )
+            VideoQuickControls(
+                viewer = viewer,
+                showRotate = turns,
+                onInteract = { controlPulse++ }
+            )
         }
     }
 }
 
 /** In the middle of a video: what it is waiting for, or what is wrong, and the button that starts and stops it. */
 @Composable
-private fun BoxScope.VideoButton(viewer: ViewerState, waiting: Boolean, playing: Boolean, enabled: Boolean, error: String?, label: String, onClick: () -> Unit) {
-    Box(Modifier.align(Alignment.Center), contentAlignment = Alignment.Center) {
-        if (waiting) CircularProgressIndicator(Modifier.size(76.dp), color = Color.White, strokeWidth = 3.dp)
-        AnimatedVisibility(viewer.controls, enter = fadeIn(), exit = fadeOut()) {
-            FilledIconButton(
-                onClick, Modifier.size(64.dp), enabled = enabled, shape = CircleShape,
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = Color.Black.copy(alpha = 0.55f), contentColor = Color.White,
-                    disabledContainerColor = Color.Black.copy(alpha = 0.55f), disabledContentColor = Color.White.copy(alpha = 0.5f)
-                )
-            ) { Icon(if (playing) ExpressiveIcons.Pause else ExpressiveIcons.Play, contentDescription = label, modifier = Modifier.size(32.dp)) }
+private fun BoxScope.VideoButton(
+    viewer: ViewerState,
+    waiting: Boolean,
+    playing: Boolean,
+    enabled: Boolean,
+    error: String?,
+    label: String,
+    onClick: () -> Unit,
+    onSeekBack: () -> Unit,
+    onSeekForward: () -> Unit,
+    downloadSizeBytes: Long,
+    onDownloadLocal: (() -> Unit)?
+) {
+    val buttonColors = IconButtonDefaults.filledIconButtonColors(
+        containerColor = Color.Black.copy(alpha = 0.55f),
+        contentColor = Color.White,
+        disabledContainerColor = Color.Black.copy(alpha = 0.4f),
+        disabledContentColor = Color.White.copy(alpha = 0.5f)
+    )
+    Column(
+        Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(20.dp)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            if (waiting) CircularProgressIndicator(Modifier.size(76.dp), color = Color.White, strokeWidth = 3.dp)
+            androidx.compose.animation.AnimatedVisibility(viewer.controls, enter = fadeIn(), exit = fadeOut()) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                    FilledIconButton(
+                        onClick = onSeekBack,
+                        modifier = Modifier.size(48.dp),
+                        enabled = enabled && error == null,
+                        shape = CircleShape,
+                        colors = buttonColors
+                    ) { Icon(ExpressiveIcons.Replay10, contentDescription = "快退 10 秒", modifier = Modifier.size(24.dp)) }
+                    FilledIconButton(
+                        onClick = onClick,
+                        modifier = Modifier.size(64.dp),
+                        enabled = enabled,
+                        shape = CircleShape,
+                        colors = buttonColors
+                    ) { Icon(if (playing) ExpressiveIcons.Pause else ExpressiveIcons.Play, contentDescription = label, modifier = Modifier.size(32.dp)) }
+                    FilledIconButton(
+                        onClick = onSeekForward,
+                        modifier = Modifier.size(48.dp),
+                        enabled = enabled && error == null,
+                        shape = CircleShape,
+                        colors = buttonColors
+                    ) { Icon(ExpressiveIcons.Forward10, contentDescription = "快进 10 秒", modifier = Modifier.size(24.dp)) }
+                }
+            }
+        }
+        if (error != null) {
+            VideoErrorCard(
+                message = error,
+                downloadSizeBytes = downloadSizeBytes,
+                onDownloadLocal = onDownloadLocal,
+                onRetry = onClick
+            )
         }
     }
-    if (error != null) OnPicture(Modifier.align(Alignment.Center).padding(top = 140.dp)) { Text(error, Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) }
+}
+
+@Composable
+private fun VideoErrorCard(
+    message: String,
+    downloadSizeBytes: Long,
+    onDownloadLocal: (() -> Unit)?,
+    onRetry: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.widthIn(max = 332.dp).fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.85f),
+        contentColor = Color.White,
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.15f))
+    ) {
+        Column(
+            Modifier.padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    ExpressiveIcons.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White,
+                    textAlign = TextAlign.Center
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (onDownloadLocal != null) {
+                    val downloadLabel = "下载到本地" + if (downloadSizeBytes > 0L) " · ${AndroidUtilities.formatFileSize(downloadSizeBytes)}" else ""
+                    Button(
+                        onClick = onDownloadLocal,
+                        modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        Text(downloadLabel, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onRetry,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.3f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.4f),
+                        contentColor = Color.White
+                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    Text("重试播放", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoQuickControls(
+    viewer: ViewerState,
+    showRotate: Boolean,
+    onInteract: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        IconButton(onClick = { viewer.muted = !viewer.muted; onInteract() }) {
+            Icon(
+                if (viewer.muted) ExpressiveIcons.Mute else ExpressiveIcons.Unmute,
+                contentDescription = if (viewer.muted) "取消静音" else "静音",
+                modifier = Modifier.size(22.dp)
+            )
+        }
+        val speedText = formatPlaybackSpeed(viewer.speed)
+        Surface(
+            onClick = { viewer.speed = nextPlaybackSpeed(viewer.speed); onInteract() },
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.8f),
+            contentColor = Color.White,
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.15f)),
+            modifier = Modifier.defaultMinSize(minHeight = 36.dp).semantics { contentDescription = "播放速度 $speedText" }
+        ) {
+            Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    speedText,
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
+                )
+            }
+        }
+        if (showRotate) {
+            IconButton(onClick = { viewer.landscape = !viewer.landscape; onInteract() }) {
+                Icon(
+                    ExpressiveIcons.ScreenRotation,
+                    contentDescription = if (viewer.landscape) "恢复竖屏" else "横屏观看",
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        } else {
+            Spacer(Modifier.size(48.dp))
+        }
+    }
 }
 
 /** Where the video is, or would be if the finger let go now. */

@@ -35,7 +35,6 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -313,31 +312,23 @@ private fun ViewerBar(
 @Composable
 private fun ViewerMenu(row: CachedMessage, viewer: ViewerState, export: ViewerExport, leads: List<Pair<String, () -> Unit>>) {
     val media = row.media ?: return
-    val video = media.kind == MediaKind.Video
     val offer = viewer.offer
     val open = export.open.takeIf { export.offers(row) }
     val share = export.share.takeIf { export.offers(row) }
-    if (!video && offer == null && open == null && share == null && leads.isEmpty()) return
-    val screen = LocalConfiguration.current
-    // A tablet is large enough either way, and its system does not let an app turn it.
-    val turns = video && screen.smallestScreenWidthDp < 600 && (viewer.landscape || (media.width > media.height && screen.screenHeightDp > screen.screenWidthDp))
+    val hasActions = offer != null || open != null || share != null || leads.isNotEmpty()
+    val hasDetails = media.fillsPage && media.detail.isNotBlank()
+    if (!hasActions && !hasDetails) return
     DisposableEffect(row.id) { onDispose { viewer.menuOpen = false } }
     Box {
         IconButton(onClick = { viewer.menuOpen = true }) { Icon(ExpressiveIcons.MoreVert, contentDescription = "更多") }
         PageMenu(viewer.menuOpen, { viewer.menuOpen = false }) {
             @Composable fun choice(label: String, run: () -> Unit) = DropdownMenuItem(text = { Text(label) }, onClick = { viewer.menuOpen = false; run() })
-            if (video) {
-                // Stays open: the speed wanted can be a few taps away.
-                DropdownMenuItem(text = { Text("播放速度 ${formatPlaybackSpeed(viewer.speed)}") }, onClick = { viewer.speed = nextPlaybackSpeed(viewer.speed) })
-                choice(if (viewer.muted) "取消静音" else "静音") { viewer.muted = !viewer.muted }
-                if (turns) choice(if (viewer.landscape) "恢复竖屏" else "横屏观看") { viewer.landscape = !viewer.landscape }
-            }
             if (offer != null) choice(offer.label, offer.run)
             leads.forEach { (label, run) -> choice(label, run) }
             if (share != null) choice("分享到其他应用") { export.handOver(row, share) }
             if (open != null) choice("用其他应用打开") { export.handOver(row, open) }
-            if (media.fillsPage && media.detail.isNotBlank()) {
-                HorizontalDivider(Modifier.padding(vertical = 4.dp))
+            if (hasDetails) {
+                if (hasActions) HorizontalDivider(Modifier.padding(vertical = 4.dp))
                 Column(Modifier.widthIn(max = 280.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
                     Text(media.title, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(media.detail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

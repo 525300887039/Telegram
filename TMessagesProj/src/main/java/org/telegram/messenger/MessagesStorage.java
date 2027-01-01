@@ -560,7 +560,7 @@ public class MessagesStorage extends BaseController {
         database.executeFast("CREATE INDEX IF NOT EXISTS is_channel_idx_messages_v2 ON messages_v2(mid, is_channel);").stepThis().dispose();
         database.executeFast("CREATE INDEX IF NOT EXISTS reply_to_idx_messages_v2 ON messages_v2(mid, reply_to_message_id);").stepThis().dispose();
         database.executeFast("CREATE INDEX IF NOT EXISTS idx_to_reply_messages_v2 ON messages_v2(reply_to_message_id, mid);").stepThis().dispose();
-        database.executeFast("CREATE INDEX IF NOT EXISTS uid_mid_groupid_messages_v2 ON messages_v2(uid, mid, group_id);").stepThis().dispose();
+        database.executeFast(AlbumBatchQueryHelper.CREATE_GROUP_ID_INDEX_SQL).stepThis().dispose();
         // Holds only unread incoming rows. Existing databases get it later, see DEFERRED_INDEXES.
         database.executeFast("CREATE INDEX IF NOT EXISTS unread_idx_messages_v2 ON messages_v2(uid, mid, date) WHERE out = 0 AND read_state IN(0,2);").stepThis().dispose();
         database.executeFast("CREATE INDEX IF NOT EXISTS unsent_idx_messages_v2 ON messages_v2(send_state, mid) WHERE send_state IN (1,3);").stepThis().dispose();
@@ -816,6 +816,7 @@ public class MessagesStorage extends BaseController {
             {"unsent_idx_messages_v2", "CREATE INDEX IF NOT EXISTS unsent_idx_messages_v2 ON messages_v2(send_state, mid) WHERE send_state IN (1,3);"},
             // The first statement removes the non-partial index of the same shape that test builds created.
             {"uid_type_date_mid_idx_media_topics_v2", "DROP INDEX IF EXISTS uid_type_date_mid_idx_media_topics;", "CREATE INDEX IF NOT EXISTS uid_type_date_mid_idx_media_topics_v2 ON media_topics(uid, topic_id, type, date DESC, mid DESC) WHERE type IS NOT NULL;"},
+            {AlbumBatchQueryHelper.GROUP_ID_INDEX_NAME, AlbumBatchQueryHelper.DROP_LEGACY_GROUP_ID_INDEX_SQL, AlbumBatchQueryHelper.CREATE_GROUP_ID_INDEX_SQL},
     };
     // Put after the table name in unread counts and mark-as-read statements once the unread index is known to exist
     // (checked when the database is opened and after each build; the index is never dropped). Empty before that,
@@ -3039,49 +3040,85 @@ public class MessagesStorage extends BaseController {
         });
     }
 
+    private LongSparseArray<ArrayList<MessageObject>> loadGroupedMessageObjectsForDialog(long dialogId, LongSparseArray<?> topicsByGroupedId) throws SQLiteException {
+        LongSparseArray<ArrayList<MessageObject>> groupedMessagesById = new LongSparseArray<>();
+        final int total = topicsByGroupedId.size();
+        if (total == 0) {
+            return groupedMessagesById;
+        }
+        final long clientUserId = UserConfig.getInstance(currentAccount).clientUserId;
+        AlbumBatchQueryHelper.forEachChunk(total, AlbumBatchQueryHelper.GROUP_ID_BATCH_SIZE, (start, count) -> {
+            Object[] args = new Object[1 + count];
+            args[0] = dialogId;
+            for (int j = 0; j < count; j++) {
+                args[1 + j] = topicsByGroupedId.keyAt(start + j);
+            }
+            SQLiteCursor cursor = database.queryFinalized(AlbumBatchQueryHelper.buildTopicGroupedMessagesQuery(count), args);
+            try {
+                while (cursor.next()) {
+                    NativeByteBuffer data = cursor.byteBufferValue(0);
+                    if (data == null) {
+                        continue;
+                    }
+                    long groupId = cursor.longValue(1);
+                    TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                    if (message != null) {
+                        message.readAttachPath(data, clientUserId);
+                    }
+                    data.reuse();
+                    ArrayList<MessageObject> messageObjects = groupedMessagesById.get(groupId);
+                    if (messageObjects == null) {
+                        messageObjects = new ArrayList<>();
+                        groupedMessagesById.put(groupId, messageObjects);
+                    }
+                    messageObjects.add(new MessageObject(currentAccount, message, false, false));
+                }
+            } finally {
+                cursor.dispose();
+            }
+        });
+        return groupedMessagesById;
+    }
+
     public void loadGroupedMessagesForTopicUpdates(ArrayList<TopicsController.TopicUpdate> topics) {
         if (topics == null) {
             return;
         }
         try {
-            LongSparseArray<ArrayList<TopicsController.TopicUpdate>> topicsByGroupedId = new LongSparseArray<>();
+            LongSparseArray<LongSparseArray<ArrayList<TopicsController.TopicUpdate>>> topicsByDialog = new LongSparseArray<>();
 
             for (int i = 0; i < topics.size(); i++) {
-                if (topics.get(i).reloadTopic || topics.get(i).onlyCounters || topics.get(i).topMessage == null) {
+                TopicsController.TopicUpdate topicUpdate = topics.get(i);
+                if (topicUpdate.reloadTopic || topicUpdate.onlyCounters || topicUpdate.topMessage == null) {
                     continue;
                 }
-                long groupId = topics.get(i).topMessage.grouped_id;
+                long groupId = topicUpdate.topMessage.grouped_id;
                 if (groupId != 0) {
+                    LongSparseArray<ArrayList<TopicsController.TopicUpdate>> topicsByGroupedId = topicsByDialog.get(topicUpdate.dialogId);
+                    if (topicsByGroupedId == null) {
+                        topicsByGroupedId = new LongSparseArray<>();
+                        topicsByDialog.put(topicUpdate.dialogId, topicsByGroupedId);
+                    }
                     ArrayList<TopicsController.TopicUpdate> array = topicsByGroupedId.get(groupId);
                     if (array == null) {
                         array = new ArrayList<>();
                         topicsByGroupedId.put(groupId, array);
                     }
-                    array.add(topics.get(i));
+                    array.add(topicUpdate);
                 }
             }
-            for (int i = 0; i < topicsByGroupedId.size(); i++) {
-                long groupId = topicsByGroupedId.keyAt(i);
-                ArrayList<TopicsController.TopicUpdate> topicsToUpdate = topicsByGroupedId.valueAt(i);
-                SQLiteCursor cursor = database.queryFinalized(String.format(Locale.US, "SELECT data FROM messages_v2 WHERE uid = %s AND group_id = %s ORDER BY +date DESC, +mid DESC", topicsToUpdate.get(0).dialogId, groupId));
-
-                ArrayList<MessageObject> messageObjects = null;
-                while (cursor.next()) {
-                    NativeByteBuffer data = cursor.byteBufferValue(0);
-                    TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
-                    if (message != null) {
-                        message.readAttachPath(data, UserConfig.getInstance(currentAccount).clientUserId);
+            for (int d = 0; d < topicsByDialog.size(); d++) {
+                long dialogId = topicsByDialog.keyAt(d);
+                LongSparseArray<ArrayList<TopicsController.TopicUpdate>> topicsByGroupedId = topicsByDialog.valueAt(d);
+                LongSparseArray<ArrayList<MessageObject>> groupedMessagesById = loadGroupedMessageObjectsForDialog(dialogId, topicsByGroupedId);
+                for (int i = 0; i < topicsByGroupedId.size(); i++) {
+                    long groupId = topicsByGroupedId.keyAt(i);
+                    ArrayList<TopicsController.TopicUpdate> topicsToUpdate = topicsByGroupedId.valueAt(i);
+                    ArrayList<MessageObject> messageObjects = groupedMessagesById.get(groupId);
+                    for (int k = 0; k < topicsToUpdate.size(); k++) {
+                        topicsToUpdate.get(k).groupedMessages = messageObjects;
                     }
-                    if (messageObjects == null) {
-                        messageObjects = new ArrayList<>();
-                    }
-                    messageObjects.add(new MessageObject(currentAccount, message, false, false));
                 }
-                cursor.dispose();
-                for (int k = 0; k < topicsToUpdate.size(); k++) {
-                    topicsToUpdate.get(k).groupedMessages = messageObjects;
-                }
-
             }
         } catch (Throwable e) {
             checkSQLException(e);
@@ -3093,50 +3130,35 @@ public class MessagesStorage extends BaseController {
             return;
         }
         try {
-
             LongSparseArray<ArrayList<TLRPC.TL_forumTopic>> topicsByGroupedId = new LongSparseArray<>();
 
             for (int i = 0; i < topics.size(); i++) {
-                if (topics.get(i).topMessage == null) {
+                TLRPC.TL_forumTopic topic = topics.get(i);
+                if (topic.topMessage == null) {
                     continue;
                 }
-                long groupId = topics.get(i).topMessage.grouped_id;
+                long groupId = topic.topMessage.grouped_id;
                 if (groupId != 0) {
                     ArrayList<TLRPC.TL_forumTopic> array = topicsByGroupedId.get(groupId);
                     if (array == null) {
                         array = new ArrayList<>();
                         topicsByGroupedId.put(groupId, array);
                     }
-                    array.add(topics.get(i));
+                    array.add(topic);
                 }
             }
+            LongSparseArray<ArrayList<MessageObject>> groupedMessagesById = loadGroupedMessageObjectsForDialog(dialogId, topicsByGroupedId);
             for (int i = 0; i < topicsByGroupedId.size(); i++) {
                 long groupId = topicsByGroupedId.keyAt(i);
                 ArrayList<TLRPC.TL_forumTopic> topicsToUpdate = topicsByGroupedId.valueAt(i);
-                SQLiteCursor cursor = database.queryFinalized(String.format(Locale.US, "SELECT data FROM messages_v2 WHERE uid = %s AND group_id = %s ORDER BY +date DESC, +mid DESC", dialogId, groupId));
-
-                ArrayList<MessageObject> messageObjects = null;
-                while (cursor.next()) {
-                    NativeByteBuffer data = cursor.byteBufferValue(0);
-                    TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
-                    if (message != null) {
-                        message.readAttachPath(data, UserConfig.getInstance(currentAccount).clientUserId);
-                    }
-                    if (messageObjects == null) {
-                        messageObjects = new ArrayList<>();
-                    }
-                    messageObjects.add(new MessageObject(currentAccount, message, false, false));
-                }
-                cursor.dispose();
+                ArrayList<MessageObject> messageObjects = groupedMessagesById.get(groupId);
                 for (int k = 0; k < topicsToUpdate.size(); k++) {
                     topicsToUpdate.get(k).groupedMessages = messageObjects;
                 }
-
             }
         } catch (Throwable e) {
             checkSQLException(e);
         }
-
     }
 
     public void getSavedDialogMaxMessageId(long dialog_id, IntCallback callback) {
@@ -6238,7 +6260,6 @@ public class MessagesStorage extends BaseController {
         storageQueue.postRunnable(() -> {
             SQLitePreparedStatement state = null;
             SQLiteCursor cursor = null;
-            SQLiteCursor cursor_groups = null;
             try {
                 final long selfId = getUserConfig().getClientUserId();
                 state = database.executeFast("SELECT m.data, m.replydata, m.group_id FROM messages_v2 m INNER JOIN tag_message_id t ON m.mid = t.mid WHERE m.uid = ? AND t.tag = ?" + (!TextUtils.isEmpty(query) ? " AND t.text LIKE '%' || ? || '%'" : "") + (topic_id != 0 ? " AND topic_id = ? "  : "") + " ORDER BY m.mid DESC LIMIT ? OFFSET ?");
@@ -6276,26 +6297,16 @@ public class MessagesStorage extends BaseController {
                 cursor = state.query(new Object[] {});
                 state = null;
 
-                ArrayList<MessageObject> messageObjects = new ArrayList<>();
+                ArrayList<AlbumBatchQueryHelper.SavedTagEntry<MessageObject>> entries = new ArrayList<>();
+                ArrayList<Long> distinctGroupIds = new ArrayList<>();
+                HashSet<Long> seenGroupIds = new HashSet<>();
                 while (cursor.next()) {
                     long group_id = cursor.longValue(2);
                     if (group_id != 0 && includeGroups) {
-                        cursor_groups = database.queryFinalized("SELECT data, replydata, group_id FROM messages_v2 WHERE uid = ? AND group_id = ? ORDER BY mid DESC", selfId, group_id);
-                        ArrayList<MessageObject> groupmessages = new ArrayList<>();
-                        while (cursor_groups.next()) {
-                            NativeByteBuffer data = cursor_groups.byteBufferValue(0);
-                            TLRPC.Message groupmessage = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
-                            groupmessage.readAttachPath(data, selfId);
-                            data.reuse();
-                            addUsersAndChatsFromMessage(groupmessage, usersToLoad, chatsToLoad, animatedEmojiToLoad);
-                            MessageObject messageObject = new MessageObject(currentAccount, groupmessage, null, null, null, null, null, true, true, 0, false, false, true);
-                            if (groupmessage.reactions != null) {
-                                messageObject.isPrimaryGroupMessage = true;
-                            }
-                            groupmessages.add(messageObject);
+                        entries.add(AlbumBatchQueryHelper.SavedTagEntry.forGroup(group_id));
+                        if (seenGroupIds.add(group_id)) {
+                            distinctGroupIds.add(group_id);
                         }
-                        cursor_groups.dispose();
-                        messageObjects.addAll(groupmessages);
                     } else {
                         NativeByteBuffer data = cursor.byteBufferValue(0);
                         if (data == null) continue;
@@ -6318,11 +6329,48 @@ public class MessagesStorage extends BaseController {
                                 }
                             }
                             MessageObject messageObject = new MessageObject(currentAccount, message, null, null, null, null, null, true, true, 0, false, false, true);
-                            messageObjects.add(messageObject);
+                            entries.add(AlbumBatchQueryHelper.SavedTagEntry.forMessage(messageObject));
                         }
                     }
                 }
                 cursor.dispose();
+                cursor = null;
+
+                HashMap<Long, List<MessageObject>> groupedMessagesById = new HashMap<>();
+                if (!distinctGroupIds.isEmpty()) {
+                    AlbumBatchQueryHelper.forEachChunk(distinctGroupIds.size(), AlbumBatchQueryHelper.GROUP_ID_BATCH_SIZE, (start, count) -> {
+                        Object[] args = AlbumBatchQueryHelper.buildDialogGroupArgs(selfId, distinctGroupIds, start, count);
+                        SQLiteCursor groupCursor = database.queryFinalized(AlbumBatchQueryHelper.buildSavedTagGroupedMessagesQuery(count), args);
+                        try {
+                            while (groupCursor.next()) {
+                                NativeByteBuffer data = groupCursor.byteBufferValue(0);
+                                if (data == null) continue;
+                                long groupId = groupCursor.longValue(2);
+                                TLRPC.Message groupmessage = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                                if (groupmessage != null) {
+                                    groupmessage.readAttachPath(data, selfId);
+                                }
+                                data.reuse();
+                                if (groupmessage == null) continue;
+                                addUsersAndChatsFromMessage(groupmessage, usersToLoad, chatsToLoad, animatedEmojiToLoad);
+                                MessageObject messageObject = new MessageObject(currentAccount, groupmessage, null, null, null, null, null, true, true, 0, false, false, true);
+                                if (groupmessage.reactions != null) {
+                                    messageObject.isPrimaryGroupMessage = true;
+                                }
+                                List<MessageObject> groupmessages = groupedMessagesById.get(groupId);
+                                if (groupmessages == null) {
+                                    groupmessages = new ArrayList<>();
+                                    groupedMessagesById.put(groupId, groupmessages);
+                                }
+                                groupmessages.add(messageObject);
+                            }
+                        } finally {
+                            groupCursor.dispose();
+                        }
+                    });
+                }
+
+                ArrayList<MessageObject> messageObjects = AlbumBatchQueryHelper.assembleSavedTagMessages(entries, groupedMessagesById);
 
 //                loadReplyMessages(replyMessageOwners, dialogReplyMessagesIds, usersToLoad, chatsToLoad, false);
 
@@ -6348,9 +6396,6 @@ public class MessagesStorage extends BaseController {
                 }
                 if (cursor != null) {
                     cursor.dispose();
-                }
-                if (cursor_groups != null) {
-                    cursor_groups.dispose();
                 }
             }
         });

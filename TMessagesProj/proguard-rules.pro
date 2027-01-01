@@ -39,7 +39,6 @@
 -keep class org.telegram.messenger.NotificationBadge$* implements org.telegram.messenger.NotificationBadge$Badger {
     <init>();
 }
--keep class org.telegram.messenger.camera.* { *; }
 -keep class org.telegram.messenger.secretmedia.* { *; }
 -keep class org.telegram.messenger.support.* { *; }
 -keep class org.telegram.messenger.time.* { *; }
@@ -60,18 +59,6 @@
 
 # https://developers.google.com/ml-kit/known-issues#android_issues
 -keep class com.google.mlkit.nl.languageid.internal.LanguageIdentificationJni { *; }
-
-# WidgetSandbox: JNI_OnLoad uses RegisterNatives; backend methods are called by native workers.
--keep class org.telegram.utils.twidget.WidgetSandboxNative { *; }
-# The client's share (filters, gesture arbiter) in the client library: static Java_* exports, resolved by name.
--keepclasseswithmembers,includedescriptorclasses class org.telegram.utils.twidget.WidgetClientNative {
-    native <methods>;
-}
--keep class org.telegram.utils.twidget.WidgetSandboxBackend { *; }
-# The isolated engine process's backend (WidgetEngineService): the same JNI callbacks.
--keep class org.telegram.utils.twidget.WidgetEngineBackend { *; }
-# The app zygote instantiates it by the name in the manifest (android:zygotePreloadName).
--keep class org.telegram.utils.twidget.WidgetEnginePreload { *; }
 
 # Don't warn about checkerframework and Kotlin annotations
 -dontwarn org.checkerframework.**

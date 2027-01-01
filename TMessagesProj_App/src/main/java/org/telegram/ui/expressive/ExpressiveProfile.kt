@@ -78,7 +78,7 @@ internal fun extractProfileLinks(text: String): List<ProfileLinkSpan> {
     val spans = ArrayList<ProfileLinkSpan>()
     PROFILE_URL_REGEX.findAll(text).forEach { m ->
         val raw = m.value.trimEnd('.', ',', ')', '!', '?', '，', '。')
-        val target = if (raw.startsWith("http", true) || raw.startsWith("tg://", true)) raw else "https://$raw"
+        val target = if (raw.startsWith("http", true) || raw.startsWith("tg://", true)) raw else "https://${raw}"
         spans.add(ProfileLinkSpan(m.range.first, m.range.first + raw.length, target))
     }
     PROFILE_MENTION_REGEX.findAll(text).forEach { m ->
@@ -163,7 +163,7 @@ private fun ProfileAboutRow(about: String, onOpenUrl: (String) -> Unit) {
 }
 
 internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapshot {
-    if (!selection.account.isCurrent()) return ProfileSnapshot(selection, statusText = "会话")
+    if (!selection.account.isCurrent()) return ProfileSnapshot(selection, statusText = ExProfile.chat)
     val slot = selection.account.slot
     val controller = MessagesController.getInstance(slot)
     val isSecret = isSecretDialog(selection.dialogId)
@@ -176,18 +176,18 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
         val full = if (peerUserId > 0) controller.getUserFull(peerUserId) else null
         val status = when {
             isSecret -> when (secretChatState(encChat)) {
-                SecretChatState.Ready -> user?.let { runCatching { LocaleController.formatUserStatus(slot, it) }.getOrNull() }.takeIf { !it.isNullOrBlank() } ?: "端到端加密"
-                SecretChatState.Waiting -> "等待对方完成密钥交换"
-                SecretChatState.Discarded -> "私密聊天已结束"
-                SecretChatState.Missing -> "私密聊天"
+                SecretChatState.Ready -> user?.let { runCatching { LocaleController.formatUserStatus(slot, it) }.getOrNull() }.takeIf { !it.isNullOrBlank() } ?: ExProfile.endToEndEncrypted
+                SecretChatState.Waiting -> ExProfile.waitingForKeyExchange
+                SecretChatState.Discarded -> ExProfile.secretChatEnded
+                SecretChatState.Missing -> Ex.secretChat
             }
             selection.kind == PeerKind.Self -> ""
-            user?.bot == true -> "机器人"
+            user?.bot == true -> ExChat.bot
             else -> user?.let { runCatching { LocaleController.formatUserStatus(slot, it) }.getOrNull() }.orEmpty()
         }
         val badge = when {
-            isSecret -> "端到端加密"
-            user?.verified == true -> "已认证"
+            isSecret -> ExProfile.endToEndEncrypted
+            user?.verified == true -> ExProfile.verified
             else -> ""
         }
         // A service only tells something, and nobody reads an answer.
@@ -199,9 +199,9 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
             selection = selection,
             statusText = status,
             badge = badge,
-            username = UserObject.getPublicUsername(user)?.let { "@$it" }.orEmpty(),
+            username = UserObject.getPublicUsername(user)?.let { "@${it}" }.orEmpty(),
             about = full?.about.orEmpty(),
-            phone = user?.phone?.takeIf { it.isNotBlank() }?.let { "+$it" }.orEmpty(),
+            phone = user?.phone?.takeIf { it.isNotBlank() }?.let { "+${it}" }.orEmpty(),
             commonChatsCount = full?.common_chats_count ?: 0,
             muted = muted,
             blocked = blocked || full?.blocked == true,
@@ -227,16 +227,16 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
             onlineCount = online
         ).text
         val badge = when {
-            chat?.verified == true -> "已认证"
-            isForum -> "话题群"
+            chat?.verified == true -> ExProfile.verified
+            isForum -> ExProfile.forum
             else -> ""
         }
         val linkedId = full?.linked_chat_id?.takeIf { it != 0L }?.let { -it } ?: 0L
         val linkedTitle = if (linkedId != 0L) {
-            DialogObject.getDialogTitle(controller.getChat(-linkedId)).ifBlank { "关联讨论群" }
+            DialogObject.getDialogTitle(controller.getChat(-linkedId)).ifBlank { ExProfile.linkedDiscussionGroup }
         } else ""
         val username = ChatObject.getPublicUsername(chat)
-        val invite = username?.let { "https://t.me/$it" } ?: full?.exported_invite?.link.orEmpty()
+        val invite = username?.let { "https://t.me/${it}" } ?: full?.exported_invite?.link.orEmpty()
         val avatarBig = chat?.photo?.photo_big?.let { loc ->
             runCatching { FileLoader.getInstance(slot).getPathToAttach(loc, true) }.getOrNull()?.takeIf { it.isFile && it.length() > 0 }
         } ?: selection.avatarFile
@@ -244,7 +244,7 @@ internal fun readNativeProfileSnapshot(selection: ChatSelection): ProfileSnapsho
             selection = selection,
             statusText = status,
             badge = badge,
-            username = username?.let { "@$it" }.orEmpty(),
+            username = username?.let { "@${it}" }.orEmpty(),
             about = full?.about.orEmpty(),
             inviteLink = invite,
             linkedChatId = linkedId,
@@ -281,8 +281,8 @@ internal fun nativeProfileActions(
     val loginGeneration = controller.permissionLoginGeneration
     fun checkActive() {
         check(Looper.myLooper() == Looper.getMainLooper())
-        check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开资料页。" }
-        check(UserConfig.selectedAccount == slot) { "请先在 Telegram 主界面切换到此账号。" }
+        check(permissionIdentityValid(key)) { ExProfile.accountOrLockStateChangedPlease }
+        check(UserConfig.selectedAccount == slot) { ExProfile.pleaseSwitchToThisAccountIn }
     }
     return ProfileActions(
         openThisChat = onOpenThisChat,
@@ -295,7 +295,7 @@ internal fun nativeProfileActions(
             val targetUserId = if (isSecretDialog(selection.dialogId)) {
                 secretChatOf(slot, selection.dialogId)?.user_id ?: 0L
             } else selection.dialogId
-            check(targetUserId > 0L) { "用户信息尚未加载。" }
+            check(targetUserId > 0L) { ExProfile.userInfoIsnTLoadedYet }
             if (block) controller.blockPeer(targetUserId)
             else unblockAndVerifyPeer(PermissionTarget(ChatKey(selection.account, targetUserId), loginGeneration))
         },
@@ -318,15 +318,15 @@ internal fun nativeProfileActions(
             val targetUserId = if (isSecretDialog(selection.dialogId)) {
                 secretChatOf(slot, selection.dialogId)?.user_id ?: 0L
             } else selection.dialogId
-            val user = controller.getUser(targetUserId) ?: error("用户资料尚未加载。")
+            val user = controller.getUser(targetUserId) ?: error(ExProfile.userInfoIsNotLoadedYet)
             val res = sendExpressiveRpc(slot, TLRPC.TL_messages_getCommonChats().apply {
                 user_id = controller.getInputUser(user)
                 max_id = 0
                 limit = 100
-            }) as? TLRPC.messages_Chats ?: error("共同群组格式异常。")
+            }) as? TLRPC.messages_Chats ?: error(ExProfile.invalidGroupsInCommonResponse)
             controller.putChats(res.chats, false)
             res.chats.filter { it !is TLRPC.TL_chatForbidden && it !is TLRPC.TL_channelForbidden }
-                .map { -it.id to it.title.orEmpty().ifBlank { "群组" } }
+                .map { -it.id to it.title.orEmpty().ifBlank { ExSettings.group } }
         }
     )
 }
@@ -354,7 +354,7 @@ internal fun ExpressiveProfileScreen(
     // What is changed here shows at once.
     var muted by remember(snapshot.muted) { mutableStateOf(snapshot.muted) }
     var blocked by remember(snapshot.blocked) { mutableStateOf(snapshot.blocked) }
-    fun block(next: Boolean) = task.run(if (next) "没有屏蔽成功" else "没有解除屏蔽") {
+    fun block(next: Boolean) = task.run(if (next) ExProfile.couldnTBlock else ExSettings.couldnTUnblock) {
         actions.toggleBlock(next)
         blocked = next
         onRefresh()
@@ -374,10 +374,10 @@ internal fun ExpressiveProfileScreen(
             onShowInChat = actions.jumpToMessage, onOpenUrl = actions.openUrl, modifier = Modifier.weight(1f)
         ) {
             Column(Modifier.padding(horizontal = PAGE_EDGE, vertical = 8.dp), Arrangement.spacedBy(12.dp)) {
-                ProfileName(snapshot, if (blocked) "已屏蔽" else snapshot.statusText) { avatarOpen = true }
+                ProfileName(snapshot, if (blocked) ExProfile.blocked else snapshot.statusText) { avatarOpen = true }
                 ProfileButtons(snapshot, actions, muted, enabled = !task.busy) {
                     val next = !muted
-                    task.run(if (next) "没有静音成功" else "没有取消静音") {
+                    task.run(if (next) ExProfile.couldnTMute else ExProfile.couldnTUnmute) {
                         actions.toggleMute(next)
                         muted = next
                         onRefresh()
@@ -397,22 +397,22 @@ internal fun ExpressiveProfileScreen(
     }
     when (question) {
         ProfileQuestion.Leave -> AskDialog(
-            title = if (secret) "结束和「${selection.name}」的私密聊天？" else "退出「${selection.name}」？",
-            action = if (secret) "结束并删除" else "退出",
+            title = if (secret) ExProfile.endSecretChatWith(selection.name) else ExProfile.leave2(selection.name),
+            action = if (secret) ExProfile.endDelete else ExProfile.leave,
             onAction = {
                 question = null
-                task.run(if (secret) "没有结束成功" else "没有退出成功") { actions.leaveOrDelete(); onLeftChat(); null }
+                task.run(if (secret) ExProfile.couldnTEndChat else ExProfile.couldnTLeave) { actions.leaveOrDelete(); onLeftChat(); null }
             },
             onDismiss = { question = null },
             dangerous = true
-        ) { Text(if (secret) "聊天记录会一起删除。" else "它会从会话列表中移除。") }
+        ) { Text(if (secret) ExProfile.chatHistoryWillAlsoBeDeleted else ExProfile.itWillBeRemovedFromYour) }
         ProfileQuestion.Block -> AskDialog(
-            title = "屏蔽「${selection.name}」？",
-            action = "屏蔽",
+            title = ExProfile.block2(selection.name),
+            action = ExProfile.block,
             onAction = { question = null; block(true) },
             onDismiss = { question = null },
             dangerous = true
-        ) { Text("对方将无法再给你发消息。") }
+        ) { Text(ExProfile.thisUserWillNoLongerBe) }
         null -> Unit
     }
 }
@@ -423,9 +423,9 @@ private fun ProfileMenu(snapshot: ProfileSnapshot, blocked: Boolean, enabled: Bo
     val secret = isSecretDialog(snapshot.selection.dialogId)
     val person = snapshot.selection.kind == PeerKind.User
     val leave = when {
-        secret -> "结束并删除私密聊天"
+        secret -> ExProfile.endDeleteSecretChat
         person || snapshot.selection.kind == PeerKind.Self || !snapshot.canLeave -> null
-        else -> if (snapshot.isBroadcastChannel) "退出频道" else "退出群组"
+        else -> if (snapshot.isBroadcastChannel) ExProfile.leaveChannel else ExProfile.leaveGroup
     }
     if (!person && leave == null) return
     var open by remember { mutableStateOf(false) }
@@ -440,10 +440,10 @@ private fun ProfileMenu(snapshot: ProfileSnapshot, blocked: Boolean, enabled: Bo
     }
     ChatBarTools {
         Box {
-            BarButton(ExpressiveIcons.MoreVert, "更多操作") { open = true }
+            BarButton(ExpressiveIcons.MoreVert, ExProfile.moreActions) { open = true }
             PageMenu(open, { open = false }) {
-                if (onSecretChat != null) Entry(ExpressiveIcons.Shield, "私密聊天", onClick = onSecretChat)
-                if (person) Entry(ExpressiveIcons.Block, if (blocked) "解除屏蔽" else "屏蔽用户", danger = !blocked, onClick = onBlock)
+                if (onSecretChat != null) Entry(ExpressiveIcons.Shield, Ex.secretChat, onClick = onSecretChat)
+                if (person) Entry(ExpressiveIcons.Block, if (blocked) ExSettings.unblock else ExProfile.blockUser, danger = !blocked, onClick = onBlock)
                 if (leave != null) Entry(ExpressiveIcons.Delete, leave, danger = true, onClick = onLeave)
             }
         }
@@ -455,7 +455,7 @@ private fun ProfileName(snapshot: ProfileSnapshot, status: String, onAvatar: () 
     Modifier.fillMaxWidth(), Arrangement.spacedBy(14.dp), Alignment.CenterVertically
 ) {
     val selection = snapshot.selection
-    Box(if (snapshot.highResAvatarFile == null) Modifier else Modifier.clickable(onClickLabel = "查看大图头像", onClick = onAvatar)) {
+    Box(if (snapshot.highResAvatarFile == null) Modifier else Modifier.clickable(onClickLabel = ExProfile.viewFullProfilePhoto, onClick = onAvatar)) {
         ExpressiveAvatar(selection.name, selection.dialogId, selection.kind, snapshot.highResAvatarFile ?: selection.avatarFile, size = 64.dp)
     }
     Column(Modifier.weight(1f)) {
@@ -475,16 +475,16 @@ private fun ProfileButtons(snapshot: ProfileSnapshot, actions: ProfileActions, m
     Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)
 ) {
     val open = actions.openThisChat.takeIf { snapshot.canOpenChat }
-    if (open != null) ProfileButton(ExpressiveIcons.Chat, if (snapshot.selection.kind == PeerKind.User) "发消息" else "打开", first = true, onClick = open)
+    if (open != null) ProfileButton(ExpressiveIcons.Chat, if (snapshot.selection.kind == PeerKind.User) ExProfile.message else Ex.open, first = true, onClick = open)
     if (snapshot.selection.kind != PeerKind.Self) {
-        ProfileButton(if (muted) ExpressiveIcons.Unmute else ExpressiveIcons.Mute, if (muted) "取消静音" else "静音", enabled = enabled, onClick = onMute)
+        ProfileButton(if (muted) ExpressiveIcons.Unmute else ExpressiveIcons.Mute, if (muted) ExProfile.unmute else ExProfile.mute, enabled = enabled, onClick = onMute)
     }
-    ProfileButton(ExpressiveIcons.Search, "搜索", onClick = actions.openSearch)
-    if (snapshot.canCall) ProfileButton(ExpressiveIcons.Phone, "语音通话") { actions.startCall(false) }
-    if (snapshot.canVideoCall) ProfileButton(ExpressiveIcons.Video, "视频通话") { actions.startCall(true) }
-    if (snapshot.isBroadcastChannel) ProfileButton(ExpressiveIcons.Trophy, "回应排行", onClick = actions.openReactionRank)
-    if (snapshot.canManageGroup) ProfileButton(ExpressiveIcons.Shield, if (snapshot.isBroadcastChannel) "频道管理" else "群管理", onClick = actions.openGroupManagement)
-    else if (snapshot.canSeeMembers) ProfileButton(ExpressiveIcons.Contacts, "成员", onClick = actions.openGroupManagement)
+    ProfileButton(ExpressiveIcons.Search, Ex.search, onClick = actions.openSearch)
+    if (snapshot.canCall) ProfileButton(ExpressiveIcons.Phone, ExProfile.voiceCall) { actions.startCall(false) }
+    if (snapshot.canVideoCall) ProfileButton(ExpressiveIcons.Video, ExProfile.videoCall) { actions.startCall(true) }
+    if (snapshot.isBroadcastChannel) ProfileButton(ExpressiveIcons.Trophy, ExProfile.reactionRanking, onClick = actions.openReactionRank)
+    if (snapshot.canManageGroup) ProfileButton(ExpressiveIcons.Shield, if (snapshot.isBroadcastChannel) ExProfile.channelManagement else ExProfile.groupManagement, onClick = actions.openGroupManagement)
+    else if (snapshot.canSeeMembers) ProfileButton(ExpressiveIcons.Contacts, ExProfile.members, onClick = actions.openGroupManagement)
 }
 
 /** They share the line evenly, as long as there are enough of them to fill it. */
@@ -508,11 +508,11 @@ private fun ProfileFacts(snapshot: ProfileSnapshot, actions: ProfileActions, onC
     Surface(Modifier.fillMaxWidth(), RoundedCornerShape(20.dp), MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
             if (snapshot.about.isNotBlank()) ProfileAboutRow(snapshot.about, actions.openUrl)
-            if (username != null) ProfileFact("用户名", username) { onCopy(username) }
-            if (snapshot.phone.isNotEmpty()) ProfileFact("手机号", snapshot.phone) { onCopy(snapshot.phone) }
-            if (link.isNotEmpty()) ProfileFact("链接", link) { onCopy(snapshot.inviteLink) }
-            if (snapshot.commonChatsCount > 0) ProfileFact("共同群组", "${snapshot.commonChatsCount} 个", onCommonChats)
-            if (snapshot.linkedChatId != 0L) ProfileFact(if (snapshot.isBroadcastChannel) "讨论群" else "关联频道", snapshot.linkedChatTitle) {
+            if (username != null) ProfileFact(ExProfile.username, username) { onCopy(username) }
+            if (snapshot.phone.isNotEmpty()) ProfileFact(ExGroup.phoneNumber, snapshot.phone) { onCopy(snapshot.phone) }
+            if (link.isNotEmpty()) ProfileFact(ExChat.link, link) { onCopy(snapshot.inviteLink) }
+            if (snapshot.commonChatsCount > 0) ProfileFact(ExProfile.groupsInCommon, ExProfile.items(snapshot.commonChatsCount), onCommonChats)
+            if (snapshot.linkedChatId != 0L) ProfileFact(if (snapshot.isBroadcastChannel) ExProfile.discussionGroup else ExProfile.linkedChannel, snapshot.linkedChatTitle) {
                 actions.openChat(snapshot.linkedChatId, snapshot.linkedChatTitle)
             }
         }
@@ -530,9 +530,9 @@ private fun ProfileFact(label: String, value: String, onClick: () -> Unit) = Row
 @Composable
 private fun CommonChatsWindow(actions: ProfileActions, onClose: () -> Unit) {
     val chats = rememberPageData(actions, actions.loadCommonChats)
-    PickWindow("共同群组", onClose) {
+    PickWindow(ExProfile.groupsInCommon, onClose) {
         PageContent(chats) { known ->
-            if (known.isEmpty()) PageNote("没有共同群组")
+            if (known.isEmpty()) PageNote(ExProfile.noGroupsInCommon)
             else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)) {
                 items(known, { it.first }) { (id, title) -> PeerRow(title, id, PeerKind.Group, "", onClick = { onClose(); actions.openChat(id, title) }) }
             }

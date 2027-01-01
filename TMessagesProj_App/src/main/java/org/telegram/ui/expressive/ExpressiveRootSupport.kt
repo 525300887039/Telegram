@@ -41,7 +41,7 @@ internal fun DemoBubble(text: String, mine: Boolean) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                 Text(text, style = MaterialTheme.typography.bodyLarge)
                 Text(
-                    if (mine) "09:41 · 已发送" else "09:38",
+                    if (mine) ExCommon.n0941Sent else "09:38",
                     Modifier.align(Alignment.End).padding(top = 4.dp),
                     style = MaterialTheme.typography.labelSmall,
                     color = if (mine) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)

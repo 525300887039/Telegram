@@ -197,7 +197,7 @@ internal fun ReactionText(
                     Image(look.picture, null, Modifier.fillMaxSize(), colorFilter = if (look.takesTextColor) ColorFilter.tint(color) else null)
                 }
             } else append(look.alt)
-            if (label.isNotEmpty()) append(" $label")
+            if (label.isNotEmpty()) append(" ${label}")
         }
     }
     Text(text, modifier, color, fontWeight = fontWeight, inlineContent = pictures, style = style)

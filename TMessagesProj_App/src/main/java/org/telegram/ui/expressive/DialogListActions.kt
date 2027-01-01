@@ -22,7 +22,7 @@ internal fun clearsCacheOnly(chat: TLRPC.Chat?): Boolean =
 
 /** Why one more chat cannot be pinned, or null if it can. The server turns down what is over the limit, but nobody would hear of it. */
 internal fun pinLimitError(pinned: Int, limit: Int): String? =
-    if (pinned < limit) null else "最多置顶 $limit 个会话，请先取消一些置顶。"
+    if (pinned < limit) null else ExDialogs.youCanPinAtMostChats(limit)
 
 /** Secret chats are pinned on this device only and have a limit of their own. */
 private fun checkPinLimit(slot: Int, dialogId: Long) {
@@ -54,8 +54,8 @@ internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0):
     val notifications = NotificationsController.getInstance(account.slot)
     fun checkActiveAccount() {
         check(Looper.myLooper() == Looper.getMainLooper())
-        check(dialogAccountIdentityValid(account)) { "账号或锁定状态已变化，请重新打开列表。" }
-        check(UserConfig.selectedAccount == account.slot) { "请先在 Telegram 主界面切换到此账号，再操作会话。" }
+        check(dialogAccountIdentityValid(account)) { ExDialogs.accountOrLockStateChangedPlease }
+        check(UserConfig.selectedAccount == account.slot) { ExDialogs.switchToThisAccountInTelegram }
     }
     return DialogListActions(
         pin = pinLabel@{ dialogId, pin ->
@@ -69,7 +69,7 @@ internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0):
             val peer = controller.getInputPeer(dialogId)
             val ok = controller.pinDialog(dialogId, pin, peer, 0)
             if (pin && !ok) {
-                error("该会话无法置顶。")
+                error(ExDialogs.thisChatCannotBePinned)
             }
         },
         mute = { dialogId, mute ->
@@ -79,7 +79,7 @@ internal fun nativeDialogListActions(account: DialogAccount, folderId: Int = 0):
         archive = { dialogIds, archive ->
             checkActiveAccount()
             val allowed = dialogIds.filter { it != account.userId && (DialogObject.isUserDialog(it) || DialogObject.isChatDialog(it)) }
-            check(allowed.isNotEmpty()) { "收藏消息等特殊会话不支持归档。" }
+            check(allowed.isNotEmpty()) { ExDialogs.specialChatsLikeSavedMessagesCannot }
             val folderId = if (archive) 1 else 0
             val peers = ArrayList<TLRPC.TL_inputFolderPeer>(allowed.size)
             allowed.forEach { id ->
@@ -165,16 +165,16 @@ internal suspend fun leaveAndDeleteDialog(account: DialogAccount, dialogId: Long
         }
         DialogExit.LeaveChannel -> TLRPC.TL_channels_leaveChannel().apply { channel = MessagesController.getInputChannel(chat) }
         DialogExit.OwnerMustDecide ->
-            error("你是所有者，直接退出会把所有权转给其他成员。可在资料页的「群管理」里解散，或先用官方客户端转让所有权。")
+            error(ExDialogs.youAreTheOwnerLeavingWill)
     }
     if (request != null) {
         val updates = try {
-            sendTimedExpressiveRpc(account.slot, request, "网络超时，暂未确认是否已退出，请稍后重试。")
+            sendTimedExpressiveRpc(account.slot, request, ExDialogs.networkTimedOutCouldnTConfirm)
         } catch (e: ExpressiveRpcException) {
-            if (!isAlreadyOutOfChat(e)) error(failureText(e, "退出失败"))
+            if (!isAlreadyOutOfChat(e)) error(failureText(e, ExDialogs.failedToLeave))
             null
         }
-        check(account.isCurrent()) { "账号状态已变化，请重新打开列表。" }
+        check(account.isCurrent()) { ExDialogs.accountStateChangedPleaseReopenThe }
         (updates as? TLRPC.Updates)?.let { controller.processUpdates(it, false) }
     }
     controller.deleteDialog(dialogId, 0, revoke)
@@ -190,8 +190,8 @@ internal fun clearDialogCopies(account: DialogAccount, dialogId: Long) {
 internal suspend fun pinDialogInFolder(slot: Int, folderId: Int, dialogId: Long, pin: Boolean) {
     val controller = MessagesController.getInstance(slot)
     val filter = controller.dialogFilters.firstOrNull { !it.isDefault() && it.id == folderId }
-        ?: error("文件夹尚未加载，请稍后重试。")
-    check(!filter.locked) { "该文件夹已锁定（Premium 已过期），无法修改。" }
+        ?: error(ExDialogs.foldersArenTLoadedYetPlease)
+    check(!filter.locked) { ExDialogs.thisFolderIsLockedPremiumExpired }
     val sp = filter.pinnedDialogs
     val currentPinned = (0 until sp.size()).map { sp.keyAt(it) to sp.valueAt(it) }.sortedBy { it.second }.map { it.first }
     val nextPinned = updateFolderPinnedIds(currentPinned, dialogId, pin)

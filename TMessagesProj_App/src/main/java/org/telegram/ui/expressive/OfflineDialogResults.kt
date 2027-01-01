@@ -103,7 +103,7 @@ internal class OfflineDialogResults(
                 currentCoroutineContext().ensureActive()
                 if (valid()) {
                     FileLog.e(failure)
-                    onError("暂时无法核对本机会话，请重试。")
+                    onError(ExDialogs.couldnTVerifyLocalChatsRight)
                 }
                 return@launch
             }
@@ -111,7 +111,7 @@ internal class OfflineDialogResults(
             if (!valid()) return@launch
             if (fresh == null || fresh.id != row.id) {
                 rows = rows.filterNot { it.id == row.id }
-                onError("会话已变更或无法访问，请重新搜索。")
+                onError(ExDialogs.chatChangedOrBecameInaccessiblePlease)
             } else {
                 onOpen(fresh)
             }

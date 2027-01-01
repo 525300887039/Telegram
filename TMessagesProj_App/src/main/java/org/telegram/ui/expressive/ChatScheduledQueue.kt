@@ -30,9 +30,9 @@ internal data class ScheduledMessageItem(
     val repeatPeriod: Int,
     private val payload: ScheduledPayload
 ) {
-    val preview = text.trim().ifEmpty { mediaKind?.let { "[$it]" } ?: "定时消息" }
+    val preview = text.trim().ifEmpty { mediaKind?.let { "[${it}]" } ?: ExChat.scheduledMessage }
     /** With a caption, the kind of what it belongs to is not lost. */
-    val summary get() = if (text.isBlank() || mediaKind == null) preview else "[$mediaKind] $preview"
+    val summary get() = if (text.isBlank() || mediaKind == null) preview else "[${mediaKind}] ${preview}"
 }
 
 internal class ScheduledPayload(message: TLRPC.Message) {
@@ -82,9 +82,9 @@ internal enum class ScheduledSendResult { Sent, Changed }
 
 internal class ScheduledMessagesProvider(
     val load: suspend () -> List<ScheduledMessageItem> = { emptyList() },
-    val sendNow: suspend (List<ScheduledMessageItem>) -> ScheduledSendResult = { throw NotSubmitted("请重新打开会话后立即发送。") },
+    val sendNow: suspend (List<ScheduledMessageItem>) -> ScheduledSendResult = { throw NotSubmitted(ExChat.pleaseReopenTheChatToSend) },
     val delete: suspend (List<Int>) -> Unit = {},
-    val reschedule: suspend (ScheduledMessageItem, Int) -> Unit = { _, _ -> throw NotSubmitted("请重新打开会话后改时间。") }
+    val reschedule: suspend (ScheduledMessageItem, Int) -> Unit = { _, _ -> throw NotSubmitted(ExChat.reopenTheChatToReschedule) }
 )
 
 internal fun scheduledSendKind(media: TLRPC.MessageMedia?): MediaKind? = when (media) {
@@ -169,8 +169,8 @@ internal fun nativeScheduledMessagesProvider(key: ChatKey, business: ChatBusines
                         this.peer = peer
                         hash = 0L
                     }
-                    val res = sendTimedExpressiveRpc(key.account.slot, req, "刷新定时队列超时，请重试。")
-                        as? TLRPC.messages_Messages ?: error("刷新定时队列失败，请重试。")
+                    val res = sendTimedExpressiveRpc(key.account.slot, req, ExChat.refreshingScheduledQueueTimedOutPlease)
+                        as? TLRPC.messages_Messages ?: error(ExChat.failedToRefreshScheduledQueuePlease)
                     if (current()) {
                         controller.putUsers(res.users, false)
                         controller.putChats(res.chats, false)
@@ -183,10 +183,10 @@ internal fun nativeScheduledMessagesProvider(key: ChatKey, business: ChatBusines
             }
         },
         sendNow = { items ->
-            check(current()) { "当前账号已切换或锁定，请重新打开会话。" }
-            val sender = business ?: throw NotSubmitted("请重新打开会话后立即发送。")
+            check(current()) { ExChat.activeAccountSwitchedOrLockedPlease }
+            val sender = business ?: throw NotSubmitted(ExChat.pleaseReopenTheChatToSend)
             val peer = controller.inputPeerOrNull(key.dialogId)
-                ?: error("会话地址尚未加载。")
+                ?: error(ExChat.chatPeerIsNotLoadedYet)
             val version = queueVersion
             val center = NotificationCenter.getInstance(key.account.slot)
             sendScheduledNow(items, sender, readSelected = { selected ->
@@ -198,28 +198,28 @@ internal fun nativeScheduledMessagesProvider(key: ChatKey, business: ChatBusines
                     id.addAll(selected)
                 }
                 val result = watchScheduledChanges(center, key.dialogId, { queueVersion++ }) {
-                    sendTimedExpressiveRpc(key.account.slot, request, "核对定时消息超时，未立即发送。")
-                        as? TLRPC.messages_Messages ?: error("无法核对定时消息，未立即发送。")
+                    sendTimedExpressiveRpc(key.account.slot, request, ExChat.verifyingScheduledMessageTimedOutNot)
+                        as? TLRPC.messages_Messages ?: error(ExChat.couldnTVerifyScheduledMessageNot)
                 }
-                check(current()) { "当前账号已切换或锁定，请重新打开会话。" }
+                check(current()) { ExChat.activeAccountSwitchedOrLockedPlease }
                 result.messages.orEmpty().filter { inChatSearchScope(key, it) }
             }, queueUnchanged = { version == queueVersion }) { selected ->
                 val req = TLRPC.TL_messages_sendScheduledMessages().apply {
                     this.peer = peer
                     id.addAll(selected)
                 }
-                val updates = sendTimedExpressiveRpc(key.account.slot, req, "立即发送结果尚未确认，请先刷新核对。")
-                    as? TLRPC.Updates ?: error("立即发送结果尚未确认，请先刷新核对。")
+                val updates = sendTimedExpressiveRpc(key.account.slot, req, ExChat.sendNowStatusIsUnconfirmedPlease)
+                    as? TLRPC.Updates ?: error(ExChat.sendNowStatusIsUnconfirmedPlease)
                 if (key.account.isCurrent()) controller.processUpdates(updates, false)
             }
         },
         delete = { ids ->
             queueVersion++
             check(key.account.isActive()) {
-                "当前账号已切换或锁定，请重新打开会话。"
+                ExChat.activeAccountSwitchedOrLockedPlease
             }
             if (ids.isNotEmpty()) {
-                val peer = controller.getInputPeer(key.dialogId) ?: error("会话地址尚未加载。")
+                val peer = controller.getInputPeer(key.dialogId) ?: error(ExChat.chatPeerIsNotLoadedYet)
                 val req = TLRPC.TL_messages_deleteScheduledMessages().apply {
                     this.peer = peer
                     id.addAll(ids)
@@ -232,11 +232,11 @@ internal fun nativeScheduledMessagesProvider(key: ChatKey, business: ChatBusines
         },
         reschedule = { item, date ->
             queueVersion++
-            check(current()) { "当前账号已切换或锁定，请重新打开会话。" }
+            check(current()) { ExChat.activeAccountSwitchedOrLockedPlease }
             validateScheduleDate(date, ConnectionsManager.getInstance(key.account.slot).currentTime)?.let { error(it) }
             // Without a text it only changes the time.
             val req = TLRPC.TL_messages_editMessage().apply {
-                this.peer = controller.inputPeerOrNull(key.dialogId) ?: error("会话地址尚未加载。")
+                this.peer = controller.inputPeerOrNull(key.dialogId) ?: error(ExChat.chatPeerIsNotLoadedYet)
                 id = item.id
                 schedule_date = date
                 flags = flags or (1 shl 15)
@@ -245,8 +245,8 @@ internal fun nativeScheduledMessagesProvider(key: ChatKey, business: ChatBusines
                     flags = flags or (1 shl 18)
                 }
             }
-            val updates = sendTimedExpressiveRpc(key.account.slot, req, "不确定时间有没有改好，请重新打开定时消息查看。")
-                as? TLRPC.Updates ?: error("时间没有改好，请重试。")
+            val updates = sendTimedExpressiveRpc(key.account.slot, req, ExChat.couldnTConfirmIfTheSchedule)
+                as? TLRPC.Updates ?: error(ExChat.scheduleWasnTUpdatedPleaseTry)
             if (key.account.isCurrent()) controller.processUpdates(updates, false)
         }
     )
@@ -286,7 +286,7 @@ internal fun ChatScheduledQueueDialog(
                 throw c
             } catch (err: Exception) {
                 refreshRequired = true
-                error = listOfNotNull(notice, failureText(err, "没有加载出来")).joinToString("\n")
+                error = listOfNotNull(notice, failureText(err, ExCommon.couldnTLoad)).joinToString("\n")
             } finally {
                 loading = false
             }
@@ -321,16 +321,16 @@ internal fun ChatScheduledQueueDialog(
 
     AlertDialog(
         onDismissRequest = { if (busyId == null) onDismiss() },
-        title = { Text("定时消息") },
+        title = { Text(ExChat.scheduledMessage) },
         text = {
             Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(scroll)) {
                 val problem = error
                 when {
                     items.isEmpty() && loading -> PageLoading()
-                    items.isEmpty() -> PageNote(problem ?: "没有定时消息", onRetry = if (problem == null) null else ({ reload() }))
+                    items.isEmpty() -> PageNote(problem ?: ExChat.noScheduledMessages, onRetry = if (problem == null) null else ({ reload() }))
                     problem != null -> Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(problem, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                        if (refreshRequired) TextButton(enabled = !loading, onClick = { reload() }) { Text("重试") }
+                        if (refreshRequired) TextButton(enabled = !loading, onClick = { reload() }) { Text(Ex.retry) }
                     }
                 }
                 items.forEachIndexed { index, item ->
@@ -340,11 +340,11 @@ internal fun ChatScheduledQueueDialog(
                         onDelete = { deleting = item },
                         onMove = { moving = item },
                         onSend = {
-                            act(item, "没有发送成功") {
+                            act(item, ExChat.failedToSend) {
                                 when (provider.sendNow(listOf(item))) {
                                     ScheduledSendResult.Changed -> {
                                         refreshRequired = true
-                                        reload("这条消息刚刚有变化，没有发送。请看过后再点。")
+                                        reload(ExChat.thisMessageJustChangedAndWasn)
                                     }
                                     ScheduledSendResult.Sent -> gone(item)
                                 }
@@ -359,15 +359,15 @@ internal fun ChatScheduledQueueDialog(
         }
     )
     deleting?.let { item ->
-        AskDialog("取消定时并删除这条消息？", "删除", onAction = {
+        AskDialog(ExChat.cancelScheduleAndDeleteThisMessage, Ex.delete, onAction = {
             deleting = null
-            act(item, "没有删除成功") { provider.delete(listOf(item.id)); gone(item) }
+            act(item, ExChat.couldnTDelete) { provider.delete(listOf(item.id)); gone(item) }
         }, onDismiss = { deleting = null }, dangerous = true)
     }
     moving?.let { item ->
         ScheduleTimeDialog(item.date, onDismiss = { moving = null }) { date ->
             moving = null
-            act(item, "时间没有改好") { provider.reschedule(item, date); reload() }
+            act(item, ExChat.scheduleWasnTUpdated) { provider.reschedule(item, date); reload() }
         }
     }
 }
@@ -380,10 +380,10 @@ private fun ScheduledRow(item: ScheduledMessageItem, enabled: Boolean, onDelete:
         Row(Modifier.fillMaxWidth(), Arrangement.End) {
             val padding = PaddingValues(horizontal = 8.dp)
             TextButton(onClick = onDelete, enabled = enabled, contentPadding = padding) {
-                Text("取消定时", color = if (enabled) MaterialTheme.colorScheme.error else LocalContentColor.current)
+                Text(ExChat.cancelSchedule, color = if (enabled) MaterialTheme.colorScheme.error else LocalContentColor.current)
             }
-            TextButton(onClick = onMove, enabled = enabled, contentPadding = padding) { Text("改时间") }
-            TextButton(onClick = onSend, enabled = enabled, contentPadding = padding) { Text("立即发送") }
+            TextButton(onClick = onMove, enabled = enabled, contentPadding = padding) { Text(ExChat.reschedule) }
+            TextButton(onClick = onSend, enabled = enabled, contentPadding = padding) { Text(ExChat.sendNow) }
         }
     }
 }
@@ -393,7 +393,7 @@ private fun ScheduledRow(item: ScheduledMessageItem, enabled: Boolean, onDelete:
 internal fun ScheduleTimeDialog(current: Int, onDismiss: () -> Unit, onSchedule: (Int) -> Unit) {
     var date by rememberSaveable { mutableIntStateOf(current) }
     var problem by remember { mutableStateOf<String?>(null) }
-    AskDialog("改时间", "定时发送", onAction = {
+    AskDialog(ExChat.reschedule, ExChat.scheduleMessage, onAction = {
         problem = validateScheduleDate(date, (System.currentTimeMillis() / 1000).toInt())
         if (problem == null) onSchedule(date)
     }, onDismiss = onDismiss, enabled = date != current) {

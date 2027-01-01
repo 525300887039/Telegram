@@ -24,7 +24,7 @@ import org.telegram.tgnet.TLObject
 import org.telegram.tgnet.TLRPC
 
 /** The two kinds of unread content that have a button of their own in an open chat. */
-internal enum class UnreadJump(val sign: String, val title: String) { Mention("@", "提到你的消息"), Reaction("❤", "新回应") }
+internal enum class UnreadJump(val sign: String, val title: String) { Mention("@", ExChat.messagesMentioningYou), Reaction("❤", ExChat.newReaction) }
 
 internal data class UnreadJumpTarget(val id: Int, val message: CachedMessage? = null)
 
@@ -78,7 +78,7 @@ private suspend fun loadUnread(key: ChatKey, kind: UnreadJump, known: Int): TLRP
                 limit = UNREAD_JUMP_PAGE
             }
         }
-        return sendTimedExpressiveRpc(slot, request, "网络超时，请稍后重试。") as? TLRPC.messages_Messages ?: error("没有收到消息列表，请重试。")
+        return sendTimedExpressiveRpc(slot, request, ExChat.networkTimedOutPleaseTryAgain) as? TLRPC.messages_Messages ?: error(ExChat.didnTReceiveMessageListPlease)
     }
     val first = page(known)
     return if (first.messages.isEmpty() && first.count > 0 && known > UNREAD_JUMP_PAGE) page(first.count) else first
@@ -104,7 +104,7 @@ internal fun nativeUnreadJumps(key: ChatKey): UnreadJumps {
     return UnreadJumps(
         count = { unreadJumpCount(key, it) },
         next = next@{ kind ->
-            check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
+            check(permissionIdentityValid(key)) { ExChat.accountOrLockStateChangedPlease }
             val page = try {
                 loadUnread(key, kind, unreadJumpCount(key, kind))
             } catch (cancelled: CancellationException) {
@@ -114,13 +114,13 @@ internal fun nativeUnreadJumps(key: ChatKey): UnreadJumps {
                 return@next UnreadJumpTarget(cached)
             }
             currentCoroutineContext().ensureActive()
-            check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
+            check(permissionIdentityValid(key)) { ExChat.accountOrLockStateChangedPlease }
             controller.putUsers(page.users, false)
             controller.putChats(page.chats, false)
             val scoped = page.messages.filter { inChatSearchScope(key, it) }
             val id = nextUnreadJump(scoped.map { it.id }, visited.getValue(kind))
             if (id == null) {
-                check(page.count == 0) { "暂时取不到这条消息，请稍后重试。" }
+                check(page.count == 0) { ExChat.couldnTFetchThisMessageRight }
                 // They were read elsewhere, and only the count is still here.
                 clearMentionAndReactionBadges(slot, key.dialogId, key.topicId, kind)
                 return@next null
@@ -179,7 +179,7 @@ internal fun UnreadJumpButtons(
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
-                            if (isActive && screen.jump === lookup) onFeedback(failureText(failure, "没有找到这条消息"))
+                            if (isActive && screen.jump === lookup) onFeedback(failureText(failure, ExChat.messageNotFound))
                         } finally {
                             if (screen.jump === lookup) {
                                 lookup.loading = null
@@ -211,17 +211,17 @@ private fun UnreadJumpButton(kind: UnreadJump, count: Int, onClick: () -> Unit, 
                 .size(40.dp)
                 .combinedClickable(
                     role = Role.Button,
-                    onLongClickLabel = "全部标为已读",
+                    onLongClickLabel = ExChat.markAllAsRead,
                     onLongClick = { menuOpen = true },
                     onClick = onClick
                 )
-                .semantics { contentDescription = "跳到${kind.title}，还有 $count 条" }
+                .semantics { contentDescription = ExChat.jumpToRemaining(kind.title, count) }
         ) {
             Box(contentAlignment = Alignment.Center) { Text(kind.sign, fontWeight = FontWeight.Bold) }
         }
         PageMenu(menuOpen, { menuOpen = false }) {
             DropdownMenuItem(
-                text = { Text("全部标为已读") },
+                text = { Text(ExChat.markAllAsRead) },
                 leadingIcon = { Icon(ExpressiveIcons.DoneAll, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 onClick = { menuOpen = false; onClear() }
             )

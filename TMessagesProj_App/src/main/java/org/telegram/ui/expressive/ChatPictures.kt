@@ -164,7 +164,7 @@ internal fun MessagePicture(
             .then(
                 // The picture covers most of the bubble, so it also passes the bubble's long press on.
                 if (onOpen == null) Modifier
-                else Modifier.combinedClickable(onClickLabel = "打开", onLongClick = onLongPress, onClick = onOpen)
+                else Modifier.combinedClickable(onClickLabel = Ex.open, onLongClick = onLongPress, onClick = onOpen)
             ),
         contentAlignment = Alignment.Center
     ) {
@@ -177,7 +177,7 @@ internal fun MessagePicture(
             contentScale = ContentScale.Crop
         )
         when {
-            picture.failed -> TextButton(onClick = { attempt++ }) { Text("图片无法显示，点按重试") }
+            picture.failed -> TextButton(onClick = { attempt++ }) { Text(ExChat.couldnTDisplayImageTapTo) }
             video -> PlayMark()
             bitmap == null && transfer == null -> Icon(ExpressiveIcons.Image, null, Modifier.size(28.dp), MaterialTheme.colorScheme.onSurfaceVariant)
         }

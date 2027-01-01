@@ -56,7 +56,7 @@ internal fun TakeBar(onBack: () -> Unit, tools: @Composable () -> Unit = {}, tit
     OnBack(run = onBack)
     val slot = LocalChatBar.current
     if (slot == null) {
-        BarRow({ BarButton(ExpressiveIcons.Back, "返回", onClick = onBack) }, title, tools)
+        BarRow({ BarButton(ExpressiveIcons.Back, Ex.back, onClick = onBack) }, title, tools)
         return
     }
     val latestTitle by rememberUpdatedState(title)
@@ -102,23 +102,23 @@ internal fun ChatTools(
     onReload: (() -> Unit)?
 ) {
     if (scheduled > 0) IconButton(onClick = onScheduled) {
-        BadgedBox({ Badge { Text("$scheduled") } }) { Icon(ExpressiveIcons.Clock, contentDescription = "定时消息，$scheduled 条", modifier = Modifier.size(22.dp)) }
+        BadgedBox({ Badge { Text("${scheduled}") } }) { Icon(ExpressiveIcons.Clock, contentDescription = ExChat.scheduledMessagesItems(scheduled), modifier = Modifier.size(22.dp)) }
     }
     if (onSearch != null) IconButton(onClick = onSearch) {
-        Icon(ExpressiveIcons.Search, contentDescription = "搜索", modifier = Modifier.size(22.dp))
+        Icon(ExpressiveIcons.Search, contentDescription = Ex.search, modifier = Modifier.size(22.dp))
     }
     var open by remember { mutableStateOf(false) }
     var left by remember { mutableStateOf(false) }
     val actions = listOfNotNull(
-        onMarkRead?.let { Triple(if (unread > 0) "标为已读 ($unread)" else "标为已读", ExpressiveIcons.DoneAll, it) },
-        onPins?.let { Triple("全部置顶消息", ExpressiveIcons.Pin, it) },
-        onReactions?.let { Triple("回应排行", ExpressiveIcons.Trophy, it) },
-        onSecretInfo?.let { Triple("加密信息", ExpressiveIcons.Shield, it) },
-        if (left) Triple("没有发出的内容", ExpressiveIcons.Edit, onUnsent) else null,
-        onReload?.let { Triple("重新加载", ExpressiveIcons.Refresh, it) }
+        onMarkRead?.let { Triple(if (unread > 0) ExChat.markAsRead(unread) else ExDialogs.markAsRead, ExpressiveIcons.DoneAll, it) },
+        onPins?.let { Triple(ExChat.allPinnedMessages, ExpressiveIcons.Pin, it) },
+        onReactions?.let { Triple(ExProfile.reactionRanking, ExpressiveIcons.Trophy, it) },
+        onSecretInfo?.let { Triple(Ex.encryptionInfo, ExpressiveIcons.Shield, it) },
+        if (left) Triple(ExChat.unsentItems, ExpressiveIcons.Edit, onUnsent) else null,
+        onReload?.let { Triple(ExChat.reload, ExpressiveIcons.Refresh, it) }
     )
     Box {
-        IconButton(onClick = { left = unsent(); open = true }) { Icon(ExpressiveIcons.MoreVert, contentDescription = "更多会话操作") }
+        IconButton(onClick = { left = unsent(); open = true }) { Icon(ExpressiveIcons.MoreVert, contentDescription = ExChat.moreChatActions) }
         PageMenu(open, { open = false }) {
             actions.forEach { (label, icon, run) ->
                 DropdownMenuItem(text = { Text(label) }, leadingIcon = { Icon(icon, null, Modifier.size(20.dp)) }, onClick = { open = false; run() })

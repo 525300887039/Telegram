@@ -79,8 +79,8 @@ internal fun orderFolderDialogIds(dates: List<Pair<Long, Int>>, pinnedRank: Map<
 /** Names each chat that could not be removed and why; a long list is cut so the banner stays readable. */
 internal fun dialogFailureText(failed: List<Pair<String, String>>): String? {
     if (failed.isEmpty()) return null
-    val lines = failed.take(3).map { (name, reason) -> "「$name」：$reason" }
-    return (if (failed.size > 3) lines + "另有 ${failed.size - 3} 个会话未处理。" else lines).joinToString("\n")
+    val lines = failed.take(3).map { (name, reason) -> "「${name}」：${reason}" }
+    return (if (failed.size > 3) lines + ExDialogs.moreChatsWereNotProcessed(failed.size - 3) else lines).joinToString("\n")
 }
 
 /** P1-11: pinned list of a custom folder after pinning / unpinning one dialog. */
@@ -203,7 +203,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
         val folders = remember(selected, generation, listBadges) {
             buildList {
                 val allUnread = listBadges.count(mainDialogs)
-                add(DialogFolder(0, "全部", allUnread))
+                add(DialogFolder(0, Ex.all, allUnread))
                 val combined = (mainDialogs + archivedDialogs).distinctBy { it.id }
                 controller.dialogFilters
                     .filter { !it.isDefault() && !it.name.isNullOrBlank() }
@@ -214,7 +214,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                     }
                 if (archivedDialogs.isNotEmpty()) {
                     val archiveUnread = listBadges.count(archivedDialogs)
-                    add(DialogFolder(ARCHIVE_FOLDER_ID, "归档", archiveUnread, isArchive = true))
+                    add(DialogFolder(ARCHIVE_FOLDER_ID, Ex.archive, archiveUnread, isArchive = true))
                 }
             }
         }
@@ -260,9 +260,9 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                     else -> PeerKind.User
                 }
                 val title = when {
-                    kind == PeerKind.Self -> "收藏消息"
+                    kind == PeerKind.Self -> Ex.savedMessages
                     secret -> secretChatTitle(selected.slot, d.id)
-                    else -> DialogObject.getDialogTitle(peer).ifBlank { "未加载名称" }
+                    else -> DialogObject.getDialogTitle(peer).ifBlank { ExDialogs.nameNotLoaded }
                 }
                 val latestGroup = controller.dialogMessage.get(d.id)
                 val fallback = DialogPreviewFallbackStore.lookup(selected, d.id, latestGroup, ignoredRestrictions)
@@ -308,7 +308,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
             }
         }
         val dialogActions = remember(selected, listedFolderId) { nativeDialogListActions(selected, listedFolderId) }
-        val position = listPositions.getOrPut("${selected.key}/$listedFolderId") { LazyListState() }
+        val position = listPositions.getOrPut("${selected.key}/${listedFolderId}") { LazyListState() }
         val pendingForums by rememberUpdatedState(remember(rows) {
             rows.mapNotNullTo(HashSet<Long>()) { row -> row.id.takeIf { row.pendingForum } }
         })
@@ -446,7 +446,7 @@ internal val dialogListPositionsSaver = listSaver<MutableMap<String, LazyListSta
                     Icon(ExpressiveIcons.Chat, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
                 }
             }
-            Text("尚未登录账号，无法显示真实会话", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(ExDialogs.notLoggedInCannotDisplayLive, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         return
     }
@@ -472,7 +472,7 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
         shape = RoundedCornerShape(16.dp)
     )
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-        chip("仅未读", unread, null, onUnread)
+        chip(ExDialogs.unreadOnly, unread, null, onUnread)
         if (archive != null) chip(folderChipLabel(archive), archived, ExpressiveIcons.Archive, onArchived)
     }
 }
@@ -542,7 +542,7 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                actionError = failureText(failure, "没有改成")
+                actionError = failureText(failure, ExDialogs.couldnTUpdate)
             } finally { busy = false }
         }
     }
@@ -550,12 +550,12 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
     ListBar(
         tabs = if (tabs.size > 1) ({ FolderTabs(tabs, selectedFolderId, onSelectFolder) }) else null,
         search = if (view.searching) BarContent(
-            leading = { BarButton(ExpressiveIcons.Back, "关闭搜索") { view.stopSearch() } },
+            leading = { BarButton(ExpressiveIcons.Back, ExDialogs.closeSearch) { view.stopSearch() } },
             title = { BarSearchField(query, view.asked) { query = it } }
         ) else null,
         chosen = if (multiSelectMode) BarContent(
-            leading = { BarButton(ExpressiveIcons.Close, "取消选择", !busy) { selectedIds = emptySet() } },
-            title = { Text("已选 ${selectedRows.size} 个", style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            leading = { BarButton(ExpressiveIcons.Close, ExDialogs.cancelSelection, !busy) { selectedIds = emptySet() } },
+            title = { Text(ExDialogs.selected2(selectedRows.size), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             tools = {
                 val allPinned = selectedRows.all { it.pinned }
                 val allMuted = selectedRows.all { it.muted }
@@ -563,17 +563,17 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                 val archivable = selectedRows.filter { it.kind != PeerKind.Self }
                 val allArchived = archivable.all { it.archived || selectedFolderId == ARCHIVE_FOLDER_ID }
                 var more by remember { mutableStateOf(false) }
-                BarButton(if (anyUnread) ExpressiveIcons.DoneAll else ExpressiveIcons.MarkUnread, if (anyUnread) "标为已读" else "标为未读", !busy) {
+                BarButton(if (anyUnread) ExpressiveIcons.DoneAll else ExpressiveIcons.MarkUnread, if (anyUnread) ExDialogs.markAsRead else ExDialogs.markAsUnread, !busy) {
                     act { markRead(selectedRows.map { it.id }, anyUnread) }
                 }
-                BarButton(if (allPinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin, if (allPinned) "取消置顶" else "置顶", !busy) {
+                BarButton(if (allPinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin, if (allPinned) ExGroup.unpin else Ex.pin, !busy) {
                     act { selectedRows.forEach { pin(it.id, !allPinned) } }
                 }
-                BarButton(if (allMuted) ExpressiveIcons.Unmute else ExpressiveIcons.Mute, if (allMuted) "取消静音" else "静音", !busy) {
+                BarButton(if (allMuted) ExpressiveIcons.Unmute else ExpressiveIcons.Mute, if (allMuted) ExProfile.unmute else ExProfile.mute, !busy) {
                     act { selectedRows.forEach { mute(it.id, !allMuted) } }
                 }
                 Box {
-                    BarButton(ExpressiveIcons.MoreVert, "更多操作", !busy) { more = true }
+                    BarButton(ExpressiveIcons.MoreVert, ExProfile.moreActions, !busy) { more = true }
                     PageMenu(more, { more = false }) {
                         @Composable
                         fun item(label: String, icon: ImageVector, tint: Color = LocalContentColor.current, onClick: () -> Unit) = DropdownMenuItem(
@@ -581,10 +581,10 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                             leadingIcon = { Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp)) },
                             onClick = { more = false; onClick() }
                         )
-                        if (archivable.isNotEmpty()) item(if (allArchived) "移出归档" else "归档", ExpressiveIcons.Archive) {
-                            act(if (allArchived) "已移出归档" else "已归档") { archive(archivable.map { it.id }, !allArchived) }
+                        if (archivable.isNotEmpty()) item(if (allArchived) ExDialogs.unarchive else Ex.archive, ExpressiveIcons.Archive) {
+                            act(if (allArchived) ExDialogs.unarchived else ExSettings.archived) { archive(archivable.map { it.id }, !allArchived) }
                         }
-                        item("清空记录", ExpressiveIcons.Clear) { deleteRevoke = false; deleteConfirm = selectedRows to true }
+                        item(ExDialogs.clearHistory, ExpressiveIcons.Clear) { deleteRevoke = false; deleteConfirm = selectedRows to true }
                         item(Ex.delete, ExpressiveIcons.Delete, MaterialTheme.colorScheme.error) { deleteRevoke = false; deleteConfirm = selectedRows to false }
                     }
                 }
@@ -601,11 +601,11 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
         val one = targets.singleOrNull()?.name
         AskDialog(
             title = when {
-                onlyHistory -> if (one != null) "清空「$one」的聊天记录？" else "清空 ${targets.size} 个会话的聊天记录？"
-                leaving -> if (one != null) "退出「$one」？" else "退出这 ${targets.size} 个群组和频道？"
-                else -> if (one != null) "删除「$one」？" else "删除 ${targets.size} 个会话？"
+                onlyHistory -> if (one != null) ExDialogs.clearChatHistoryFor(one) else ExDialogs.clearChatHistoryForChats(targets.size)
+                leaving -> if (one != null) ExProfile.leave2(one) else ExDialogs.leaveTheseGroupsAndChannels(targets.size)
+                else -> if (one != null) ExProfile.delete(one) else ExDialogs.deleteChats(targets.size)
             },
-            action = if (onlyHistory) "清空" else if (leaving) "退出" else Ex.delete,
+            action = if (onlyHistory) ExDialogs.clear else if (leaving) ExProfile.leave else Ex.delete,
             enabled = !busy, dangerous = true, onDismiss = { if (!busy) deleteConfirm = null },
             onAction = {
                 busy = true; actionError = null
@@ -617,10 +617,10 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                             try {
                                 actions?.delete?.invoke(row.id, onlyHistory, deleteRevoke && row.kind == PeerKind.User)
                             } catch (c: CancellationException) { throw c }
-                            catch (e: Exception) { failed += row to failureText(e, "没有成功") }
+                            catch (e: Exception) { failed += row to failureText(e, ExGroup.failed) }
                         }
                         // Whatever else was done can be seen in the list.
-                        if (failed.isEmpty() && cacheOnly == targets.size) say("已清除存在本机的消息")
+                        if (failed.isEmpty() && cacheOnly == targets.size) say(ExDialogs.clearedLocallySavedMessages)
                         actionError = dialogFailureText(failed.map { (row, reason) -> row.name to reason })
                         selectedIds = selectedIds.intersect(failed.map { (row, _) -> row.id }.toSet())
                         deleteConfirm = null
@@ -630,21 +630,21 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
             }
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (one == null) Text(targets.take(3).joinToString("、") { it.name } + if (targets.size > 3) " 等" else "")
+                if (one == null) Text(targets.take(3).joinToString("、") { it.name } + if (targets.size > 3) ExDialogs.etc else "")
                 Text(when {
-                    cacheOnly > 0 && cacheOnly == targets.size -> "频道和公开群的记录不能清空，这里只清除存在本机的消息，之后会重新加载。"
-                    cacheOnly > 0 -> "清空后不能恢复。其中的频道和公开群只清除存在本机的消息，之后会重新加载。"
-                    onlyHistory -> "清空后不能恢复。"
-                    leaving -> if (one != null) "它会从会话列表中移除。" else "它们会从会话列表中移除。"
-                    hasGroupOrChannel -> "聊天记录会一起删除，不能恢复。其中的群组和频道会同时退出。"
-                    else -> "聊天记录会一起删除，不能恢复。"
+                    cacheOnly > 0 && cacheOnly == targets.size -> ExDialogs.historyForChannelsAndPublicGroups
+                    cacheOnly > 0 -> ExDialogs.thisCannotBeUndoneForChannels
+                    onlyHistory -> ExDialogs.thisCannotBeUndone
+                    leaving -> if (one != null) ExProfile.itWillBeRemovedFromYour else ExDialogs.theyWillBeRemovedFromYour
+                    hasGroupOrChannel -> ExDialogs.chatHistoryWillAlsoBeDeleted2
+                    else -> ExDialogs.chatHistoryWillAlsoBeDeleted
                 })
                 if (hasUser) Row(
                     Modifier.fillMaxWidth().toggleable(deleteRevoke, enabled = !busy, role = Role.Checkbox) { deleteRevoke = it },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Checkbox(checked = deleteRevoke, onCheckedChange = null, modifier = Modifier.padding(12.dp))
-                    Text("同时为对方删除", style = MaterialTheme.typography.bodyMedium)
+                    Text(ExDialogs.alsoDeleteForTheOtherParty, style = MaterialTheme.typography.bodyMedium)
                 }
             }
         }
@@ -765,8 +765,8 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                 contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = 88.dp)
             ) {
                 if ((showGlobalSection || known.isNotEmpty()) && filtered.isNotEmpty()) item("section-local") {
-                    val all = "全部 ${filtered.size}${if (offline.next != null) "+" else ""} 个"
-                    ListSection("会话", all.takeIf { listed.size < filtered.size }) { view.allChatsFor = trimmedQuery }
+                    val all = ExDialogs.all2(filtered.size, if (offline.next != null) "+" else "")
+                    ListSection(ExProfile.chat, all.takeIf { listed.size < filtered.size }) { view.allChatsFor = trimmedQuery }
                 }
                 val waiting = offline.loading || offline.failed || rows.isEmpty() && isLoading
                 if (filtered.isEmpty() && known.isEmpty() && !showGlobalSection && !waiting) item("empty") {
@@ -783,10 +783,10 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                         )
                         Text(
                             when {
-                                trimmedQuery.isNotEmpty() -> "没有匹配会话"
-                                unread && rows.isNotEmpty() -> "没有未读会话"
-                                selectedFolderId != 0 -> "这里还没有会话"
-                                else -> "暂无会话，点击右下角开始聊天"
+                                trimmedQuery.isNotEmpty() -> ExDialogs.noMatchingChats
+                                unread && rows.isNotEmpty() -> ExDialogs.noUnreadChats
+                                selectedFolderId != 0 -> ExDialogs.noChatsHereYet
+                                else -> ExDialogs.noChatsYetTapTheBottom
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -800,24 +800,24 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                     val offered = remember(row, actions, storedOnly) {
                         if (actions == null || storedOnly) emptyList()
                         else listOf(
-                            CustomAccessibilityAction(if (row.pinned) "取消置顶会话" else "置顶会话") {
-                                scope.launch { runCatching { actions.pin(row.id, !row.pinned) }.onSuccess { onRefresh() }.onFailure { actionError = failureText(it, "没有改成") } }
+                            CustomAccessibilityAction(if (row.pinned) ExDialogs.unpinChat else ExDialogs.pinChat) {
+                                scope.launch { runCatching { actions.pin(row.id, !row.pinned) }.onSuccess { onRefresh() }.onFailure { actionError = failureText(it, ExDialogs.couldnTUpdate) } }
                                 true
                             },
-                            CustomAccessibilityAction(if (row.hasUnread) "标为已读" else "标为未读") {
-                                scope.launch { runCatching { actions.markRead(listOf(row.id), row.hasUnread) }.onSuccess { onRefresh() }.onFailure { actionError = failureText(it, "没有改成") } }
+                            CustomAccessibilityAction(if (row.hasUnread) ExDialogs.markAsRead else ExDialogs.markAsUnread) {
+                                scope.launch { runCatching { actions.markRead(listOf(row.id), row.hasUnread) }.onSuccess { onRefresh() }.onFailure { actionError = failureText(it, ExDialogs.couldnTUpdate) } }
                                 true
                             }
                         )
                     }
                     val press = when {
                         actions != null && !storedOnly -> Modifier.combinedClickable(
-                            onClickLabel = if (multiSelectMode) "切换选中" else "打开会话",
-                            onLongClickLabel = "多选会话",
+                            onClickLabel = if (multiSelectMode) ExDialogs.toggleSelection else ExDialogs.openChat,
+                            onLongClickLabel = ExDialogs.multiSelectChats,
                             onLongClick = ::choose,
                             onClick = { if (multiSelectMode) choose() else openRow(row) }
                         )
-                        onOpen != null -> Modifier.clickable(onClickLabel = "打开会话") { openRow(row) }
+                        onOpen != null -> Modifier.clickable(onClickLabel = ExDialogs.openChat) { openRow(row) }
                         else -> Modifier
                     }
                     DialogListRow(row, chosen, open = activeDialogId == row.id && !multiSelectMode, Modifier.semantics { if (offered.isNotEmpty()) customActions = offered }.then(press))
@@ -829,10 +829,10 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                             when {
                                 offline.loading -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                                 offline.failed -> {
-                                    Text("会话查找失败", style = MaterialTheme.typography.bodySmall)
+                                    Text(ExDialogs.chatLookupFailed, style = MaterialTheme.typography.bodySmall)
                                     TextButton(onClick = offline::more) { Text(Ex.retry) }
                                 }
-                                else -> TextButton(onClick = offline::more) { Text("更多会话") }
+                                else -> TextButton(onClick = offline::more) { Text(ExDialogs.moreChats) }
                             }
                         }
                     }
@@ -852,13 +852,13 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                         item("dialogs-paging-more") {
                             Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
                                 TextButton(onClick = onLoadMore) {
-                                    Text("加载更多会话")
+                                    Text(ExDialogs.loadMoreChats)
                                 }
                             }
                         }
                     }
                 }
-                foundPeers("联系人", known, first.others, view.allContactsFor == trimmedQuery, { view.allContactsFor = trimmedQuery }) { onOpen?.invoke(it.toDialogRow()) }
+                foundPeers(Ex.tabContacts, known, first.others, view.allContactsFor == trimmedQuery, { view.allContactsFor = trimmedQuery }) { onOpen?.invoke(it.toDialogRow()) }
                 if (showGlobalSection) cloudResults(
                     cloud, view, trimmedQuery, others, first.others, onPeer = { onOpen?.invoke(it.toDialogRow()) },
                     onMessage = { hit -> hit.toDialogRow().let { if (onOpenGlobalMessage != null) onOpenGlobalMessage(it, hit.messageId) else onOpen?.invoke(it) } }

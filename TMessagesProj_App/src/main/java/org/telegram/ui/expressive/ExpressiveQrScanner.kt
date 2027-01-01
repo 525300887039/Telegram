@@ -138,7 +138,7 @@ private class QrCameraController(
     fun start(texture: SurfaceTexture) {
         if (released.get()) return
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val (id, size) = runCatching { pickCamera(manager) }.getOrNull() ?: run { onError("未找到可用的相机。"); return }
+        val (id, size) = runCatching { pickCamera(manager) }.getOrNull() ?: run { onError(ExCommon.noAvailableCameraFound); return }
         previewSize = size
         sensorOrientation = runCatching { manager.getCameraCharacteristics(id).get(CameraCharacteristics.SENSOR_ORIENTATION) }.getOrNull() ?: 90
         delivered.set(false)
@@ -195,14 +195,14 @@ private class QrCameraController(
                                 runCatching { s.setRepeatingRequest(req.build(), null, handler) }
                             }
 
-                            override fun onConfigureFailed(s: CameraCaptureSession) = onError("相机预览配置失败。")
+                            override fun onConfigureFailed(s: CameraCaptureSession) = onError(ExCommon.failedToConfigureCameraPreview)
                         }, handler)
                     }
 
                     override fun onDisconnected(device: CameraDevice) { device.close(); if (camera === device) camera = null }
-                    override fun onError(device: CameraDevice, error: Int) { device.close(); if (camera === device) camera = null; onError("相机打开失败（$error）。") }
+                    override fun onError(device: CameraDevice, error: Int) { device.close(); if (camera === device) camera = null; onError(ExCommon.failedToOpenCamera(error)) }
                 }, handler)
-            }.onFailure { onError(failureText(it, "相机没有打开")) }
+            }.onFailure { onError(failureText(it, ExCommon.cameraDidnTOpen)) }
         }
     }
 
@@ -261,9 +261,9 @@ internal fun QrScannerDialog(onResult: (String) -> Unit, onDismiss: () -> Unit) 
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("扫描登录二维码", style = MaterialTheme.typography.titleLarge)
+                Text(ExCommon.scanLoginQrCode, style = MaterialTheme.typography.titleLarge)
                 Text(
-                    "在电脑上打开 Telegram Desktop 或 web.telegram.org，选择「用手机扫码登录」。",
+                    ExCommon.openTelegramDesktopOrWebTelegram,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -275,7 +275,7 @@ internal fun QrScannerDialog(onResult: (String) -> Unit, onDismiss: () -> Unit) 
                 ) {
                     when (permission) {
                         null -> CircularProgressIndicator()
-                        false -> Text("未获得相机权限，可改为从相册选择二维码图片。", Modifier.padding(16.dp))
+                        false -> Text(ExCommon.cameraPermissionDeniedYouCanChoose, Modifier.padding(16.dp))
                         true -> {
                             val controller = remember {
                                 QrCameraController(
@@ -326,9 +326,9 @@ internal fun QrScannerDialog(onResult: (String) -> Unit, onDismiss: () -> Unit) 
                             scope.launch {
                                 val uri = runCatching { pickImage() }.getOrNull() ?: return@launch
                                 val text = withContext(Dispatchers.Default) { runCatching { decodeQrFromUri(context, uri) }.getOrNull() }
-                                if (text != null) latestResult(text) else error = "图片中未识别到二维码。"
+                                if (text != null) latestResult(text) else error = ExCommon.noQrCodeFoundInThe
                             }
-                        }) { Text("从相册选择") }
+                        }) { Text(ExCommon.chooseFromGallery) }
                     }
                     OutlinedButton(onClick = onDismiss) { Text(Ex.cancel) }
                 }

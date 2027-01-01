@@ -32,17 +32,17 @@ import org.telegram.tgnet.tl.TL_account
 internal data class KeepMediaChoice(val value: Int, val label: String)
 
 internal val KEEP_MEDIA_CHOICES = listOf(
-    KeepMediaChoice(CacheByChatsController.KEEP_MEDIA_ONE_DAY, "1 天"),
-    KeepMediaChoice(CacheByChatsController.KEEP_MEDIA_TWO_DAY, "2 天"),
-    KeepMediaChoice(CacheByChatsController.KEEP_MEDIA_ONE_WEEK, "1 周"),
-    KeepMediaChoice(CacheByChatsController.KEEP_MEDIA_ONE_MONTH, "1 个月"),
-    KeepMediaChoice(CacheByChatsController.KEEP_MEDIA_FOREVER, "永久")
+    KeepMediaChoice(CacheByChatsController.KEEP_MEDIA_ONE_DAY, ExGroup.n1Day),
+    KeepMediaChoice(CacheByChatsController.KEEP_MEDIA_TWO_DAY, ExSettings.n2Days),
+    KeepMediaChoice(CacheByChatsController.KEEP_MEDIA_ONE_WEEK, ExSettings.n1Week),
+    KeepMediaChoice(CacheByChatsController.KEEP_MEDIA_ONE_MONTH, ExSettings.n1Month),
+    KeepMediaChoice(CacheByChatsController.KEEP_MEDIA_FOREVER, ExSettings.forever)
 )
 
 /** Cache size limits in GB; Int.MAX_VALUE = unlimited (same encoding as the native "cache_limit"). */
 internal val CACHE_LIMIT_CHOICES_GB = listOf(5, 16, 32, Int.MAX_VALUE)
 
-internal fun formatCacheLimit(gb: Int): String = if (gb == Int.MAX_VALUE) "不限" else "$gb GB"
+internal fun formatCacheLimit(gb: Int): String = if (gb == Int.MAX_VALUE) ExSettings.unlimited else "${gb} GB"
 
 /** Frees at once what the settings do not keep any more. */
 private fun freeNow() {
@@ -54,11 +54,11 @@ private fun freeNow() {
 internal fun keepsLess(now: Int, wanted: Int): Boolean =
     CacheByChatsController.getDaysInSeconds(wanted) < CacheByChatsController.getDaysInSeconds(now)
 
-private fun keepMediaLabel(value: Int) = KEEP_MEDIA_CHOICES.firstOrNull { it.value == value }?.label ?: "自动"
+private fun keepMediaLabel(value: Int) = KEEP_MEDIA_CHOICES.firstOrNull { it.value == value }?.label ?: ExSettings.auto
 
 /** Files of all accounts are kept the same way, and it is not known whose they are. */
 private fun alsoOthers(): String =
-    if ((0 until UserConfig.MAX_ACCOUNT_COUNT).count { UserConfig.getInstance(it).isClientActivated } > 1) "（包括其他账号的）" else ""
+    if ((0 until UserConfig.MAX_ACCOUNT_COUNT).count { UserConfig.getInstance(it).isClientActivated } > 1) ExSettings.includingOtherAccounts else ""
 
 /** Something to keep less of, for which files are deleted at once. */
 private class LessKept(val title: String, val about: String, val action: String, val save: () -> Unit)
@@ -77,9 +77,9 @@ internal fun KeepMediaLines(accountSlot: Int) {
     var changes by remember { mutableIntStateOf(0) }
     var asked by remember { mutableStateOf<LessKept?>(null) }
     listOf(
-        CacheByChatsController.KEEP_MEDIA_TYPE_USER to "私聊",
-        CacheByChatsController.KEEP_MEDIA_TYPE_GROUP to "群组",
-        CacheByChatsController.KEEP_MEDIA_TYPE_CHANNEL to "频道"
+        CacheByChatsController.KEEP_MEDIA_TYPE_USER to ExSettings.privateChats,
+        CacheByChatsController.KEEP_MEDIA_TYPE_GROUP to ExSettings.group,
+        CacheByChatsController.KEEP_MEDIA_TYPE_CHANNEL to ExSettings.channel
     ).forEach { (type, label) ->
         val now = remember(accountSlot, changes) { cache.getKeepMedia(type) }
         MenuLine(label, KEEP_MEDIA_CHOICES.map { it.value }, now, ::keepMediaLabel) { wanted ->
@@ -87,7 +87,7 @@ internal fun KeepMediaLines(accountSlot: Int) {
             if (keepsLess(now, wanted)) {
                 val time = keepMediaLabel(wanted)
                 asked = LessKept(
-                    "${label}只保留 ${time}内打开过的文件？", "${label}里超过 ${time}没打开过的图片、视频和文件${alsoOthers()}会马上从本机删除，需要时可以重新下载。", "清除更早的", ::save
+                    ExSettings.keepOnlyFilesOpenedWithinIn(label, time), ExSettings.photosVideosAndFilesInNot(label, time, alsoOthers()), ExSettings.clearOlder, ::save
                 )
             } else {
                 save()
@@ -104,10 +104,10 @@ internal fun CacheLimitLine() {
     val prefs = remember { SharedConfig.getPreferences() }
     var now by remember { mutableIntStateOf(prefs.getInt("cache_limit", Int.MAX_VALUE)) }
     var asked by remember { mutableStateOf<LessKept?>(null) }
-    MenuLine("缓存最多占用", CACHE_LIMIT_CHOICES_GB, now, ::formatCacheLimit) { wanted ->
+    MenuLine(ExSettings.maximumCacheSize, CACHE_LIMIT_CHOICES_GB, now, ::formatCacheLimit) { wanted ->
         fun save() { now = wanted; prefs.edit().putInt("cache_limit", wanted).apply() }
         if (wanted < now) asked = LessKept(
-            "缓存最多占用 ${formatCacheLimit(wanted)}？", "超出的部分${alsoOthers()}会从最久没打开过的文件开始马上从本机删除，需要时可以重新下载。", "清除超出的", ::save
+            ExSettings.limitCacheTo(formatCacheLimit(wanted)), ExSettings.excessFilesWillBeRemovedImmediately(alsoOthers()), ExSettings.clearExcess, ::save
         ) else {
             save()
             freeNow()
@@ -137,7 +137,7 @@ internal fun PrivacyExtrasLines(accountSlot: Int, note: MutableState<ActionNote?
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            failure = failureText(error, "读取失败")
+            failure = failureText(error, ExSettings.failedToLoad)
         }
     }
     fun save(change: suspend () -> Unit) {
@@ -149,7 +149,7 @@ internal fun PrivacyExtrasLines(accountSlot: Int, note: MutableState<ActionNote?
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                note.value = ActionNote(failureText(error, "设置失败"), failed = true)
+                note.value = ActionNote(failureText(error, ExSettings.couldnTSaveSetting), failed = true)
             } finally {
                 busy = false
             }
@@ -162,13 +162,13 @@ internal fun PrivacyExtrasLines(accountSlot: Int, note: MutableState<ActionNote?
         problem != null -> PageNote(problem, onRetry = { attempt++ })
         settings == null -> PageLoading()
         else -> {
-            MenuLine("新聊天自动删除消息", HISTORY_TTL_CHOICES, ttl, ::formatHistoryTtlChoice, busy) { period ->
+            MenuLine(ExSettings.autoDeleteMessagesInNewChats, HISTORY_TTL_CHOICES, ttl, ::formatHistoryTtlChoice, busy) { period ->
                 save {
                     sendExpressiveRpc(accountSlot, TLRPC.TL_messages_setDefaultHistoryTTL().apply { this.period = period })
                     ttl = period
                 }
             }
-            SwitchLine("自动归档并静音陌生人", settings.archive_and_mute_new_noncontact_peers, enabled = !busy) { on ->
+            SwitchLine(ExSettings.autoArchiveMuteNonContacts, settings.archive_and_mute_new_noncontact_peers, enabled = !busy) { on ->
                 save {
                     settings.archive_and_mute_new_noncontact_peers = on
                     try {
@@ -195,22 +195,22 @@ internal val FONT_SCALE_CHOICES = listOf(0.9f, 1.0f, 1.1f, 1.2f, 1.3f)
 
 /** A pale colour that is only made darker turns grey, so each has one of its own for a dark theme. */
 internal enum class BubbleColorChoice(val label: String, private val light: Long, private val dark: Long) {
-    Theme("跟随主题", 0, 0),
-    Blue("蓝", 0xFFD3E3FD, 0xFF1F4A7C),
-    Green("绿", 0xFFD7F5DC, 0xFF1F5434),
-    Purple("紫", 0xFFEADDFF, 0xFF4F378B),
-    Orange("橙", 0xFFFFE0C2, 0xFF6E4014),
-    Pink("粉", 0xFFFFD8E4, 0xFF7A2F50);
+    Theme(ExSettings.followTheme, 0, 0),
+    Blue(ExSettings.blue, 0xFFD3E3FD, 0xFF1F4A7C),
+    Green(ExSettings.green, 0xFFD7F5DC, 0xFF1F5434),
+    Purple(ExSettings.purple, 0xFFEADDFF, 0xFF4F378B),
+    Orange(ExSettings.orange, 0xFFFFE0C2, 0xFF6E4014),
+    Pink(ExSettings.pink, 0xFFFFD8E4, 0xFF7A2F50);
 
     /** Null if the theme decides. */
     fun paper(dark: Boolean): Color? = if (this == Theme) null else Color(if (dark) this.dark else light)
 }
 
 internal enum class ChatBackgroundChoice(val label: String) {
-    Theme("默认"),
-    Plain("纯色"),
-    Gradient("渐变"),
-    Dots("网点")
+    Theme(ExSettings.default),
+    Plain(ExSettings.solid),
+    Gradient(ExSettings.gradient),
+    Dots(ExSettings.dots)
 }
 
 /** Clamps a stored font scale to the supported range (falls back to 1.0 for corrupted values). */

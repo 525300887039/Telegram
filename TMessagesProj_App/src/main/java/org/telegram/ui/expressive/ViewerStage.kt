@@ -155,11 +155,11 @@ internal fun ViewerStage(
                     if (label != null) {
                         contentDescription = label
                         if (state != null) stateDescription = state
-                        onClick(if (viewer.controls) "隐藏工具栏" else "显示工具栏") { tap(); true }
+                        onClick(if (viewer.controls) ExCommon.hideToolbar else ExCommon.showToolbar) { tap(); true }
                         // The gestures for these are not to be had with a screen reader.
                         customActions = listOf(
-                            CustomAccessibilityAction("放大") { zoom.zoomTo(zoom.scale + 1f); true },
-                            CustomAccessibilityAction("适合屏幕") { zoom.reset(); true }
+                            CustomAccessibilityAction(ExCommon.zoomIn) { zoom.zoomTo(zoom.scale + 1f); true },
+                            CustomAccessibilityAction(ExCommon.fitToScreen) { zoom.reset(); true }
                         )
                     }
                 }
@@ -232,11 +232,11 @@ internal fun PageDownload(row: CachedMessage, accountSlot: Int, missing: String,
         Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             if (state.running) {
                 CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
-                Text("下载中" + state.fraction?.let { " ${(it * 100).toInt()}%" }.orEmpty())
+                Text(ExMedia.downloading + state.fraction?.let { " ${(it * 100).toInt()}%" }.orEmpty())
             } else {
-                Text(if (state.error == null) missing else "下载失败")
+                Text(if (state.error == null) missing else ExCommon.downloadFailed)
                 val bytes = (attachment as? TLRPC.Document)?.size ?: 0L
-                TextButton(onClick = ::load) { Text("在此下载" + if (bytes > 0) " · ${AndroidUtilities.formatFileSize(bytes)}" else "") }
+                TextButton(onClick = ::load) { Text(ExMedia.downloadHere + if (bytes > 0) " · ${AndroidUtilities.formatFileSize(bytes)}" else "") }
             }
         }
     }

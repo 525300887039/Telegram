@@ -130,33 +130,33 @@ internal fun mapVoipCallState(
 ): ExpressiveCallUiState {
     val (phase, label) = when (callState) {
         VoIPService.STATE_WAITING_INCOMING ->
-            ExpressiveCallPhase.Incoming to if (isVideo) "邀请视频通话…" else "邀请语音通话…"
+            ExpressiveCallPhase.Incoming to if (isVideo) ExGroup.invitingToVideoCall else ExGroup.invitingToVoiceCall
         VoIPService.STATE_REQUESTING,
         VoIPService.STATE_WAITING ->
-            ExpressiveCallPhase.Outgoing to "正在呼叫…"
+            ExpressiveCallPhase.Outgoing to ExGroup.calling
         VoIPService.STATE_RINGING ->
-            ExpressiveCallPhase.Outgoing to "对方振铃中…"
+            ExpressiveCallPhase.Outgoing to ExGroup.ringing
         VoIPService.STATE_WAIT_INIT,
         VoIPService.STATE_WAIT_INIT_ACK,
         VoIPService.STATE_CREATING,
         VoIPService.STATE_EXCHANGING_KEYS ->
-            ExpressiveCallPhase.Connecting to "正在建立加密连接…"
+            ExpressiveCallPhase.Connecting to ExGroup.establishingEncryptedConnection
         VoIPService.STATE_ESTABLISHED ->
             ExpressiveCallPhase.Active to formatCallDuration(durationMs)
         VoIPService.STATE_RECONNECTING ->
-            ExpressiveCallPhase.Reconnecting to "网络重连中…"
+            ExpressiveCallPhase.Reconnecting to ExGroup.reconnecting
         VoIPService.STATE_BUSY ->
-            ExpressiveCallPhase.Ended to "对方忙线"
+            ExpressiveCallPhase.Ended to ExGroup.lineBusy
         VoIPService.STATE_FAILED ->
-            ExpressiveCallPhase.Ended to "通话连接失败"
+            ExpressiveCallPhase.Ended to ExGroup.callConnectionFailed
         VoIPService.STATE_HANGING_UP,
         VoIPService.STATE_ENDED ->
-            ExpressiveCallPhase.Ended to "通话已结束"
+            ExpressiveCallPhase.Ended to ExGroup.callEnded
         else ->
-            (if (isOutgoing) ExpressiveCallPhase.Connecting else ExpressiveCallPhase.Incoming) to "正在处理通话…"
+            (if (isOutgoing) ExpressiveCallPhase.Connecting else ExpressiveCallPhase.Incoming) to ExGroup.handlingCall
     }
     return ExpressiveCallUiState(
-        peerName = peerName.ifBlank { "Telegram 通话" },
+        peerName = peerName.ifBlank { ExGroup.telegramCall },
         peerId = peerId,
         isOutgoing = isOutgoing,
         isVideo = isVideo,
@@ -221,11 +221,11 @@ internal suspend fun acceptExpressiveIncomingCall(
     val live = matchingCall() ?: return false
     if (!identity.isCurrent() || activity.isFinishing) return false
     if (!activity.isPermissionGranted(Manifest.permission.RECORD_AUDIO)) {
-        Toast.makeText(activity, "未获得麦克风权限，无法接听通话。", Toast.LENGTH_SHORT).show()
+        Toast.makeText(activity, ExGroup.microphonePermissionDeniedCannotAnswerCall, Toast.LENGTH_SHORT).show()
         return false
     }
     val audioOnlyFallback = isVideo && !activity.isPermissionGranted(Manifest.permission.CAMERA)
-    if (audioOnlyFallback) Toast.makeText(activity, "未获得相机权限，将以语音模式接听。", Toast.LENGTH_SHORT).show()
+    if (audioOnlyFallback) Toast.makeText(activity, ExGroup.cameraPermissionDeniedAnsweringInVoice, Toast.LENGTH_SHORT).show()
     if (live is VoIPGroupNotification.State) {
         if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
             VoIPService.callIShouldHavePutIntoIntent != null || VoIPPreNotificationService.getState() != null) return false
@@ -233,7 +233,7 @@ internal suspend fun acceptExpressiveIncomingCall(
             // Only the service that takes over this exact invite may dismiss the notification.
             ContextCompat.startForegroundService(activity, live.joinIntent(activity, audioOnlyFallback)) != null
         } catch (_: RuntimeException) {
-            Toast.makeText(activity, "无法加入群组通话，请重试。", Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, ExGroup.couldnTJoinGroupCallPlease, Toast.LENGTH_SHORT).show()
             false
         }
     }
@@ -257,25 +257,25 @@ internal suspend fun startExpressiveVoipCall(
     requestPermissions: (suspend (Array<String>) -> Boolean)? = null
 ) {
     if (selection.dialogId <= 0L || !UserConfig.isValidAccount(selection.account.slot)) {
-        Toast.makeText(activity, "仅支持向私聊用户发起通话。", Toast.LENGTH_SHORT).show()
+        Toast.makeText(activity, ExGroup.callsAreOnlySupportedForPrivate, Toast.LENGTH_SHORT).show()
         return
     }
     val user = MessagesController.getInstance(selection.account.slot).getUser(selection.dialogId)
     if (user == null || user.bot) {
-        Toast.makeText(activity, "当前联系人暂不支持语音/视频通话。", Toast.LENGTH_SHORT).show()
+        Toast.makeText(activity, ExGroup.voiceVideoCallsArenTSupported, Toast.LENGTH_SHORT).show()
         return
     }
     val neededPermissions = requiredCallPermissions(video) { activity.isPermissionGranted(it) }
     if (neededPermissions.isNotEmpty()) {
         val granted = requestPermissions?.invoke(neededPermissions) ?: false
         if (!granted) {
-            Toast.makeText(activity, "请先授予麦克风/相机权限后再发起通话。", Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, ExGroup.grantMicrophoneCameraPermissionsBeforeStarting, Toast.LENGTH_SHORT).show()
             return
         }
     }
     if (!selection.account.isCurrent() || UserConfig.selectedAccount != selection.account.slot || isExpressivePasscodeLocked()) return
     if (hasActiveExpressiveCall() || VoIPService.callIShouldHavePutIntoIntent != null) {
-        Toast.makeText(activity, "当前已有正在进行的通话。", Toast.LENGTH_SHORT).show()
+        Toast.makeText(activity, ExGroup.aCallIsAlreadyInProgress, Toast.LENGTH_SHORT).show()
         return
     }
     val intent = Intent(activity, VoIPService::class.java).apply {
@@ -288,7 +288,7 @@ internal suspend fun startExpressiveVoipCall(
     runCatching {
         ContextCompat.startForegroundService(activity, intent)
     }.onFailure { err ->
-        Toast.makeText(activity, err.message ?: "无法启动通话服务。", Toast.LENGTH_SHORT).show()
+        Toast.makeText(activity, err.message ?: ExGroup.couldnTStartCallService, Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -303,7 +303,7 @@ private fun snapshotActiveCallState(): ExpressiveCallUiState? {
         val state = service.getCallState()
         if (state != VoIPService.STATE_ENDED) {
             val user = service.getUser()
-            val name = if (service.isConference) "群组通话" else user?.let { ContactsController.formatName(it.first_name, it.last_name) }.orEmpty()
+            val name = if (service.isConference) ExGroup.groupCall else user?.let { ContactsController.formatName(it.first_name, it.last_name) }.orEmpty()
             val localActive = service.getVideoState(false) == Instance.VIDEO_STATE_ACTIVE
             val endpoint = if (service.isConference && state == VoIPService.STATE_ESTABLISHED) {
                 conferenceCamera(service.groupParticipants, service.selfId)?.videoEndpoint
@@ -354,9 +354,9 @@ private fun snapshotActiveCallState(): ExpressiveCallUiState? {
 }
 
 internal fun audioRouteLabel(route: Int): String = when (route) {
-    VoIPService.AUDIO_ROUTE_SPEAKER -> "扬声器"
-    VoIPService.AUDIO_ROUTE_BLUETOOTH -> "蓝牙"
-    else -> "听筒"
+    VoIPService.AUDIO_ROUTE_SPEAKER -> ExGroup.speaker
+    VoIPService.AUDIO_ROUTE_BLUETOOTH -> ExGroup.bluetooth
+    else -> ExGroup.earpiece
 }
 
 /** Whether the call that is going on was put aside, for the page to make room for its line. */
@@ -372,12 +372,12 @@ internal class CallWindow {
 /** A call that was put aside. */
 @Composable
 internal fun CallBar(call: ExpressiveCallUiState, onOpen: () -> Unit, modifier: Modifier = Modifier) =
-    OngoingBar(MaterialTheme.colorScheme.primaryContainer, "回到通话", onOpen, modifier) {
+    OngoingBar(MaterialTheme.colorScheme.primaryContainer, ExGroup.returnToCall, onOpen, modifier) {
         Icon(if (call.isVideo) ExpressiveIcons.Video else ExpressiveIcons.Phone, contentDescription = null, modifier = Modifier.padding(horizontal = 12.dp).size(20.dp))
         Text(call.peerName, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(call.statusLabel, style = MaterialTheme.typography.labelLarge, maxLines = 1)
         IconButton(onClick = { (call.owner as? VoIPService)?.takeIf { it === currentCall() }?.hangUp() }) {
-            Icon(ExpressiveIcons.HangUp, contentDescription = "挂断", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(22.dp))
+            Icon(ExpressiveIcons.HangUp, contentDescription = ExGroup.endCall, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(22.dp))
         }
     }
 
@@ -404,13 +404,13 @@ internal fun RowScope.CallControls(
     call: ExpressiveCallUiState, sound: String, loud: Boolean,
     onMute: () -> Unit, onSound: () -> Unit, onCamera: (() -> Unit)?, onSwitchCamera: () -> Unit, onHangUp: () -> Unit
 ) {
-    CallButton(if (call.muted) ExpressiveIcons.MicOff else ExpressiveIcons.Mic, "静音", call.muted, onClick = onMute)
+    CallButton(if (call.muted) ExpressiveIcons.MicOff else ExpressiveIcons.Mic, ExProfile.mute, call.muted, onClick = onMute)
     CallButton(ExpressiveIcons.Unmute, sound, loud, onClick = onSound)
     if (onCamera != null) {
-        CallButton(if (call.localVideoActive) ExpressiveIcons.Video else ExpressiveIcons.VideoOff, "摄像头", call.localVideoActive, onClick = onCamera)
-        if (call.localVideoActive) CallButton(ExpressiveIcons.SwitchCamera, "翻转镜头", onClick = onSwitchCamera)
+        CallButton(if (call.localVideoActive) ExpressiveIcons.Video else ExpressiveIcons.VideoOff, ExGroup.camera, call.localVideoActive, onClick = onCamera)
+        if (call.localVideoActive) CallButton(ExpressiveIcons.SwitchCamera, ExGroup.switchCamera, onClick = onSwitchCamera)
     }
-    CallButton(ExpressiveIcons.HangUp, "挂断", color = MaterialTheme.colorScheme.error, onClick = onHangUp)
+    CallButton(ExpressiveIcons.HangUp, ExGroup.endCall, color = MaterialTheme.colorScheme.error, onClick = onHangUp)
 }
 
 @Composable
@@ -525,7 +525,7 @@ internal fun ExpressiveCallOverlay(
         val current = svc.getCurrentAudioRoute()
         AlertDialog(
             onDismissRequest = { routeDialogOpen = false },
-            title = { Text("音频输出") },
+            title = { Text(ExGroup.audioOutput) },
             text = {
                 Column {
                     buildList {
@@ -689,7 +689,7 @@ internal fun ExpressiveCallOverlay(
                         }
                     }
                     if (owner is VoIPGroupNotification.State) Text(
-                        if (state.isVideo) "群组视频通话" else "群组语音通话", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary
+                        if (state.isVideo) ExGroup.groupVideoCall else ExGroup.groupVoiceCall, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary
                     )
                     Text(
                         state.peerName,
@@ -710,21 +710,21 @@ internal fun ExpressiveCallOverlay(
                                 formatSignalBars(state.signalBars),
                                 style = MaterialTheme.typography.titleMedium,
                                 color = if (state.signalBars <= 1) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.semanticsLabel("信号 ${state.signalBars} 格")
+                                modifier = Modifier.semanticsLabel(ExGroup.signalBars(state.signalBars))
                             )
                             if (state.emojiKey.isNotEmpty()) {
                                 Text(
                                     state.emojiKey.joinToString(" "),
                                     style = MaterialTheme.typography.headlineSmall,
-                                    modifier = Modifier.clickable(onClickLabel = "加密说明") { emojiHelp = true }
+                                    modifier = Modifier.clickable(onClickLabel = ExGroup.encryptionInfo) { emojiHelp = true }
                                 )
                             }
                         }
                         if (emojiHelp) {
                             AlertDialog(
                                 onDismissRequest = { emojiHelp = false },
-                                title = { Text("端到端加密") },
-                                text = { Text("若对方屏幕上显示的 4 个表情与此处 ${state.emojiKey.joinToString(" ")} 完全一致，说明通话已端到端加密且未被中间人窃听。") },
+                                title = { Text(ExProfile.endToEndEncrypted) },
+                                text = { Text(ExGroup.ifThe4EmojiOnThe(state.emojiKey.joinToString(" "))) },
                                 confirmButton = { TextButton(onClick = { emojiHelp = false }) { Text(Ex.gotIt) } }
                             )
                         }
@@ -733,7 +733,7 @@ internal fun ExpressiveCallOverlay(
                         val scheme = MaterialTheme.colorScheme
                         if (state.phase == ExpressiveCallPhase.Incoming && owner != null) {
                             val target = ExpressiveIncomingAction.VoipCall(owner.account, state.callId, owner as? VoIPGroupNotification.State)
-                            CallButton(ExpressiveIcons.HangUp, "拒接", color = scheme.error) {
+                            CallButton(ExpressiveIcons.HangUp, ExGroup.decline, color = scheme.error) {
                                 val live = currentCall()
                                 if (owner is VoIPGroupNotification.State) {
                                     if (live === owner) owner.declineIncomingCall()
@@ -742,7 +742,7 @@ internal fun ExpressiveCallOverlay(
                                 }
                                 revision++
                             }
-                            CallButton(if (state.isVideo) ExpressiveIcons.Video else ExpressiveIcons.Phone, "接听", color = scheme.primary) {
+                            CallButton(if (state.isVideo) ExpressiveIcons.Video else ExpressiveIcons.Phone, ExGroup.answer, color = scheme.primary) {
                                 val activity = context as? FragmentActivity ?: return@CallButton
                                 scope.launch {
                                     acceptExpressiveIncomingCall(activity, target, permissionsRequester)
@@ -755,7 +755,7 @@ internal fun ExpressiveCallOverlay(
                             val route = svc?.getCurrentAudioRoute()
                             val headset = svc?.isBluetoothHeadsetConnected() == true
                             CallControls(
-                                state, if (headset && route != null) audioRouteLabel(route) else "扬声器", state.speakerOn || route == VoIPService.AUDIO_ROUTE_BLUETOOTH,
+                                state, if (headset && route != null) audioRouteLabel(route) else ExGroup.speaker, state.speakerOn || route == VoIPService.AUDIO_ROUTE_BLUETOOTH,
                                 onMute = {
                                     if (svc != null && svc === currentCall()) svc.setMicMute(!state.muted, false, true)
                                     revision++
@@ -788,7 +788,7 @@ internal fun ExpressiveCallOverlay(
                                             if (svc !== currentCall() || svc.callState != VoIPService.STATE_ESTABLISHED ||
                                                 (svc.isConference && isExpressivePasscodeLocked())) return@launch
                                             if (!granted) {
-                                                Toast.makeText(context, "未获得相机权限，无法开启视频画面。", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(context, ExGroup.cameraPermissionDeniedCannotEnableVideo, Toast.LENGTH_SHORT).show()
                                             } else {
                                                 if (!svc.hasVideoCapturer()) {
                                                     svc.requestVideoCall(false)
@@ -817,7 +817,7 @@ internal fun ExpressiveCallOverlay(
                 }
             }
             if (state.phase != ExpressiveCallPhase.Incoming) IconButton(onClick = { expanded = false }, modifier = Modifier.align(Alignment.TopStart).padding(8.dp)) {
-                Icon(ExpressiveIcons.ArrowDown, contentDescription = "收起通话", tint = if (showVideoCanvas) Color.White else MaterialTheme.colorScheme.onSurface)
+                Icon(ExpressiveIcons.ArrowDown, contentDescription = ExGroup.minimizeCall, tint = if (showVideoCanvas) Color.White else MaterialTheme.colorScheme.onSurface)
             }
         }
     }

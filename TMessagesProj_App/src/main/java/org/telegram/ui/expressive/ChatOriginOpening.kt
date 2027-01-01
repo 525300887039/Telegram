@@ -87,19 +87,19 @@ internal fun rememberChatOpening(
             ensureActive()
             if (!current()) return@LaunchedEffect
             if (found && history.failure != null) {
-                failure = "无法读取本机消息，请重试。"
+                failure = ExChat.couldnTReadLocalMessagePlease
             } else if (!found || history.messages.none { it.id == id }) {
-                failure = if (request.restored == null) "原消息已删除或无权访问。" else "上次阅读的消息已失效。"
+                failure = if (request.restored == null) ExChat.originalMessageWasDeletedOrIs else ExChat.lastReadMessageIsNoLonger
             } else {
                 opening = request.opening()
                 visit.arrived = true
             }
         } catch (_: TimeoutCancellationException) {
-            if (current()) failure = "这条消息没有加载出来，请检查网络后重试。"
+            if (current()) failure = ExChat.couldnTLoadThisMessageCheck
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            if (current()) failure = "无法加载原消息，请检查网络和访问权限后重试。"
+            if (current()) failure = ExChat.couldnTLoadOriginalMessageCheck
         }
     }
     if (opening == null) {
@@ -116,7 +116,7 @@ internal fun rememberChatOpening(
             if (request.messageId != 0) TextButton(onClick = {
                 failure = null
                 attempt = ChatArrival(0)
-            }) { Text("直接看聊天") }
+            }) { Text(ExChat.openChatDirectly) }
         }
     }
     return opening

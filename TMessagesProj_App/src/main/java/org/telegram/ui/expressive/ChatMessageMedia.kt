@@ -69,7 +69,7 @@ internal fun CachedMediaContent(
     var revealed by remember(media.file, media.image, media.title) { mutableStateOf(false) }
     when {
         media.secretTtlSeconds > 0 && media.kind != MediaKind.Expired ->
-            MediaRow(media, if (media.file == null) "请先下载" else "点按查看", onOpen.takeIf { media.file != null }, onLongPress, transfer, words)
+            MediaRow(media, if (media.file == null) ExMedia.downloadFirst else ExMedia.tapToView, onOpen.takeIf { media.file != null }, onLongPress, transfer, words)
         media.spoiler && !revealed && (media.drawnAsPicture || media.isSticker) -> SpoilerCover(media, room) { revealed = true }
         media.isSticker -> StickerBubbleView(media, accountSlot, onOpen)
         media.isRound -> RoundVideoBubble(media, onOpen, onLongPress, transfer)
@@ -122,7 +122,7 @@ private fun MediaRow(
     val run = tap.start ?: onOpen
     Row(
         Modifier.clip(RoundedCornerShape(10.dp))
-            .then(if (run == null) Modifier else Modifier.combinedClickable(onClickLabel = if (tap.start != null) "下载" else "打开", onLongClick = onLongPress, onClick = run)),
+            .then(if (run == null) Modifier else Modifier.combinedClickable(onClickLabel = if (tap.start != null) Ex.download else Ex.open, onLongClick = onLongPress, onClick = run)),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         if (icon != null) Box(contentAlignment = Alignment.Center) {
@@ -149,7 +149,7 @@ private fun SpoilerCover(media: CachedMedia, room: PictureRoom, onReveal: () -> 
         Modifier.pictureBounds(pictureRatio(media.width, media.height) ?: (4f / 3f), room = room).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.secondaryContainer).clickable(onClick = onReveal),
         contentAlignment = Alignment.Center
     ) {
-        Text("剧透内容 · 点按显示", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSecondaryContainer)
+        Text(ExMedia.spoilerTapToReveal, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSecondaryContainer)
     }
 }
 
@@ -167,7 +167,7 @@ private fun RoundVideoBubble(media: CachedMedia, onOpen: (() -> Unit)?, onLongPr
             .then(if (onOpen != null) Modifier.combinedClickable(onLongClick = onLongPress, onClick = onOpen) else Modifier),
         contentAlignment = Alignment.Center
     ) {
-        (decoded ?: preview)?.let { Image(it, contentDescription = "圆形视频", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+        (decoded ?: preview)?.let { Image(it, contentDescription = ExMedia.videoMessage, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
         if (transfer == null || media.file != null) PlayMark() else transfer()
         PictureNote(formatClock(media.durationSeconds), Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp))
     }
@@ -215,7 +215,7 @@ private fun PollContent(media: CachedMedia, poll: CachedPoll, onVotePoll: ((List
                 }
                 Text(prefix + opt.text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = ink)
                 if (interaction.showResults && poll.totalVoters > 0) Text(
-                    "$pct% (${opt.voters})", Modifier.padding(start = 8.dp), style = MaterialTheme.typography.labelSmall, color = ink
+                    "${pct}% (${opt.voters})", Modifier.padding(start = 8.dp), style = MaterialTheme.typography.labelSmall, color = ink
                 )
             }
         }
@@ -227,16 +227,16 @@ private fun PollContent(media: CachedMedia, poll: CachedPoll, onVotePoll: ((List
                     pendingChoices = emptySet()
                     onVotePoll?.invoke(chosen)
                 }
-            ) { Text(if (pendingChoices.isEmpty()) "选择选项" else "提交投票（${pendingChoices.size}）") }
+            ) { Text(if (pendingChoices.isEmpty()) ExMedia.chooseOption else ExMedia.vote(pendingChoices.size)) }
             if (interaction.canRetract) TouchBesideWords {
                 Text(
-                    "撤回投票", Modifier.clip(RoundedCornerShape(8.dp)).clickable { onVotePoll?.invoke(emptyList()) }.padding(horizontal = 8.dp, vertical = 4.dp),
+                    ExMedia.retractVote, Modifier.clip(RoundedCornerShape(8.dp)).clickable { onVotePoll?.invoke(emptyList()) }.padding(horizontal = 8.dp, vertical = 4.dp),
                     style = MaterialTheme.typography.labelLarge, color = colors.primary
                 )
             }
         }
         if (interaction.showResults && poll.solution.isNotBlank()) {
-            Text("解析：${poll.solution}", style = MaterialTheme.typography.bodySmall, color = colors.primary)
+            Text(ExMedia.explanation(poll.solution), style = MaterialTheme.typography.bodySmall, color = colors.primary)
         }
     }
 }
@@ -267,7 +267,7 @@ internal fun PlayerRow(
             Text(time, style = MaterialTheme.typography.labelSmall, color = LocalContentColor.current.copy(alpha = SIDE_INK), onTextLayout = words.after(MEDIA_LINE_START))
         }
         if (speed != null) Text(
-            speed, Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClickLabel = "播放速度", onClick = onSpeed).padding(horizontal = 8.dp, vertical = 6.dp),
+            speed, Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClickLabel = ExMedia.playbackSpeed, onClick = onSpeed).padding(horizontal = 8.dp, vertical = 6.dp),
             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary
         )
     }
@@ -282,7 +282,7 @@ internal fun Waveform(bars: List<Float>, fraction: Float, seeks: Boolean, onSeek
     Canvas(
         modifier.fillMaxWidth().height(26.dp)
             .semantics {
-                contentDescription = "语音波形进度"
+                contentDescription = ExMedia.voiceWaveformProgress
                 progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
                 if (seeks) setProgress { latestSeek(it.coerceIn(0f, 1f)); true }
             }

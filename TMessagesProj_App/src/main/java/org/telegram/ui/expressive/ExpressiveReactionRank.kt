@@ -27,12 +27,12 @@ import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLRPC
 
 internal enum class RankRange(val label: String) {
-    Today("今天"),
-    Unread("未读"),
-    Days7("近 7 天"),
-    Days30("近 30 天"),
-    Days60("近 60 天"),
-    Custom("自定义…");
+    Today(ExChat.today),
+    Unread(ExCommon.unread),
+    Days7(ExChat.last7Days),
+    Days30(ExChat.last30Days),
+    Days60(ExChat.last60Days),
+    Custom(ExChat.custom);
 
     /** [days] is how many they are with [Custom]. */
     fun spec(days: Int): RangeSpec = when (this) {
@@ -80,7 +80,7 @@ internal class RankSource(selection: ChatSelection, seeds: List<CachedMessage>) 
 
     override fun onLoadError(error: TLRPC.TL_error?) {
         loading = false
-        this.error = if (error == null) "没有统计完，请重试。" else failureText(ExpressiveRpcException(error.code, error.text.orEmpty()), "没有统计完")
+        this.error = if (error == null) ExChat.countIncompletePleaseTryAgain else failureText(ExpressiveRpcException(error.code, error.text.orEmpty()), ExChat.countIncomplete)
         revision++
     }
 
@@ -183,8 +183,8 @@ internal fun ExpressiveReactionRankScreen(
         if (visit.searching) TakeBar(onBack = { visit.searching = false; visit.keyword = "" }) {
             BarSearchField(visit.keyword, 0) { visit.keyword = it; position.requestScrollToItem(0) }
         } else ChatBarTools {
-            BarButton(ExpressiveIcons.Refresh, "重新统计", enabled = !source.loading) { source.count(visit.spec, afresh = true) }
-            BarButton(ExpressiveIcons.Search, "搜索") { visit.searching = true }
+            BarButton(ExpressiveIcons.Refresh, ExChat.recount, enabled = !source.loading) { source.count(visit.spec, afresh = true) }
+            BarButton(ExpressiveIcons.Search, Ex.search) { visit.searching = true }
         }
         RankRanges(visit) { range -> if (range == RankRange.Custom) choosingDays = true else count(range) }
         val filter = rememberPulledRow(position, held = chosen.isNotEmpty())
@@ -213,7 +213,7 @@ private fun RankRanges(visit: RankVisit, onChoose: (RankRange) -> Unit) = Row(
     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = PAGE_EDGE), Arrangement.spacedBy(8.dp)
 ) {
     RankRange.entries.forEach { range ->
-        val label = if (range == RankRange.Custom && visit.range == range) "近 ${visit.days} 天" else range.label
+        val label = if (range == RankRange.Custom && visit.range == range) ExChat.lastDays(visit.days) else range.label
         FilterChip(visit.range == range, { onChoose(range) }, { Text(label) }, shape = RoundedCornerShape(14.dp))
     }
 }
@@ -223,10 +223,10 @@ private fun RankRanges(visit: RankVisit, onChoose: (RankRange) -> Unit) = Row(
 private fun RankReactions(account: DialogAccount, found: List<Pair<ReactionKey, Int>>, chosen: Set<ReactionKey>, onToggle: (ReactionKey?) -> Unit) = Row(
     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = PAGE_EDGE), Arrangement.spacedBy(6.dp)
 ) {
-    FilterChip(chosen.isEmpty(), { onToggle(null) }, { Text("全部回应") }, shape = RoundedCornerShape(14.dp))
+    FilterChip(chosen.isEmpty(), { onToggle(null) }, { Text(ExChat.allReactions) }, shape = RoundedCornerShape(14.dp))
     // One that nobody gave in this time can still be taken away again.
     (found + chosen.filter { key -> found.none { it.first == key } }.map { it to 0 }).forEach { (key, count) ->
-        FilterChip(key in chosen, { onToggle(key) }, { ReactionText(account, listOf(rankedReaction(key) to "$count")) }, shape = RoundedCornerShape(14.dp))
+        FilterChip(key in chosen, { onToggle(key) }, { ReactionText(account, listOf(rankedReaction(key) to "${count}")) }, shape = RoundedCornerShape(14.dp))
     }
 }
 
@@ -239,17 +239,17 @@ private fun RankRow(account: DialogAccount, place: Int, result: RankedResult, on
     }
     val facts = listOfNotNull(
         formatDialogTime(message.date).takeIf { it.isNotEmpty() },
-        if (message.views > 0) "${message.views} 浏览" else null,
-        if (message.forwards > 0) "${message.forwards} 转发" else null
+        if (message.views > 0) ExChat.views(message.views) else null,
+        if (message.forwards > 0) ExChat.forwards(message.forwards) else null
     ).joinToString(" · ")
     val best = place <= 3
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = PAGE_EDGE, vertical = 10.dp), Arrangement.spacedBy(12.dp)) {
         Text(
-            "$place", Modifier.widthIn(min = 24.dp), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
+            "${place}", Modifier.widthIn(min = 24.dp), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
             fontWeight = if (best) FontWeight.Bold else FontWeight.Normal, color = if (best) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
         )
         Column(Modifier.weight(1f), Arrangement.spacedBy(4.dp)) {
-            Text(message.text.ifBlank { "图片、视频或文件" }, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Text(message.text.ifBlank { ExChat.photoVideoOrFile }, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                 if (reactions.isNotEmpty()) ReactionText(account, reactions, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                 if (facts.isNotEmpty()) Text(facts, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -265,9 +265,9 @@ private fun RankEnd(source: RankSource, keyword: String, empty: Boolean, onRetry
     when {
         error != null -> PageNote(error, onRetry = onRetry)
         empty && source.loading -> PageLoading()
-        empty -> PageNote(if (keyword.isBlank()) "这段时间没有带回应的消息" else "没有找到带回应的消息")
+        empty -> PageNote(if (keyword.isBlank()) ExChat.noMessagesWithReactionsInThis else ExChat.noMessagesWithReactionsFound)
         else -> Text(
-            "已统计 ${source.checked} 条消息", Modifier.fillMaxWidth().padding(vertical = 12.dp), style = MaterialTheme.typography.labelMedium,
+            ExChat.countedMessages(source.checked), Modifier.fillMaxWidth().padding(vertical = 12.dp), style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center
         )
     }
@@ -275,11 +275,11 @@ private fun RankEnd(source: RankSource, keyword: String, empty: Boolean, onRetry
 
 @Composable
 private fun RankDaysDialog(days: Int, onChoose: (Int) -> Unit, onDismiss: () -> Unit) {
-    var text by remember { mutableStateOf("$days") }
+    var text by remember { mutableStateOf("${days}") }
     val chosen = text.toIntOrNull()?.takeIf { it in 1..3650 }
-    AskDialog("统计最近多少天？", "统计", onAction = { chosen?.let(onChoose) }, onDismiss = askingToLeave(text != "$days", onDismiss), enabled = chosen != null) {
+    AskDialog(ExChat.howManyRecentDaysToCount, ExChat.count, onAction = { chosen?.let(onChoose) }, onDismiss = askingToLeave(text != "${days}", onDismiss), enabled = chosen != null) {
         OutlinedTextField(
-            text, { text = it.filter(Char::isDigit).take(4) }, Modifier.fillMaxWidth(), label = { Text("天数（1–3650）") }, singleLine = true,
+            text, { text = it.filter(Char::isDigit).take(4) }, Modifier.fillMaxWidth(), label = { Text(ExChat.days13650) }, singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), shape = RoundedCornerShape(16.dp)
         )
     }

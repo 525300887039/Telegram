@@ -78,7 +78,7 @@ internal fun CachedMessage.replied(dialogId: Long): PeerLink? =
 internal fun PeerName(text: String, onOpen: (() -> Unit)?, onLongPress: (() -> Unit)?, modifier: Modifier = Modifier) {
     Text(
         text,
-        if (onOpen == null) modifier else modifier.combinedClickable(onClickLabel = "打开", onLongClick = onLongPress, onClick = onOpen),
+        if (onOpen == null) modifier else modifier.combinedClickable(onClickLabel = Ex.open, onLongClick = onLongPress, onClick = onOpen),
         color = MaterialTheme.colorScheme.primary,
         style = MaterialTheme.typography.labelMedium,
         fontWeight = FontWeight.SemiBold,
@@ -100,7 +100,7 @@ internal fun BusyLine(busy: Boolean, modifier: Modifier = Modifier) {
 internal fun MissingMessagesNote(enabled: Boolean, onLoad: (() -> Unit)?) {
     Box(Modifier.fillMaxWidth().padding(vertical = 2.dp), contentAlignment = Alignment.Center) {
         Text(
-            if (onLoad == null) "部分消息未加载" else "部分消息未加载 · 点按加载",
+            if (onLoad == null) ExChat.someMessagesNotLoaded else ExChat.someMessagesNotLoadedTapTo,
             Modifier.clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh)
                 .then(if (onLoad == null) Modifier else Modifier.clickable(enabled = enabled, onClick = onLoad))
                 .padding(horizontal = 12.dp, vertical = 5.dp),

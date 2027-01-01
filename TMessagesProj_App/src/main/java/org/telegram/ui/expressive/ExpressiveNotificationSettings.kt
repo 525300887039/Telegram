@@ -34,7 +34,7 @@ private const val KINDS_BEFORE = "expressive_kinds_before_off"
 
 /** What there is news of, each kind with a switch of its own. */
 internal enum class NotifyKind(val label: String) {
-    Private("私聊"), Groups("群组"), Channels("频道"), Reactions("对我的消息的回应")
+    Private(ExSettings.privateChats), Groups(ExSettings.group), Channels(ExSettings.channel), Reactions(ExSettings.reactionsToMyMessages)
 }
 
 /** What the switch over all kinds turns on: those that were on before it turned them off, or all of them. */
@@ -43,9 +43,9 @@ internal fun notifyKindsToRestore(before: Set<String>?): List<NotifyKind> =
 
 /** Why there may be no news once the app is left. */
 internal enum class NotifyTrouble(val text: String) {
-    NotAllowed("系统不允许本应用发通知，新消息和来电不会提醒"),
-    Restricted("离开应用后可能收不到新消息"),
-    NoPush("离开应用后可能收不到新消息")
+    NotAllowed(ExSettings.systemNotificationsAreDisabledYouWon),
+    Restricted(ExSettings.youMayMissNewMessagesWhen),
+    NoPush(ExSettings.youMayMissNewMessagesWhen)
 }
 
 /** The first thing to put right. Without it the others would not help. */
@@ -75,18 +75,18 @@ private class NotifyReach(context: Context, slot: Int) {
         push = pushAvailable && hasToken && (registered || registering), keptAlive = keepAlive && connected && !batterySaved
     )
     val pushState: String = listOfNotNull(
-        "${push?.logTitle ?: "系统推送"} 不可用".takeIf { !pushAvailable },
+        ExSettings.unavailable(push?.logTitle ?: ExSettings.systemPush).takeIf { !pushAvailable },
         when {
-            SharedConfig.pushStringStatus.contains("FAILED", ignoreCase = true) -> "设备令牌获取失败"
-            !hasToken -> "设备令牌未获取"
+            SharedConfig.pushStringStatus.contains("FAILED", ignoreCase = true) -> ExSettings.failedToObtainDeviceToken
+            !hasToken -> ExSettings.deviceTokenNotObtained
             else -> null
         },
         when {
-            registering -> "当前账号正在注册"
+            registering -> ExSettings.accountIsRegistering
             hasToken && registered -> null
-            else -> "当前账号尚未确认注册"
+            else -> ExSettings.accountRegistrationIsnTConfirmedYet
         }
-    ).joinToString("，").ifEmpty { "正常" }
+    ).joinToString("，").ifEmpty { ExSettings.normal }
 }
 
 /** Saves for all accounts what goes on in the background, and begins or ends it. Says what went wrong with that. */
@@ -95,10 +95,10 @@ private fun saveBackgroundSetting(key: String, on: Boolean): ActionNote? {
     val before = prefs.all[key] as? Boolean
     if (!prefs.edit().putBoolean(key, on).commit()) {
         prefs.edit().run { if (before == null) remove(key) else putBoolean(key, before) }.apply()
-        return ActionNote("后台设置保存失败，请重试。", failed = true)
+        return ActionNote(ExSettings.failedToSaveBackgroundSettingsPlease, failed = true)
     }
     val begun = runCatching { if (key == KEEP_ALIVE) ApplicationLoader.startPushService() else ConnectionsManager.refreshPushConnections() }
-    return if (begun.isFailure) ActionNote("已保存，重启应用后生效。", failed = true) else null
+    return if (begun.isFailure) ActionNote(ExSettings.savedRestartTheAppToTake, failed = true) else null
 }
 
 private fun isNotified(slot: Int, kind: NotifyKind): Boolean = when (kind) {
@@ -135,7 +135,7 @@ private fun setContactJoined(slot: Int, want: Boolean, onChange: (ActionNote?) -
     ConnectionsManager.getInstance(slot).sendRequest(TL_account.setContactSignUpNotification().apply { silent = !want }) { _, error ->
         if (error != null) AndroidUtilities.runOnUIThread {
             if (prefs.getBoolean("EnableContactJoined", true) == want) save(!want)
-            onChange(ActionNote(failureText(ExpressiveRpcException(error.code, error.text.orEmpty()), "设置失败"), failed = true))
+            onChange(ActionNote(failureText(ExpressiveRpcException(error.code, error.text.orEmpty()), ExSettings.couldnTSaveSetting), failed = true))
         }
     }
 }
@@ -183,11 +183,11 @@ internal fun ExpressiveNotificationsSettingsScreen(accountSlot: Int) {
     SettingsPage({ ActionNoteLine(note) }) {
         reach.trouble?.let { TroubleLine(it, reach.batterySaved, ::changed) }
         NotifyKindLines(accountSlot, changes, ::changed)
-        SettingsHeading("使用应用时")
-        PrefLine("提示音", accountSlot, "EnableInAppSounds", changes, ::changed)
-        PrefLine("振动", accountSlot, "EnableInAppVibrate", changes, ::changed)
-        PrefLine("其他聊天的新消息从上方弹出", accountSlot, "EnableInAppPopup", changes, ::changed)
-        PrefLine("正在看的聊天的提示音", accountSlot, "EnableInChatSound", changes, ::changed) { NotificationsController.getInstance(accountSlot).setInChatSoundEnabled(it) }
+        SettingsHeading(ExSettings.whileUsingTheApp)
+        PrefLine(ExSettings.notificationSound, accountSlot, "EnableInAppSounds", changes, ::changed)
+        PrefLine(ExSettings.vibrate, accountSlot, "EnableInAppVibrate", changes, ::changed)
+        PrefLine(ExSettings.showNewMessagesFromOtherChats, accountSlot, "EnableInAppPopup", changes, ::changed)
+        PrefLine(ExSettings.inChatSound, accountSlot, "EnableInChatSound", changes, ::changed) { NotificationsController.getInstance(accountSlot).setInChatSoundEnabled(it) }
         HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
         ResetLine(accountSlot, ::changed)
         DiagnosisLines(reach, ::changed)
@@ -228,7 +228,7 @@ private fun TroubleLine(trouble: NotifyTrouble, batterySaved: Boolean, onChange:
 private fun NotifyKindLines(slot: Int, changes: Int, onChange: (ActionNote?) -> Unit) {
     val prefs = remember(slot) { MessagesController.getNotificationsSettings(slot) }
     val on = remember(slot, changes) { NotifyKind.entries.filter { isNotified(slot, it) } }
-    SwitchLine("消息通知", on.isNotEmpty()) { want ->
+    SwitchLine(ExSettings.messageNotifications, on.isNotEmpty()) { want ->
         if (want) {
             notifyKindsToRestore(prefs.getStringSet(KINDS_BEFORE, null)).forEach { setNotified(slot, it, true) }
             prefs.edit().remove(KINDS_BEFORE).apply()
@@ -240,10 +240,10 @@ private fun NotifyKindLines(slot: Int, changes: Int, onChange: (ActionNote?) -> 
     }
     Column(Modifier.padding(start = 16.dp)) {
         NotifyKind.entries.forEach { kind -> SwitchLine(kind.label, kind in on) { setNotified(slot, kind, it); onChange(null) } }
-        PrefLine("置顶消息", slot, "PinnedMessages", changes, onChange)
-        SwitchLine("联系人加入 Telegram", remember(slot, changes) { prefs.getBoolean("EnableContactJoined", true) }) { setContactJoined(slot, it, onChange) }
+        PrefLine(ExGroup.pin, slot, "PinnedMessages", changes, onChange)
+        SwitchLine(ExSettings.contactJoinedTelegram, remember(slot, changes) { prefs.getBoolean("EnableContactJoined", true) }) { setContactJoined(slot, it, onChange) }
     }
-    SwitchLine("桌面图标未读角标", remember(slot, changes) { NotificationsController.getInstance(slot).showBadgeNumber }) { want ->
+    SwitchLine(ExSettings.appIconUnreadBadge, remember(slot, changes) { NotificationsController.getInstance(slot).showBadgeNumber }) { want ->
         prefs.edit().putBoolean("badgeNumber", want).apply()
         NotificationsController.getInstance(slot).run { showBadgeNumber = want; updateBadge() }
         onChange(null)
@@ -265,8 +265,8 @@ private fun ResetLine(slot: Int, onChange: (ActionNote?) -> Unit) {
     val scope = rememberCoroutineScope()
     var asking by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    SettingsLine(if (busy) "正在重置…" else "重置所有通知设置", tint = MaterialTheme.colorScheme.error, enabled = !busy) { asking = true }
-    if (asking) AskDialog("重置所有通知设置？", Ex.reset, onAction = {
+    SettingsLine(if (busy) ExSettings.resetting else ExSettings.resetAllNotificationSettings, tint = MaterialTheme.colorScheme.error, enabled = !busy) { asking = true }
+    if (asking) AskDialog(ExSettings.resetAllNotificationSettings2, Ex.reset, onAction = {
         asking = false
         busy = true
         scope.launch {
@@ -274,11 +274,11 @@ private fun ResetLine(slot: Int, onChange: (ActionNote?) -> Unit) {
                 MessagesController.getInstance(slot).enableJoined = true
                 MessagesController.resetNotificationSettings(slot, MessagesController.getNotificationsSettings(slot)).apply()
                 MessagesStorage.getInstance(slot).updateMutedDialogsFiltersCounters()
-                onChange(ActionNote("通知设置已恢复默认"))
-            }.onFailure { onChange(ActionNote(failureText(it, "重置失败"), failed = true)) }
+                onChange(ActionNote(ExSettings.notificationSettingsResetToDefaults))
+            }.onFailure { onChange(ActionNote(failureText(it, ExSettings.resetFailed), failed = true)) }
             busy = false
         }
-    }, onDismiss = { asking = false }, dangerous = true) { Text("当前账号的通知设置和单独静音的会话都会恢复默认。") }
+    }, onDismiss = { asking = false }, dangerous = true) { Text(ExSettings.notificationSettingsAndPerChatMutes) }
 }
 
 /** What only counts when news does not come. */
@@ -286,16 +286,16 @@ private fun ResetLine(slot: Int, onChange: (ActionNote?) -> Unit) {
 private fun DiagnosisLines(reach: NotifyReach, onChange: (ActionNote?) -> Unit) {
     val context = LocalContext.current
     var open by rememberSaveable { mutableStateOf(false) }
-    SettingsLine("诊断", end = {
-        Icon(if (open) ExpressiveIcons.ArrowUp else ExpressiveIcons.ArrowDown, if (open) "收起" else "展开", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    SettingsLine(ExSettings.diagnostics, end = {
+        Icon(if (open) ExpressiveIcons.ArrowUp else ExpressiveIcons.ArrowDown, if (open) ExSettings.collapse else ExSettings.expand, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }) { open = !open }
     if (!open) return
-    SettingsLine("推送通道状态", about = reach.pushState)
-    SwitchLine("后台保活服务", reach.keepAlive, about = "对所有账号生效，系统可能限制运行时间") { onChange(saveBackgroundSetting(KEEP_ALIVE, it)) }
-    SwitchLine("后台网络连接", reach.connected, about = "对所有账号生效，可能增加耗电") { onChange(saveBackgroundSetting(BACKGROUND_CONNECTION, it)) }
-    if (reach.batterySaved) SettingsLine("电池优化", about = "系统会在省电时推迟通知", value = "去设置") { context.openBatteryPage() }
-    if (reach.restricted) SettingsLine("后台运行", about = "被系统限制，通知可能不及时", value = "去设置") { context.openSystemPage(context.appPage()) }
-    if (!reach.fullScreenCalls) SettingsLine("全屏来电", about = "系统没有允许，锁屏时来电只显示普通通知", value = "去设置") {
+    SettingsLine(ExSettings.pushChannelStatus, about = reach.pushState)
+    SwitchLine(ExSettings.backgroundKeepAliveService, reach.keepAlive, about = ExSettings.appliesToAllAccountsSystemMay) { onChange(saveBackgroundSetting(KEEP_ALIVE, it)) }
+    SwitchLine(ExSettings.backgroundNetworkConnection, reach.connected, about = ExSettings.appliesToAllAccountsMayIncrease) { onChange(saveBackgroundSetting(BACKGROUND_CONNECTION, it)) }
+    if (reach.batterySaved) SettingsLine(ExSettings.batteryOptimization, about = ExSettings.systemMayDelayNotificationsToSave, value = ExSettings.openSettings) { context.openBatteryPage() }
+    if (reach.restricted) SettingsLine(ExSettings.backgroundRunning, about = ExSettings.restrictedBySystemNotificationsMayBe, value = ExSettings.openSettings) { context.openSystemPage(context.appPage()) }
+    if (!reach.fullScreenCalls) SettingsLine(ExSettings.fullscreenIncomingCalls, about = ExSettings.systemPermissionDeniedCallsOnLock, value = ExSettings.openSettings) {
         context.openSystemPage(Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT", Uri.fromParts("package", context.packageName, null)), context.appPage())
     }
 }

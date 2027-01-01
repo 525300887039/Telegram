@@ -97,8 +97,8 @@ internal suspend fun sendGuardedRpc(
                         if (!isValid()) {
                             continuation.cancel()
                         } else if (error != null || response == null) {
-                            val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                            continuation.resumeWithException(IllegalStateException("$failLabel$detail，请重试。"))
+                            val detail = error?.text?.takeIf { it.isNotBlank() }?.let { "（${it}）" }.orEmpty()
+                            continuation.resumeWithException(IllegalStateException(ExGroup.pleaseTryAgain(failLabel, detail)))
                         } else {
                             continuation.resume(response)
                         }
@@ -114,34 +114,34 @@ internal suspend fun sendGuardedRpc(
 internal fun formatExpressiveRpcError(error: ExpressiveRpcException, fallback: String): String {
     val raw = error.rpcText
     return when {
-        raw.contains("USERNAME_NOT_OCCUPIED") -> "未找到该用户名对应的用户、群组或频道。"
-        raw.contains("USERNAME_OCCUPIED") -> "这个用户名已被占用。"
-        raw.contains("USERNAME_PURCHASE_AVAILABLE") -> "这个用户名要购买才能使用。"
-        raw.contains("USERNAME_INVALID") -> "这个用户名无效。"
-        raw.contains("FIRSTNAME_INVALID") -> "这个名字不能使用。"
-        raw.contains("ABOUT_TOO_LONG") -> "简介太长。"
-        raw.contains("CHANNELS_TOO_MUCH") -> "你加入或创建的频道/超级群数量已达上限。"
-        raw.contains("CHAT_TITLE_EMPTY") -> "名称不能为空。"
-        raw.contains("USER_PRIVACY_RESTRICTED") -> "对方隐私设置限制，暂无法邀请或添加。"
-        raw.contains("FRESH_RESET_AUTHORISATION_FORBIDDEN") -> "本设备登录不足 24 小时，暂时不能终止其他会话，请用登录更久的设备操作。"
+        raw.contains("USERNAME_NOT_OCCUPIED") -> ExGroup.noUserGroupOrChannelFound
+        raw.contains("USERNAME_OCCUPIED") -> ExGroup.thisUsernameIsAlreadyTaken
+        raw.contains("USERNAME_PURCHASE_AVAILABLE") -> ExGroup.thisUsernameMustBePurchasedTo
+        raw.contains("USERNAME_INVALID") -> ExGroup.thisUsernameIsInvalid
+        raw.contains("FIRSTNAME_INVALID") -> ExGroup.thisNameCannotBeUsed
+        raw.contains("ABOUT_TOO_LONG") -> ExGroup.bioIsTooLong
+        raw.contains("CHANNELS_TOO_MUCH") -> ExGroup.youHaveReachedTheMaximumNumber
+        raw.contains("CHAT_TITLE_EMPTY") -> ExGroup.nameCannotBeEmpty
+        raw.contains("USER_PRIVACY_RESTRICTED") -> ExGroup.restrictedByTheUserSPrivacy
+        raw.contains("FRESH_RESET_AUTHORISATION_FORBIDDEN") -> ExGroup.thisDeviceHasBeenLoggedIn
         waitAskedFor(raw) != null -> tooOftenText(waitAskedFor(raw)!!)
-        raw.isNotBlank() -> "$fallback（$raw）"
+        raw.isNotBlank() -> "${fallback}（${raw}）"
         else -> fallback
     }
 }
 
 internal suspend fun resolveUsernameSelection(account: DialogAccount, rawUsername: String): ChatSelection {
-    check(account.isCurrent()) { "当前账号已切换，请重试。" }
+    check(account.isCurrent()) { ExSettings.activeAccountSwitchedPleaseTryAgain }
     val clean = rawUsername.trim().removePrefix("@").trim()
-    require(clean.isNotEmpty()) { "请输入有效用户名。" }
+    require(clean.isNotEmpty()) { ExGroup.enterAValidUsername }
     val req = TLRPC.TL_contacts_resolveUsername().apply { username = clean }
     val res = sendExpressiveRpc(account.slot, req) as? TLRPC.TL_contacts_resolvedPeer
-        ?: error("解析用户名失败，请稍后重试。")
+        ?: error(ExGroup.failedToResolveUsernamePleaseTry)
     val controller = MessagesController.getInstance(account.slot)
     controller.putUsers(res.users, false)
     controller.putChats(res.chats, false)
     val dialogId = DialogObject.getPeerDialogId(res.peer)
-    check(dialogId != 0L) { "未找到对应的会话目标。" }
+    check(dialogId != 0L) { ExGroup.matchingChatTargetNotFound }
     val user = if (dialogId > 0) controller.getUser(dialogId) else null
     val chat = if (dialogId < 0) controller.getChat(-dialogId) else null
     val peerObj: TLObject? = user ?: chat
@@ -151,8 +151,8 @@ internal suspend fun resolveUsernameSelection(account: DialogAccount, rawUsernam
         chat != null && ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
         else -> PeerKind.Group
     }
-    val title = if (kind == PeerKind.Self) "收藏消息"
-    else DialogObject.getDialogTitle(peerObj).ifBlank { "@$clean" }
+    val title = if (kind == PeerKind.Self) Ex.savedMessages
+    else DialogObject.getDialogTitle(peerObj).ifBlank { "@${clean}" }
     val avatar = if (kind == PeerKind.Self) null else localAvatarFile(account.slot, peerObj)
     return ChatSelection(account, dialogId, title, kind, avatar)
 }
@@ -161,7 +161,7 @@ internal suspend fun resolveUsernameSelection(account: DialogAccount, rawUsernam
 @Composable
 internal fun FinishButton(busy: Boolean, button: @Composable () -> Unit) = ChatBarTools {
     if (busy) Box(Modifier.size(48.dp), Alignment.Center) {
-        CircularProgressIndicator(Modifier.size(22.dp).semantics { contentDescription = "正在处理" }, strokeWidth = 2.5.dp)
+        CircularProgressIndicator(Modifier.size(22.dp).semantics { contentDescription = ExGroup.processing }, strokeWidth = 2.5.dp)
     } else button()
 }
 
@@ -218,18 +218,18 @@ internal fun NewChatButton(account: DialogAccount, onPickContact: (() -> Unit)?,
             containerColor = MaterialTheme.colorScheme.primaryContainer,
             contentColor = MaterialTheme.colorScheme.onPrimaryContainer
         ) {
-            Icon(ExpressiveIcons.EditSquare, contentDescription = "新建聊天", modifier = Modifier.size(22.dp))
+            Icon(ExpressiveIcons.EditSquare, contentDescription = ExGroup.newChat, modifier = Modifier.size(22.dp))
         }
         PageMenu(open, { open = false }) {
-            if (onPickContact != null) item("选择联系人", ExpressiveIcons.Contacts, onPickContact)
-            item("新建群组", ExpressiveIcons.Chat) { onNew(ExpressiveDestination.CreateGroup(account)) }
-            item("新建频道", ExpressiveIcons.Channel) { onNew(ExpressiveDestination.CreateChannel(account)) }
-            item("添加联系人", ExpressiveIcons.Add) { onNew(ExpressiveDestination.AddContact(account)) }
+            if (onPickContact != null) item(ExGroup.selectContacts, ExpressiveIcons.Contacts, onPickContact)
+            item(ExGroup.newGroup, ExpressiveIcons.Chat) { onNew(ExpressiveDestination.CreateGroup(account)) }
+            item(ExGroup.newChannel, ExpressiveIcons.Channel) { onNew(ExpressiveDestination.CreateChannel(account)) }
+            item(ExProfile.addContact, ExpressiveIcons.Add) { onNew(ExpressiveDestination.AddContact(account)) }
         }
     }
 }
 
-private fun checkSameAccount(account: DialogAccount) = check(account.isCurrent()) { "当前账号状态已变化，请返回重试。" }
+private fun checkSameAccount(account: DialogAccount) = check(account.isCurrent()) { ExGroup.accountStateChangedPleaseGoBack }
 
 private suspend fun createChannel(account: DialogAccount, name: String, about: String, broadcast: Boolean): ChatSelection {
     checkSameAccount(account)
@@ -243,7 +243,7 @@ private suspend fun createChannel(account: DialogAccount, name: String, about: S
     controller.processUpdates(updates, false)
     controller.putUsers(updates.users, false)
     controller.putChats(updates.chats, false)
-    val chat = checkNotNull(updates.chats.firstOrNull()) { "没有收到新会话的信息，请先到会话列表里看看。" }
+    val chat = checkNotNull(updates.chats.firstOrNull()) { ExGroup.didnTReceiveNewChatInfo }
     return ChatSelection(account, -chat.id, chat.title?.takeIf { it.isNotBlank() } ?: name, if (broadcast) PeerKind.Channel else PeerKind.Group)
 }
 
@@ -268,9 +268,9 @@ private suspend fun inviteMembers(slot: Int, chatId: Long, members: List<Long>):
     val updates = (answer as? TLRPC.TL_messages_invitedUsers)?.updates ?: answer as? TLRPC.Updates
     updates?.let { controller.processUpdates(it, false) }
     val missing = (answer as? TLRPC.TL_messages_invitedUsers)?.missing_invitees?.size ?: 0
-    if (missing > 0) "群组已创建，另有 ${missing} 位成员因隐私设置无法直接邀请，可稍后发送邀请链接。" else null
+    if (missing > 0) ExGroup.groupCreatedMembersCouldnTBe(missing) else null
 } catch (e: Exception) {
-    "群组已创建，但部分成员未能加入：" + failureText(e, "邀请失败")
+    ExGroup.groupCreatedButSomeMembersCouldn + failureText(e, ExGroup.inviteFailed)
 }
 
 @Composable
@@ -288,8 +288,8 @@ internal fun ExpressiveCreateChannelScreen(account: DialogAccount, onCreated: (C
 @Composable
 private fun NameAndAbout(name: String, onName: (String) -> Unit, about: String, onAbout: (String) -> Unit, enabled: Boolean) =
     Column(Modifier.padding(horizontal = PAGE_EDGE), Arrangement.spacedBy(8.dp)) {
-        FormField("名称", name, { onName(it.take(128)) }, readyToType(), enabled, keyboard = KeyboardOptions(imeAction = ImeAction.Next))
-        FormField("简介（可选）", about, { onAbout(it.take(255)) }, enabled = enabled, lines = 3)
+        FormField(ExGroup.name, name, { onName(it.take(128)) }, readyToType(), enabled, keyboard = KeyboardOptions(imeAction = ImeAction.Next))
+        FormField(ExGroup.bioOptional, about, { onAbout(it.take(255)) }, enabled = enabled, lines = 3)
     }
 
 /** Without [contacts] they are still on their way. The group can be made without them. */
@@ -307,7 +307,7 @@ internal fun CreateGroupPage(
     val people = remember(contacts, chosen) { contacts.orEmpty().associateBy { it.userId }.let { known -> chosen.mapNotNull(known::get) } }
     val found = remember(contacts, query) { findContacts(contacts.orEmpty(), query) }
     FinishButton(task.busy) {
-        TextButton({ task.run("创建群组失败") { onCreated(create(name.trim(), about.trim(), people.map { it.userId })); null } }, enabled = name.isNotBlank()) { Text(Ex.create) }
+        TextButton({ task.run(ExGroup.failedToCreateGroup) { onCreated(create(name.trim(), about.trim(), people.map { it.userId })); null } }, enabled = name.isNotBlank()) { Text(Ex.create) }
     }
     PageTaskNote(task)
     val position = rememberLazyListState()
@@ -316,19 +316,19 @@ internal fun CreateGroupPage(
         item("group") { NameAndAbout(name, { name = it }, about, { about = it }, enabled = !task.busy) }
         when {
             contacts == null -> item("loading") { PageLoading() }
-            contacts.isEmpty() -> item("none") { PageNote("还没有联系人，建好后可以用链接邀请。") }
+            contacts.isEmpty() -> item("none") { PageNote(ExGroup.noContactsYetYouCanInvite) }
             else -> {
                 item("members") {
                     Column(Modifier.padding(top = 12.dp, bottom = 6.dp), Arrangement.spacedBy(8.dp)) {
                         Row(Modifier.padding(horizontal = PAGE_EDGE), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                            Text("成员", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-                            if (people.isNotEmpty()) Text("已选 ${people.size} 人", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(ExProfile.members, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                            if (people.isNotEmpty()) Text(ExGroup.selected(people.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         if (people.isNotEmpty()) ChosenNames(people.map { it.name }, enabled = !task.busy) { chosen = chosen - people[it].userId }
                         SearchField(query, { query = it }, Modifier.padding(horizontal = PAGE_EDGE))
                     }
                 }
-                if (found.isEmpty()) item("nobody") { PageNote("没有匹配的联系人") }
+                if (found.isEmpty()) item("nobody") { PageNote(ExGroup.noMatchingContacts) }
                 items(found, key = { it.userId }) { contact ->
                     val picked = contact.userId in chosen
                     Box(Modifier.padding(horizontal = 6.dp)) {
@@ -349,7 +349,7 @@ internal fun CreateChannelPage(create: suspend (name: String, about: String) -> 
     var about by rememberSaveable { mutableStateOf("") }
     val task = rememberPageTask()
     FinishButton(task.busy) {
-        TextButton({ task.run("创建频道失败") { onCreated(create(name.trim(), about.trim())); null } }, enabled = name.isNotBlank()) { Text(Ex.create) }
+        TextButton({ task.run(ExGroup.failedToCreateChannel) { onCreated(create(name.trim(), about.trim())); null } }, enabled = name.isNotBlank()) { Text(Ex.create) }
     }
     PageTaskNote(task)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
@@ -380,9 +380,9 @@ private fun ownCountryCode(account: DialogAccount): String {
 private suspend fun addByNumber(account: DialogAccount, number: String, first: String, last: String): ChatSelection {
     checkSameAccount(account)
     val answer = sendExpressiveRpc(account.slot, TLRPC.TL_contacts_importContacts().apply {
-        contacts.add(TLRPC.TL_inputPhoneContact().apply { client_id = System.currentTimeMillis(); phone = "+$number"; first_name = first; last_name = last })
+        contacts.add(TLRPC.TL_inputPhoneContact().apply { client_id = System.currentTimeMillis(); phone = "+${number}"; first_name = first; last_name = last })
     }) as TLRPC.TL_contacts_importedContacts
-    val user = checkNotNull(answer.users.firstOrNull()) { "这个号码没有注册 Telegram，或者对方不让别人用手机号找到自己。" }
+    val user = checkNotNull(answer.users.firstOrNull()) { ExGroup.thisNumberIsnTRegisteredOn }
     MessagesController.getInstance(account.slot).putUsers(answer.users, false)
     ContactsController.getInstance(account.slot).loadContacts(false, 0)
     val name = ContactsController.formatName(user.first_name, user.last_name).trim().ifBlank { first }
@@ -399,8 +399,8 @@ private suspend fun addByUsername(account: DialogAccount, username: String): Cha
 }
 
 private enum class AddContactBy(val label: String) {
-    Number("手机号"),
-    Username("用户名")
+    Number(ExGroup.phoneNumber),
+    Username(ExProfile.username)
 }
 
 @Composable
@@ -419,7 +419,7 @@ internal fun AddContactPage(
     onOpen: (ChatSelection) -> Unit
 ) {
     var way by rememberSaveable { mutableStateOf(AddContactBy.Number) }
-    var phone by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf("+$code ".let { TextFieldValue(it, TextRange(it.length)) }) }
+    var phone by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf("+${code} ".let { TextFieldValue(it, TextRange(it.length)) }) }
     var first by rememberSaveable { mutableStateOf("") }
     var last by rememberSaveable { mutableStateOf("") }
     var username by rememberSaveable { mutableStateOf("") }
@@ -427,7 +427,7 @@ internal fun AddContactPage(
     val number = fullPhoneNumber(phone.text, code)
     val ready = if (way == AddContactBy.Number) number.length >= 6 && first.isNotBlank() else username.isNotEmpty()
     fun add() {
-        if (ready) task.run("添加联系人失败") { onOpen(if (way == AddContactBy.Number) byNumber(number, first.trim(), last.trim()) else byUsername(username)); null }
+        if (ready) task.run(ExGroup.failedToAddContact) { onOpen(if (way == AddContactBy.Number) byNumber(number, first.trim(), last.trim()) else byUsername(username)); null }
     }
     FinishButton(task.busy) { TextButton(::add, enabled = ready) { Text(Ex.add) } }
     PageTaskNote(task)
@@ -440,15 +440,15 @@ internal fun AddContactPage(
         if (way == AddContactBy.Number) {
             OutlinedTextField(
                 phone, { next -> phone = next.copy(text = next.text.filter { it.isDigit() || it in "+-() " }.take(24)) }, readyToType().fillMaxWidth(),
-                enabled = !task.busy, label = { Text("手机号") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+                enabled = !task.busy, label = { Text(ExGroup.phoneNumber) }, singleLine = true, shape = RoundedCornerShape(16.dp),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next)
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FormField("名字", first, { first = it.take(64) }, Modifier.weight(1f), !task.busy, keyboard = KeyboardOptions(imeAction = ImeAction.Next))
-                FormField("姓氏（可选）", last, { last = it.take(64) }, Modifier.weight(1f), !task.busy, keyboard = KeyboardOptions(imeAction = ImeAction.Done), onDone = ::add)
+                FormField(ExProfile.firstName, first, { first = it.take(64) }, Modifier.weight(1f), !task.busy, keyboard = KeyboardOptions(imeAction = ImeAction.Next))
+                FormField(ExProfile.lastNameOptional, last, { last = it.take(64) }, Modifier.weight(1f), !task.busy, keyboard = KeyboardOptions(imeAction = ImeAction.Done), onDone = ::add)
             }
         } else FormField(
-            "用户名", username, { username = it.trim().removePrefix("@").take(32) }, readyToType(), !task.busy, prefix = "@",
+            ExProfile.username, username, { username = it.trim().removePrefix("@").take(32) }, readyToType(), !task.busy, prefix = "@",
             keyboard = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done), onDone = ::add
         )
     }

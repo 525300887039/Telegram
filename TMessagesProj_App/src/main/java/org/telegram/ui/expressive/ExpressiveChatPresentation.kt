@@ -146,15 +146,15 @@ internal fun formatChatDatePill(epochSec: Int): String {
     val msgYear = msg.get(Calendar.YEAR)
     val nowDay = now.get(Calendar.DAY_OF_YEAR)
     val msgDay = msg.get(Calendar.DAY_OF_YEAR)
-    if (nowYear == msgYear && nowDay == msgDay) return "今天"
+    if (nowYear == msgYear && nowDay == msgDay) return ExChat.today
     val yesterday = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
-    if (yesterday.get(Calendar.YEAR) == msgYear && yesterday.get(Calendar.DAY_OF_YEAR) == msgDay) return "昨天"
+    if (yesterday.get(Calendar.YEAR) == msgYear && yesterday.get(Calendar.DAY_OF_YEAR) == msgDay) return Ex.yesterday
     val month = msg.get(Calendar.MONTH) + 1
     val day = msg.get(Calendar.DAY_OF_MONTH)
     return if (nowYear == msgYear) {
-        String.format(Locale.ROOT, "%d月%d日", month, day)
+        String.format(Locale.ROOT, ExChat.str2, month, day)
     } else {
-        String.format(Locale.ROOT, "%d年%d月%d日", msgYear, month, day)
+        String.format(Locale.ROOT, ExChat.str, msgYear, month, day)
     }
 }
 
@@ -312,13 +312,13 @@ private fun AlbumMediaTile(
             .clip(RoundedCornerShape(8.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             // The pictures cover the bubble, so they also pass its long press on.
-            .combinedClickable(onClickLabel = "打开相册媒体", onLongClick = onHold) { onOpenItem(message.id) },
+            .combinedClickable(onClickLabel = ExChat.openAlbumMedia, onLongClick = onHold) { onOpenItem(message.id) },
         contentAlignment = Alignment.Center
     ) {
         if (bitmap != null) {
             Image(
                 bitmap = bitmap,
-                contentDescription = media?.title ?: "相册图片",
+                contentDescription = media?.title ?: ExChat.albumPhoto,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop
             )
@@ -335,7 +335,7 @@ private fun AlbumMediaTile(
                     modifier = Modifier.size(22.dp)
                 )
                 if (maskedTile) Text(
-                    text = if (message.secretMediaTtlSeconds > 0) "阅后即焚 · 点按查看" else "剧透内容 · 点按查看",
+                    text = if (message.secretMediaTtlSeconds > 0) ExChat.selfDestructingTapToView else ExChat.spoilerTapToView,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -362,7 +362,7 @@ private fun AlbumMediaTile(
                         modifier = Modifier.size(12.dp)
                     )
                     Text(
-                        text = media.detail.substringBefore(" · ").ifBlank { "视频" },
+                        text = media.detail.substringBefore(" · ").ifBlank { ExChat.video },
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White,
                         maxLines = 1

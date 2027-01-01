@@ -94,9 +94,9 @@ internal fun slowmodeRemainingSeconds(
     return (nextSendDate - currentTimeSeconds).coerceAtLeast(0)
 }
 
-internal fun formatSlowmodeNotice(remainingSeconds: Int, actionLabel: String = "发送"): String? =
+internal fun formatSlowmodeNotice(remainingSeconds: Int, actionLabel: String = Ex.send): String? =
     if (remainingSeconds <= 0) null
-    else "慢速模式冷却中，请 ${formatTtlDuration(remainingSeconds)} 后再$actionLabel。"
+    else ExChat.slowModeActivePleaseWaitBefore(formatTtlDuration(remainingSeconds), actionLabel)
 
 /** P1-4: media captions follow the server caption limit (1024 default / 4096 premium). */
 internal fun serverCaptionLimit(slot: Int): Int =
@@ -110,10 +110,10 @@ internal fun mergeNativeDraft(
     native: NativeDraft,
     allowPlainTextFallback: Boolean = false
 ): LocalChatDraft {
-    check(native.simple || allowPlainTextFallback) { "云端草稿带有格式、引用或其他内容，不能直接放进来。" }
-    check(local.replyId == 0 || native.replyId == 0 || local.replyId == native.replyId) { "两份草稿回复不同消息，已保留双方内容。" }
+    check(native.simple || allowPlainTextFallback) { ExChat.cloudDraftContainsFormattingQuotesOr }
+    check(local.replyId == 0 || native.replyId == 0 || local.replyId == native.replyId) { ExChat.theTwoDraftsReplyToDifferent }
     val text = if (local.text.isBlank() || local.text == native.text) native.text else if (native.text.isBlank()) local.text else local.text + "\n\n" + native.text
-    check(text.length <= 4096) { "合并后超过 4096 字符，已保留双方内容。" }
+    check(text.length <= 4096) { ExChat.combinedTextExceeds4096CharactersBoth }
     return local.copy(text = text, replyId = if (local.replyId != 0) local.replyId else native.replyId)
 }
 
@@ -133,10 +133,10 @@ internal data class SendOptions(
 }
 
 internal enum class SchedulePreset(val label: String) {
-    In10Min("10 分钟后"),
-    In1Hour("1 小时后"),
-    Tonight21("今晚 21:00"),
-    Tomorrow9("明天 09:00")
+    In10Min(ExChat.in10Minutes),
+    In1Hour(ExChat.in1Hour),
+    Tonight21(ExChat.tonight2100),
+    Tomorrow9(ExChat.tomorrow0900)
 }
 
 internal fun computeScheduleEpochSeconds(
@@ -173,7 +173,7 @@ internal fun computeScheduleEpochSeconds(
 }
 
 internal fun ChatKey.requireSupportedSchedule(options: SendOptions) {
-    if (options.scheduleDate != 0 && isSecretDialog(dialogId)) throw NotSubmitted("私密聊天不支持定时发送，请改为立即发送。")
+    if (options.scheduleDate != 0 && isSecretDialog(dialogId)) throw NotSubmitted(ExChat.secretChatsDonTSupportScheduled)
 }
 
 internal fun validateScheduleDate(scheduleDate: Int, nowSeconds: Int): String? {
@@ -181,8 +181,8 @@ internal fun validateScheduleDate(scheduleDate: Int, nowSeconds: Int): String? {
     val minAllowed = nowSeconds.toLong() + 60L
     val maxAllowed = nowSeconds.toLong() + 365L * 86_400L
     return when {
-        scheduleDate.toLong() < minAllowed -> "定时发送时间至少需在 1 分钟之后。"
-        scheduleDate.toLong() > maxAllowed -> "定时发送时间不能超过 365 天。"
+        scheduleDate.toLong() < minAllowed -> ExChat.scheduledTimeMustBeAtLeast
+        scheduleDate.toLong() > maxAllowed -> ExChat.scheduledTimeCannotBeMoreThan
         else -> null
     }
 }
@@ -196,7 +196,7 @@ internal class ChatBusiness(
     val permission: () -> String?,
     val send: suspend (LocalChatDraft, String, NativeDraft) -> Unit,
     val retry: suspend (CachedMessage) -> Unit,
-    val destination: () -> String = { "当前测试会话" },
+    val destination: () -> String = { ExChat.currentTestChat },
     val mediaPermission: (MediaKind) -> String? = { permission() },
     val syncNativeDraft: ((String, Int) -> Unit)? = null,
     val clearNativeDraft: (() -> Unit)? = null,
@@ -259,39 +259,39 @@ internal class ChatBusiness(
     }
 
     fun checkDraft(expected: NativeDraft) {
-        check(readDraft() == expected) { "云端草稿已变化，请重新核对。" }
+        check(readDraft() == expected) { ExChat.cloudDraftChangedPleaseCheckAgain }
     }
 }
 
 internal fun nativeSendRestriction(key: ChatKey, kind: MediaKind? = null, metadata: PermissionMetadata? = null): String? {
-    if (!key.account.isCurrent()) return "账号已退出或重新登录，请重新打开会话。"
-    if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) return "请先解锁 Telegram。"
-    if (UserConfig.selectedAccount != key.account.slot) return "请先在 Telegram 主界面切换到此账号，再发送。"
+    if (!key.account.isCurrent()) return ExChat.accountLoggedOutOrReAuthenticated
+    if (SharedConfig.appLocked || SharedConfig.isWaitingForPasscodeEnter) return ExChat.pleaseUnlockTelegramFirst
+    if (UserConfig.selectedAccount != key.account.slot) return ExChat.switchToThisAccountInTelegram
     val controller = MessagesController.getInstance(key.account.slot)
     val target = PermissionTarget(key, controller.permissionLoginGeneration)
     if (metadata?.target != null) {
-        if (metadata.target != target) return "账号或会话已变化，请重新打开。"
+        if (metadata.target != target) return ExChat.accountOrChatChangedPleaseReopen
         if (!accountConnected(key.account.slot)) return CHAT_PERMISSION_WAITING
     }
     if (needsPermissionCheck(target)) return CHAT_PERMISSION_CHECKING
     if (isSecretDialog(key.dialogId)) return secretChatRestriction(secretChatState(secretChatOf(key.account.slot, key.dialogId)))
-    if (!DialogObject.isUserDialog(key.dialogId) && !DialogObject.isChatDialog(key.dialogId)) return "此会话暂不支持发送。"
-    if (controller.blockePeers.indexOfKey(key.dialogId) >= 0) return "此会话已被屏蔽，请先解除屏蔽后再发送。"
+    if (!DialogObject.isUserDialog(key.dialogId) && !DialogObject.isChatDialog(key.dialogId)) return ExChat.sendingIsnTSupportedInThis
+    if (controller.blockePeers.indexOfKey(key.dialogId) >= 0) return ExChat.thisChatIsBlockedUnblockIt
     if (key.dialogId > 0) {
-        val user = controller.getUser(key.dialogId) ?: return "用户资料尚未加载。"
-        if (UserObject.isDeleted(user) || user is TLRPC.TL_userEmpty) return "用户已不可用。"
+        val user = controller.getUser(key.dialogId) ?: return ExProfile.userInfoIsNotLoadedYet
+        if (UserObject.isDeleted(user) || user is TLRPC.TL_userEmpty) return ExChat.userIsNoLongerAvailable
         val current = controller.getUserFull(key.dialogId)?.takeIf { it.id == key.dialogId }
         val full = if (metadata == null) current else metadata.fullFor(key.dialogId, current)
-        if (key.dialogId != key.account.userId && full == null) return "发送权限资料尚未加载。"
+        if (key.dialogId != key.account.userId && full == null) return ExChat.sendPermissionsAreNotLoadedYet
         val premium = UserConfig.getInstance(key.account.slot).isPremium
         userFullRestriction(full, current, premium)?.let { return it }
         if (!premium && (user.contact_require_premium || DialogObject.isPremiumBlocked(controller.isUserContactBlocked(key.dialogId, true))))
-            return "对方仅接收联系人或 Telegram Premium 用户的消息。"
-        if (user.bot && key.topicId != 0L) return "当前独立版暂不支持机器人话题内发送。"
+            return ExChat.thisUserOnlyAcceptsMessagesFrom
+        if (user.bot && key.topicId != 0L) return ExChat.sendingInBotTopicsIsnT
     } else {
-        val chat = controller.getChat(-key.dialogId) ?: return "群组资料尚未加载。"
-        val full = controller.getChatFull(chat.id) ?: return "发送权限资料尚未加载。"
-        if (full.blocked) return "此会话已被屏蔽，请先解除屏蔽后再发送。"
+        val chat = controller.getChat(-key.dialogId) ?: return ExGroup.groupInfoIsNotLoadedYet
+        val full = controller.getChatFull(chat.id) ?: return ExChat.sendPermissionsAreNotLoadedYet
+        if (full.blocked) return ExChat.thisChatIsBlockedUnblockIt
         // The group behind a channel takes comments from everybody, unless it asks them to join first (canSendMessages).
         val commenting = key.isCommentThread && chat.left && !chat.kicked && !chat.deactivated
         if (ChatObject.isNotInChat(chat) && !commenting || !ChatObject.canSendMessages(chat) || !(when (kind) {
@@ -304,39 +304,39 @@ internal fun nativeSendRestriction(key: ChatKey, kind: MediaKind? = null, metada
                 MediaKind.Poll, MediaKind.Todo -> ChatObject.canSendPolls(chat)
                 else -> ChatObject.canSendPlain(chat)
             }) ||
-            ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.canPost(chat)) return "当前没有发送${kind ?: "文字"}的权限。"
-        if (ChatObject.isMonoForum(chat)) return "当前独立版暂不支持频道私信发送。"
+            ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.canPost(chat)) return ExChat.youDonTHavePermissionTo2(kind ?: ExChat.text)
+        if (ChatObject.isMonoForum(chat)) return ExChat.sendingToChannelDirectMessagesIsn
         val remaining = slowmodeRemainingSeconds(
             slowmodeEnabled = chat.slowmode_enabled,
             isAdmin = ChatObject.hasAdminRights(chat),
             nextSendDate = full.slowmode_next_send_date,
             currentTimeSeconds = ConnectionsManager.getInstance(key.account.slot).currentTime
         )
-        formatSlowmodeNotice(remaining, "发送")?.let { return it }
-        if (ChatObject.isForum(chat) && key.topicId == 0L && !key.isCommentThread) return "请先选择具体话题。"
+        formatSlowmodeNotice(remaining, Ex.send)?.let { return it }
+        if (ChatObject.isForum(chat) && key.topicId == 0L && !key.isCommentThread) return ExChat.pleaseSelectASpecificTopicFirst
         if (key.topicId != 0L && !key.isCommentThread) {
-            val topic = controller.topicsController.findTopic(chat.id, key.topicId) ?: return "话题资料尚未加载。"
-            if (topic.closed || topic.hidden) return "该话题已关闭或隐藏，暂无法发送消息。"
+            val topic = controller.topicsController.findTopic(chat.id, key.topicId) ?: return ExChat.topicInfoIsnTLoadedYet
+            if (topic.closed || topic.hidden) return ExChat.thisTopicIsClosedOrHidden
         }
         // The helper uses this same loaded send-as profile; show its identity in the confirmation below.
-        if (full.default_send_as != null && controller.getInputPeer(full.default_send_as) == null) return "发送身份尚未加载。"
+        if (full.default_send_as != null && controller.getInputPeer(full.default_send_as) == null) return ExChat.sendAsIdentityIsNotLoaded
     }
     val stars = maxOf(
         controller.getSendPaidMessagesStars(key.dialogId),
         DialogObject.getMessagesStarsPrice(controller.isUserContactBlocked(key.dialogId, true))
     )
-    if (stars > 0) return "此会话发送消息需支付 $stars Stars，当前独立版暂不支持付费消息确认。"
-    val peer = controller.inputPeerOrNull(key.dialogId) ?: return "会话地址尚未加载。"
+    if (stars > 0) return ExChat.sendingToThisChatCostsStars2(stars)
+    val peer = controller.inputPeerOrNull(key.dialogId) ?: return ExChat.chatPeerIsNotLoadedYet
     return null
 }
 
 /** Only an independent fallback is combined with the live controller. A superseded snapshot has no veto. */
 internal fun userFullRestriction(fetched: TLRPC.UserFull?, current: TLRPC.UserFull?, premium: Boolean): String? {
     val snapshots = listOfNotNull(fetched, current)
-    if (snapshots.any { it.blocked }) return "此用户已被屏蔽，请先解除屏蔽后再发送。"
-    if (!premium && snapshots.any { it.contact_require_premium }) return "对方仅接收联系人或 Telegram Premium 用户的消息。"
+    if (snapshots.any { it.blocked }) return ExChat.thisUserIsBlockedUnblockThem
+    if (!premium && snapshots.any { it.contact_require_premium }) return ExChat.thisUserOnlyAcceptsMessagesFrom
     val paidStars = snapshots.maxOfOrNull { it.send_paid_messages_stars } ?: 0L
-    if (paidStars > 0) return "此会话发送消息需支付 $paidStars Stars，当前独立版暂不支持付费发送。"
+    if (paidStars > 0) return ExChat.sendingToThisChatCostsStars(paidStars)
     return null
 }
 
@@ -363,13 +363,13 @@ internal fun buildCommentThreadRootPlaceholder(dialogId: Long, rootId: Int, peer
 
 /** The identity and login checked before any suspension also travel through native media preparation. */
 internal fun ChatKey.outgoingArguments(current: (() -> Boolean)? = null): SendMessageChatArguments {
-    check(account.isActive()) { "账号或锁定状态已变化。" }
+    check(account.isActive()) { ExGroup.accountOrLockStateChanged }
     val controller = MessagesController.getInstance(account.slot)
     val chat = if (dialogId < 0) controller.getChat(-dialogId) else null
     val sender = if (chat != null && ChatObject.isChannel(chat)) {
-        val full = checkNotNull(controller.getChatFull(chat.id)) { "发送身份尚未加载。" }
+        val full = checkNotNull(controller.getChatFull(chat.id)) { ExChat.sendAsIdentityIsNotLoaded }
         val id = ChatObject.getSendAsPeerId(chat, full, true)
-        check(id == account.userId || id < 0 && ChatObject.isChannel(controller.getChat(-id))) { "发言身份尚未加载。" }
+        check(id == account.userId || id < 0 && ChatObject.isChannel(controller.getChat(-id))) { ExChat.sendAsIdentityIsnTLoaded }
         id
     } else 0L
     return SendMessageChatArguments.Builder().apply {
@@ -441,7 +441,7 @@ internal fun nativeChatBusiness(
         val allowNegativeReply = isSecretDialog(key.dialogId)
         return loadCachedMessage(key, draft.replyId)
             ?.takeIf { it.replyable && (it.id > 0 || (allowNegativeReply && it.id < 0 && it.sendState == 0)) }?.source
-            ?: error("回复源已不可用，草稿已保留；请取消回复后重试。")
+            ?: error(ExChat.replyTargetIsNoLongerAvailable)
     }
     fun checkSentKind(params: SendMessagesHelper.SendMessageParams) {
         check(Looper.myLooper() == Looper.getMainLooper())
@@ -450,7 +450,7 @@ internal fun nativeChatBusiness(
     }
     suspend fun dispatchWithOptions(draft: LocalChatDraft, token: String, expected: NativeDraft, options: SendOptions) {
         val attachments = draft.allAttachments
-        val arguments = try { key.outgoingArguments() } catch (e: IllegalStateException) { throw NotSubmitted(failureText(e, "没有发送")) }
+        val arguments = try { key.outgoingArguments() } catch (e: IllegalStateException) { throw NotSubmitted(failureText(e, ExChat.notSent)) }
         key.requireSupportedSchedule(options)
         val helper = SendMessagesHelper.getInstance(key.account.slot)
         var refusedFirst = false
@@ -465,25 +465,25 @@ internal fun nativeChatBusiness(
             if (attachments.isEmpty()) checkCurrent() else photos.restriction(attachments, ::restriction)?.let { error(it) }
             val reply = loadReplySource(draft)
             val top = resolveThreadTopMessage(key)
-            check(key.topicId == 0L || top?.id?.toLong() == key.topicId) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
-            check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "云端草稿已变化，请重新核对。" }
+            check(key.topicId == 0L || top?.id?.toLong() == key.topicId) { ExMedia.topicStarterMessageIsnTCached }
+            check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { ExChat.cloudDraftChangedPleaseCheckAgain }
             val messages = if (attachments.isEmpty()) listOf(textSendParams(key, draft, reply, top, token, options))
                 else prepareOutgoingMedia(ApplicationLoader.applicationContext, key, draft, token, reply, top, options, photos.files, uploads)
             check(key.sendableAtOnce(messages)) {
-                "慢速模式下一次只能发送一条消息，这些附件要分成几条，请分开发送。"
+                ExChat.inSlowModeOnlyOneMessage
             }
             if (attachments.isNotEmpty()) {
-                check(messages.size == attachments.size) { "附件已变化，请重新核对。" }
+                check(messages.size == attachments.size) { ExChat.attachmentsChangedPleaseCheckAgain }
                 messages.forEachIndexed { index, message ->
                     val kind = MediaKind.fromLabel(message.params["expressive_media_kind"])
                     check(photos.matchesPreparedPhoto(attachments[index], kind, message.sendingHighQuality)) {
-                        "图片发送格式已变化，请重新核对。"
+                        ExChat.photoSendFormatChangedPleaseCheck
                     }
                 }
             }
             messages.forEach(::checkSentKind)
-            check(sender == sendAsId()) { "发送身份已变化，请重新确认。" }
-            check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { "云端草稿已变化，请重新核对。" }
+            check(sender == sendAsId()) { ExChat.sendAsIdentityChangedPleaseConfirm }
+            check(options.keepDraft || nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) == expected) { ExChat.cloudDraftChangedPleaseCheckAgain }
             return messages.onEach { message ->
                 message.sendMessageChatArguments = arguments
                 options.beforeEnqueue?.let { checkpoint ->
@@ -500,18 +500,18 @@ internal fun nativeChatBusiness(
         val uploads = UploadPhotoFiles()
         val prepared = try { uploads.prepare(::prepare) }
         catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-        catch (error: Exception) { throw NotSubmitted(failureText(error, "没有发送")) }
+        catch (error: Exception) { throw NotSubmitted(failureText(error, ExChat.notSent)) }
         // Only a refused first standalone checkpoint proves that no member has reached storage or upload.
         if (!helper.sendPreparedMessages(prepared)) {
             if (refusedFirst) {
                 uploads.release()
-                throw NotSubmitted("未能保存发送记录，已保留草稿。请检查剩余空间。")
+                throw NotSubmitted(ExChat.couldnTSaveSendLogDraft)
             }
-            error("发送中断，请核对原消息状态。")
+            error(ExChat.sendingInterruptedPleaseVerifyTheOriginal)
         }
     }
     return ChatBusiness(
-        readDraft = { check(key.account.isCurrent()) { "账号已变化。" }; nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) },
+        readDraft = { check(key.account.isCurrent()) { ExChat.accountChanged }; nativeDraftSnapshot(data.getDraft(key.dialogId, key.topicId)) },
         permission = { restriction() },
         permissionState = permissions,
         send = { draft, token, expected -> dispatchWithOptions(draft, token, expected, SendOptions()) },
@@ -527,31 +527,31 @@ internal fun nativeChatBusiness(
         },
         retry = { message ->
             checkCurrent(MediaKind.fromLabel(message.source?.params?.get("expressive_media_kind")) ?: message.media?.kind)
-            check(!SendMessagesHelper.getInstance(key.account.slot).isSendingMessage(message.id)) { "原消息已在发送中。" }
+            check(!SendMessagesHelper.getInstance(key.account.slot).isSendingMessage(message.id)) { ExChat.originalMessageIsStillSending }
             // Re-read immediately before retry. Reuse the original id/random_id via Telegram's retry path.
             val fresh = loadCachedMessage(key, message.id)
             checkCurrent(MediaKind.fromLabel(fresh?.source?.params?.get("expressive_media_kind")) ?: fresh?.media?.kind)
-            check(fresh != null && fresh.source != null && sameOutgoingSubmission(message, fresh, MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) { "原消息或发送标识已变化，请刷新后核对。" }
-            check(!SendMessagesHelper.getInstance(key.account.slot).isSendingMessage(message.id)) { "原消息已在发送中。" }
+            check(fresh != null && fresh.source != null && sameOutgoingSubmission(message, fresh, MessageObject.MESSAGE_SEND_STATE_SEND_ERROR)) { ExChat.originalMessageOrSendIdChanged }
+            check(!SendMessagesHelper.getInstance(key.account.slot).isSendingMessage(message.id)) { ExChat.originalMessageIsStillSending }
             val source = fresh.source
             source.params?.get("expressive_sender")?.let { sender ->
-                check(sender.toLongOrNull() == key.outgoingArguments().confirmedSenderId) { "发言身份已变化，请切回原身份再重试。" }
+                check(sender.toLongOrNull() == key.outgoingArguments().confirmedSenderId) { ExChat.sendAsIdentityChangedSwitchBack }
             }
-            check(SendMessagesHelper.getInstance(key.account.slot).retrySendMessage(MessageObject(key.account.slot, source, false, false), false, 0)) { "原消息重试失败，请检查网络或重新发送。" }
+            check(SendMessagesHelper.getInstance(key.account.slot).retrySendMessage(MessageObject(key.account.slot, source, false, false), false, 0)) { ExChat.retryFailedCheckYourConnectionOr }
         },
         mediaPermission = { restriction(it) },
         destination = {
             if (isSecretDialog(key.dialogId)) {
                 val sender = DialogObject.getDialogTitle(controller.getUser(key.account.userId))
-                "${sender.ifBlank { "账号 ${key.account.slot + 1}" }} → ${secretChatTitle(key.account.slot, key.dialogId)}"
+                "${sender.ifBlank { ExSettings.account(key.account.slot + 1) }} → ${secretChatTitle(key.account.slot, key.dialogId)}"
             } else {
                 val chat = if (key.dialogId < 0) controller.getChat(-key.dialogId) else null
                 val recipient = DialogObject.getDialogTitle(chat ?: controller.getUser(key.dialogId))
                 val senderId = if (chat != null) ChatObject.getSendAsPeerId(chat, controller.getChatFull(chat.id), true) else key.account.userId
                 val sender = DialogObject.getDialogTitle(if (senderId < 0) controller.getChat(-senderId) else controller.getUser(senderId))
                 val identity = sender.ifBlank { senderId.toString() }
-                if (commentPost == null) "$identity → ${recipient.ifBlank { key.dialogId.toString() }}"
-                else "账号 ${key.account.slot + 1}（${key.account.userId}） · 发言身份 $identity（$senderId）\n$commentPost"
+                if (commentPost == null) "${identity} → ${recipient.ifBlank { key.dialogId.toString() }}"
+                else ExChat.accountSendAs(key.account.slot + 1, key.account.userId, identity, senderId, commentPost)
             }
         },
         syncNativeDraft = { text, replyId ->
@@ -573,7 +573,7 @@ internal fun nativeChatBusiness(
             }
         },
         clearNativeDraft = {
-            check(Looper.myLooper() == Looper.getMainLooper() && key.account.isActive()) { "账号或锁定状态已变化，请重新打开会话。" }
+            check(Looper.myLooper() == Looper.getMainLooper() && key.account.isActive()) { ExChat.accountOrLockStateChangedPlease }
             data.saveDraft(key.dialogId, key.topicId.toInt(), "", null, null, false, 0L)
         },
         isBlockedPeer = {
@@ -851,14 +851,14 @@ internal suspend fun submitChatDraft(
     val attachments = draft.allAttachments
     val limit = composerTextLimit(key.account.slot, attachments.isNotEmpty())
     check((draft.text.isNotBlank() || attachments.isNotEmpty()) && draft.text.length <= limit) {
-        if (attachments.isEmpty()) "文字最多 4096 字符。" else "媒体说明最多 $limit 字符。"
+        if (attachments.isEmpty()) ExMedia.textCanBeAtMost4096 else ExChat.captionCanBeAtMostCharacters(limit)
     }
     // Non-composer callers also need an actual format. Re-read the draft after any bounds I/O.
     val photos = reviewedPhotos ?: readPhotoReview(attachments, usePhotoFiles(attachments, business.mediaPermission))
     val current = store.read(key)
-    check(draft.submission.isEmpty() && current.submission.isEmpty()) { "这份草稿已提交，请查看消息状态。" }
+    check(draft.submission.isEmpty() && current.submission.isEmpty()) { ExChat.thisDraftHasBeenSubmittedCheck }
     check(current.sameContent(draft)) {
-        "本机草稿已变化，请重新核对。"
+        ExChat.localDraftChangedPleaseCheckAgain
     }
     business.draftRestriction(attachments, photos)?.let { error(it) }
     business.checkDraft(expected) // Another draft in the cloud does not hold the message up. It stays there.
@@ -889,7 +889,7 @@ internal suspend fun submitChatDraft(
 
 /** Sends the text of a bot keyboard button on its own. The composer's draft, here and in the cloud, is left as it is. */
 internal suspend fun submitReplyKeyboardText(business: ChatBusiness, text: String, replyId: Int) {
-    check(text.isNotBlank()) { "这个按钮没有可发送的文字。" }
+    check(text.isNotBlank()) { ExChat.thisButtonHasNoTextTo }
     business.permission()?.let { throw NotSubmitted(it) }
     // The token belongs to this message alone: no draft waits for it, but a failed message needs one to be retried.
     val message = LocalChatDraft(text = text.take(4096), replyId = replyId, submission = UUID.randomUUID().toString())
@@ -989,7 +989,7 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                error = failureText(failure, "没有发送")
+                error = failureText(failure, ExChat.notSent)
                 val kept = store.read(key)
                 cursor.pendingSelection = TextRange(kept.composerText.length)
                 onDraft(kept)
@@ -1012,24 +1012,24 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
         runCatching {
             val items = targetDraft.allAttachments
             val photos = if (items.any { it.kind == MediaKind.Photo }) {
-                check(items == attachments) { "附件已变化，请重新核对。" }
+                check(items == attachments) { ExChat.attachmentsChangedPleaseCheckAgain }
                 photoReview
             } else PhotoReview(emptyMap(), true)
             business.draftRestriction(items, photos)?.let { error(it) }
-            check(store.read(key).sameContent(targetDraft)) { "本机草稿已变化，请重新核对。" }
+            check(store.read(key).sameContent(targetDraft)) { ExChat.localDraftChangedPleaseCheckAgain }
             business.syncEditedDraft(targetDraft)
             val native = business.readDraft()
             error = null
             if (confirmBeforeSend) confirm = SendReview(native, targetDraft, options, business.destination(), photos)
             else submit(native, targetDraft, options, photos)
-        }.onFailure { if (state?.waitingForConnection == true) screen.feedback = NOT_SENT_OFFLINE else error = failureText(it, "没有发送") }
+        }.onFailure { if (state?.waitingForConnection == true) screen.feedback = NOT_SENT_OFFLINE else error = failureText(it, ExChat.notSent) }
     }
 
     /** Puts a message back into the field. Only one that was proven never to have been handed over comes back. */
     fun putBack(): LocalChatDraft? = runCatching { store.restoreUnsubmitted(key, draft.submission); store.read(key) }.onSuccess {
         cursor.pendingSelection = TextRange(it.composerText.length)
         onDraft(it)
-    }.onFailure { error = failureText(it, "没有放回输入框") }.getOrNull()
+    }.onFailure { error = failureText(it, ExChat.couldnTRestoreToComposer) }.getOrNull()
 
     LaunchedEffect(screen.externalSendNonce) {
         val targetDraft = screen.externalDraftToSend ?: return@LaunchedEffect
@@ -1056,7 +1056,7 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
                         complexDraftDismissed = true
                         error = null
                     }
-                    .onFailure { error = failureText(it, "没有放进输入框") }
+                    .onFailure { error = failureText(it, ExChat.couldnTInsertIntoComposer) }
             },
             onDismiss = { complexDraftDismissed = true }
         )
@@ -1143,7 +1143,7 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
     )
     if (captioned && draft.text.length > textLimit - 100) {
         Text(
-            "媒体说明 ${draft.text.length}/$textLimit",
+            ExChat.caption(draft.text.length, textLimit),
             Modifier.padding(horizontal = 16.dp, vertical = 1.dp),
             color = if (draft.text.length > textLimit) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.labelSmall
@@ -1158,7 +1158,7 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
             onArrived = { confirmedDiscard ->
                 runCatching {
                     store.nextDraft(key, draft.submission, allowHistory = business.mayKeepCopy(), confirmedDiscard = confirmedDiscard)
-                }.onSuccess(onDraft).onFailure { error = failureText(it, "没有开始新的草稿") }
+                }.onSuccess(onDraft).onFailure { error = failureText(it, ExChat.couldnTStartANewDraft) }
             },
             onPutBack = { putBack() },
             // What was typed since would go along, and a message for tomorrow must not go out today.
@@ -1183,7 +1183,7 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
                             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                                 throw cancelled
                             } catch (failure: Exception) {
-                                error = failureText(failure, "没有解除屏蔽")
+                                error = failureText(failure, ExSettings.couldnTUnblock)
                             } finally {
                                 permissionTick++
                                 onRefresh()
@@ -1191,7 +1191,7 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
                         }
                     },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                ) { Text("解除屏蔽") }
+                ) { Text(ExSettings.unblock) }
             }
         }
     }
@@ -1204,9 +1204,9 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
         (unready || restriction == null && photoReview.blockingReason == null)
     val canSendNow = canTry && !unready
     val sendLabel = when {
-        attachments.isEmpty() -> "发送"
-        attachments.size > 1 -> "发送 ${attachments.size} 个附件"
-        else -> "发送附件"
+        attachments.isEmpty() -> Ex.send
+        attachments.size > 1 -> ExChat.sendAttachments(attachments.size)
+        else -> ExChat.attach
     }
     val field = remember(key) { MutableInteractionSource() }
     OnePanelEffect(screen, field)
@@ -1218,10 +1218,10 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
     ) {
         PanelButton(
             screen, ComposerPanel.Attach, !sending, if (screen.panel == ComposerPanel.Attach) ExpressiveIcons.Close else ExpressiveIcons.Add,
-            open = "添加附件", close = "收起附件面板"
+            open = ExChat.addAttachment, close = ExChat.hideAttachments
         )
-        if (hasStickers) PanelButton(screen, ComposerPanel.Emoji, !sending, ExpressiveIcons.Emoji, open = "打开表情与贴纸面板", close = "收起表情面板")
-        if (replyKeyboard != null) PanelButton(screen, ComposerPanel.Bot, !sending, BotKeysIcon, open = "打开快捷键盘", close = "收起快捷键盘")
+        if (hasStickers) PanelButton(screen, ComposerPanel.Emoji, !sending, ExpressiveIcons.Emoji, open = ExChat.openEmojiAndStickers, close = ExChat.hideEmojiPanel)
+        if (replyKeyboard != null) PanelButton(screen, ComposerPanel.Bot, !sending, BotKeysIcon, open = ExChat.openCustomKeyboard, close = ExChat.hideCustomKeyboard)
         val composerAccent = MaterialTheme.colorScheme.primary
         val spoilerBg = MaterialTheme.colorScheme.surfaceVariant
         val formatVisualTransformation = remember(draft.entitySpans, sending, composerAccent, spoilerBg) {
@@ -1255,9 +1255,9 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
             interactions = field,
             modifier = Modifier.weight(1f),
             placeholder = when {
-                captioned -> "添加媒体说明…"
+                captioned -> ExChat.addACaption
                 replyKeyboard != null && replyKeyboard.placeholder.isNotBlank() -> replyKeyboard.placeholder
-                else -> "消息"
+                else -> Ex.tabChats
             },
             tooLong = screen.tooLong
         )
@@ -1272,7 +1272,7 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
                     .combinedClickable(
                         enabled = canTry,
                         onClickLabel = sendLabel,
-                        onLongClickLabel = "发送选项",
+                        onLongClickLabel = ExChat.sendOptions,
                         onClick = { requestSend(draft) },
                         onLongClick = { sendOptionsOpen = true }
                     )
@@ -1310,7 +1310,7 @@ private fun ChatBusiness.takesPolls(key: ChatKey): Boolean = key.dialogId < 0 &&
             onConfirm = {
                 if (business.destination() != review.destination) {
                     confirm = null
-                    error = "发送身份或目标已变化，请重新核对。"
+                    error = ExChat.sendAsIdentityOrTargetChanged
                 } else submit(review.native, review.draft, review.options, review.photos)
             },
             onDismiss = { confirm = null }
@@ -1325,13 +1325,13 @@ internal fun SendOptionsDialog(allowSchedule: Boolean, onSend: (SendOptions) -> 
     var linkPreview by rememberSaveable { mutableStateOf(true) }
     var date by rememberSaveable { mutableIntStateOf(0) }
     var problem by remember { mutableStateOf<String?>(null) }
-    AskDialog("发送选项", if (date > 0) "定时发送" else "发送", onAction = {
+    AskDialog(ExChat.sendOptions, if (date > 0) ExChat.scheduleMessage else Ex.send, onAction = {
         problem = validateScheduleDate(date, (System.currentTimeMillis() / 1000).toInt())
         if (problem == null) onSend(SendOptions(notify = !silent, scheduleDate = date, linkPreview = linkPreview))
     }, onDismiss = onDismiss) {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            OptionSwitch("静音发送", silent) { silent = it }
-            OptionSwitch("链接预览", linkPreview) { linkPreview = it }
+            OptionSwitch(ExChat.sendWithoutSound, silent) { silent = it }
+            OptionSwitch(ExChat.linkPreview, linkPreview) { linkPreview = it }
             if (allowSchedule) ScheduleChoice(date, now = true) { date = it; problem = null }
             problem?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
         }
@@ -1355,13 +1355,13 @@ internal fun ScheduleChoice(date: Int, now: Boolean, onChange: (Int) -> Unit) {
     fun chosen(preset: SchedulePreset) =
         date != 0 && kotlin.math.abs(date - computeScheduleEpochSeconds(preset, System.currentTimeMillis())) < 120
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (now) FilterChip(date == 0, { onChange(0) }, { Text("现在") })
+        if (now) FilterChip(date == 0, { onChange(0) }, { Text(ExChat.now) })
         SchedulePreset.entries.forEach { preset ->
             FilterChip(chosen(preset), { onChange(computeScheduleEpochSeconds(preset, System.currentTimeMillis())) }, { Text(preset.label) })
         }
         FilterChip(
-            date != 0 && SchedulePreset.entries.none(::chosen), { showScheduleDateTimePicker(context, date) { onChange(it) } }, { Text("其他时间…") }
+            date != 0 && SchedulePreset.entries.none(::chosen), { showScheduleDateTimePicker(context, date) { onChange(it) } }, { Text(ExChat.otherTime) }
         )
     }
-    if (date > 0) Text("${formatScheduleLabel(date)} 发送", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+    if (date > 0) Text(ExChat.sentBy(formatScheduleLabel(date)), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
 }

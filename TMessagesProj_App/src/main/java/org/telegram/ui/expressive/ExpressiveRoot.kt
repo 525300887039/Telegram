@@ -127,7 +127,7 @@ internal fun ExpressiveRootScreen(
         nav.homeTab = HomeTab.Chats
         open()
     }
-    fun openById(account: DialogAccount, dialogId: Long) = links.start("没有打开这个会话", { resolveDialogSelectionById(account, dialogId) ?: error("暂时打不开这个会话") }) {
+    fun openById(account: DialogAccount, dialogId: Long) = links.start(ExCommon.couldnTOpenThisChat, { resolveDialogSelectionById(account, dialogId) ?: error(ExCommon.couldnTOpenThisChatRight) }) {
         hideKeyboardNow()
         nav.openChat(it)
     }
@@ -151,7 +151,7 @@ internal fun ExpressiveRootScreen(
             onConsumeIncomingAction(action.token)
             val parsed = parseExpressiveProxyUri(action.proxyUri)
             if (parsed != null) pendingProxyPreview = parsed
-            else Toast.makeText(context, "代理链接格式无效", Toast.LENGTH_SHORT).show()
+            else Toast.makeText(context, ExCommon.invalidProxyLinkFormat, Toast.LENGTH_SHORT).show()
             return@LaunchedEffect
         }
 
@@ -169,7 +169,7 @@ internal fun ExpressiveRootScreen(
             if (target == null || !action.matches(target)) {
                 lastHandledActionToken = action.token
                 onConsumeIncomingAction(action.token)
-                Toast.makeText(context, "目标账号已退出或重新登录，请从会话列表打开。", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, ExCommon.targetAccountLoggedOutOrRe, Toast.LENGTH_SHORT).show()
                 return@LaunchedEffect
             }
             if (target != activeAccount) {
@@ -186,7 +186,7 @@ internal fun ExpressiveRootScreen(
             if (!onConsumeIncomingAction(action.token)) return@LaunchedEffect
             lastHandledActionToken = action.token
             if (action is ExpressiveIncomingAction.OpenChatById && sel == null) {
-                Toast.makeText(context, "未在本地缓存找到该会话", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, ExCommon.chatNotFoundInLocalCache, Toast.LENGTH_SHORT).show()
                 return@LaunchedEffect
             }
             hideKeyboardNow()
@@ -203,7 +203,7 @@ internal fun ExpressiveRootScreen(
         onConsumeIncomingAction(action.token)
         val acc = activeAccount
         if (acc == null) {
-            Toast.makeText(context, "请先登录账号后再打开该内容", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, ExCommon.logInFirstToOpenThis, Toast.LENGTH_SHORT).show()
             return@LaunchedEffect
         }
 
@@ -232,7 +232,7 @@ internal fun ExpressiveRootScreen(
                 nav.resetToHome(HomeTab.Contacts)
             }
             is ExpressiveIncomingAction.AccountTarget -> Unit
-            is ExpressiveIncomingAction.OpenUsername -> links.start("没有打开这个链接", { resolveUsernameSelection(acc, action.username) }) { sel ->
+            is ExpressiveIncomingAction.OpenUsername -> links.start(ExCommon.couldnTOpenThisLink, { resolveUsernameSelection(acc, action.username) }) { sel ->
                 showChat {
                     if (action.commentId > 0 && action.anchorMessageId > 0 && sel.kind == PeerKind.Channel) {
                         nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
@@ -245,8 +245,8 @@ internal fun ExpressiveRootScreen(
                     }
                 }
             }
-            is ExpressiveIncomingAction.OpenPrivateChannelPost -> links.start("没有打开这个链接", {
-                resolveDialogSelectionById(acc, -action.channelId, action.anchorMessageId, action.topicId) ?: error("你还没有加入这个私有频道或群组")
+            is ExpressiveIncomingAction.OpenPrivateChannelPost -> links.start(ExCommon.couldnTOpenThisLink, {
+                resolveDialogSelectionById(acc, -action.channelId, action.anchorMessageId, action.topicId) ?: error(ExCommon.youHavenTJoinedThisPrivate)
             }) { sel ->
                 showChat {
                     nav.popToChatOrOpen(sel, initialAnchorId = action.anchorMessageId)
@@ -255,10 +255,10 @@ internal fun ExpressiveRootScreen(
                     }
                 }
             }
-            is ExpressiveIncomingAction.JoinInviteHash -> links.start("邀请链接无效或已过期", { checkExpressiveInvite(acc, action.hash) }) { (known, preview) ->
+            is ExpressiveIncomingAction.JoinInviteHash -> links.start(ExCommon.inviteLinkIsInvalidOrExpired, { checkExpressiveInvite(acc, action.hash) }) { (known, preview) ->
                 if (known != null) showChat { nav.popToChatOrOpen(known) } else pendingInvitePreview = preview
             }
-            is ExpressiveIncomingAction.ResolvePhone -> links.start("没有打开这个手机号的链接", { resolvePhoneSelection(acc, action.phone) }) { sel ->
+            is ExpressiveIncomingAction.ResolvePhone -> links.start(ExCommon.couldnTOpenThisPhoneNumber, { resolvePhoneSelection(acc, action.phone) }) { sel ->
                 showChat { nav.popToChatOrOpen(sel) }
             }
             is ExpressiveIncomingAction.OpenStickerSet -> pendingStickerSet = action
@@ -283,7 +283,7 @@ internal fun ExpressiveRootScreen(
         }
         var failure: String? = null
         val next = try {
-            inTime("没有打开这个链接") { request.resolve() }
+            inTime(ExCommon.couldnTOpenThisLink) { request.resolve() }
         } catch (error: IllegalStateException) {
             if (error is kotlinx.coroutines.CancellationException) throw error
             failure = error.message
@@ -295,9 +295,9 @@ internal fun ExpressiveRootScreen(
         if (!deliver) return@LaunchedEffect
         if (next == null) {
             val message = failure ?: when {
-                request.messageId > 0 -> "原消息已删除、无权访问或暂时无法加载，请稍后重试。"
-                (request.peer?.dialogId ?: 0L) > 0 -> "找不到这个用户的资料"
-                else -> "找不到这个会话，请稍后重试。"
+                request.messageId > 0 -> ExCommon.originalMessageWasDeletedIsInaccessible
+                (request.peer?.dialogId ?: 0L) > 0 -> ExCommon.userProfileNotFound
+                else -> ExCommon.chatNotFoundPleaseTryAgain
             }
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
         } else {
@@ -318,7 +318,7 @@ internal fun ExpressiveRootScreen(
         nav.leaving {
             hideKeyboardNow()
             onInChatChanged(false)
-            nav.openFromList(ChatSelection(activeAccount, activeAccount.userId, "收藏消息", PeerKind.Self, null))
+            nav.openFromList(ChatSelection(activeAccount, activeAccount.userId, Ex.savedMessages, PeerKind.Self, null))
         }
     }) else null
     // The same one that the list is shown with. The rail asks it for a search while another page is open.
@@ -332,14 +332,14 @@ internal fun ExpressiveRootScreen(
 
         pendingProxyPreview?.let { proxy ->
             AskDialog(
-                "使用这个代理？", "使用", onDismiss = { pendingProxyPreview = null },
+                ExCommon.useThisProxy, ExCommon.use, onDismiss = { pendingProxyPreview = null },
                 onAction = {
                     val added = SharedConfig.addProxy(proxy)
                     val callsEnabled = MessagesController.getGlobalMainSettings().getBoolean("proxy_enabled_calls", false)
                     applyActiveProxyPrefs(added, enabled = true, callsEnabled = callsEnabled)
                     pendingProxyPreview = null
                     settingsRevision++
-                    Toast.makeText(context, "代理已添加并启用", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, ExCommon.proxyAddedAndEnabled, Toast.LENGTH_SHORT).show()
                 }
             ) { Text("${if (proxy.secret.isNullOrEmpty()) "SOCKS5" else "MTProto"} · ${proxy.address}:${proxy.port}") }
         }
@@ -349,7 +349,7 @@ internal fun ExpressiveRootScreen(
                 InviteDialog(account, invite, onDismiss = { pendingInvitePreview = null }, onJoined = { joined ->
                     pendingInvitePreview = null
                     if (joined != null) showChat { nav.popToChatOrOpen(joined) }
-                    else Toast.makeText(context, "已提交加入申请，等待管理员同意", Toast.LENGTH_SHORT).show()
+                    else Toast.makeText(context, ExCommon.joinRequestSentWaitingForAdmin, Toast.LENGTH_SHORT).show()
                 })
             }
         }
@@ -360,11 +360,11 @@ internal fun ExpressiveRootScreen(
             AlertDialog(
                 onDismissRequest = { loginLinkNotice = false },
                 shape = RoundedCornerShape(24.dp),
-                title = { Text("登录需要扫码确认") },
+                title = { Text(ExCommon.scanQrCodeToConfirmLogin) },
                 text = {
                     Text(
-                        "这个链接会让另一台设备登录你的 Telegram 账号，不能点开就确认。\n\n" +
-                            "如果是你本人在电脑或网页上登录，请到「设置 › ${SettingsSubSection.Sessions.title}」扫描二维码。别人发来的这类链接请忽略。"
+                        ExCommon.thisLinkWillLogAnotherDevice +
+                            ExCommon.ifYouAreLoggingInOn(SettingsSubSection.Sessions.title)
                     )
                 },
                 confirmButton = { TextButton(onClick = { loginLinkNotice = false }) { Text(Ex.gotIt) } }
@@ -410,7 +410,7 @@ internal fun ExpressiveRootScreen(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.clickable(onClickLabel = "查看资料") {
+                                modifier = Modifier.clickable(onClickLabel = ExMedia.viewProfile) {
                                     hideKeyboardNow()
                                     nav.push(ExpressiveDestination.Profile(sel))
                                 }
@@ -432,7 +432,7 @@ internal fun ExpressiveRootScreen(
                             }
                         }
                         is ExpressiveDestination.Profile -> {
-                            Text("资料", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(ExCommon.info, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         is ExpressiveDestination.GroupManagement -> {
                             Column {
@@ -442,46 +442,46 @@ internal fun ExpressiveRootScreen(
                         }
                         is ExpressiveDestination.ChannelComments -> {
                             Column {
-                                Text("评论", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(ExCommon.comments, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                         is ExpressiveDestination.CreateGroup -> {
-                            Text("新建群组", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(ExGroup.newGroup, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         is ExpressiveDestination.CreateChannel -> {
-                            Text("新建频道", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(ExGroup.newChannel, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         is ExpressiveDestination.AddContact -> {
-                            Text("添加联系人", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(ExProfile.addContact, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         is ExpressiveDestination.SettingsSub -> {
                             Text(destination.section.title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         is ExpressiveDestination.ReactionRank -> {
                             Column {
-                                Text("回应排行", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(ExProfile.reactionRanking, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(destination.selection.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                         is ExpressiveDestination.ShareSheet -> {
-                            Text("分享给…", style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(ExCommon.shareTo, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         ExpressiveDestination.Home -> {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 if (inChat && debugDemoAllowed) {
-                                    ExpressiveAvatar("林晓", 1L, PeerKind.User, size = 34.dp)
+                                    ExpressiveAvatar(ExCommon.linXiao, 1L, PeerKind.User, size = 34.dp)
                                 }
                                 val connection = if (activeAccount != null && realDialogs) rememberConnectionNote(activeAccount.slot) else null
                                 val subtitle = when {
-                                    inChat && debugDemoAllowed -> "在线 · 本地演示"
+                                    inChat && debugDemoAllowed -> ExCommon.onlineLocalDemo
                                     nav.homeTab != HomeTab.Chats -> ""
                                     connection != null -> connection
-                                    realDialogs -> if (launcherHome) "" else "Expressive · 本机会话列表"
-                                    debugDemoAllowed -> "Expressive · 交互演示"
+                                    realDialogs -> if (launcherHome) "" else ExCommon.expressiveLocalChatList
+                                    debugDemoAllowed -> ExCommon.expressiveDemo
                                     else -> ""
                                 }
-                                HomeTitle(if (inChat && debugDemoAllowed) "林晓" else nav.homeTab.label, subtitle, listBar.tabs)
+                                HomeTitle(if (inChat && debugDemoAllowed) ExCommon.linXiao else nav.homeTab.label, subtitle, listBar.tabs)
                             }
                         }
                     }
@@ -500,7 +500,7 @@ internal fun ExpressiveRootScreen(
                 val themeButton: @Composable () -> Unit = {
                     val dark = theme.dark
                     if (debugDemoAllowed) TextButton(onClick = { theme.mode = if (dark) ExpressiveThemeMode.Light else ExpressiveThemeMode.Dark }) {
-                        Text(if (dark) "浅色" else "深色")
+                        Text(if (dark) ExSettings.light else ExSettings.dark)
                     }
                 }
                 val readable = if (windowClass == ExpressiveWindowClass.Medium) Modifier.widthIn(max = READABLE_WIDTH) else Modifier
@@ -515,20 +515,20 @@ internal fun ExpressiveRootScreen(
                             listBar,
                             title = { detailTitleContent() },
                             leading = {
-                                if (inSubScreen) BarButton(ExpressiveIcons.Back, "返回", onClick = ::goBack)
-                                else if (!launcherHome) TextButton(onClick = callbacks.onFinishHost) { Text("关闭") }
+                                if (inSubScreen) BarButton(ExpressiveIcons.Back, Ex.back, onClick = ::goBack)
+                                else if (!launcherHome) TextButton(onClick = callbacks.onFinishHost) { Text(Ex.close) }
                                 else AccountButton(accounts, ::switchAccount)
                             },
                             tools = {
                                 chatBar.shownTools?.invoke()
                                 if (!inSubScreen && nav.homeTab == HomeTab.Chats && openSavedMessages != null) {
                                     IconButton(onClick = openSavedMessages) {
-                                        Icon(ExpressiveIcons.Bookmark, contentDescription = "收藏消息", modifier = Modifier.size(22.dp))
+                                        Icon(ExpressiveIcons.Bookmark, contentDescription = Ex.savedMessages, modifier = Modifier.size(22.dp))
                                     }
                                 }
                                 // The search of the chats has the contacts as well.
                                 if (!inSubScreen && nav.homeTab == HomeTab.Contacts && listView != null) {
-                                    BarButton(ExpressiveIcons.Search, "搜索") { nav.searchChats(listView, beside = false) }
+                                    BarButton(ExpressiveIcons.Search, Ex.search) { nav.searchChats(listView, beside = false) }
                                 }
                                 themeButton()
                             }
@@ -561,8 +561,8 @@ internal fun ExpressiveRootScreen(
                             if (!isCompact) PaneBar(listBar)
                             if (!inSubScreen && debugDemoAllowed && nav.homeTab == HomeTab.Chats) {
                                 Row(Modifier.padding(horizontal = 16.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    FilterChip(!realDialogs, { realDialogs = false }, label = { Text("演示") }, shape = RoundedCornerShape(16.dp))
-                                    FilterChip(realDialogs, { realDialogs = true }, label = { Text("真实会话") }, shape = RoundedCornerShape(16.dp))
+                                    FilterChip(!realDialogs, { realDialogs = false }, label = { Text(ExCommon.demo) }, shape = RoundedCornerShape(16.dp))
+                                    FilterChip(realDialogs, { realDialogs = true }, label = { Text(ExCommon.liveChats) }, shape = RoundedCornerShape(16.dp))
                                     if (!isCompact) themeButton()
                                 }
                             }
@@ -625,7 +625,7 @@ internal fun ExpressiveRootScreen(
                                 OutlinedTextField(
                                     query, { query = it },
                                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                                    placeholder = { Text("搜索会话") },
+                                    placeholder = { Text(ExSettings.searchChats) },
                                     leadingIcon = { Icon(ExpressiveIcons.Search, null, Modifier.size(20.dp)) },
                                     singleLine = true,
                                     shape = RoundedCornerShape(28.dp),
@@ -636,29 +636,29 @@ internal fun ExpressiveRootScreen(
                                     )
                                 )
                                 Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    FilterChip(!unread, { unread = false }, label = { Text("全部") }, shape = RoundedCornerShape(16.dp))
-                                    FilterChip(unread, { unread = true }, label = { Text("未读") }, shape = RoundedCornerShape(16.dp))
+                                    FilterChip(!unread, { unread = false }, label = { Text(Ex.all) }, shape = RoundedCornerShape(16.dp))
+                                    FilterChip(unread, { unread = true }, label = { Text(ExCommon.unread) }, shape = RoundedCornerShape(16.dp))
                                 }
                                 LazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     val people = listOf(
-                                        Triple("林晓", "这个版本，我们一起试试？", 2),
-                                        Triple("产品协作群", "陈越：双栏交互已经更新", 12),
-                                        Triple("Android 开发", "折叠屏上的双栏阅读", 48),
-                                        Triple("设计读书会", "动效与注意力 · 话题有新回复", 0),
-                                        Triple("收藏消息", "已保存：设计评审清单", 0)
+                                        Triple(ExCommon.linXiao, ExCommon.shallWeTryThisBuildTogether, 2),
+                                        Triple(ExCommon.productTeam, ExCommon.chenYueTwoPaneInteractionUpdated, 12),
+                                        Triple(ExCommon.androidDev, ExCommon.twoPaneReadingOnFoldables, 48),
+                                        Triple(ExCommon.designBookClub, ExCommon.motionFocusNewTopicReplies, 0),
+                                        Triple(Ex.savedMessages, ExCommon.savedDesignReviewChecklist, 0)
                                     ).filter { (!unread || it.third > 0) && (it.first.contains(query) || it.second.contains(query)) }
-                                    if (people.isEmpty()) item { Text("没有匹配的会话", Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                                    if (people.isEmpty()) item { Text(ExCommon.noMatchingChats, Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
                                     items(people, key = { it.first }) { (name, preview, count) ->
                                         val peerKind = when (name) {
-                                            "收藏消息" -> PeerKind.Self
-                                            "Android 开发" -> PeerKind.Channel
-                                            "产品协作群", "设计读书会" -> PeerKind.Group
+                                            Ex.savedMessages -> PeerKind.Self
+                                            ExCommon.androidDev -> PeerKind.Channel
+                                            ExCommon.productTeam, ExCommon.designBookClub -> PeerKind.Group
                                             else -> PeerKind.User
                                         }
                                         Surface(
                                             shape = RoundedCornerShape(22.dp),
                                             color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                            modifier = Modifier.fillMaxWidth().then(if (name == "林晓") Modifier.clickable { onInChatChanged(true) } else Modifier)
+                                            modifier = Modifier.fillMaxWidth().then(if (name == ExCommon.linXiao) Modifier.clickable { onInChatChanged(true) } else Modifier)
                                         ) {
                                             Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                                 ExpressiveAvatar(name, name.hashCode().toLong(), peerKind, size = 48.dp)
@@ -668,12 +668,12 @@ internal fun ExpressiveRootScreen(
                                                 }
                                                 Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                                     Text("09:38", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                                    if (count > 0) Badge { Text("$count") }
+                                                    if (count > 0) Badge { Text("${count}") }
                                                 }
                                             }
                                         }
                                     }
-                                    item { Text("本轮仅林晓会话可进入", Modifier.padding(16.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                                    item { Text(ExCommon.onlyLinXiaoSChatCan, Modifier.padding(16.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                                 }
                             }
                         }
@@ -693,7 +693,7 @@ internal fun ExpressiveRootScreen(
                                     ) {
                                         // Beside the list a page is closed. Where it covers the list, that is what is behind it.
                                         val deeper = !isExpanded || nav.backStack.size > 2 || chatBar.back.isNotEmpty()
-                                        BarButton(if (deeper) ExpressiveIcons.Back else ExpressiveIcons.Close, if (deeper) "返回" else "关闭", onClick = ::goBack)
+                                        BarButton(if (deeper) ExpressiveIcons.Back else ExpressiveIcons.Close, if (deeper) Ex.back else Ex.close, onClick = ::goBack)
                                         Box(Modifier.weight(1f)) {
                                             detailTitleContent()
                                         }
@@ -895,7 +895,7 @@ internal fun ExpressiveRootScreen(
                                     val shareAcc = activeAccount
                                     if (shareAcc == null) {
                                         Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                            Text("尚未登录账号，无法发送分享内容。", style = MaterialTheme.typography.bodyLarge)
+                                            Text(ExCommon.notLoggedInCannotSendShared, style = MaterialTheme.typography.bodyLarge)
                                             Button(onClick = { nav.pop() }) { Text(Ex.back) }
                                         }
                                     } else {
@@ -921,15 +921,15 @@ internal fun ExpressiveRootScreen(
                                             item {
                                                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                                                     Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                                                        Text("今天", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                        Text(ExChat.today, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                                     }
                                                 }
                                             }
-                                            item { DemoBubble("把常用操作放近一点，交流会不会更轻松？", false) }
-                                            item { DemoBubble("我想先试试聊天与输入。", true) }
-                                            item { DemoBubble("这个版本，我们一起试试？", false) }
-                                            item { TextButton(onClick = { reply = true; prefs.edit().putBoolean("reply", true).apply() }) { Text("回复这条消息") } }
-                                            items(sent.size, key = { "sent$it" }) { i -> DemoBubble(sent[i], true) }
+                                            item { DemoBubble(ExCommon.wouldPuttingFrequentActionsCloserMake, false) }
+                                            item { DemoBubble(ExCommon.iDLikeToTryChatting, true) }
+                                            item { DemoBubble(ExCommon.shallWeTryThisBuildTogether, false) }
+                                            item { TextButton(onClick = { reply = true; prefs.edit().putBoolean("reply", true).apply() }) { Text(ExCommon.replyToThisMessage) } }
+                                            items(sent.size, key = { "sent${it}" }) { i -> DemoBubble(sent[i], true) }
                                         }
                                     }
                                     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), tonalElevation = 2.dp) {
@@ -937,8 +937,8 @@ internal fun ExpressiveRootScreen(
                                             if (reply) Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(16.dp), modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp).fillMaxWidth()) {
                                                 Row(Modifier.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                                                     Column(Modifier.weight(1f)) {
-                                                        Text("回复林晓", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                                                        Text("这个版本，我们一起试试？", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                                                        Text(ExCommon.replyToLinXiao, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                                                        Text(ExCommon.shallWeTryThisBuildTogether, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                                                     }
                                                     TextButton(onClick = { reply = false; prefs.edit().putBoolean("reply", false).apply() }) { Text(Ex.cancel) }
                                                 }
@@ -947,7 +947,7 @@ internal fun ExpressiveRootScreen(
                                                 OutlinedTextField(
                                                     draft, { saveDraft(it) },
                                                     Modifier.weight(1f),
-                                                    placeholder = { Text("写点什么…") },
+                                                    placeholder = { Text(ExCommon.writeSomething) },
                                                     maxLines = 4,
                                                     shape = RoundedCornerShape(26.dp),
                                                     colors = OutlinedTextFieldDefaults.colors(
@@ -959,7 +959,7 @@ internal fun ExpressiveRootScreen(
                                                 Button(
                                                     onClick = {
                                                         if (draft.isNotBlank() && sent.size < 100) {
-                                                            sent = ArrayList(sent).apply { add((if (reply) "回复林晓：\n" else "") + draft.trim()) }
+                                                            sent = ArrayList(sent).apply { add((if (reply) ExCommon.replyToLinXiao2 else "") + draft.trim()) }
                                                             saveDraft(""); reply = false; prefs.edit().putBoolean("reply", false).apply()
                                                             scope.launch {
                                                                 if (reducedMotion) chatState.scrollToItem(3 + sent.size)
@@ -972,7 +972,7 @@ internal fun ExpressiveRootScreen(
                                                     modifier = Modifier.heightIn(min = 52.dp)
                                                 ) { Text(Ex.send) }
                                             }
-                                            if (sent.size >= 100) Text("本地样例已达 100 条，请重启样例", Modifier.padding(12.dp))
+                                            if (sent.size >= 100) Text(ExCommon.localDemoReached100MessagesPlease, Modifier.padding(12.dp))
                                         }
                                     }
                                 }
@@ -1018,7 +1018,7 @@ internal fun ExpressiveRootScreen(
                                     header = {
                                         if (launcherHome) AccountButton(accounts, ::switchAccount)
                                         else TextButton(onClick = callbacks.onFinishHost, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) {
-                                            Text("关闭", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                            Text(Ex.close, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                                         }
                                     }
                                 )

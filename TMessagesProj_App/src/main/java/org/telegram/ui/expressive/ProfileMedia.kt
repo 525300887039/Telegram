@@ -40,8 +40,8 @@ import org.telegram.messenger.NotificationCenter
 private const val SHARED_PAGE = 50
 /** The next ones are asked for when no more than this are left below. */
 private const val SHARED_AHEAD = 30
-private const val MORE = "更多操作"
-private const val SHOW_IN_CHAT = "在聊天中查看"
+private val MORE: String get() = ExProfile.moreActions
+private val SHOW_IN_CHAT: String get() = ExProfile.showInChat
 
 /** What a profile has listed, and how far down it was read, for whoever comes back to it. */
 @Stable
@@ -95,7 +95,7 @@ internal class SharedMediaList(private val tab: SharedMediaTab) {
 
     private suspend fun ask(load: suspend () -> Unit) = turn.withLock {
         error = null
-        try { load() } catch (e: Exception) { error = failureText(e, "没有加载出来") }
+        try { load() } catch (e: Exception) { error = failureText(e, ExCommon.couldnTLoad) }
     }
 
     /** Looks for the files again of whatever has one of [arrived], or of all that had none. */
@@ -186,7 +186,7 @@ internal fun SharedMediaPane(
             // Its time begins to run when it is seen, and the chat takes care of that.
             (message.media?.secretTtlSeconds ?: 0) > 0 -> onShowInChat(item.messageId)
             message.media?.opensElsewhere == true && export?.canExportMedia?.invoke(message) == true ->
-                task.run("没有应用能打开它") { export?.openExternal?.invoke(message); null }
+                task.run(ExProfile.noAppCanOpenThis) { export?.openExternal?.invoke(message); null }
             else -> { shown = message.id; opened = message.id }
         }
     }
@@ -219,7 +219,7 @@ internal fun SharedMediaPane(
         when {
             error != null -> item("failed", line) { PageNote(error) { scope.launch { list.retry(repository) } } }
             list.page?.reachedEnd != true -> item("loading", line) { PageLoading() }
-            items.isEmpty() -> item("empty", line) { PageNote("没有${tab.label}") }
+            items.isEmpty() -> item("empty", line) { PageNote(ExProfile.no(tab.label)) }
         }
     }
     opened?.let { first ->
@@ -234,7 +234,7 @@ internal fun SharedMediaPane(
         ) {
             opened = null
             val index = items.indexOfFirst { it.messageId == shown }
-            val inView = visit.position.layoutInfo.visibleItemsInfo.any { it.key == "${tab}:$shown" }
+            val inView = visit.position.layoutInfo.visibleItemsInfo.any { it.key == "${tab}:${shown}" }
             if (index >= 0 && !inView) scope.launch { visit.position.scrollToItem((if (hasTabs) 2 else 1) + index) }
         }
     }
@@ -249,7 +249,7 @@ private fun SharedTabs(tabs: List<SharedMediaTab>, chosen: SharedMediaTab?, coun
 ) {
     items(tabs, { it }) { tab ->
         val count = counts[tab] ?: 0
-        FilterChip(chosen == tab, { onChoose(tab) }, { Text(if (count > 0) "${tab.label} · $count" else tab.label) }, shape = RoundedCornerShape(14.dp))
+        FilterChip(chosen == tab, { onChoose(tab) }, { Text(if (count > 0) "${tab.label} · ${count}" else tab.label) }, shape = RoundedCornerShape(14.dp))
     }
 }
 
@@ -260,10 +260,10 @@ private fun SharedItemMenu(item: SharedMediaItem, export: ChatMessageActions?, t
     val message = item.cachedMessage?.takeIf { export?.canExportMedia?.invoke(it) == true }
     ActionMenu(item.title, onDismiss) {
         ActionItem(ExpressiveIcons.Chat, SHOW_IN_CHAT) { onDismiss(); onShowInChat() }
-        if (item.url.isNotBlank()) ActionItem(ExpressiveIcons.Copy, "复制链接") { onDismiss(); task.copy(context, item.url) }
+        if (item.url.isNotBlank()) ActionItem(ExpressiveIcons.Copy, ExGroup.copyLink) { onDismiss(); task.copy(context, item.url) }
         if (message != null && export != null) {
-            ActionItem(ExpressiveIcons.Share, "分享") { onDismiss(); task.run("没有分享成功") { export.shareMedia?.invoke(message); null } }
-            ActionItem(ExpressiveIcons.Download, "保存") { onDismiss(); task.run("没有保存成功") { export.saveMedia?.invoke(message)?.getOrThrow() } }
+            ActionItem(ExpressiveIcons.Share, ExProfile.share) { onDismiss(); task.run(ExProfile.shareFailed) { export.shareMedia?.invoke(message); null } }
+            ActionItem(ExpressiveIcons.Download, Ex.save) { onDismiss(); task.run(ExGroup.couldnTSave) { export.saveMedia?.invoke(message)?.getOrThrow() } }
         }
     }
 }
@@ -278,7 +278,7 @@ private fun PictureCell(slot: Int, item: SharedMediaItem, onOpen: () -> Unit, on
     Box(
         Modifier.aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceContainerHighest)
             .semantics { contentDescription = listOf(item.title, item.subtitle).filter { it.isNotBlank() }.joinToString("，") }
-            .combinedClickable(onClickLabel = "打开", onLongClickLabel = MORE, onLongClick = onHold, onClick = onOpen),
+            .combinedClickable(onClickLabel = Ex.open, onLongClickLabel = MORE, onLongClick = onHold, onClick = onOpen),
         Alignment.Center
     ) {
         if (picture != null) Image(picture, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -359,7 +359,7 @@ private fun FileRow(slot: Int, item: SharedMediaItem, onOpen: () -> Unit, onHold
     val failed = way.error != null && !here
     val picture = rememberSharedPicture(slot, item, 160)
     SharedRow(
-        item.title, if (failed) "没有下载成功，点按重试" else item.subtitle, failed, if (here) "打开" else "下载",
+        item.title, if (failed) ExProfile.downloadFailedTapToRetry else item.subtitle, failed, if (here) Ex.open else Ex.download,
         onOpen = {
             if (here) onOpen()
             else if (message != null && document != null && !way.running) { startViewerDownload(slot, message); way = TransferState(running = true) }
@@ -367,7 +367,7 @@ private fun FileRow(slot: Int, item: SharedMediaItem, onOpen: () -> Unit, onHold
     ) {
         when {
             way.running && !here -> Box(
-                Modifier.fillMaxSize().clickable(onClickLabel = "停止下载") {
+                Modifier.fillMaxSize().clickable(onClickLabel = ExProfile.stopDownload) {
                     FileLoader.getInstance(slot).cancelLoadFile(document)
                     way = TransferState()
                 }.semantics { contentDescription = transferLabel(upload = false, way.fraction) }, Alignment.Center
@@ -384,7 +384,7 @@ private fun FileRow(slot: Int, item: SharedMediaItem, onOpen: () -> Unit, onHold
 @Composable
 private fun LinkRow(slot: Int, item: SharedMediaItem, onOpen: () -> Unit, onHold: () -> Unit) {
     val picture = rememberSharedPicture(slot, item, 160)
-    SharedRow(item.title, item.subtitle, failed = false, "打开", onOpen, onHold) {
+    SharedRow(item.title, item.subtitle, failed = false, Ex.open, onOpen, onHold) {
         if (picture != null) LeadPicture(picture)
         else Text(
             linkHost(item.url.substringAfter("://")).take(1).uppercase(), style = MaterialTheme.typography.titleMedium,
@@ -404,7 +404,7 @@ private fun SoundRow(slot: Int, dialogId: Long, item: SharedMediaItem, messages:
     }
     val playing by remember(slot, dialogId, item.messageId) { derivedStateOf { chosen && global.value.playing } }
     val way by rememberTransferState(slot, item.fileNames.firstOrNull().orEmpty()) { TransferState() }
-    SharedRow(item.title, item.subtitle, failed = false, if (playing) "暂停" else "播放", onOpen = {
+    SharedRow(item.title, item.subtitle, failed = false, if (playing) ExMedia.pause else ExMedia.play, onOpen = {
         val player = MediaController.getInstance()
         when {
             source == null -> Unit

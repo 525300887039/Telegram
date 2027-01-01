@@ -27,29 +27,29 @@ internal val SLOWMODE_CHOICES = listOf(0, 10, 30, 60, 300, 900, 3600)
 internal val HISTORY_TTL_CHOICES = listOf(0, 86_400, 604_800, 2_678_400)
 
 internal fun formatSlowmodeChoice(seconds: Int): String = when {
-    seconds <= 0 -> "关闭"
-    seconds < 60 -> "${seconds}秒"
-    seconds < 3600 -> "${seconds / 60}分钟"
-    else -> "${seconds / 3600}小时"
+    seconds <= 0 -> Ex.close
+    seconds < 60 -> ExGroup.s(seconds)
+    seconds < 3600 -> ExGroup.min(seconds / 60)
+    else -> ExGroup.hr(seconds / 3600)
 }
 
 internal fun formatHistoryTtlChoice(seconds: Int): String = when (seconds) {
-    0 -> "关闭"
-    86_400 -> "1 天"
-    604_800 -> "1 周"
-    2_678_400 -> "1 个月"
-    else -> "${seconds / 86_400} 天"
+    0 -> Ex.close
+    86_400 -> ExGroup.n1Day
+    604_800 -> ExSettings.n1Week
+    2_678_400 -> ExSettings.n1Month
+    else -> ExSettings.days(seconds / 86_400)
 }
 
 /** Public usernames: 5–32 chars, letter first, letters/digits/underscore, no trailing / double underscore. */
 internal fun validatePublicUsername(raw: String): String? {
     val name = raw.trim().removePrefix("@")
     if (name.isEmpty()) return null // empty = make private
-    if (name.length < 5) return "用户名至少 5 个字符。"
-    if (name.length > 32) return "用户名最多 32 个字符。"
-    if (!name[0].isLetter() || name[0].code > 127) return "用户名必须以英文字母开头。"
-    if (!name.all { (it.isLetterOrDigit() && it.code < 128) || it == '_' }) return "只能包含英文字母、数字和下划线。"
-    if (name.endsWith("_") || name.contains("__")) return "用户名不能以下划线结尾或包含连续下划线。"
+    if (name.length < 5) return ExGroup.usernameMustBeAtLeast5
+    if (name.length > 32) return ExGroup.usernameCanBeAtMost32
+    if (!name[0].isLetter() || name[0].code > 127) return ExGroup.usernameMustStartWithALetter
+    if (!name.all { (it.isLetterOrDigit() && it.code < 128) || it == '_' }) return ExGroup.onlyEnglishLettersDigitsAndUnderscores
+    if (name.endsWith("_") || name.contains("__")) return ExGroup.usernameCannotEndWithAnUnderscore
     return null
 }
 
@@ -80,15 +80,15 @@ internal fun compactPollOptions(options: List<String>, correctIndex: Int): Pair<
 internal fun validatePollDraft(draft: PollDraftInput): String? {
     val (options, mappedCorrect) = compactPollOptions(draft.options, draft.correctIndex)
     return when {
-        draft.question.isBlank() -> "请输入投票问题。"
-        draft.question.trim().length > 255 -> "问题最多 255 个字符。"
-        options.size < 2 -> "至少需要 2 个选项。"
-        options.size > 12 -> "最多 12 个选项。"
-        options.any { it.length > 100 } -> "每个选项最多 100 个字符。"
-        options.distinct().size != options.size -> "选项不能重复。"
-        draft.quiz && draft.multipleChoice -> "测验模式只能单选。"
-        draft.quiz && mappedCorrect !in options.indices -> "请为测验选择正确答案。"
-        draft.solution.length > 200 -> "解析最多 200 个字符。"
+        draft.question.isBlank() -> ExGroup.enterAPollQuestion
+        draft.question.trim().length > 255 -> ExGroup.questionCanBeAtMost255
+        options.size < 2 -> ExGroup.atLeast2OptionsAreRequired
+        options.size > 12 -> ExGroup.atMost12Options
+        options.any { it.length > 100 } -> ExGroup.eachOptionCanBeAtMost
+        options.distinct().size != options.size -> ExGroup.optionsCannotBeDuplicated
+        draft.quiz && draft.multipleChoice -> ExGroup.quizModeAllowsOnlyOneAnswer
+        draft.quiz && mappedCorrect !in options.indices -> ExGroup.pleaseSelectTheCorrectAnswerFor
+        draft.solution.length > 200 -> ExGroup.explanationCanBeAtMost200
         else -> null
     }
 }
@@ -140,11 +140,11 @@ internal fun prepareAvatarPhotoSize(context: android.content.Context, uri: andro
     val sample = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / 1024)
     val raw = resolver.openInputStream(uri)?.use {
         android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
-    } ?: error("无法解码所选图片。")
+    } ?: error(ExGroup.couldnTDecodeSelectedImage)
     val orientation = runCatching { resolver.openInputStream(uri)?.use { AndroidUtilities.getImageOrientation(it) } }.getOrNull()
     val decoded = applyExifOrientation(raw, orientation?.first ?: 0, orientation?.second ?: 0)
     try {
-        return ImageLoader.scaleAndSaveImage(decoded, 800f, 800f, 80, false, 320, 320) ?: error("头像缩放保存失败。")
+        return ImageLoader.scaleAndSaveImage(decoded, 800f, 800f, 80, false, 320, 320) ?: error(ExGroup.failedToResizeAndSavePhoto)
     } finally {
         if (decoded !== raw) raw.recycle()
         decoded.recycle()
@@ -157,7 +157,7 @@ internal suspend fun uploadChatAvatar(slot: Int, chatId: Long, photoSize: TLRPC.
     val path = loader.getPathToAttach(photoSize.location, true).absolutePath
     val inputFile = kotlinx.coroutines.suspendCancellableCoroutine<TLRPC.InputFile?> { cont ->
         AndroidUtilities.runOnUIThread { loader.uploadFile(path) { file -> if (cont.isActive) cont.resume(file) {} } }
-    } ?: error("头像上传失败。")
+    } ?: error(ExGroup.failedToUploadPhoto)
     val controller = MessagesController.getInstance(slot)
     val photo = TLRPC.TL_inputChatUploadedPhoto().apply { file = inputFile; flags = flags or 1 }
     if (ChatObject.isChannel(chatId, slot)) {
@@ -220,7 +220,7 @@ internal fun GroupSettingsPanel(selection: ChatSelection, task: PageTask, onDele
     var username by remember(chat?.id) { mutableStateOf(chat?.username.orEmpty()) }
     var deleting by remember { mutableStateOf(false) }
     if (chat == null) {
-        PageNote("群组资料还没有加载出来。", modifier)
+        PageNote(ExGroup.groupInfoIsnTLoadedYet, modifier)
         return
     }
     val busy = task.busy
@@ -228,7 +228,7 @@ internal fun GroupSettingsPanel(selection: ChatSelection, task: PageTask, onDele
     val canChangeInfo = ChatObject.canChangeChatInfo(chat)
     val isCreator = chat.creator
     // What was changed is there to see afterwards.
-    fun save(done: String? = null, block: suspend () -> Unit) = task.run("没有保存成功") {
+    fun save(done: String? = null, block: suspend () -> Unit) = task.run(ExGroup.couldnTSave) {
         block()
         refreshChat(slot, chatId)
         revision++
@@ -238,7 +238,7 @@ internal fun GroupSettingsPanel(selection: ChatSelection, task: PageTask, onDele
     val canExpire = canChangeInfo || ChatObject.canUserDoAdminAction(chat, ChatObject.ACTION_DELETE_MESSAGES)
     val canLimit = !(isChannel && !chat.megagroup) && ChatObject.canBlockUsers(chat)
     Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = PAGE_EDGE, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (!canChangeInfo && !canSlow && !canExpire && !canLimit) PageNote("你没有修改这些设置的权限。")
+        if (!canChangeInfo && !canSlow && !canExpire && !canLimit) PageNote(ExGroup.youDonTHavePermissionTo3)
         // There is something to save once something was changed.
         fun tick(label: String, changed: Boolean, action: () -> Unit): (@Composable () -> Unit)? = if (!changed) null else ({
             IconButton(onClick = action, enabled = !busy) { Icon(ExpressiveIcons.Check, contentDescription = label, tint = MaterialTheme.colorScheme.primary) }
@@ -248,37 +248,37 @@ internal fun GroupSettingsPanel(selection: ChatSelection, task: PageTask, onDele
             if (pickImage != null) {
                 val appContext = LocalContext.current.applicationContext
                 FilledTonalButton(enabled = !busy, shape = RoundedCornerShape(16.dp), onClick = {
-                    save("已更换头像") {
-                        val uri = pickImage() ?: throw CancellationException("未选择图片")
+                    save(ExGroup.photoUpdated) {
+                        val uri = pickImage() ?: throw CancellationException(ExGroup.noImageSelected)
                         val size = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { prepareAvatarPhotoSize(appContext, uri) }
                         uploadChatAvatar(slot, chatId, size)
                     }
-                }) { Text("更换头像") }
+                }) { Text(ExProfile.changePhoto) }
             }
-            OutlinedTextField(title, { title = it.take(128) }, label = { Text("名称") }, singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
-                trailingIcon = tick("保存名称", title.isNotBlank() && title != chat.title) {
+            OutlinedTextField(title, { title = it.take(128) }, label = { Text(ExGroup.name) }, singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
+                trailingIcon = tick(ExGroup.saveName, title.isNotBlank() && title != chat.title) {
                     save {
                         if (isChannel) adminRpc(slot, TLRPC.TL_channels_editTitle().apply { channel = controller.getInputChannel(chatId); this.title = title.trim() })
                         else adminRpc(slot, TLRPC.TL_messages_editChatTitle().apply { chat_id = chatId; this.title = title.trim() })
                     }
                 })
-            OutlinedTextField(about, { about = it.take(255) }, label = { Text("简介") }, enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
-                trailingIcon = tick("保存简介", about != full?.about.orEmpty()) {
+            OutlinedTextField(about, { about = it.take(255) }, label = { Text(ExProfile.bio) }, enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
+                trailingIcon = tick(ExGroup.saveBio, about != full?.about.orEmpty()) {
                     save { adminRpc(slot, TLRPC.TL_messages_editChatAbout().apply { peer = controller.getInputPeer(selection.dialogId); this.about = about.trim() }) }
                 })
             if (isChannel && isCreator) {
                 val usernameError = validatePublicUsername(username)
                 OutlinedTextField(
-                    username, { username = it.take(32) }, label = { Text("公开用户名（留空就是私有）") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+                    username, { username = it.take(32) }, label = { Text(ExGroup.publicUsernameLeaveEmptyForPrivate) }, singleLine = true, shape = RoundedCornerShape(16.dp),
                     isError = usernameError != null, supportingText = usernameError?.let { { Text(it) } },
                     enabled = !busy, modifier = Modifier.fillMaxWidth(),
-                    trailingIcon = tick("保存用户名", usernameError == null && username.removePrefix("@") != chat.username.orEmpty()) {
+                    trailingIcon = tick(ExGroup.saveUsername, usernameError == null && username.removePrefix("@") != chat.username.orEmpty()) {
                         save {
                             val res = sendExpressiveRpc(slot, TLRPC.TL_channels_updateUsername().apply {
                                 channel = controller.getInputChannel(chatId)
                                 this.username = username.trim().removePrefix("@")
                             })
-                            check(res is TLRPC.TL_boolTrue) { "服务器拒绝了该用户名。" }
+                            check(res is TLRPC.TL_boolTrue) { ExGroup.serverRejectedThisUsername }
                             chat.username = username.trim().removePrefix("@")
                             controller.putChat(chat, false)
                         }
@@ -287,7 +287,7 @@ internal fun GroupSettingsPanel(selection: ChatSelection, task: PageTask, onDele
             }
         }
         if (canSlow || canExpire) SettingsCard(null) {
-            if (canSlow) SettingsChoices("慢速模式") {
+            if (canSlow) SettingsChoices(ExGroup.slowMode) {
                 val current = full?.slowmode_seconds ?: 0
                 SLOWMODE_CHOICES.forEach { sec ->
                     FilterChip(
@@ -298,7 +298,7 @@ internal fun GroupSettingsPanel(selection: ChatSelection, task: PageTask, onDele
                     )
                 }
             }
-            if (canExpire) SettingsChoices("消息自动删除") {
+            if (canExpire) SettingsChoices(ExGroup.autoDeleteMessages) {
                 val current = full?.ttl_period ?: 0
                 HISTORY_TTL_CHOICES.forEach { period ->
                     FilterChip(
@@ -311,17 +311,17 @@ internal fun GroupSettingsPanel(selection: ChatSelection, task: PageTask, onDele
             }
         }
         if (canLimit) {
-            SettingsCard("成员默认权限") {
+            SettingsCard(ExGroup.defaultMemberPermissions) {
                 val current = chat.default_banned_rights ?: TLRPC.TL_chatBannedRights()
                 val toggles = listOf<Triple<String, (TLRPC.TL_chatBannedRights) -> Boolean, (TLRPC.TL_chatBannedRights, Boolean) -> Unit>>(
-                    Triple("发送消息", { it.send_messages || it.send_plain }, { r, v -> r.send_messages = v; r.send_plain = v }),
-                    Triple("发送媒体", { it.send_media }, { r, v -> r.send_media = v; r.send_photos = v; r.send_videos = v; r.send_docs = v; r.send_audios = v; r.send_voices = v; r.send_roundvideos = v }),
-                    Triple("贴纸与 GIF", { it.send_stickers }, { r, v -> r.send_stickers = v; r.send_gifs = v; r.send_games = v; r.send_inline = v }),
-                    Triple("投票", { it.send_polls }, { r, v -> r.send_polls = v }),
-                    Triple("网页预览", { it.embed_links }, { r, v -> r.embed_links = v }),
-                    Triple("邀请成员", { it.invite_users }, { r, v -> r.invite_users = v }),
-                    Triple("置顶消息", { it.pin_messages }, { r, v -> r.pin_messages = v }),
-                    Triple("修改群信息", { it.change_info }, { r, v -> r.change_info = v })
+                    Triple(ExGroup.sendMessages, { it.send_messages || it.send_plain }, { r, v -> r.send_messages = v; r.send_plain = v }),
+                    Triple(ExGroup.sendMedia, { it.send_media }, { r, v -> r.send_media = v; r.send_photos = v; r.send_videos = v; r.send_docs = v; r.send_audios = v; r.send_voices = v; r.send_roundvideos = v }),
+                    Triple(ExGroup.stickersGifs, { it.send_stickers }, { r, v -> r.send_stickers = v; r.send_gifs = v; r.send_games = v; r.send_inline = v }),
+                    Triple(ExChat.poll, { it.send_polls }, { r, v -> r.send_polls = v }),
+                    Triple(ExGroup.webPreview, { it.embed_links }, { r, v -> r.embed_links = v }),
+                    Triple(ExGroup.inviteMembers, { it.invite_users }, { r, v -> r.invite_users = v }),
+                    Triple(ExGroup.pin, { it.pin_messages }, { r, v -> r.pin_messages = v }),
+                    Triple(ExGroup.editGroupInfo, { it.change_info }, { r, v -> r.change_info = v })
                 )
                 toggles.forEach { (label, get, set) ->
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -352,15 +352,15 @@ internal fun GroupSettingsPanel(selection: ChatSelection, task: PageTask, onDele
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
-            ) { Text(if (isChannel && !chat.megagroup) "解散频道" else "解散群组") }
+            ) { Text(if (isChannel && !chat.megagroup) ExGroup.dissolveChannel else ExGroup.dissolveGroup) }
         }
     }
     if (deleting) AskDialog(
-        title = "解散「${chat.title}」？",
-        action = "解散",
+        title = ExGroup.dissolve2(chat.title),
+        action = ExGroup.dissolve,
         onAction = {
             deleting = false
-            task.run("没有解散成功") {
+            task.run(ExGroup.couldnTDissolveGroup) {
                 if (isChannel) adminRpc(slot, TLRPC.TL_channels_deleteChannel().apply { channel = controller.getInputChannel(chatId) })
                 else sendExpressiveRpc(slot, TLRPC.TL_messages_deleteChat().apply { chat_id = chatId })
                 controller.deleteDialog(selection.dialogId, 0)
@@ -371,7 +371,7 @@ internal fun GroupSettingsPanel(selection: ChatSelection, task: PageTask, onDele
         },
         onDismiss = { deleting = false },
         dangerous = true
-    ) { Text("所有成员都会被移出，全部消息永久删除，不能恢复。") }
+    ) { Text(ExGroup.allMembersWillBeRemovedAnd) }
 }
 
 /**
@@ -383,17 +383,17 @@ internal fun applyListedAdminRights(
     broadcast: Boolean,
     granted: (String) -> Boolean
 ): TLRPC.TL_chatAdminRights = base.apply {
-    change_info = granted("修改群信息")
-    delete_messages = granted("删除消息")
-    ban_users = granted("封禁用户")
-    invite_users = granted("邀请成员")
-    pin_messages = granted("置顶消息")
-    manage_call = granted("管理语音聊天")
-    add_admins = granted("添加管理员")
-    manage_topics = granted("管理话题")
+    change_info = granted(ExGroup.editGroupInfo)
+    delete_messages = granted(ExGroup.deleteMessages)
+    ban_users = granted(ExGroup.banUsers)
+    invite_users = granted(ExGroup.inviteMembers)
+    pin_messages = granted(ExGroup.pin)
+    manage_call = granted(ExGroup.manageVoiceChats)
+    add_admins = granted(ExGroup.addAdministrator)
+    manage_topics = granted(ExGroup.manageTopics)
     if (broadcast) {
-        post_messages = granted("发布消息（频道）")
-        edit_messages = granted("编辑消息（频道）")
+        post_messages = granted(ExGroup.postMessagesChannel)
+        edit_messages = granted(ExGroup.editMessagesChannel)
     }
     other = true
 }
@@ -403,9 +403,9 @@ internal fun applyListedAdminRights(
 // ---------------------------------------------------------------------------------------------
 
 internal fun checkPollSubmission(business: ChatBusiness?, destination: String?, confirmTarget: (() -> String)?) {
-    val sender = business ?: throw NotSubmitted("请重新打开会话后发送投票。")
+    val sender = business ?: throw NotSubmitted(ExGroup.reopenTheChatToSendA)
     sender.requireSendPermission(MediaKind.Poll)
-    if (destination != confirmTarget?.invoke()) throw NotSubmitted("发言身份已变化，请重新核对。")
+    if (destination != confirmTarget?.invoke()) throw NotSubmitted(ExMedia.sendAsIdentityChangedPleaseCheck)
 }
 
 @Composable
@@ -445,7 +445,7 @@ private fun PollEditor(
             try {
                 checkPollSubmission(business, destination, confirmTarget)
                 val sender = key.outgoingIdentity()
-                val peer = controller.getInputPeer(key.dialogId) ?: error("会话地址尚未加载。")
+                val peer = controller.getInputPeer(key.dialogId) ?: error(ExChat.chatPeerIsNotLoadedYet)
                 adminRpc(slot, TLRPC.TL_messages_sendMedia().apply {
                     this.peer = peer
                     if (sender != null) { send_as = sender; flags = flags or TLObject.FLAG_13 }
@@ -457,12 +457,12 @@ private fun PollEditor(
                         flags = flags or 1
                     }
                 })
-                onSent(if (quiz) "已发起测验" else "已发起投票")
+                onSent(if (quiz) ExGroup.quizCreated else ExGroup.pollCreated)
             } catch (c: CancellationException) { throw c }
             catch (e: NotSubmitted) {
                 err = e.message.takeIf { permissions?.sendRestriction() == null && business.mediaPermission(MediaKind.Poll) == null }
             }
-            catch (e: Exception) { err = failureText(e, "发送投票失败") }
+            catch (e: Exception) { err = failureText(e, ExGroup.failedToSendPoll) }
             finally { busy = false }
         }
     }
@@ -478,7 +478,7 @@ private fun PollEditor(
         if (permissionNotice != null && permissions != null && !permissions.loading && !permissions.waitingForConnection &&
             (permissions.error != null || verification == null)) {
             // Keep the check owned by the chat, even if the user returns to editing or closes the dialog.
-            TextButton(enabled = !busy, onClick = { err = null; permissions.requestRefresh() }) { Text("重试加载权限") }
+            TextButton(enabled = !busy, onClick = { err = null; permissions.requestRefresh() }) { Text(ExGroup.retryLoadingPermissions) }
         }
     }
     val confirmation = review
@@ -487,12 +487,12 @@ private fun PollEditor(
         fun edit() {
             if (!busy) { review = null; err = null }
         }
-        AskDialog("发送这个投票？", if (busy) "发送中…" else Ex.send, { submit(draft, destination) }, ::edit, enabled = !busy && permissionNotice == null) {
+        AskDialog(ExGroup.sendThisPoll, if (busy) ExGroup.sending else Ex.send, { submit(draft, destination) }, ::edit, enabled = !busy && permissionNotice == null) {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 status()
                 Text(destination)
                 Text(draft.question)
-                draft.options.filter { it.isNotBlank() }.forEach { Text("• $it") }
+                draft.options.filter { it.isNotBlank() }.forEach { Text("• ${it}") }
             }
         }
     } else {
@@ -504,7 +504,7 @@ private fun PollEditor(
             if (destination == null) submit(draft, null) else review = draft to destination
         }
         AskDialog(
-            title = if (quiz) "发起测验" else "发起投票",
+            title = if (quiz) ExGroup.createQuiz else Ex.createPoll,
             action = Ex.send,
             onAction = ::send,
             onDismiss = askingToLeave(question.isNotBlank() || options.any { it.isNotBlank() }) { if (!busy) onDismiss() },
@@ -512,11 +512,11 @@ private fun PollEditor(
         ) {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 status()
-                OutlinedTextField(question, { question = it.take(255) }, label = { Text("问题") })
+                OutlinedTextField(question, { question = it.take(255) }, label = { Text(ExGroup.question) })
                 options.forEachIndexed { idx, value ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (quiz) RadioButton(selected = correct == idx, onClick = { correct = idx })
-                        OutlinedTextField(value, { options[idx] = it.take(100) }, label = { Text("选项 ${idx + 1}") }, singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(value, { options[idx] = it.take(100) }, label = { Text(ExGroup.option(idx + 1)) }, singleLine = true, modifier = Modifier.weight(1f))
                         if (options.size > 2) TextButton(onClick = {
                             options.removeAt(idx)
                             correct = when {
@@ -527,11 +527,11 @@ private fun PollEditor(
                         }) { Text(Ex.delete) }
                     }
                 }
-                if (options.size < 12) TextButton(onClick = { options.add("") }) { Text("添加选项") }
-                if (!isBroadcast) Row(verticalAlignment = Alignment.CenterVertically) { Text("匿名投票", Modifier.weight(1f)); Switch(anonymous, { anonymous = it }) }
-                Row(verticalAlignment = Alignment.CenterVertically) { Text("允许多选", Modifier.weight(1f)); Switch(multiple && !quiz, { multiple = it; if (it) quiz = false }) }
-                Row(verticalAlignment = Alignment.CenterVertically) { Text("测验模式", Modifier.weight(1f)); Switch(quiz, { quiz = it; if (it) multiple = false }) }
-                if (quiz) OutlinedTextField(solution, { solution = it.take(200) }, label = { Text("答案解析（可选）") })
+                if (options.size < 12) TextButton(onClick = { options.add("") }) { Text(ExGroup.addOption) }
+                if (!isBroadcast) Row(verticalAlignment = Alignment.CenterVertically) { Text(ExGroup.anonymousVoting, Modifier.weight(1f)); Switch(anonymous, { anonymous = it }) }
+                Row(verticalAlignment = Alignment.CenterVertically) { Text(ExGroup.allowMultipleAnswers, Modifier.weight(1f)); Switch(multiple && !quiz, { multiple = it; if (it) quiz = false }) }
+                Row(verticalAlignment = Alignment.CenterVertically) { Text(ExGroup.quizMode, Modifier.weight(1f)); Switch(quiz, { quiz = it; if (it) multiple = false }) }
+                if (quiz) OutlinedTextField(solution, { solution = it.take(200) }, label = { Text(ExGroup.explanationOptional) })
             }
         }
     }

@@ -22,12 +22,28 @@ internal fun exs(res: Int, fallback: String): String {
     // Observe language revision in Compose so strings update in place without wiping navigation state.
     ExpressiveLocaleState.revision
     val value = try {
-        if (LocaleController.usesBundledChinese()) chineseResources.getString(res) else LocaleController.getString(res)
+        if (LocaleController.usesBundledChinese()) {
+            chineseResources.getString(res)
+        } else if (isExplicitSimplifiedChinese() && isExpressiveOnlyResource(res)) {
+            chineseResources.getString(res)
+        } else {
+            LocaleController.getString(res)
+        }
     } catch (_: Throwable) {
         null
     }
     return if (value.isNullOrBlank() || value.startsWith("LOC_ERR")) fallback else value
 }
+
+private fun isExplicitSimplifiedChinese(): Boolean = runCatching {
+    val info = LocaleController.getInstance().currentLocaleInfo ?: return@runCatching false
+    val code = info.shortName.orEmpty().lowercase(Locale.ROOT)
+    code == "zh_hans" || code == "zh-hans" || code == "zh_cn" || code == "zh-cn"
+}.getOrDefault(false)
+
+private fun isExpressiveOnlyResource(res: Int): Boolean = runCatching {
+    ApplicationLoader.applicationContext.resources.getResourceEntryName(res).startsWith("ex_")
+}.getOrDefault(false)
 
 /** App resources resolved in Chinese (LocaleController rewrites the app's own configuration). */
 private val chineseResources: Resources by lazy {
@@ -41,7 +57,21 @@ internal fun dateLocale(): Locale = if (LocaleController.usesBundledChinese()) L
 
 /** Formats a resource string with arguments, falling back to the Chinese template. */
 internal fun exf(res: Int, fallback: String, vararg args: Any?): String =
-    runCatching { String.format(exs(res, fallback), *args) }.getOrElse { fallback }
+    runCatching { String.format(exs(res, fallback), *args) }.getOrElse {
+        runCatching { String.format(fallback, *args) }.getOrElse { fallback }
+    }
+
+/** Formats an upstream Telegram plural string key via LocaleController, falling back to the Chinese template. */
+internal fun exp(key: String, count: Int, fallback: String, vararg args: Any?): String {
+    ExpressiveLocaleState.revision
+    val value = try {
+        LocaleController.formatPluralString(key, count, *args)
+    } catch (_: Throwable) {
+        null
+    }
+    if (!value.isNullOrBlank() && !value.startsWith("LOC_ERR")) return value
+    return runCatching { String.format(fallback, count, *args) }.getOrElse { fallback }
+}
 
 /** Bumped whenever Telegram switches language (NotificationCenter.reloadInterface). */
 internal object ExpressiveLocaleState {

@@ -38,9 +38,9 @@ internal fun validateTelegramUsername(raw: String): String? {
     val clean = raw.trim().removePrefix("@")
     return when {
         clean.isEmpty() -> null
-        !TELEGRAM_EDIT_USERNAME_REGEX.matches(clean) -> "只能用字母、数字和下划线，并以字母开头"
-        clean.length < 5 -> "太短，至少要 5 个字符"
-        clean.length > 32 -> "太长，最多 32 个字符"
+        !TELEGRAM_EDIT_USERNAME_REGEX.matches(clean) -> ExProfile.useOnlyLettersDigitsAndUnderscores
+        clean.length < 5 -> ExProfile.tooShortAtLeast5Characters
+        clean.length > 32 -> ExProfile.tooLongAtMost32Characters
         else -> null
     }
 }
@@ -108,14 +108,14 @@ internal data class UsernameVerdict(val text: String, val usable: Boolean)
 
 /** [check] asks the server for what stands against the name, or null if nothing does. */
 internal suspend fun judgeUsername(name: String, check: suspend (String) -> String?): UsernameVerdict {
-    if (name.isEmpty()) return UsernameVerdict("保存后就没有用户名了", usable = true)
+    if (name.isEmpty()) return UsernameVerdict(ExProfile.afterSavingYouWillHaveNo, usable = true)
     validateTelegramUsername(name)?.let { return UsernameVerdict(it, usable = false) }
     return try {
         val against = check(name)
-        UsernameVerdict(against ?: "可以使用", usable = against == null)
+        UsernameVerdict(against ?: ExProfile.available, usable = against == null)
     } catch (e: Exception) {
         // Nothing is known about it then. The server says so when it is saved.
-        UsernameVerdict(failureText(e, "没能检查"), usable = true)
+        UsernameVerdict(failureText(e, ExProfile.couldnTCheck), usable = true)
     }
 }
 
@@ -172,18 +172,18 @@ internal fun ExpressiveEditProfileScreen(accountSlot: Int, onProfileUpdated: () 
     }
 }
 
-private const val NO_ANSWER = "网络没有响应，请重试。"
+private val NO_ANSWER: String get() = ExProfile.networkDidnTRespondPleaseTry
 
 private suspend fun usernameTaken(slot: Int, name: String): String? = try {
     val free = sendTimedExpressiveRpc(slot, TL_account.checkUsername().apply { username = name }, NO_ANSWER) is TLRPC.TL_boolTrue
-    if (free) null else "已被占用"
+    if (free) null else ExProfile.alreadyTaken
 } catch (e: ExpressiveRpcException) {
     // This is an answer as well.
-    if ("USERNAME_" in e.rpcText) failureText(e, "不能使用") else throw e
+    if ("USERNAME_" in e.rpcText) failureText(e, ExProfile.unavailable) else throw e
 }
 
 private fun checkOwnAccount(slot: Int) =
-    check(UserConfig.selectedAccount == slot && UserConfig.getInstance(slot).isClientActivated) { "当前账号已切换，请返回后重试。" }
+    check(UserConfig.selectedAccount == slot && UserConfig.getInstance(slot).isClientActivated) { ExProfile.activeAccountSwitchedPleaseGoBack }
 
 private suspend fun saveProfile(slot: Int, change: ProfileChange) {
     checkOwnAccount(slot)
@@ -224,7 +224,7 @@ private suspend fun sendOwnPicture(context: Context, slot: Int, uri: Uri) {
     events.forEach { center.addObserver(observer, it) }
     try {
         MessagesController.getInstance(slot).uploadAndApplyUserAvatar(location)
-        check(withTimeoutOrNull(60_000) { sent.await() } == true) { "头像没有换成，请重试。" }
+        check(withTimeoutOrNull(60_000) { sent.await() } == true) { ExProfile.photoWasnTUpdatedPleaseTry }
     } finally {
         events.forEach { center.removeObserver(observer, it) }
     }
@@ -246,7 +246,7 @@ internal fun EditProfilePage(userId: Long, pictureId: Long, saved: ProfileText, 
     if (change.any) FinishButton(saving.busy) {
         val nameFits = change.username == null || validateTelegramUsername(typed.username) == null && verdict?.usable != false
         IconButton(
-            { saving.run("保存失败") { editor.save(change); first = null; last = null; about = null; username = null; null } },
+            { saving.run(ExProfile.saveFailed) { editor.save(change); first = null; last = null; about = null; username = null; null } },
             enabled = typed.first.isNotBlank() && nameFits, colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.primary)
         ) { Icon(ExpressiveIcons.Check, contentDescription = Ex.save) }
     }
@@ -254,16 +254,16 @@ internal fun EditProfilePage(userId: Long, pictureId: Long, saved: ProfileText, 
     PageTaskNote(picture)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = PAGE_EDGE, vertical = 8.dp), Arrangement.spacedBy(8.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            OwnPicture(saved.first, userId, pictureId, picture.busy, editor.changePicture?.let { choose -> { picture.run("头像没有换成") { choose(); null } } })
+            OwnPicture(saved.first, userId, pictureId, picture.busy, editor.changePicture?.let { choose -> { picture.run(ExProfile.photoWasnTUpdated) { choose(); null } } })
             Column(Modifier.weight(1f), Arrangement.spacedBy(8.dp)) {
-                FormField("名字", typed.first, { first = it.take(64) }, enabled = !saving.busy)
-                FormField("姓氏（可选）", typed.last, { last = it.take(64) }, enabled = !saving.busy)
+                FormField(ExProfile.firstName, typed.first, { first = it.take(64) }, enabled = !saving.busy)
+                FormField(ExProfile.lastNameOptional, typed.last, { last = it.take(64) }, enabled = !saving.busy)
             }
         }
         val words = about ?: saved.about.orEmpty()
-        FormField(if (words.isEmpty()) "简介" else "简介（${words.length}/$aboutLimit）", words, { about = it.take(aboutLimit) }, enabled = !saving.busy, lines = 3)
+        FormField(if (words.isEmpty()) ExProfile.bio else ExProfile.bio2(words.length, aboutLimit), words, { about = it.take(aboutLimit) }, enabled = !saving.busy, lines = 3)
         FormField(
-            "用户名", typed.username, { username = it.trim().removePrefix("@").take(32) }, enabled = !saving.busy, prefix = "@",
+            ExProfile.username, typed.username, { username = it.trim().removePrefix("@").take(32) }, enabled = !saving.busy, prefix = "@",
             note = verdict?.text, wrong = verdict?.usable == false, keyboard = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii)
         )
     }
@@ -272,7 +272,7 @@ internal fun EditProfilePage(userId: Long, pictureId: Long, saved: ProfileText, 
 /** A tap chooses another one. The ring stays until others see the new one. */
 @Composable
 private fun OwnPicture(name: String, userId: Long, pictureId: Long, sending: Boolean, onChange: (() -> Unit)?) = Box(
-    Modifier.clip(CircleShape).clickable(enabled = onChange != null && !sending, role = Role.Button) { onChange?.invoke() }.semantics { contentDescription = "更换头像" }
+    Modifier.clip(CircleShape).clickable(enabled = onChange != null && !sending, role = Role.Button) { onChange?.invoke() }.semantics { contentDescription = ExProfile.changePhoto }
 ) {
     // It looks for the picture of somebody once only.
     key(pictureId) { ExpressiveAvatar(name, userId, size = 80.dp) }

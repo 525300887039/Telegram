@@ -164,16 +164,16 @@ internal fun AnimatedLottieStickerView(
     if (current != null) {
         Image(
             bitmap = current,
-            contentDescription = if (fallbackEmoji.isNotBlank()) "动态贴纸 $fallbackEmoji" else "动态贴纸",
+            contentDescription = if (fallbackEmoji.isNotBlank()) ExMedia.animatedSticker2(fallbackEmoji) else ExMedia.animatedSticker,
             contentScale = ContentScale.Fit,
             modifier = modifier
         )
     } else if (fallbackImage != null) {
-        StaticBitmapImage(fallbackImage, "贴纸预览", modifier = modifier)
+        StaticBitmapImage(fallbackImage, ExMedia.stickerPreview, modifier = modifier)
     } else {
         Box(modifier, contentAlignment = Alignment.Center) {
             Text(
-                fallbackEmoji.ifBlank { if (failed) "贴纸" else "…" },
+                fallbackEmoji.ifBlank { if (failed) ExMedia.sticker else "…" },
                 style = MaterialTheme.typography.headlineSmall
             )
         }
@@ -240,7 +240,7 @@ internal fun AnimatedVideoFrameView(
     preserveNativeSize: Boolean,
     maxSidePx: Int = 640, // Drawing it smaller than it is takes longer, not shorter.
     fallbackImage: File? = null,
-    contentDescription: String = "动图",
+    contentDescription: String = ExMedia.gif,
     modifier: Modifier = Modifier
 ) {
     val hostActive = LocalChatMediaActive.current
@@ -292,7 +292,7 @@ internal fun AnimatedVideoFrameView(
     } else {
         Box(modifier, contentAlignment = Alignment.Center) {
             Text(
-                if (failed) "无法加载动图" else "正在加载动图…",
+                if (failed) ExMedia.couldnTLoadGif else ExMedia.loadingGif,
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

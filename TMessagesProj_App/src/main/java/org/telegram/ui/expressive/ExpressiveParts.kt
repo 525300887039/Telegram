@@ -93,14 +93,14 @@ internal fun askingToLeave(changed: Boolean, onLeave: () -> Unit): () -> Unit {
 @Composable
 internal fun askingFirst(changed: Boolean): (go: () -> Unit) -> Unit {
     var going by remember { mutableStateOf<(() -> Unit)?>(null) }
-    going?.let { go -> AskDialog("放弃修改？", "放弃", onAction = { going = null; go() }, onDismiss = { going = null }, dangerous = true) }
+    going?.let { go -> AskDialog(ExCommon.discardChanges, ExCommon.discard, onAction = { going = null; go() }, onDismiss = { going = null }, dangerous = true) }
     return { go -> if (changed) going = go else go() }
 }
 
 /** The page, or a part of it, is on its way. */
 @Composable
 internal fun PageLoading(modifier: Modifier = Modifier) = Box(modifier.fillMaxWidth().padding(vertical = 24.dp), Alignment.Center) {
-    CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = "正在加载" }, strokeWidth = 2.5.dp)
+    CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = ExCommon.loading }, strokeWidth = 2.5.dp)
 }
 
 /** There is nothing to show, and [text] says why. If it did not load, [onRetry] tries again. */
@@ -110,7 +110,7 @@ internal fun PageNote(text: String, modifier: Modifier = Modifier, onRetry: (() 
     Arrangement.spacedBy(8.dp), Alignment.CenterHorizontally
 ) {
     Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-    if (onRetry != null) TextButton(onClick = onRetry) { Text("重试") }
+    if (onRetry != null) TextButton(onClick = onRetry) { Text(Ex.retry) }
 }
 
 /** Where a list is that [query] narrows down. What another one finds is read from the top. */
@@ -126,7 +126,7 @@ internal fun HideKeyboardWhileMoving(list: LazyListState) {
 
 /** What is typed to search with, without anything around it. Typing goes on behind the words that are there. */
 @Composable
-internal fun BareSearchField(query: String, onChange: (String) -> Unit, modifier: Modifier = Modifier, hint: String = "搜索") {
+internal fun BareSearchField(query: String, onChange: (String) -> Unit, modifier: Modifier = Modifier, hint: String = Ex.search) {
     val keyboard = LocalSoftwareKeyboardController.current
     val style = MaterialTheme.typography.bodyLarge
     var typed by remember { mutableStateOf(TextFieldValue(query, TextRange(query.length))) }
@@ -157,14 +157,14 @@ internal fun BareSearchField(query: String, onChange: (String) -> Unit, modifier
 
 /** Narrows down what stands below it. The cross only empties it. */
 @Composable
-internal fun SearchField(query: String, onChange: (String) -> Unit, modifier: Modifier = Modifier, hint: String = "搜索") = Surface(
+internal fun SearchField(query: String, onChange: (String) -> Unit, modifier: Modifier = Modifier, hint: String = Ex.search) = Surface(
     modifier.fillMaxWidth(), RoundedCornerShape(16.dp), MaterialTheme.colorScheme.surfaceContainerHigh
 ) {
     Row(Modifier.heightIn(min = 48.dp).padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(ExpressiveIcons.Search, contentDescription = null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.width(10.dp))
         BareSearchField(query, onChange, Modifier.weight(1f), hint)
-        if (query.isNotEmpty()) BarButton(ExpressiveIcons.Close, "清除搜索") { onChange("") } else Spacer(Modifier.width(14.dp))
+        if (query.isNotEmpty()) BarButton(ExpressiveIcons.Close, ExDialogs.clearSearch) { onChange("") } else Spacer(Modifier.width(14.dp))
     }
 }
 
@@ -203,17 +203,17 @@ internal fun PeerRow(
 )
 
 /** Says that something was copied, but only where the system does not show that itself. */
-internal fun copiedNote(text: String = "已复制"): String? = text.takeIf { Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU }
+internal fun copiedNote(text: String = ExCommon.copied): String? = text.takeIf { Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU }
 
 /** For how many seconds the server wants to be left alone, if that is what [rpcText] says. */
 internal fun waitAskedFor(rpcText: String): Int? = Regex("WAIT_(\\d+)").find(rpcText)?.groupValues?.get(1)?.toIntOrNull()
 
 /** A time to wait for, in the unit that fits its length. */
 internal fun waitText(seconds: Int): String = when {
-    seconds < 100 -> "$seconds 秒"
-    seconds < 100 * 60 -> "${(seconds + 59) / 60} 分钟"
-    seconds < 48 * 3600 -> "${(seconds + 3599) / 3600} 小时"
-    else -> "${(seconds + 86399) / 86400} 天"
+    seconds < 100 -> ExCommon.s(seconds)
+    seconds < 100 * 60 -> ExSettings.min((seconds + 59) / 60)
+    seconds < 48 * 3600 -> ExSettings.hr((seconds + 3599) / 3600)
+    else -> ExSettings.days((seconds + 86399) / 86400)
 }
 
-internal fun tooOftenText(seconds: Int): String = "操作过于频繁，请 ${waitText(seconds)}后再试。"
+internal fun tooOftenText(seconds: Int): String = ExCommon.tooManyRequestsPleaseTryAgain(waitText(seconds))

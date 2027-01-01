@@ -91,10 +91,10 @@ internal class StickerPanelProvider(
     val stickers: () -> List<StickerChoice> = { emptyList() },
     val stickerPacks: () -> List<StickerPackChoice> = { emptyList() },
     /** Second argument: draft reply id (0 = none). */
-    val sendSticker: suspend (StickerChoice, Int) -> Unit = { _, _ -> error("当前不支持发送贴纸。") },
+    val sendSticker: suspend (StickerChoice, Int) -> Unit = { _, _ -> error(ExMedia.sendingStickersIsnTSupportedHere) },
     val canSendGifs: () -> Boolean = { false },
     val gifs: () -> List<GifChoice> = { emptyList() },
-    val sendGif: suspend (GifChoice, Int) -> Unit = { _, _ -> error("当前不支持发送 GIF。") },
+    val sendGif: suspend (GifChoice, Int) -> Unit = { _, _ -> error(ExMedia.sendingGifsIsnTSupportedHere) },
     val searchOnlineGifs: (suspend (String) -> List<GifChoice>)? = null,
     val prefetchThumb: (TLRPC.Document?) -> Unit = {},
     /** P1-7: recompute local thumbnail paths of an (online) GIF after fileLoaded. */
@@ -231,7 +231,7 @@ private fun docToStickerChoice(slot: Int, doc: TLRPC.Document): StickerChoice {
     return StickerChoice(
         id = doc.id,
         emoji = alt,
-        title = FileLoader.getDocumentFileName(doc).ifBlank { "贴纸 $alt" },
+        title = FileLoader.getDocumentFileName(doc).ifBlank { ExMedia.sticker2(alt) },
         // thumbFile is resolved lazily per visible grid cell (on IO), not for every sticker of every pack.
         document = doc
     )
@@ -252,7 +252,7 @@ private fun docToGifChoice(slot: Int, doc: TLRPC.Document, titleOverride: String
     val dur = doc.attributes.filterIsInstance<TLRPC.TL_documentAttributeVideo>().firstOrNull()?.duration?.toInt() ?: 0
     return GifChoice(
         id = doc.id,
-        title = titleOverride.ifBlank { FileLoader.getDocumentFileName(doc) }.ifBlank { "GIF 动图" },
+        title = titleOverride.ifBlank { FileLoader.getDocumentFileName(doc) }.ifBlank { ExChat.gif },
         durationSec = dur,
         thumbFile = if (resolveThumb) resolveGifThumbFile(slot, doc) else null,
         document = doc,
@@ -322,8 +322,8 @@ internal suspend fun awaitPanelEnqueue(
         submit({ result.isActive && allowed() }, { result.complete(it) })
         when (withTimeoutOrNull(30_000L) { result.await() }) {
             true -> Unit
-            false -> throw NotSubmitted("未能加入发送队列，请核对账号、发言身份和权限。")
-            null -> error("未能确认提交结果，请先核对聊天记录。")
+            false -> throw NotSubmitted(ExMedia.couldnTQueueForSendingCheck)
+            null -> error(ExMedia.couldnTConfirmSubmissionPleaseCheck)
         }
     } finally {
         result.cancel()
@@ -365,12 +365,12 @@ internal fun nativeStickerPanelProvider(key: ChatKey, restriction: (MediaKind) -
         val sender = key.outgoingArguments().confirmedSenderId
         sendPanelDocument(kind, restriction, { resolveReplyObject(replyId) }) { reply, stillAllowed ->
             val top = resolveTopMsg()
-            check(key.topicId == 0L || top != null) { "话题起始消息尚未缓存，请刷新话题列表后重试。" }
+            check(key.topicId == 0L || top != null) { ExMedia.topicStarterMessageIsnTCached }
             awaitPanelEnqueue(stillAllowed) { current, queued ->
                 val arguments = key.outgoingArguments {
                     runCatching { current() && key.outgoingArguments().confirmedSenderId == sender }.getOrDefault(false)
                 }
-                check(sender == arguments.confirmedSenderId) { "发言身份已变化，请重新核对。" }
+                check(sender == arguments.confirmedSenderId) { ExMedia.sendAsIdentityChangedPleaseCheck }
                 SendMessagesHelper.getInstance(key.account.slot).sendPanelDocument(
                     doc, key.dialogId, reply ?: top, top, arguments
                 ) { queued(it) }
@@ -419,7 +419,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey, restriction: (MediaKind) -
                     add(
                         StickerPackChoice(
                             id = -1L,
-                            title = "最近",
+                            title = ExMedia.recent,
                             stickers = recentDocs.map { docToStickerChoice(key.account.slot, it) }
                         )
                     )
@@ -433,7 +433,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey, restriction: (MediaKind) -
                             add(
                                 StickerPackChoice(
                                     id = setMeta.id,
-                                    title = setMeta.title.orEmpty().ifBlank { "贴纸包" },
+                                    title = setMeta.title.orEmpty().ifBlank { ExMedia.stickerPack },
                                     stickers = items
                                 )
                             )
@@ -442,13 +442,13 @@ internal fun nativeStickerPanelProvider(key: ChatKey, restriction: (MediaKind) -
             }
         },
         sendSticker = { choice, replyId ->
-            check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
-            check(UserConfig.selectedAccount == key.account.slot) { "请先在 Telegram 主界面切换到此账号，再发送贴纸。" }
+            check(permissionIdentityValid(key)) { ExChat.accountOrLockStateChangedPlease }
+            check(UserConfig.selectedAccount == key.account.slot) { ExMedia.switchToThisAccountInTelegram2 }
             if (key.dialogId < 0) {
                 val chat = controller.getChat(-key.dialogId)
-                check(chat != null && ChatObject.canSendStickers(chat)) { "当前群组不允许发送贴纸。" }
+                check(chat != null && ChatObject.canSendStickers(chat)) { ExMedia.thisGroupDoesnTAllowSending2 }
             }
-            val doc = choice.document ?: error("贴纸文件不可用。")
+            val doc = choice.document ?: error(ExMedia.stickerFileIsUnavailable)
             sendDocument(doc, replyId, MediaKind.Sticker)
         },
         canSendGifs = {
@@ -468,16 +468,16 @@ internal fun nativeStickerPanelProvider(key: ChatKey, restriction: (MediaKind) -
             }
         },
         sendGif = { choice, replyId ->
-            check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" }
-            check(UserConfig.selectedAccount == key.account.slot) { "请先在 Telegram 主界面切换到此账号，再发送 GIF。" }
+            check(permissionIdentityValid(key)) { ExChat.accountOrLockStateChangedPlease }
+            check(UserConfig.selectedAccount == key.account.slot) { ExMedia.switchToThisAccountInTelegram }
             if (key.dialogId < 0) {
                 val chat = controller.getChat(-key.dialogId)
-                check(chat != null && ChatObject.canSendStickers(chat)) { "当前群组不允许发送 GIF。" }
+                check(chat != null && ChatObject.canSendStickers(chat)) { ExMedia.thisGroupDoesnTAllowSending }
             }
             if (choice.inlineQueryId != 0L && choice.inlineResultId.isNotBlank()) {
-                check(!isSecretDialog(key.dialogId)) { "私密聊天不支持在线 GIF。" }
+                check(!isSecretDialog(key.dialogId)) { ExMedia.secretChatsDonTSupportOnline }
                 val req = TLRPC.TL_messages_sendInlineBotResult().apply {
-                    peer = controller.getInputPeer(key.dialogId) ?: error("会话地址尚未加载。")
+                    peer = controller.getInputPeer(key.dialogId) ?: error(ExChat.chatPeerIsNotLoadedYet)
                     random_id = Utilities.random.nextLong()
                     query_id = choice.inlineQueryId
                     id = choice.inlineResultId
@@ -493,11 +493,11 @@ internal fun nativeStickerPanelProvider(key: ChatKey, restriction: (MediaKind) -
                 }
                 currentCoroutineContext().ensureActive()
                 restriction(MediaKind.Gif)?.let { throw NotSubmitted(it) }
-                val updates = sendTimedExpressiveRpc(key.account.slot, req, "GIF 发送结果尚未确认，请先核对聊天记录。")
-                    as? TLRPC.Updates ?: error("GIF 发送结果尚未确认，请先核对聊天记录。")
+                val updates = sendTimedExpressiveRpc(key.account.slot, req, ExMedia.gifSendStatusIsUnconfirmedPlease)
+                    as? TLRPC.Updates ?: error(ExMedia.gifSendStatusIsUnconfirmedPlease)
                 if (key.account.isCurrent()) controller.processUpdates(updates, false)
             } else {
-                val doc = choice.document ?: error("GIF 文件不可用。")
+                val doc = choice.document ?: error(ExMedia.gifFileIsUnavailable)
                 sendDocument(doc, replyId, MediaKind.Gif)
             }
         },
@@ -541,7 +541,7 @@ internal fun nativeStickerPanelProvider(key: ChatKey, restriction: (MediaKind) -
     )
 }
 
-private enum class PanelPage(val label: String) { Emoji("表情"), Stickers("贴纸"), Gifs("GIF") }
+private enum class PanelPage(val label: String) { Emoji(ExMedia.emoji), Stickers(ExMedia.sticker), Gifs("GIF") }
 
 /** What a tap in the panel sends. */
 private class PanelSending(val name: String, val failure: String, val send: suspend () -> Unit)
@@ -569,7 +569,7 @@ internal fun ChatEmojiStickerPanel(
         // Outlives the panel, just like a submission of the composer.
         submissionScope.launch {
             try {
-                check(destination == confirmationTarget?.invoke()) { "发言身份已变化，请重新核对。" }
+                check(destination == confirmationTarget?.invoke()) { ExMedia.sendAsIdentityChangedPleaseCheck }
                 item.send()
                 onSent()
             } catch (cancelled: CancellationException) {
@@ -589,7 +589,7 @@ internal fun ChatEmojiStickerPanel(
     val scope = rememberCoroutineScope()
     var recent by remember(provider) { mutableStateOf(provider.recentEmojis()) }
     val catalog by produceState(EmojiCatalog.sections) { value = EmojiCatalog.load() }
-    val kinds = remember(recent, catalog) { listOf(EmojiSection("最近", "", recent)) + catalog }
+    val kinds = remember(recent, catalog) { listOf(EmojiSection(ExMedia.recent, "", recent)) + catalog }
     val starts = remember(kinds) { kinds.runningFold(0) { at, kind -> at + 1 + kind.emoji.size } }
     val shown by remember(starts) { derivedStateOf { starts.indexOfLast { it <= grid.firstVisibleItemIndex }.coerceIn(0, kinds.lastIndex) } }
     // An emoji that is about to be tapped again stays in its place: the list of the last ones only changes while it is out of sight.
@@ -621,7 +621,7 @@ internal fun ChatEmojiStickerPanel(
                             }
                         }
                         PanelPage.Gifs -> SearchField(
-                            query, { query = it.take(64) }, Modifier.padding(vertical = 4.dp).onFocusChanged { searching = it.hasFocus }, hint = "搜索动图"
+                            query, { query = it.take(64) }, Modifier.padding(vertical = 4.dp).onFocusChanged { searching = it.hasFocus }, hint = ExMedia.searchGifs
                         )
                     }
                 }
@@ -631,10 +631,10 @@ internal fun ChatEmojiStickerPanel(
             when (page) {
                 PanelPage.Emoji -> EmojiGrid(kinds, grid) { insert(it); provider.emojiPicked(it); picks++ }
                 PanelPage.Stickers -> StickerPage(provider, pack, revision, enabled = !sending) { sticker ->
-                    tapped(PanelSending("贴纸 ${sticker.emoji}", "贴纸没有发送") { provider.sendSticker(sticker, replyToId) })
+                    tapped(PanelSending(ExMedia.sticker2(sticker.emoji), ExMedia.stickerNotSent) { provider.sendSticker(sticker, replyToId) })
                 }
                 PanelPage.Gifs -> GifPage(provider, query, revision, enabled = !sending) { gif ->
-                    tapped(PanelSending("动图", "动图没有发送") { provider.sendGif(gif, replyToId) })
+                    tapped(PanelSending(ExMedia.gif, ExMedia.gifNotSent) { provider.sendGif(gif, replyToId) })
                 }
             }
         }
@@ -642,7 +642,7 @@ internal fun ChatEmojiStickerPanel(
     asked?.let { item ->
         val destination = remember(item) { confirmationTarget?.invoke() }
         AskDialog(
-            "发送${item.name}？", "发送", onAction = { send(item, destination) }, onDismiss = { if (!sending) asked = null }, enabled = !sending,
+            ExMedia.send(item.name), Ex.send, onAction = { send(item, destination) }, onDismiss = { if (!sending) asked = null }, enabled = !sending,
             content = destination?.let { { Text(it) } }
         )
     }
@@ -708,7 +708,7 @@ private fun DeleteKey(onDelete: () -> Unit) {
     val scope = rememberCoroutineScope()
     Box(
         Modifier.size(44.dp).semantics {
-            contentDescription = "删除前一个字"
+            contentDescription = ExMedia.backspace
             role = Role.Button
             onClick { delete(); true }
         }.pointerInput(Unit) {
@@ -735,7 +735,7 @@ private fun EmojiGrid(kinds: List<EmojiSection>, grid: LazyGridState, onPick: (S
                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            items(kind.emoji, key = { "${kind.name} $it" }, contentType = { "emoji" }) { emoji ->
+            items(kind.emoji, key = { "${kind.name} ${it}" }, contentType = { "emoji" }) { emoji ->
                 Box(Modifier.height(44.dp).clip(RoundedCornerShape(12.dp)).clickable { onPick(emoji) }, Alignment.Center) { Text(emoji, fontSize = size) }
             }
         }
@@ -752,8 +752,8 @@ private fun rememberPanelPicture(file: File?, size: Int): ImageBitmap? = produce
 private fun StickerPage(provider: StickerPanelProvider, pack: StickerPackChoice?, revision: Int, enabled: Boolean, onPick: (StickerChoice) -> Unit) {
     val allowed = remember(provider, revision) { provider.canSendStickers() }
     val stickers = remember(provider, revision, pack) { pack?.stickers ?: provider.stickers() }
-    if (!allowed) PageNote("这个会话不能发贴纸")
-    else if (stickers.isEmpty()) PageNote("还没有贴纸")
+    if (!allowed) PageNote(ExMedia.thisChatDoesnTAllowStickers)
+    else if (stickers.isEmpty()) PageNote(ExMedia.noStickersYet)
     else LazyVerticalGrid(
         GridCells.Adaptive(64.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -806,7 +806,7 @@ private fun GifPage(provider: StickerPanelProvider, query: String, revision: Int
         if (words.isEmpty()) used else (online + filterLocalGifs(used, words)).distinctBy { it.id to it.inlineResultId }
     }
     when {
-        !allowed -> PageNote("这个会话不能发动图")
+        !allowed -> PageNote(ExMedia.thisChatDoesnTAllowGifs)
         gifs.isNotEmpty() -> LazyVerticalGrid(
             GridCells.Adaptive(96.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -814,8 +814,8 @@ private fun GifPage(provider: StickerPanelProvider, query: String, revision: Int
             items(gifs, key = { "${it.id}:${it.inlineResultId}" }) { gif -> GifTile(provider, gif, revision, enabled) { onPick(gif) } }
         }
         loading -> PageLoading()
-        failed -> PageNote("没有搜到，请检查网络。", onRetry = { attempt++ })
-        else -> PageNote(if (words.isEmpty() && provider.searchOnlineGifs != null) "输入关键词搜索动图" else "没有找到动图")
+        failed -> PageNote(ExMedia.noResultsCheckYourConnection, onRetry = { attempt++ })
+        else -> PageNote(if (words.isEmpty() && provider.searchOnlineGifs != null) ExMedia.enterKeywordsToSearchGifs else ExMedia.noGifsFound)
     }
 }
 

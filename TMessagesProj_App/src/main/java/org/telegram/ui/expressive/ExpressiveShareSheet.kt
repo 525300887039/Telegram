@@ -70,16 +70,16 @@ internal fun buildShareFileName(
     val clean = sanitizeShareFileName(rawName.orEmpty())
     val base = clean.ifBlank {
         when (kind) {
-            MediaKind.Photo -> "分享图片_${index + 1}"
-            MediaKind.Video -> "分享视频_${index + 1}"
-            MediaKind.Gif -> "分享动图_${index + 1}"
-            else -> "分享文件_${index + 1}"
+            MediaKind.Photo -> ExMedia.sharedPhoto(index + 1)
+            MediaKind.Video -> ExMedia.sharedVideo(index + 1)
+            MediaKind.Gif -> ExMedia.sharedGif(index + 1)
+            else -> ExMedia.sharedFile(index + 1)
         }
     }
     val hasExt = base.substringAfterLast('.', "").let { it.isNotEmpty() && it.length <= 8 && it != base }
     // SendMessagesHelper knows a GIF by its name alone.
     if (kind == MediaKind.Gif) return if (base.endsWith(".gif")) base else (if (hasExt) base.substringBeforeLast('.') else base) + ".gif"
-    return if (hasExt || ext.isNullOrBlank()) base else "$base.$ext"
+    return if (hasExt || ext.isNullOrBlank()) base else "${base}.${ext}"
 }
 
 /** Old shortcut ids name a peer but cannot prove which login selected it. */
@@ -111,7 +111,7 @@ internal fun extractPendingShare(intent: Intent?): ExpressivePendingShare? {
     if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return null
     val type = intent.type
     if (type == ContactsContract.Contacts.CONTENT_VCARD_TYPE || type == "text/x-vcard") {
-        return ExpressivePendingShare("", emptyList(), type, unsupportedReason = "暂不支持分享联系人名片（vCard），请改用文本或文件方式分享。")
+        return ExpressivePendingShare("", emptyList(), type, unsupportedReason = ExMedia.sharingContactCardsVcardIsnT)
     }
 
     var rawText = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -120,7 +120,7 @@ internal fun extractPendingShare(intent: Intent?): ExpressivePendingShare? {
     val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty()
     if (rawText.isNotBlank()) {
         if ((rawText.startsWith("http://") || rawText.startsWith("https://")) && subject.isNotBlank()) {
-            rawText = "$subject\n$rawText"
+            rawText = "${subject}\n${rawText}"
         }
     } else if (subject.isNotBlank()) {
         rawText = subject
@@ -163,7 +163,7 @@ internal fun extractPendingShare(intent: Intent?): ExpressivePendingShare? {
     if (!missing && rawText.isBlank() && distinctUris.isEmpty()) return null
     return ExpressivePendingShare(rawText, distinctUris, type, preselectedDialogId,
         preselectedAccountKey = account.key.takeIf { preselectedDialogId != 0L },
-        attachmentIssue = if (missing) "有附件缺失或无法读取，请重新选择文件。" else null)
+        attachmentIssue = if (missing) ExMedia.someAttachmentsAreMissingOrUnreadable else null)
 }
 
 /** Staging root that AndroidUtilities.isInternalUri() accepts (Telegram cache dir, then external cache). */
@@ -202,7 +202,7 @@ internal suspend fun stageShareUris(
     try {
         for ((idx, uri) in pending.uris.withIndex()) {
             currentCoroutineContext().ensureActive()
-            require(uri.scheme == "content" && !AndroidUtilities.isInternalUri(uri)) { "第 ${idx + 1} 个附件无法读取，请重新选择。" }
+            require(uri.scheme == "content" && !AndroidUtilities.isInternalUri(uri)) { ExMedia.couldnTReadAttachmentPleaseSelect(idx + 1) }
             val mime = (runCatching { resolver.getType(uri) }.getOrNull() ?: pending.mimeType ?: "application/octet-stream")
                 .lowercase(Locale.ROOT)
             val lowerUri = uri.toString().lowercase(Locale.ROOT)
@@ -221,16 +221,16 @@ internal suspend fun stageShareUris(
             try {
                 resolver.openInputStream(uri)?.use { input ->
                     file.outputStream().use { output ->
-                        input.copySynced(output) { soFar -> require(soFar < maxBytes) { "共享文件超过 ${AndroidUtilities.formatFileSize(maxBytes)} 上限。" } }
+                        input.copySynced(output) { soFar -> require(soFar < maxBytes) { ExMedia.sharedFileExceedsTheLimit(AndroidUtilities.formatFileSize(maxBytes)) } }
                     }
-                } ?: error("无法读取系统共享的内容（$displayName）。")
-                require(file.length() > 0L) { "不能发送空文件（$displayName）。" }
+                } ?: error(ExMedia.couldnTReadSharedContent(displayName))
+                require(file.length() > 0L) { ExMedia.cannotSendAnEmptyFile2(displayName) }
                 val quality = if (kind == MediaKind.Photo) photoQuality(file) else PhotoQuality.Standard
                 out.add(StagedShareFile(file.absolutePath, displayName, mime, kind, file.length(), quality))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                error("第 ${idx + 1} 个附件「$displayName」没有准备好。${ownWords(failure).orEmpty()}")
+                error(ExMedia.attachmentIsnTReady(idx + 1, displayName, ownWords(failure).orEmpty()))
             }
         }
         out
@@ -242,7 +242,7 @@ internal suspend fun stageShareUris(
 
 /** Null for a chat that nothing can be sent to. */
 private fun shareTarget(account: DialogAccount, dialogId: Long): ChatSelection? {
-    if (dialogId == account.userId) return ChatSelection(account, dialogId, "收藏消息", PeerKind.Self, null)
+    if (dialogId == account.userId) return ChatSelection(account, dialogId, Ex.savedMessages, PeerKind.Self, null)
     if (nativeForwardRestriction(account, dialogId) != null) return null
     val controller = MessagesController.getInstance(account.slot)
     val chat = if (dialogId < 0) controller.getChat(-dialogId) else null
@@ -252,7 +252,7 @@ private fun shareTarget(account: DialogAccount, dialogId: Long): ChatSelection? 
         ChatObject.isChannelAndNotMegaGroup(chat) -> PeerKind.Channel
         else -> PeerKind.Group
     }
-    return ChatSelection(account, dialogId, DialogObject.getDialogTitle(peer).ifBlank { "会话 $dialogId" }, kind, localAvatarFile(account.slot, peer))
+    return ChatSelection(account, dialogId, DialogObject.getDialogTitle(peer).ifBlank { ExCommon.chat(dialogId) }, kind, localAvatarFile(account.slot, peer))
 }
 
 private fun loadShareableDialogs(account: DialogAccount): List<ChatSelection> {
@@ -274,17 +274,17 @@ private fun ShareTopicPicker(target: ChatSelection, onSelect: (ChatSelection) ->
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("${target.name} · 选择话题") },
+        title = { Text(ExMedia.chooseTopic(target.name)) },
         text = { LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
-            if (choices.isEmpty()) item { Text("暂无可用话题，请加载后重试。") }
+            if (choices.isEmpty()) item { Text(ExMedia.noTopicsAvailableLoadTopicsAnd) }
             items(choices, key = { it.id }) { topic ->
-                val title = topic.title.orEmpty().ifBlank { "话题 #${topic.id}" }
+                val title = topic.title.orEmpty().ifBlank { ExChat.topic(topic.id) }
                 TextButton(onClick = {
-                    onSelect(target.copy(initialTopicId = topic.id.toLong(), name = "${target.name} · $title"))
+                    onSelect(target.copy(initialTopicId = topic.id.toLong(), name = "${target.name} · ${title}"))
                 }) { Text(title) }
             }
             if (!topics.endIsReached(-target.dialogId) || choices.isEmpty()) item {
-                TextButton(onClick = { topics.loadTopics(-target.dialogId) }) { Text("加载更多话题") }
+                TextButton(onClick = { topics.loadTopics(-target.dialogId) }) { Text(ExMedia.loadMoreTopics) }
             }
         } },
         confirmButton = { TextButton(onClick = onDismiss) { Text(Ex.cancel) } }
@@ -301,7 +301,7 @@ internal fun ExpressiveShareSheetScreen(
     onCancel: () -> Unit
 ) {
     if (session.owner != account) {
-        Text("分享账号已变化，请返回后重新分享。")
+        Text(ExMedia.shareAccountChangedPleaseGoBack)
         return
     }
     val context = LocalContext.current
@@ -356,12 +356,12 @@ internal fun ExpressiveShareSheetScreen(
         ShareTopicPicker(target, onSelect = { chooseTopic = null; select(it) }, onDismiss = { chooseTopic = null })
     }
     if (discard) AskDialog(
-        "放弃所有附件？", "放弃附件", dangerous = true, onDismiss = { discard = false },
+        ExMedia.discardAllAttachments, ExMedia.discardAttachments, dangerous = true, onDismiss = { discard = false },
         onAction = {
             discard = false
             session.prepareAgain(pending.copy(uris = emptyList(), attachmentIssue = null))
         }
-    ) { Text("之后点发送只会分享文字。") }
+    ) { Text(ExMedia.sendingWillOnlyShareTheText) }
     LaunchedEffect(pending.token) {
         if (pending.preselectedDialogId != 0L && pending.preselectedAccountKey == account.key && !session.preselectionDone && account.isCurrent()) {
             runCatching { loadStoredChat(account, pending.preselectedDialogId) }.onFailure { if (it is CancellationException) throw it }
@@ -376,7 +376,7 @@ internal fun ExpressiveShareSheetScreen(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            session.fileError = failureText(failure, "没有读出要分享的文件")
+            session.fileError = failureText(failure, ExMedia.couldnTReadFileToShare)
         }
         session.preparing = false
     }
@@ -400,11 +400,11 @@ internal fun ExpressiveShareSheetScreen(
                 val sender = remember(account) {
                     if (UserConfig.getActivatedAccountsCount() > 1) UserObject.getUserName(UserConfig.getInstance(account.slot).currentUser) else null
                 }
-                Box(Modifier.padding(horizontal = 8.dp)) { SettingsCard(sender?.let { "用「$it」发送" }) {
+                Box(Modifier.padding(horizontal = 8.dp)) { SettingsCard(sender?.let { ExMedia.sendAs(it) }) {
                     if (staging) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Text("正在准备 ${session.source.uris.size} 个共享文件…", style = MaterialTheme.typography.bodySmall)
+                            Text(ExMedia.preparingSharedFiles(session.source.uris.size), style = MaterialTheme.typography.bodySmall)
                         }
                     } else if (stagedFiles.isNotEmpty()) {
                         stagedFiles.forEach { f ->
@@ -431,19 +431,19 @@ internal fun ExpressiveShareSheetScreen(
                     OutlinedTextField(
                         value = session.caption,
                         onValueChange = { session.caption = it },
-                        label = { Text(if (session.source.uris.isEmpty()) "分享文本" else "附带说明（可选）") },
+                        label = { Text(if (session.source.uris.isEmpty()) ExMedia.shareText else ExMedia.addACaptionOptional) },
                         maxLines = 5,
                         enabled = !session.locked,
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
-                    if (session.caption.trim().length > 4096) Text("文字最多 4096 字符。", color = MaterialTheme.colorScheme.error)
-                    else if (stagedFiles.isNotEmpty() && session.caption.trim().length > 1024) Text("说明较长，将在附件全部提交后单独发送。")
+                    if (session.caption.trim().length > 4096) Text(ExMedia.textCanBeAtMost4096, color = MaterialTheme.colorScheme.error)
+                    else if (stagedFiles.isNotEmpty() && session.caption.trim().length > 1024) Text(ExMedia.captionIsLongAndWillBe)
                     (pending.unsupportedReason ?: session.fileError)?.let {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                     }
                     if (session.fileError != null && !staging && !sending) {
-                        TextButton(onClick = { session.prepareAgain() }) { Text("重新准备附件") }
+                        TextButton(onClick = { session.prepareAgain() }) { Text(ExMedia.rePrepareAttachments) }
                         if (!session.locked) {
                             if (picker != null) TextButton(onClick = {
                                 scope.launch {
@@ -452,10 +452,10 @@ internal fun ExpressiveShareSheetScreen(
                                         if (uris.isNotEmpty() && !session.locked) session.prepareAgain(pending.copy(
                                             uris = uris, attachmentIssue = null, mimeType = null))
                                     } catch (cancelled: CancellationException) { throw cancelled }
-                                    catch (e: Exception) { session.fileError = failureText(e, "没有换成新选的文件") }
+                                    catch (e: Exception) { session.fileError = failureText(e, ExMedia.couldnTReplaceWithSelectedFile) }
                                 }
-                            }) { Text("重新选择文件") }
-                            TextButton(onClick = { discard = true }) { Text("放弃附件") }
+                            }) { Text(ExMedia.selectFileAgain) }
+                            TextButton(onClick = { discard = true }) { Text(ExMedia.discardAttachments) }
                         }
                     }
                 } }
@@ -464,12 +464,12 @@ internal fun ExpressiveShareSheetScreen(
             if (session.locked || session.results.isNotEmpty()) items(selected, key = { "selected:${it.shareKey.storageKey}" }) { target ->
                 val status = session.results[target.shareKey]
                 val state = when (status?.status) {
-                    ShareStatus.Submitted -> "已提交"
-                    ShareStatus.Failed -> "未提交 · ${status.reason}"
-                    ShareStatus.Uncertain -> "待核对，请查看会话，避免重复发送"
-                    null -> if (sending) "正在核对" else "还没有发送"
+                    ShareStatus.Submitted -> ExMedia.submitted
+                    ShareStatus.Failed -> ExMedia.notSubmitted(status.reason)
+                    ShareStatus.Uncertain -> ExMedia.pendingCheckReviewTheChatTo
+                    null -> if (sending) ExMedia.checking else ExMedia.notSentYet
                 }
-                Text("${target.name} · $state", Modifier.padding(horizontal = 8.dp, vertical = 6.dp), style = MaterialTheme.typography.bodyMedium)
+                Text("${target.name} · ${state}", Modifier.padding(horizontal = 8.dp, vertical = 6.dp), style = MaterialTheme.typography.bodyMedium)
             }
             if (session.locked) return@LazyColumn
             if (loadingDialogs) {
@@ -478,7 +478,7 @@ internal fun ExpressiveShareSheetScreen(
                 }
             }
             item("share-search") {
-                SearchField(query, { query = it }, Modifier.padding(horizontal = 8.dp, vertical = 8.dp), "搜索会话")
+                SearchField(query, { query = it }, Modifier.padding(horizontal = 8.dp, vertical = 8.dp), ExSettings.searchChats)
             }
 
             items(filteredTargets, key = { it.dialogId }) { target ->
@@ -486,7 +486,7 @@ internal fun ExpressiveShareSheetScreen(
                 val forum = target.isForum()
                 val isPicked = selected.any { it.shareKey == target.shareKey }
                 PeerRow(
-                    target.name, target.dialogId, target.kind, if (forum) "选择话题" else "", chosen = if (forum) null else isPicked,
+                    target.name, target.dialogId, target.kind, if (forum) ExMedia.chooseTopic2 else "", chosen = if (forum) null else isPicked,
                     enabled = !sending, avatarFile = target.avatarFile, onClick = { if (isPicked) unselect(target) else select(target) }
                 )
             }
@@ -525,9 +525,9 @@ internal fun ExpressiveShareSheetScreen(
                 modifier = Modifier.weight(1f).heightIn(min = 48.dp)
             ) {
                 Text(when {
-                    sending -> "正在提交…"
-                    session.results.isNotEmpty() -> "重试未提交的（$count）"
-                    count > 1 -> "发送（$count）"
+                    sending -> ExMedia.submitting
+                    session.results.isNotEmpty() -> ExMedia.retryUnsubmitted(count)
+                    count > 1 -> ExMedia.send2(count)
                     else -> Ex.send
                 })
             }

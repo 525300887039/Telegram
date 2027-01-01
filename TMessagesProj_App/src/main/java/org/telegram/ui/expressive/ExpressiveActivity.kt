@@ -46,7 +46,7 @@ import java.util.UUID
 
 internal val LocalNotificationPermissionRequester = staticCompositionLocalOf<(suspend () -> Boolean)?> { null }
 internal val LocalCameraCapturer = staticCompositionLocalOf<(suspend (ChatKey, Boolean, LocalChatDraft) -> Unit)?> { null }
-internal val ChatKey.cameraTarget: String get() = "$storageKey:$isCommentThread"
+internal val ChatKey.cameraTarget: String get() = "${storageKey}:${isCommentThread}"
 internal class RecoveredCameraCapture(
     val uri: Uri, val isVideo: Boolean, val target: String, val original: LocalChatDraft?, val onConsumed: () -> Unit
 ) {
@@ -120,7 +120,7 @@ class ExpressiveActivity : FragmentActivity() {
             if (clip != null && clip.itemCount > 0) {
                 val picked = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it)?.uri }
                 if (picked.size != clip.itemCount) {
-                    if (cont?.isActive == true) cont.resumeWith(Result.failure(IllegalStateException("有文件不可读取，请重新选择。")))
+                    if (cont?.isActive == true) cont.resumeWith(Result.failure(IllegalStateException(ExCommon.someFilesCouldnTBeRead)))
                     return@registerForActivityResult
                 }
                 picked
@@ -221,7 +221,7 @@ class ExpressiveActivity : FragmentActivity() {
         savedInstanceState?.getBundle(STATE_CAMERA_READY)?.let { ready ->
             for (name in ready.keySet()) {
                 val target = ready.getString(name) ?: continue
-                retainCapture(File(filesDir, "cache/expressive-camera/$name"), name.endsWith(".mp4"), target)
+                retainCapture(File(filesDir, "cache/expressive-camera/${name}"), name.endsWith(".mp4"), target)
             }
         }
         if (hasActiveExpressiveCall()) setCallWindowFlags(true)
@@ -640,9 +640,9 @@ class ExpressiveActivity : FragmentActivity() {
                     selector = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).addCategory(Intent.CATEGORY_BROWSABLE)
                 })
             }.isSuccess
-            if (!opened) Toast.makeText(this, "无法在浏览器中打开该链接", Toast.LENGTH_SHORT).show()
+            if (!opened) Toast.makeText(this, ExCommon.couldnTOpenThisLinkIn, Toast.LENGTH_SHORT).show()
         } else {
-            Toast.makeText(this, "当前独立版暂不支持该 Telegram 链接", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, ExCommon.thisTelegramLinkIsnTSupported, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -661,12 +661,12 @@ class ExpressiveActivity : FragmentActivity() {
     private suspend fun pickAttachments(kind: MediaKind): List<Uri> {
         val selection = activeChatSelection
         val share = nav.current as? ExpressiveDestination.ShareSheet
-        val identity = selection?.account ?: share?.session?.owner ?: error("请先选择会话。")
+        val identity = selection?.account ?: share?.session?.owner ?: error(ExCommon.pleaseSelectAChatFirst)
         fun current() = activeChatSelection == selection && (share == null || nav.current === share) && UserConfig.selectedAccount == identity.slot &&
             identity.isCurrent() && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter
         check(current())
         val uris = suspendCancellableCoroutine<List<Uri>> { cont ->
-            check(attachmentContinuation == null) { "文件选择器已打开。" }
+            check(attachmentContinuation == null) { ExCommon.filePickerOpened }
             attachmentContinuation = cont
             try {
                 if (kind == MediaKind.Photo) galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
@@ -677,7 +677,7 @@ class ExpressiveActivity : FragmentActivity() {
             }
         }
         check(current()) {
-            "账号已变化，请重新选择。"
+            ExCommon.accountChangedPleaseSelectAgain
         }
         return uris
     }
@@ -685,7 +685,7 @@ class ExpressiveActivity : FragmentActivity() {
     private suspend fun pickStandaloneImage(): Uri? {
         val currentSlot = UserConfig.selectedAccount
         check(UserConfig.isValidAccount(currentSlot) && UserConfig.getInstance(currentSlot).isClientActivated && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
-            "当前账号状态不可用，请重试。"
+            ExCommon.accountStateIsUnavailablePleaseTry
         }
         val account = DialogAccount.of(currentSlot)
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -695,7 +695,7 @@ class ExpressiveActivity : FragmentActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val uris = suspendCancellableCoroutine<List<Uri>> { cont ->
-            check(attachmentContinuation == null) { "文件选择器已打开。" }
+            check(attachmentContinuation == null) { ExCommon.filePickerOpened }
             attachmentContinuation = cont
             try {
                 attachmentLauncher.launch(intent)
@@ -705,7 +705,7 @@ class ExpressiveActivity : FragmentActivity() {
             }
         }
         check(UserConfig.selectedAccount == currentSlot && account.isCurrent() && !SharedConfig.appLocked && !SharedConfig.isWaitingForPasscodeEnter) {
-            "账号状态已变化，请重新选择。"
+            ExCommon.accountStateChangedPleaseSelectAgain
         }
         return uris.firstOrNull()
     }
@@ -721,18 +721,18 @@ class ExpressiveActivity : FragmentActivity() {
     private suspend fun requestCameraPermission(): Boolean = requestPermissions(arrayOf(Manifest.permission.CAMERA))
 
     private suspend fun captureCameraMedia(key: ChatKey, isVideo: Boolean, original: LocalChatDraft) {
-        val selection = activeChatSelection ?: error("请先选择会话。")
+        val selection = activeChatSelection ?: error(ExCommon.pleaseSelectAChatFirst)
         fun current() = activeChatSelection == selection && selection.account == key.account &&
             (if (key.isCommentThread) nav.current is ExpressiveDestination.ChannelComments else nav.visibleChat == key) &&
             key.account.isActive()
         check(current())
         if (!requestCameraPermission()) {
-            error("未获得相机权限，请在系统设置中开启后重试。")
+            error(ExCommon.cameraPermissionDeniedEnableItIn)
         }
-        check(current()) { "账号已变化，请重新拍摄。" }
-        check(pendingCameraPath == null) { "相机正在打开中。" }
+        check(current()) { ExCommon.accountChangedPleaseCaptureAgain }
+        check(pendingCameraPath == null) { ExCommon.cameraIsOpening }
         val camDir = File(filesDir, "cache/expressive-camera").apply {
-            check(mkdirs() || isDirectory) { "无法创建相机临时目录。" }
+            check(mkdirs() || isDirectory) { ExCommon.couldnTCreateTemporaryCameraDirectory }
             val cutoff = System.currentTimeMillis() - 30L * 60L * 1000L
             listFiles()?.filter { file -> file.lastModified() < cutoff && recoveredCameraCaptures.none { it.uri.lastPathSegment == file.name } }
                 ?.forEach { runCatching { it.delete() } }

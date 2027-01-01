@@ -158,7 +158,7 @@ private suspend fun readOfflineDialogs(
         val found = if (opening == null) {
             storedHomeDialogsByName(database, request.text, before, chatNames = chatNames) { context.isActive }
         } else {
-            database.queryFinalized("SELECT $DIALOG_COLUMNS FROM dialogs AS d WHERE d.did = ?", opening).readOfflineDialogs()
+            database.queryFinalized("SELECT ${DIALOG_COLUMNS} FROM dialogs AS d WHERE d.did = ?", opening).readOfflineDialogs()
         }
         if (!context.isActive || !account.isCurrent()) return@readStorage null
         val dialogs = found.take(OFFLINE_PAGE_SIZE)
@@ -241,7 +241,7 @@ internal fun resolveOfflineDialogs(
         }
         val name = when {
             secret -> secretChatTitle(account.slot, id)
-            kind == PeerKind.Self -> "收藏消息"
+            kind == PeerKind.Self -> Ex.savedMessages
             else -> DialogObject.getDialogTitle(peer).orEmpty().ifBlank { return@mapNotNull null }
         }
         val aliases = if (chat != null) offlineChatUsernames(chat) else offlineUsernames(user ?: return@mapNotNull null)
@@ -262,7 +262,7 @@ internal fun resolveOfflineDialogs(
         val username = aliases.firstOrNull { it.contains(needle, ignoreCase = true) } ?: aliases.firstOrNull()
         val row = (loaded ?: DialogRow(id, name, 0, false)).copy(
             name = name, count = badges.unread, marked = dialog.unread_mark,
-            preview = preview ?: if (secret) "私密聊天" else username?.let { "@$it" } ?: "本机会话",
+            preview = preview ?: if (secret) Ex.secretChat else username?.let { "@${it}" } ?: ExDialogs.localChats,
             senderPrefix = fallback?.senderPrefix ?: loaded?.senderPrefix.orEmpty(),
             time = formatDialogTime(fallback?.date ?: dialog.last_message_date), kind = kind, archived = dialog.folder_id == 1,
             mentions = badges.mentions, unreadReactions = badges.reactions, badgeUnit = badges.unit

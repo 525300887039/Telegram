@@ -40,16 +40,16 @@ internal fun ExpressiveSettingsScreen(
         if (current != null) item("account") {
             AccountRow(current, end = { AccountMenu(onAddAccount) { leaving = current } }) { onOpen(SettingsSubSection.EditProfile) }
         } else if (onAddAccount != null) item("sign-in") {
-            SettingsLine("登录", icon = ExpressiveIcons.Contacts, onClick = onAddAccount)
+            SettingsLine(ExAuth.logIn, icon = ExpressiveIcons.Contacts, onClick = onAddAccount)
         }
         items(accounts.filter { it !== current }, key = { "account-${it.slot}" }) { account -> AccountRow(account) { onSwitchAccount(account.slot) } }
         item("accounts-end") { HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)) }
         items(SETTINGS_PAGES, key = { (page, _) -> page.name }) { (page, icon) -> SettingsLine(page.title, icon = icon) { onOpen(page) } }
-        item("about") { SettingsLine("关于", icon = ExpressiveIcons.Info, value = BuildVars.BUILD_VERSION_STRING) }
+        item("about") { SettingsLine(ExSettings.about, icon = ExpressiveIcons.Info, value = BuildVars.BUILD_VERSION_STRING) }
     }
     leaving?.let { account ->
-        AskDialog("退出 ${account.name}？", "退出登录", onAction = { leaving = null; onLogout(account.slot) }, onDismiss = { leaving = null }, dangerous = true) {
-            Text("本机的草稿和私密聊天会永久删除，云端消息不受影响。开了两步验证的话，再登录时要输入那个密码。")
+        AskDialog(ExSettings.logOutOf(account.name), ExSettings.logOut, onAction = { leaving = null; onLogout(account.slot) }, onDismiss = { leaving = null }, dangerous = true) {
+            Text(ExSettings.localDraftsAndSecretChatsWill)
         }
     }
 }
@@ -62,9 +62,9 @@ private fun AccountRow(account: SettingsAccountInfo, end: (@Composable () -> Uni
 @Composable
 private fun AccountMenu(onAddAccount: (() -> Unit)?, onLogout: () -> Unit) = Box {
     var open by remember { mutableStateOf(false) }
-    BarButton(ExpressiveIcons.MoreVert, "账号操作") { open = true }
+    BarButton(ExpressiveIcons.MoreVert, ExSettings.accountActions) { open = true }
     PageMenu(open, { open = false }) {
-        if (onAddAccount != null) DropdownMenuItem({ Text("添加账号") }, { open = false; onAddAccount() })
-        DropdownMenuItem({ Text("退出登录", color = MaterialTheme.colorScheme.error) }, { open = false; onLogout() })
+        if (onAddAccount != null) DropdownMenuItem({ Text(ExSettings.addAccount) }, { open = false; onAddAccount() })
+        DropdownMenuItem({ Text(ExSettings.logOut, color = MaterialTheme.colorScheme.error) }, { open = false; onLogout() })
     }
 }

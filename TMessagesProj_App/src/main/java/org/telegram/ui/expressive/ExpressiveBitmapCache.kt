@@ -28,12 +28,12 @@ internal object ExpressiveBitmapCache {
 
     private val latestStampKeys = java.util.concurrent.ConcurrentHashMap<String, String>()
 
-    internal fun keyFor(file: File, maxPx: Int): String = "${file.absolutePath}:${file.lastModified()}:${file.length()}:$maxPx"
+    internal fun keyFor(file: File, maxPx: Int): String = "${file.absolutePath}:${file.lastModified()}:${file.length()}:${maxPx}"
 
     /** Non-statting in-memory lookup safe for synchronous Compose composition on the main thread. */
     fun getCached(path: String?, maxPx: Int): ImageBitmap? {
         if (path.isNullOrBlank()) return null
-        val stamped = latestStampKeys["$path:$maxPx"] ?: return null
+        val stamped = latestStampKeys["${path}:${maxPx}"] ?: return null
         return cache.get(stamped)
     }
 
@@ -42,7 +42,7 @@ internal object ExpressiveBitmapCache {
         val key = keyFor(file, maxPx)
         val hit = cache.get(key)
         if (hit != null) {
-            latestStampKeys["${file.absolutePath}:$maxPx"] = key
+            latestStampKeys["${file.absolutePath}:${maxPx}"] = key
         }
         return hit
     }
@@ -60,7 +60,7 @@ internal object ExpressiveBitmapCache {
         val key = keyFor(file, maxPx)
         if (!bypassCache) {
             cache.get(key)?.let {
-                latestStampKeys["${file.absolutePath}:$maxPx"] = key
+                latestStampKeys["${file.absolutePath}:${maxPx}"] = key
                 return it
             }
         }
@@ -69,7 +69,7 @@ internal object ExpressiveBitmapCache {
                 try {
                     runCatching { decoder(file, maxPx)?.asImageBitmap() }.getOrNull()?.also {
                         cache.put(key, it)
-                        latestStampKeys["${file.absolutePath}:$maxPx"] = key
+                        latestStampKeys["${file.absolutePath}:${maxPx}"] = key
                     }
                 } finally {
                     inFlight.remove(key)
@@ -82,7 +82,7 @@ internal object ExpressiveBitmapCache {
         }
         if (decoded != null) {
             cache.put(key, decoded)
-            latestStampKeys["${file.absolutePath}:$maxPx"] = key
+            latestStampKeys["${file.absolutePath}:${maxPx}"] = key
         } else {
             cache.remove(key)
         }

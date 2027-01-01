@@ -16,7 +16,7 @@ import org.telegram.SQLite.SQLiteDatabase
 import org.telegram.messenger.*
 import org.telegram.tgnet.TLRPC
 
-internal const val HIDDEN_PAGE_NOTE = "本页消息已作为广告隐藏，可在「设置 › 外观与聊天 › 广告过滤管理」中恢复"
+internal val HIDDEN_PAGE_NOTE: String get() = ExChat.messagesOnThisPageWereHidden
 
 /** Goes up whenever other messages may be hidden than before. */
 @Composable
@@ -145,7 +145,7 @@ internal fun isHiddenAd(database: SQLiteDatabase, key: ChatKey, source: TLRPC.Me
 internal fun HiddenAdNote(target: ChatKey, screen: ChatScreenState, onShown: (Int) -> Unit) {
     val scope = rememberCoroutineScope()
     val hidden = screen.hiddenAd ?: return
-    ChatNote("这条消息已作为广告隐藏", failed = false, action = "显示", onAction = {
+    ChatNote(ExChat.thisMessageWasHiddenAsAn, failed = false, action = ExChat.show, onAction = {
         screen.hiddenAd = null
         scope.launch {
             try {
@@ -157,32 +157,32 @@ internal fun HiddenAdNote(target: ChatKey, screen: ChatScreenState, onShown: (In
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                screen.actionError = failureText(failure, "没有恢复显示")
+                screen.actionError = failureText(failure, ExChat.couldnTRestore)
             }
         }
     }) { screen.hiddenAd = null }
 }
 
 internal fun adDialogTitle(slot: Int, dialogId: Long): String = when {
-    dialogId == 0L -> "所有会话"
+    dialogId == 0L -> ExChat.allChats
     isSecretDialog(dialogId) -> secretChatTitle(slot, dialogId)
-    else -> DialogObject.getName(slot, dialogId).orEmpty().ifBlank { "会话 $dialogId" }
+    else -> DialogObject.getName(slot, dialogId).orEmpty().ifBlank { ExCommon.chat(dialogId) }
 }
 
 internal fun adRuleKind(kind: Int) = when (kind) {
-    AdFilterMatcher.KIND_HASHTAG -> "#标签"
-    AdFilterMatcher.KIND_LINK_TARGET -> "链接"
-    AdFilterMatcher.KIND_MENTION -> "@账号"
-    AdFilterMatcher.KIND_FORWARD_FROM -> "转发来源"
-    AdFilterMatcher.KIND_VIA_BOT -> "机器人"
-    AdFilterMatcher.KIND_SENDER -> "发送人"
-    AdFilterMatcher.KIND_TEXT_SIMILAR -> "相似文案"
-    else -> "关键词"
+    AdFilterMatcher.KIND_HASHTAG -> ExChat.tag
+    AdFilterMatcher.KIND_LINK_TARGET -> ExChat.link
+    AdFilterMatcher.KIND_MENTION -> ExChat.username
+    AdFilterMatcher.KIND_FORWARD_FROM -> ExChat.forwardSource
+    AdFilterMatcher.KIND_VIA_BOT -> ExChat.bot
+    AdFilterMatcher.KIND_SENDER -> ExChat.sender
+    AdFilterMatcher.KIND_TEXT_SIMILAR -> ExChat.similarText
+    else -> ExSettings.keyword
 }
 
 /** What a rule goes by, in words that say it without a heading. A name or a part of a text does not say what about it counts. */
 internal fun adRuleName(kind: Int, label: String): String = when (kind) {
-    AdFilterMatcher.KIND_FORWARD_FROM, AdFilterMatcher.KIND_VIA_BOT, AdFilterMatcher.KIND_SENDER, AdFilterMatcher.KIND_TEXT_SIMILAR -> "${adRuleKind(kind)} $label"
+    AdFilterMatcher.KIND_FORWARD_FROM, AdFilterMatcher.KIND_VIA_BOT, AdFilterMatcher.KIND_SENDER, AdFilterMatcher.KIND_TEXT_SIMILAR -> "${adRuleKind(kind)} ${label}"
     else -> label
 }
 
@@ -197,7 +197,7 @@ private fun suggestedRules(key: ChatKey, rows: List<CachedMessage>, visible: Lis
         val caption = ad.caption()
         AdFilterMatcher.extractCandidates(key.dialogId, ad.map { it.adSource() }, chat, others).map { rule ->
             // The rule holds the number of somebody. The message can have a name for them where the app has none.
-            fun named(shown: String) = rule.withLabel(DialogObject.getName(slot, rule.pattern.toLong()).orEmpty().ifBlank { shown }.ifBlank { "未加载名称" })
+            fun named(shown: String) = rule.withLabel(DialogObject.getName(slot, rule.pattern.toLong()).orEmpty().ifBlank { shown }.ifBlank { ExDialogs.nameNotLoaded })
             when (rule.kind) {
                 AdFilterMatcher.KIND_FORWARD_FROM -> named(caption.forwarded)
                 AdFilterMatcher.KIND_VIA_BOT -> named("")
@@ -245,25 +245,25 @@ internal fun MarkAdDialog(target: ChatKey, screen: ChatScreenState, visible: Lis
                 screen.markAdTarget = null
                 screen.actionError = null
                 screen.feedback = when {
-                    !SharedConfig.localAdFilterEnabled -> "已标记，启用广告过滤后隐藏"
-                    added == 0 -> "已隐藏广告"
-                    else -> "已隐藏广告，并新增 $added 条拦截规则"
+                    !SharedConfig.localAdFilterEnabled -> ExChat.markedWillBeHiddenOnceAd
+                    added == 0 -> ExChat.hiddenAd
+                    else -> ExChat.adHiddenAndFilterRulesAdded(added)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                error = failureText(failure, "未能保存标记")
+                error = failureText(failure, ExChat.couldnTSaveMark)
                 busy = false
             }
         }
     }
     AskDialog(
-        if (rows.size == 1 || album) "标记为广告并隐藏" else "标记 ${rows.size} 条消息为广告", "隐藏",
+        if (rows.size == 1 || album) ExChat.markAsAdHide else ExChat.markMessagesAsAds(rows.size), ExChat.hide,
         onAction = ::submit, onDismiss = { if (!busy) screen.markAdTarget = null }, dangerous = true, enabled = !busy && valid, typing = true
     ) {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(if (secret) "私密聊天消息" else rows.caption().preview, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text("同时自动拦截以后的同类广告（可选）", style = MaterialTheme.typography.titleSmall)
+            Text(if (secret) ExSettings.secretChatMessages else rows.caption().preview, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(ExChat.alsoAutoBlockSimilarAdsIn, style = MaterialTheme.typography.titleSmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 candidates.forEach { rule ->
                     FilterChip(rule in selected, { selected = if (rule in selected) selected - rule else selected + rule },
@@ -271,21 +271,21 @@ internal fun MarkAdDialog(target: ChatKey, screen: ChatScreenState, visible: Lis
                 }
             }
             OutlinedTextField(keyword, { keyword = it }, Modifier.fillMaxWidth(), singleLine = true, isError = !valid,
-                label = { Text("自定义关键词（可选）") })
-            if (!valid) Text("请输入至少两个字符", color = MaterialTheme.colorScheme.error)
+                label = { Text(ExChat.customKeywordOptional) })
+            if (!valid) Text(ExChat.enterAtLeast2Characters, color = MaterialTheme.colorScheme.error)
             if (selected.isNotEmpty() || keyword.isNotBlank()) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChoiceChip("仅本会话", !global) { global = false }
-                    ChoiceChip("所有会话", global) { global = true }
+                    ChoiceChip(ExChat.thisChatOnly, !global) { global = false }
+                    ChoiceChip(ExChat.allChats, global) { global = true }
                 }
-                if (secret) Text("所选规则将保存在本机，不保存消息预览。", style = MaterialTheme.typography.bodySmall)
+                if (secret) Text(ExChat.selectedRulesAreSavedLocallyWithout, style = MaterialTheme.typography.bodySmall)
             }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
     }
 }
 
-internal data class AdPreview(val text: String = "已隐藏广告", val date: Int? = null, val senderPrefix: String = "")
+internal data class AdPreview(val text: String = ExChat.hiddenAd, val date: Int? = null, val senderPrefix: String = "")
 
 /**
  * What the chat list says of a chat whose last message is an ad. Cache and pending requests are owned by the main thread.
@@ -340,7 +340,7 @@ internal object DialogPreviewFallbackStore {
 
     private fun scan(storage: MessagesStorage, chat: Chat, topIds: Set<Int>, topGroup: Long, filter: LocalAdFilter): TLRPC.Message? {
         val order = if (isSecretDialog(chat.dialogId)) "ASC" else "DESC"
-        val cursor = storage.database.queryFinalized("SELECT mid, data, date FROM messages_v2 WHERE uid = ? ORDER BY date DESC, mid $order LIMIT 30", chat.dialogId)
+        val cursor = storage.database.queryFinalized("SELECT mid, data, date FROM messages_v2 WHERE uid = ? ORDER BY date DESC, mid ${order} LIMIT 30", chat.dialogId)
         val rows = ArrayList<TLRPC.Message>()
         try {
             while (cursor.next()) {

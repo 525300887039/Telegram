@@ -401,7 +401,7 @@ internal class VoiceRecorderController(
             if (attach && !left && !away && wanted) {
                 val before = recordingBase
                 if (before == null || runCatching { store?.read(key)?.sameContent(before) }.getOrNull() == true) attachRecorded(send)
-                else error = "录音时输入框里的内容变了，录音没有发送，请看过后再发。"
+                else error = ExMedia.composerContentChangedWhileRecordingVoice
             }
         }
     }
@@ -411,9 +411,9 @@ internal class VoiceRecorderController(
         if (!wanted) return
         runCatching {
             val current = store?.read(key)
-            check(current == null || current.submission.isEmpty()) { "上一条还没有发完，录音已保留。" }
+            check(current == null || current.submission.isEmpty()) { ExMedia.previousMessageIsStillSendingRecording }
             if (current?.hasAttachments == true) replace = current else addVoice(voice, send)
-        }.onFailure { error = failureText(it, "录音没有加入") }
+        }.onFailure { error = failureText(it, ExMedia.voiceRecordingWasnTAdded) }
     }
 
     fun confirmReplacement(confirmed: Boolean) {
@@ -421,13 +421,13 @@ internal class VoiceRecorderController(
         replace = null
         if (!confirmed || !wanted) return
         runCatching {
-            check(store?.read(key)?.sameContent(before) == true) { "草稿已变化，录音已保留。" }
+            check(store?.read(key)?.sameContent(before) == true) { ExMedia.draftChangedRecordingKept }
             addVoice(checkNotNull(recorded), send = false)
-        }.onFailure { error = failureText(it, "录音没有加入") }
+        }.onFailure { error = failureText(it, ExMedia.voiceRecordingWasnTAdded) }
     }
 
     private fun addVoice(voice: VoiceRecording, send: Boolean) {
-        check(voice.file.isFile && voice.file.length() > 0L) { "录音文件已不可用，未替换附件。" }
+        check(voice.file.isFile && voice.file.length() > 0L) { ExMedia.recordingFileIsUnavailableAttachmentsUnchanged }
         onVoiceReady(voice.attachment(), send)
         release()
     }
@@ -460,7 +460,7 @@ internal class VoiceRecorderController(
             AacFallbackRecorderEngine(m4aOutput, mr)
         } catch (failure: Exception) {
             m4aOutput.delete()
-            error = ownWords(failure) ?: "没有开始录音，请检查麦克风是否正被占用，或有没有给这个应用录音的权限。"
+            error = ownWords(failure) ?: ExMedia.couldnTStartRecordingCheckIf
             null
         }
     }
@@ -499,7 +499,7 @@ internal class VoiceRecorderController(
 
     fun requestAndStartRecording() {
         closeNote()
-        if (occupied) hint = "上一条还没有发完，稍后再录。"
+        if (occupied) hint = ExMedia.previousMessageIsStillSendingRecord
         if (!enabled || occupied || starting || !free) return
         val restr = voiceRestriction
         if (restr != null) {
@@ -513,10 +513,10 @@ internal class VoiceRecorderController(
             submissionScope.launch {
                 val granted = runCatching { requester() }.getOrDefault(false)
                 if (granted) startRecording()
-                else error = "未获得麦克风权限，请在系统设置中开启录音权限后重试。"
+                else error = ExMedia.microphonePermissionIsRequiredEnableIt
             }
         } else {
-            error = "未获得麦克风权限，请在系统设置中开启录音权限后重试。"
+            error = ExMedia.microphonePermissionIsRequiredEnableIt
         }
     }
 
@@ -578,7 +578,7 @@ internal class VoiceRecorderController(
 
 /** What ends sooner after the button is let go was only a slip of the finger. */
 internal const val SHORTEST_VOICE_MS = 1_000L
-internal const val VOICE_TOO_SHORT = "录音太短，没有发送。"
+internal val VOICE_TOO_SHORT: String get() = ExMedia.recordingTooShortNotSent
 
 @Composable
 internal fun rememberVoiceRecorderController(
@@ -655,9 +655,9 @@ internal fun ChatVoiceRecorderBar(controller: VoiceRecorderController) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(ExpressiveIcons.Mic, contentDescription = "正在录音", modifier = Modifier.size(18.dp))
+                Icon(ExpressiveIcons.Mic, contentDescription = ExMedia.recording, modifier = Modifier.size(18.dp))
                 Text(
-                    if (controller.stopping) "正在处理录音…" else formatVoiceSeconds(controller.elapsedSeconds),
+                    if (controller.stopping) ExMedia.processingRecording else formatVoiceSeconds(controller.elapsedSeconds),
                     style = MaterialTheme.typography.labelLarge
                 )
                 Box(
@@ -676,15 +676,15 @@ internal fun ChatVoiceRecorderBar(controller: VoiceRecorderController) {
                     )
                 }
                 if (controller.holdActive && !controller.holdLocked) {
-                    Text("↑ 上滑锁定 · ← 左滑取消", Modifier.padding(vertical = 14.dp), style = MaterialTheme.typography.labelSmall)
+                    Text(ExMedia.slideUpToLockSlideLeft, Modifier.padding(vertical = 14.dp), style = MaterialTheme.typography.labelSmall)
                 } else if (!controller.stopping) {
                     TextButton(onClick = { controller.finishStop(keepFile = false) }) { Text(Ex.cancel) }
-                    TextButton(onClick = { controller.finishStop(keepFile = true) }) { Text("试听") }
+                    TextButton(onClick = { controller.finishStop(keepFile = true) }) { Text(ExMedia.preview) }
                     Button(
                         onClick = { controller.finishStop(keepFile = true, attach = true, send = true) },
                         shape = RoundedCornerShape(16.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp)
-                    ) { Text("发送") }
+                    ) { Text(Ex.send) }
                 }
             }
         }
@@ -696,12 +696,12 @@ internal fun ChatVoiceRecorderBar(controller: VoiceRecorderController) {
         ) {
             Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 LocalPlayback(recorded.file, waveform = recorded.waveform, isVoice = true, seconds = recorded.seconds)
-                if (controller.occupied) Text("上一条还没有发完，稍后再发这条录音。", style = MaterialTheme.typography.bodySmall)
-                else if (recorded.mime != "audio/ogg") Text("会作为音频文件发送。", style = MaterialTheme.typography.bodySmall)
+                if (controller.occupied) Text(ExMedia.previousMessageIsStillSendingSend, style = MaterialTheme.typography.bodySmall)
+                else if (recorded.mime != "audio/ogg") Text(ExMedia.willBeSentAsAnAudio, style = MaterialTheme.typography.bodySmall)
                 Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp, Alignment.End), Alignment.CenterVertically) {
-                    TextButton(onClick = controller::discardRecorded) { Text("丢弃") }
-                    TextButton(enabled = controller.wanted, onClick = { controller.attachRecorded() }) { Text("先不发") }
-                    Button(enabled = controller.wanted, shape = RoundedCornerShape(16.dp), onClick = { controller.attachRecorded(send = true) }) { Text("发送") }
+                    TextButton(onClick = controller::discardRecorded) { Text(ExMedia.discard) }
+                    TextButton(enabled = controller.wanted, onClick = { controller.attachRecorded() }) { Text(ExMedia.notNow) }
+                    Button(enabled = controller.wanted, shape = RoundedCornerShape(16.dp), onClick = { controller.attachRecorded(send = true) }) { Text(Ex.send) }
                 }
             }
         }

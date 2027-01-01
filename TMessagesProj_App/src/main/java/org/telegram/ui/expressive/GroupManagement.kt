@@ -56,11 +56,11 @@ private const val MEMBER_PAGE_SIZE = 50
 private const val JOIN_REQUEST_PAGE_SIZE = 30
 
 internal enum class MemberFilter(val label: String) {
-    All("全部"),
-    Admins("管理员"),
-    Restricted("受限成员"),
+    All(Ex.all),
+    Admins(ExGroup.administrators),
+    Restricted(ExGroup.restrictedMembers),
     /** P1-12: TL_channelParticipantsKicked — banned members that can be unbanned. */
-    Kicked("已封禁")
+    Kicked(ExGroup.banned)
 }
 
 internal data class ManagedMember(
@@ -96,25 +96,25 @@ internal class GroupManagementProvider(
     val permissions: () -> ManagePermissions = { ManagePermissions() },
     val loadMembers: suspend (MemberFilter, String, Int) -> List<ManagedMember> = { _, _, _ -> emptyList() },
     /** (userId, untilDate, remove): remove bans the member; otherwise untilDate mutes (0 = forever) and -1 lifts every limit. */
-    val editMemberRestriction: suspend (Long, Int, Boolean) -> Unit = { _, _, _ -> error("不支持管理成员") },
+    val editMemberRestriction: suspend (Long, Int, Boolean) -> Unit = { _, _, _ -> error(ExGroup.managingMembersNotSupported) },
     /** (userId, rights, title): without rights the member is no longer an admin. */
-    val setAdmin: suspend (Long, TLRPC.TL_chatAdminRights?, String) -> Unit = { _, _, _ -> error("不支持设置管理员") },
+    val setAdmin: suspend (Long, TLRPC.TL_chatAdminRights?, String) -> Unit = { _, _, _ -> error(ExGroup.managingAdminsNotSupported) },
     /** Who can be added. Null until that is known. */
     val contacts: @Composable () -> List<ContactRow>? = { emptyList() },
     /** Adds them, and says how many that worked for. */
-    val addMembers: suspend (List<Long>) -> String = { error("不支持添加成员") },
+    val addMembers: suspend (List<Long>) -> String = { error(ExGroup.addingMembersNotSupported) },
     /** P2-B4: pass the last loaded row to fetch the next page (offset_date + offset_user). */
     val loadJoinRequests: suspend (JoinRequestRow?) -> List<JoinRequestRow> = { emptyList() },
-    val handleJoinRequest: suspend (Long, Boolean) -> Unit = { _, _ -> error("不支持审批申请") },
+    val handleJoinRequest: suspend (Long, Boolean) -> Unit = { _, _ -> error(ExGroup.joinRequestApprovalNotSupported) },
     /** The topics that are known so far. */
     val loadTopics: () -> List<ManagedTopic> = { emptyList() },
     val hasAllTopics: () -> Boolean = { true },
     val loadsTopics: () -> Boolean = { false },
     val requestTopics: () -> Unit = {},
-    val createTopic: suspend (String) -> Unit = { error("不支持新建话题") },
-    val renameTopic: suspend (Long, String) -> Unit = { _, _ -> error("不支持重命名话题") },
-    val toggleTopicClosed: suspend (Long, Boolean) -> Unit = { _, _ -> error("不支持开关话题") },
-    val toggleTopicPinned: suspend (Long, Boolean) -> Unit = { _, _ -> error("不支持置顶话题") }
+    val createTopic: suspend (String) -> Unit = { error(ExGroup.creatingTopicsNotSupported) },
+    val renameTopic: suspend (Long, String) -> Unit = { _, _ -> error(ExGroup.renamingTopicsNotSupported) },
+    val toggleTopicClosed: suspend (Long, Boolean) -> Unit = { _, _ -> error(ExGroup.togglingTopicsNotSupported) },
+    val toggleTopicPinned: suspend (Long, Boolean) -> Unit = { _, _ -> error(ExGroup.pinningTopicsNotSupported) }
 )
 
 /**
@@ -146,13 +146,13 @@ internal fun muteRights(base: TLRPC.TL_chatBannedRights, untilDate: Int): TLRPC.
 /** When [user] was last there, and whether that is now. */
 private fun lastSeen(slot: Int, user: TLRPC.User?): Pair<String, Boolean> {
     if (user == null) return "" to false
-    if (user.bot) return "机器人" to false
+    if (user.bot) return ExChat.bot to false
     val online = BooleanArray(1)
     return runCatching { LocaleController.formatUserStatus(slot, user, online) }.getOrNull().orEmpty() to online[0]
 }
 
 private suspend fun sendManageRequest(key: ChatKey, request: TLObject, timeoutMillis: Long = 20_000): TLObject =
-    sendGuardedRpc(key.account.slot, request, "管理请求失败", "账号或锁定状态已变化，请重新打开管理页。", { permissionIdentityValid(key) }, timeoutMillis)
+    sendGuardedRpc(key.account.slot, request, ExGroup.managementRequestFailed, ExGroup.accountOrLockStateChangedPlease2, { permissionIdentityValid(key) }, timeoutMillis)
 
 internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManagementProvider {
     val slot = selection.account.slot
@@ -163,8 +163,8 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
     fun currentChat(): TLRPC.Chat? = if (selection.dialogId < 0) controller.getChat(-selection.dialogId) else null
     fun checkActiveWrite() {
         check(Looper.myLooper() == Looper.getMainLooper())
-        check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开管理页。" }
-        check(UserConfig.selectedAccount == slot) { "请先在 Telegram 主界面切换到此账号。" }
+        check(permissionIdentityValid(key)) { ExGroup.accountOrLockStateChangedPlease2 }
+        check(UserConfig.selectedAccount == slot) { ExProfile.pleaseSwitchToThisAccountIn }
     }
     return GroupManagementProvider(
         permissions = {
@@ -188,7 +188,7 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
             )
         },
         loadMembers = { filter, query, pageOffset ->
-            val chat = currentChat() ?: error("群组资料尚未加载。")
+            val chat = currentChat() ?: error(ExGroup.groupInfoIsNotLoadedYet)
             if (ChatObject.isChannel(chat)) {
                 val req = TLRPC.TL_channels_getParticipants().apply {
                     channel = controller.getInputChannel(chat.id)
@@ -204,12 +204,12 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
                 }
                 val res = try {
                     sendManageRequest(key, req) as? TLRPC.TL_channels_channelParticipants
-                        ?: error("成员列表格式异常。")
+                        ?: error(ExGroup.invalidMembersListResponse)
                 } catch (_: TimeoutCancellationException) {
-                    error("成员列表加载超时，请重试。")
+                    error(ExGroup.loadingMembersTimedOutPleaseTry)
                 } catch (c: CancellationException) { throw c }
                 currentCoroutineContext().ensureActive()
-                check(permissionIdentityValid(key)) { "账号或锁定状态已变化。" }
+                check(permissionIdentityValid(key)) { ExGroup.accountOrLockStateChanged }
                 controller.putUsers(res.users, false)
                 controller.putChats(ArrayList(res.chats.filter { it !is TLRPC.TL_community }), false)
                 res.participants.mapNotNull { p ->
@@ -225,7 +225,7 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
                     val limits = (p as? TLRPC.TL_channelParticipantBanned)?.banned_rights
                     val kicked = limits?.view_messages == true
                     knownLimits[uid] = limits
-                    val name = DialogObject.getDialogTitle(user).ifBlank { "用户 $uid" }
+                    val name = DialogObject.getDialogTitle(user).ifBlank { ExGroup.user(uid) }
                     // The server does not look for a name among the admins.
                     if (filter == MemberFilter.Admins && !name.contains(query, ignoreCase = true)) return@mapNotNull null
                     val (seen, online) = lastSeen(slot, user)
@@ -248,7 +248,7 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
                 val full = controller.getChatFull(chat.id)
                 full?.participants?.participants.orEmpty().mapNotNull { p ->
                     val user = controller.getUser(p.user_id)
-                    val name = DialogObject.getDialogTitle(user).ifBlank { "用户 ${p.user_id}" }
+                    val name = DialogObject.getDialogTitle(user).ifBlank { ExGroup.user(p.user_id) }
                     if (!name.contains(query, ignoreCase = true)) return@mapNotNull null
                     val role = when (p) {
                         is TLRPC.TL_chatParticipantCreator -> ManageRole.Owner
@@ -262,17 +262,17 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
         },
         editMemberRestriction = { userId, untilDate, remove ->
             checkActiveWrite()
-            val chat = currentChat() ?: error("群组资料尚未加载。")
-            check(ChatObject.canBlockUsers(chat)) { "当前没有管理成员限制的权限。" }
-            val user = controller.getUser(userId) ?: error("目标用户资料未就绪。")
+            val chat = currentChat() ?: error(ExGroup.groupInfoIsNotLoadedYet)
+            check(ChatObject.canBlockUsers(chat)) { ExGroup.youDonTHavePermissionTo4 }
+            val user = controller.getUser(userId) ?: error(ExGroup.targetUserInfoIsNotReady)
             if (!ChatObject.isChannel(chat)) {
                 // P1-12: basic groups remove members with messages.deleteChatUser; per-user mute needs a supergroup.
-                check(remove) { "普通基础群暂不支持单人禁言，升级为超级群后可使用完整权限管理。" }
+                check(remove) { ExGroup.basicGroupsDonTSupportMuting }
                 val kick = TLRPC.TL_messages_deleteChatUser().apply {
                     chat_id = chat.id
                     user_id = controller.getInputUser(user)
                 }
-                val kickUpdates = sendManageRequest(key, kick) as? TLRPC.Updates ?: error("移出结果异常。")
+                val kickUpdates = sendManageRequest(key, kick) as? TLRPC.Updates ?: error(ExGroup.unexpectedRemovalResponse)
                 currentCoroutineContext().ensureActive()
                 checkActiveWrite()
                 controller.processUpdates(kickUpdates, false)
@@ -289,9 +289,9 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
                 banned_rights = rights
             }
             val updates = try {
-                sendManageRequest(key, req) as? TLRPC.Updates ?: error("权限更新结果异常。")
+                sendManageRequest(key, req) as? TLRPC.Updates ?: error(ExGroup.unexpectedPermissionUpdateResponse)
             } catch (_: TimeoutCancellationException) {
-                error("网络超时，暂未确认是否生效，请刷新成员列表后再试。")
+                error(ExGroup.networkTimedOutCouldnTConfirm)
             }
             knownLimits[userId] = rights
             currentCoroutineContext().ensureActive()
@@ -300,8 +300,8 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
         },
         setAdmin = { userId, rights, rank ->
             checkActiveWrite()
-            val chat = currentChat() ?: error("群组资料尚未加载。")
-            val user = controller.getUser(userId) ?: error("目标用户资料未就绪。")
+            val chat = currentChat() ?: error(ExGroup.groupInfoIsNotLoadedYet)
+            val user = controller.getUser(userId) ?: error(ExGroup.targetUserInfoIsNotReady)
             if (ChatObject.isChannel(chat)) {
                 adminRpc(slot, TLRPC.TL_channels_editAdmin().apply {
                     channel = controller.getInputChannel(chat.id)
@@ -322,7 +322,7 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
         contacts = { rememberContacts(selection.account) },
         addMembers = { ids ->
             checkActiveWrite()
-            val chat = currentChat() ?: error("群组资料尚未加载。")
+            val chat = currentChat() ?: error(ExGroup.groupInfoIsNotLoadedYet)
             var failed = 0
             var missing = 0
             var reason: Throwable? = null
@@ -343,15 +343,15 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
             refreshChat(slot, chat.id)
             val added = (ids.size - failed - missing).coerceAtLeast(0)
             when {
-                failed > 0 -> error(failureText(reason ?: IllegalStateException(), "$failed 位成员未能加入"))
-                missing == 0 -> "已添加 $added 位成员"
-                added > 0 -> "已添加 $added 位成员，另有 $missing 位因隐私设置无法直接邀请"
-                else -> error("所选成员因隐私设置无法直接拉入群组，请改用邀请链接。")
+                failed > 0 -> error(failureText(reason ?: IllegalStateException(), ExGroup.membersCouldnTBeAdded(failed)))
+                missing == 0 -> ExGroup.addedMembers(added)
+                added > 0 -> ExGroup.addedMembersCouldnTBeInvited(added, missing)
+                else -> error(ExGroup.selectedUsersPrivacySettingsPreventAdding)
             }
         },
         loadJoinRequests = { after ->
-            val chat = currentChat() ?: error("群组资料尚未加载。")
-            check(ChatObject.canAddUsers(chat)) { "当前没有审批加入申请的权限。" }
+            val chat = currentChat() ?: error(ExGroup.groupInfoIsNotLoadedYet)
+            check(ChatObject.canAddUsers(chat)) { ExGroup.youDonTHavePermissionTo2 }
             val req = TLRPC.TL_messages_getChatInviteImporters().apply {
                 peer = controller.getInputPeer(selection.dialogId)
                 requested = true
@@ -366,18 +366,18 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
             }
             val res = try {
                 sendManageRequest(key, req) as? TLRPC.TL_messages_chatInviteImporters
-                    ?: error("加入申请列表格式异常。")
+                    ?: error(ExGroup.invalidJoinRequestsResponse)
             } catch (_: TimeoutCancellationException) {
-                error("加入申请加载超时，请重试。")
+                error(ExGroup.loadingJoinRequestsTimedOutPlease)
             } catch (c: CancellationException) { throw c }
             currentCoroutineContext().ensureActive()
-            check(permissionIdentityValid(key)) { "账号或锁定状态已变化。" }
+            check(permissionIdentityValid(key)) { ExGroup.accountOrLockStateChanged }
             controller.putUsers(res.users, false)
             res.importers.map { importer ->
                 val user = controller.getUser(importer.user_id)
                 JoinRequestRow(
                     userId = importer.user_id,
-                    name = DialogObject.getDialogTitle(user).ifBlank { "用户 ${importer.user_id}" },
+                    name = DialogObject.getDialogTitle(user).ifBlank { ExGroup.user(importer.user_id) },
                     about = importer.about.orEmpty(),
                     date = importer.date,
                     avatarFile = localAvatarFile(slot, user)
@@ -386,15 +386,15 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
         },
         handleJoinRequest = { userId, approve ->
             checkActiveWrite()
-            val chat = currentChat() ?: error("群组资料尚未加载。")
-            check(ChatObject.canAddUsers(chat)) { "当前没有审批加入申请的权限。" }
-            val user = controller.getUser(userId) ?: error("申请人资料未就绪。")
+            val chat = currentChat() ?: error(ExGroup.groupInfoIsNotLoadedYet)
+            check(ChatObject.canAddUsers(chat)) { ExGroup.youDonTHavePermissionTo2 }
+            val user = controller.getUser(userId) ?: error(ExGroup.applicantInfoIsnTReady)
             val req = TLRPC.TL_messages_hideChatJoinRequest().apply {
                 peer = controller.getInputPeer(selection.dialogId)
                 user_id = controller.getInputUser(user)
                 approved = approve
             }
-            val updates = sendManageRequest(key, req) as? TLRPC.Updates ?: error("审批结果异常。")
+            val updates = sendManageRequest(key, req) as? TLRPC.Updates ?: error(ExGroup.unexpectedApprovalResponse)
             currentCoroutineContext().ensureActive()
             checkActiveWrite()
             controller.processUpdates(updates, false)
@@ -405,7 +405,7 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
             controller.topicsController.getTopics(chat.id).orEmpty().map { topic ->
                 ManagedTopic(
                     id = topic.id.toLong(),
-                    title = topic.title.orEmpty().ifBlank { "话题 #${topic.id}" },
+                    title = topic.title.orEmpty().ifBlank { ExChat.topic(topic.id) },
                     pinned = topic.pinned,
                     closed = topic.closed
                 )
@@ -425,17 +425,17 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
         },
         renameTopic = { topicId, newTitle ->
             checkActiveWrite()
-            val chat = currentChat() ?: error("群组资料尚未加载。")
-            check(ChatObject.canManageTopics(chat)) { "当前没有管理话题的权限。" }
+            val chat = currentChat() ?: error(ExGroup.groupInfoIsNotLoadedYet)
+            check(ChatObject.canManageTopics(chat)) { ExGroup.youDonTHavePermissionTo }
             val trimmed = newTitle.trim()
-            check(trimmed.isNotEmpty() && trimmed.length <= 128) { "话题名称需为 1–128 个字符。" }
+            check(trimmed.isNotEmpty() && trimmed.length <= 128) { ExGroup.topicNameMustBe1128 }
             val req = TL_forum.TL_messages_editForumTopic().apply {
                 peer = controller.getInputPeer(selection.dialogId)
                 topic_id = topicId.toInt()
                 title = trimmed
                 flags = flags or TLObject.FLAG_0
             }
-            val updates = sendManageRequest(key, req) as? TLRPC.Updates ?: error("重命名话题结果异常。")
+            val updates = sendManageRequest(key, req) as? TLRPC.Updates ?: error(ExGroup.unexpectedRenameTopicResponse)
             currentCoroutineContext().ensureActive()
             checkActiveWrite()
             controller.processUpdates(updates, false)
@@ -444,15 +444,15 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
         },
         toggleTopicClosed = { topicId, closed ->
             checkActiveWrite()
-            val chat = currentChat() ?: error("群组资料尚未加载。")
-            check(ChatObject.canManageTopics(chat)) { "当前没有管理话题的权限。" }
+            val chat = currentChat() ?: error(ExGroup.groupInfoIsNotLoadedYet)
+            check(ChatObject.canManageTopics(chat)) { ExGroup.youDonTHavePermissionTo }
             val req = TL_forum.TL_messages_editForumTopic().apply {
                 peer = controller.getInputPeer(selection.dialogId)
                 topic_id = topicId.toInt()
                 this.closed = closed
                 flags = flags or TLObject.FLAG_2
             }
-            val updates = sendManageRequest(key, req) as? TLRPC.Updates ?: error("更新话题状态结果异常。")
+            val updates = sendManageRequest(key, req) as? TLRPC.Updates ?: error(ExGroup.unexpectedTopicUpdateResponse)
             currentCoroutineContext().ensureActive()
             checkActiveWrite()
             controller.processUpdates(updates, false)
@@ -461,14 +461,14 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
         },
         toggleTopicPinned = { topicId, pinned ->
             checkActiveWrite()
-            val chat = currentChat() ?: error("群组资料尚未加载。")
-            check(ChatObject.canManageTopics(chat)) { "当前没有管理话题的权限。" }
+            val chat = currentChat() ?: error(ExGroup.groupInfoIsNotLoadedYet)
+            check(ChatObject.canManageTopics(chat)) { ExGroup.youDonTHavePermissionTo }
             val req = TL_forum.TL_messages_updatePinnedForumTopic().apply {
                 peer = controller.getInputPeer(selection.dialogId)
                 topic_id = topicId.toInt()
                 this.pinned = pinned
             }
-            val updates = sendManageRequest(key, req) as? TLRPC.Updates ?: error("置顶话题结果异常。")
+            val updates = sendManageRequest(key, req) as? TLRPC.Updates ?: error(ExGroup.unexpectedPinTopicResponse)
             currentCoroutineContext().ensureActive()
             checkActiveWrite()
             controller.processUpdates(updates, false)
@@ -481,7 +481,7 @@ internal fun nativeGroupManagementProvider(selection: ChatSelection): GroupManag
 /** What the page is called: everybody else only sees who is there. */
 internal fun manageTitle(selection: ChatSelection): String {
     val chat = MessagesController.getInstance(selection.account.slot).getChat(-selection.dialogId)
-    return if (!ChatObject.hasAdminRights(chat)) ManageSection.Members.label else if (ChatObject.isChannelAndNotMegaGroup(chat)) "频道管理" else "群管理"
+    return if (!ChatObject.hasAdminRights(chat)) ManageSection.Members.label else if (ChatObject.isChannelAndNotMegaGroup(chat)) ExProfile.channelManagement else ExProfile.groupManagement
 }
 
 /** What was open there and how far down it was read, for whoever comes back to it from a member. */
@@ -527,7 +527,7 @@ internal fun GroupManagementScreen(
             Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = PAGE_EDGE), horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             items(sections, { it }) { item ->
-                val count = if (item == ManageSection.Requests && waiting > 0) " · $waiting" else ""
+                val count = if (item == ManageSection.Requests && waiting > 0) " · ${waiting}" else ""
                 FilterChip(section == item, { visit.open(item) }, { Text(item.label + count) }, shape = RoundedCornerShape(14.dp))
             }
         }
@@ -562,9 +562,9 @@ private fun ColumnScope.TopicsSection(slot: Int, perms: ManagePermissions, provi
             if ((layout.visibleItemsInfo.lastOrNull()?.index ?: 0) >= layout.totalItemsCount - 10) latest.size else -1
         }.collect { if (it >= 0 && !provider.hasAllTopics()) { provider.requestTopics(); asked = true } }
     }
-    fun change(work: suspend () -> Unit) = task.run("没有成功") { work(); changes++; null }
+    fun change(work: suspend () -> Unit) = task.run(ExGroup.failed) { work(); changes++; null }
 
-    if (perms.canCreateTopic || perms.canManageTopics) ChatBarTools { BarButton(ExpressiveIcons.Add, "新建话题") { creating = true } }
+    if (perms.canCreateTopic || perms.canManageTopics) ChatBarTools { BarButton(ExpressiveIcons.Add, Ex.newTopic) { creating = true } }
     LazyColumn(Modifier.weight(1f).fillMaxWidth(), position) {
         items(topics, { it.id }) { topic ->
             Row(
@@ -572,15 +572,15 @@ private fun ColumnScope.TopicsSection(slot: Int, perms: ManagePermissions, provi
                 Arrangement.spacedBy(8.dp), Alignment.CenterVertically
             ) {
                 Text(topic.title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (topic.pinned) Text("置顶", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                if (topic.closed) Text("已关闭", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (perms.canManageTopics) BarButton(ExpressiveIcons.MoreVert, "管理话题 ${topic.title}", enabled = !task.busy) { managed = topic }
+                if (topic.pinned) Text(Ex.pin, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                if (topic.closed) Text(ExSettings.off, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (perms.canManageTopics) BarButton(ExpressiveIcons.MoreVert, ExGroup.manageTopic(topic.title), enabled = !task.busy) { managed = topic }
             }
         }
         if (topics.isEmpty()) item("none") {
             when {
-                provider.hasAllTopics() -> PageNote("没有话题")
-                asked && !loading -> PageNote("话题没有加载出来") { provider.requestTopics(); changes++ }
+                provider.hasAllTopics() -> PageNote(ExGroup.noTopics)
+                asked && !loading -> PageNote(ExGroup.couldnTLoadTopics) { provider.requestTopics(); changes++ }
                 else -> PageLoading()
             }
         }
@@ -588,12 +588,12 @@ private fun ColumnScope.TopicsSection(slot: Int, perms: ManagePermissions, provi
 
     managed?.let { topic ->
         ActionMenu(topic.title, { managed = null }) {
-            ActionItem(ExpressiveIcons.Edit, "重命名") { managed = null; renamed = topic }
-            ActionItem(if (topic.pinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin, if (topic.pinned) "取消置顶" else "置顶话题") {
+            ActionItem(ExpressiveIcons.Edit, ExGroup.rename) { managed = null; renamed = topic }
+            ActionItem(if (topic.pinned) ExpressiveIcons.Unpin else ExpressiveIcons.Pin, if (topic.pinned) ExGroup.unpin else ExGroup.pinTopic) {
                 managed = null
                 change { provider.toggleTopicPinned(topic.id, !topic.pinned) }
             }
-            ActionItem(if (topic.closed) ExpressiveIcons.Check else ExpressiveIcons.Block, if (topic.closed) "重新开放" else "关闭话题") {
+            ActionItem(if (topic.closed) ExpressiveIcons.Check else ExpressiveIcons.Block, if (topic.closed) ExGroup.reopen else ExGroup.closeTopic) {
                 managed = null
                 change { provider.toggleTopicClosed(topic.id, !topic.closed) }
             }
@@ -612,14 +612,14 @@ private fun TopicNameDialog(before: String, onSave: suspend (String) -> Unit, on
     var name by remember { mutableStateOf(before) }
     val changed = name.trim() != before
     AskDialog(
-        title = if (before.isEmpty()) "新建话题" else "重命名话题",
-        action = if (before.isEmpty()) "新建" else "保存",
-        onAction = { task.run(if (before.isEmpty()) "没有新建成功" else "没有保存成功") { onSave(name.trim()); null } },
+        title = if (before.isEmpty()) Ex.newTopic else ExGroup.renameTopic,
+        action = if (before.isEmpty()) ExGroup.createNew else Ex.save,
+        onAction = { task.run(if (before.isEmpty()) ExGroup.couldnTCreate else ExGroup.couldnTSave) { onSave(name.trim()); null } },
         onDismiss = askingToLeave(changed) { if (!task.busy) onDismiss() },
         enabled = !task.busy && changed && name.isNotBlank()
     ) {
         OutlinedTextField(
-            name, { name = it.take(128) }, Modifier.fillMaxWidth(), label = { Text("话题名称") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+            name, { name = it.take(128) }, Modifier.fillMaxWidth(), label = { Text(ExGroup.topicName) }, singleLine = true, shape = RoundedCornerShape(16.dp),
             isError = task.note != null, supportingText = task.note?.let { { Text(it) } }
         )
     }

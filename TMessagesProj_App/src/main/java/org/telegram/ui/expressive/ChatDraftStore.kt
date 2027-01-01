@@ -29,7 +29,7 @@ internal data class ChatSelection(
  * than a forum topic id; forum-only checks must be skipped for it.
  */
 internal data class ChatKey(val account: DialogAccount, val dialogId: Long, val topicId: Long = 0, val isCommentThread: Boolean = false) {
-    val storageKey: String get() = "${account.key}:$dialogId:$topicId"
+    val storageKey: String get() = "${account.key}:${dialogId}:${topicId}"
 }
 
 internal data class CachedTopic(val id: Long, val title: String, val unread: Int = 0)
@@ -177,7 +177,7 @@ internal data class SubmissionReview(val entries: List<DispatchEntry> = emptyLis
         (entries.isEmpty() || handoff && attempted == 0)
 
     fun hint(failures: List<SubmissionFailure> = emptyList()): String? {
-        val look = "先看看会话里有没有这条，避免重复发送。"
+        val look = ExChat.checkTheChatFirstToAvoid
         if (canRestore) return null
         if (attempted == 0) return look
         val remaining = entries.size - attempted
@@ -185,9 +185,9 @@ internal data class SubmissionReview(val entries: List<DispatchEntry> = emptyLis
         val ordinary = failures.size - scheduled
         return buildString {
             if (failures.isEmpty()) append(look)
-            if (ordinary > 0) append("$ordinary 项发送失败，请在会话里的那条消息上重试。")
-            if (scheduled > 0) append("$scheduled 项定时发送失败，不能直接重新发送。先看看会话和定时消息里有没有，避免重复发送。")
-            if (remaining > 0) append("其余 $remaining 个附件会留在输入框里。")
+            if (ordinary > 0) append(ExChat.failedToSendRetryOnThe(ordinary))
+            if (scheduled > 0) append(ExChat.scheduledItemsFailedAndCanT(scheduled))
+            if (remaining > 0) append(ExChat.theRemainingAttachmentsWillStayIn(remaining))
         }
     }
 }
@@ -261,7 +261,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
 
     // The owner removes this receipt only after deleting the original. It covers a process
     // death between committing the draft and consuming the camera result.
-    private fun captureReceipt(target: String, name: String) = "$target:camera:$name"
+    private fun captureReceipt(target: String, name: String) = "${target}:camera:${name}"
 
     fun hasCaptureReceipt(target: String, name: String): Boolean {
         val receipt = captureReceipt(target, name)
@@ -280,7 +280,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         val previous = prefs.getString(key.storageKey, null)
         val current = decode(previous)
         check(current.sameContent(expected) && current.canAddCapture() && !prefs.contains(receipt)) {
-            "草稿已变化，请核对拍摄内容。"
+            ExChat.draftChangedPleaseReviewCapturedMedia
         }
         // Preserve scrolling and sync changes that arrived during the copy.
         val next = current.withAttachments(current.allAttachments + imported)
@@ -304,7 +304,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             }.getOrDefault(false)
             // If even restoring memory failed, this process must not trust that receipt.
             if (receiptGone) unconfirmedCaptures.remove(receipt)
-            error("草稿保存失败，拍摄原件已保留。请检查存储空间后重试。")
+            error(ExChat.failedToSaveDraftCapturedOriginal)
         }
         unconfirmedCaptures.remove(receipt)
         writeFailed = false
@@ -366,7 +366,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         else pending.allAttachments.mapIndexed { index, item -> DispatchEntry(index, item.path, item.name) }
         val editor = prefs.edit().putString(key.storageKey, encode(pending))
             .putString(dispatchKey(key), encodeDispatch(pending.submission, entries)).remove(handoffKey(key))
-        check(commitDraft(key, editor)) { "草稿未能落盘，未提交发送。" }
+        check(commitDraft(key, editor)) { ExChat.couldnTSaveDraftToDisk }
     }
 
     fun dispatchEntries(key: ChatKey, token: String): List<DispatchEntry> {
@@ -387,7 +387,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
                     if (isSecretDialog(key.dialogId)) it.serverId == it.localId else it.serverId > 0)
             } && attempted.distinctBy { it.localId }.size == attempted.size &&
             attempted.distinctBy { it.randomId }.size == attempted.size &&
-            entries.drop(attempted.size).all { !it.attempted && it.randomId == 0L && it.serverId == 0 }) { "提交记录与草稿不一致，请保留原稿并核对。" }
+            entries.drop(attempted.size).all { !it.attempted && it.randomId == 0L && it.serverId == 0 }) { ExChat.submissionRecordDoesnTMatchDraft }
         return entries
     }
 
@@ -434,8 +434,8 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
     }
 
     fun restoreUnsubmitted(key: ChatKey, token: String) {
-        check(token !in preparingSubmissions) { "消息仍在准备，请稍后核对。" }
-        check(endSubmission(key, token, failed = true)) { "无法确认消息尚未提交，请核对原消息，避免重复发送。" }
+        check(token !in preparingSubmissions) { ExChat.messageIsStillPreparingPleaseCheck }
+        check(endSubmission(key, token, failed = true)) { ExChat.couldnTConfirmMessageWasnT }
     }
 
     /** Called only by the explicit action on an uncertain handoff. */
@@ -444,22 +444,22 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         confirmedDiscard: LocalChatDraft? = null
     ): LocalChatDraft {
         val previous = read(key)
-        check(expectedSubmission.isNotEmpty() && previous.submission == expectedSubmission) { "提交记录已变化，请刷新核对。" }
-        check(expectedSubmission !in preparingSubmissions) { "消息仍在准备，请稍后核对。" }
+        check(expectedSubmission.isNotEmpty() && previous.submission == expectedSubmission) { ExChat.submissionRecordChangedRefreshToVerify }
+        check(expectedSubmission !in preparingSubmissions) { ExChat.messageIsStillPreparingPleaseCheck }
         val review = recovery(key, expectedSubmission)
         val uncertain = review.needsDiscardConfirmation(previous)
         check(if (uncertain) confirmedDiscard?.sameContent(previous) == true else confirmedDiscard == null) {
-            "附件提交状态不明或已变化，请重新核对。原稿已保留。"
+            ExChat.attachmentSubmissionStatusIsUnknownOr
         }
         val next = if (uncertain) previous.resetAfterSubmission() else previous.afterDispatchReview(review.entries)
         val editor = submissionEnd(key, next)
-        val copyKey = "${key.storageKey}:sent:$expectedSubmission"
+        val copyKey = "${key.storageKey}:sent:${expectedSubmission}"
         if (allowHistory && !previous.noHistory && !isSecretDialog(key.dialogId)) {
             val summary = JSONObject().put("created", now).put("text", previous.text)
                 .put("names", JSONArray(previous.allAttachments.map { it.name }))
             editor.putString(copyKey, summary.toString())
         }
-        check(commitDraft(key, editor, copyKey)) { "新草稿保存失败，原草稿保留。" }
+        check(commitDraft(key, editor, copyKey)) { ExChat.failedToSaveNewDraftOriginal }
         submissionsEnded++
         pruneCopies(now)
         return next
@@ -472,7 +472,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
         if (failed && !recovery(key, submission).canRestore) return false
         val next = if (failed) current.resumeAfterFailure() else current.resetAfterSubmission()
         val editor = submissionEnd(key, next)
-        check(commitDraft(key, editor)) { "草稿保存失败，原提交仍待核对。" }
+        check(commitDraft(key, editor)) { ExChat.failedToSaveDraftPreviousSubmission }
         submissionsEnded++
         return true
     }
@@ -535,7 +535,7 @@ internal class ChatDraftStore(private val prefs: SharedPreferences, private val 
             .values.map { JSONObject(it as String) }.sortedByDescending { it.getLong("created") }.map { json ->
                 val files = json.optJSONArray("names") ?: JSONArray()
                 val names = (0 until files.length()).map { files.optString(it) }
-                json.optString("text") + if (names.isEmpty()) "" else "\n附件：${names.joinToString("、")}"
+                json.optString("text") + if (names.isEmpty()) "" else ExChat.attachments(names.joinToString("、"))
             }
     }
 

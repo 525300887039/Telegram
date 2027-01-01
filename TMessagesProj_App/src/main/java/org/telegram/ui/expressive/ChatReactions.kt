@@ -117,21 +117,21 @@ internal class OwnReactions(
 /** What to tell the reader when a reaction was not taken. */
 internal fun reactionErrorText(failure: Throwable): String {
     val code = (failure as? ExpressiveRpcException)?.rpcText
-        ?: return failureText(failure, "回应没有发出")
+        ?: return failureText(failure, ExChat.reactionNotSent)
     return when (code) {
-        "REACTION_INVALID" -> "这个会话不接受这个回应。"
-        "REACTIONS_TOO_MANY" -> "这条消息上的回应种类已经到上限，只能选已有的回应。"
-        "PREMIUM_ACCOUNT_REQUIRED" -> "这个回应需要 Telegram Premium。"
-        "MESSAGE_ID_INVALID", "MSG_ID_INVALID" -> "这条消息已经不在了，请刷新。"
-        "CHANNEL_PRIVATE", "CHAT_WRITE_FORBIDDEN", "CHAT_ADMIN_REQUIRED", "CHAT_RESTRICTED", "USER_BANNED_IN_CHANNEL" -> "你在这个会话里不能回应。"
-        else -> failureText(failure, "回应没有发出")
+        "REACTION_INVALID" -> ExChat.thisChatDoesnTAcceptThis
+        "REACTIONS_TOO_MANY" -> ExChat.reactionVarietyLimitReachedOnThis
+        "PREMIUM_ACCOUNT_REQUIRED" -> ExChat.thisReactionRequiresTelegramPremium
+        "MESSAGE_ID_INVALID", "MSG_ID_INVALID" -> ExChat.thisMessageIsNoLongerAvailable
+        "CHANNEL_PRIVATE", "CHAT_WRITE_FORBIDDEN", "CHAT_ADMIN_REQUIRED", "CHAT_RESTRICTED", "USER_BANNED_IN_CHANNEL" -> ExChat.youCannotReactInThisChat
+        else -> failureText(failure, ExChat.reactionNotSent)
     }
 }
 
 /** Replaces the own reactions on [message]. An empty list takes them back. */
 internal suspend fun nativeSetReactions(key: ChatKey, message: CachedMessage, reactions: List<ReactionOption>) {
     val controller = MessagesController.getInstance(key.account.slot)
-    val peer = checkNotNull(controller.inputPeerOrNull(key.dialogId)) { "会话地址尚未加载。" }
+    val peer = checkNotNull(controller.inputPeerOrNull(key.dialogId)) { ExChat.chatPeerIsNotLoadedYet }
     val request = TLRPC.TL_messages_sendReaction().apply {
         this.peer = peer
         msg_id = message.id
@@ -140,7 +140,7 @@ internal suspend fun nativeSetReactions(key: ChatKey, message: CachedMessage, re
         reactions.forEach { reaction.add(it.toTl()) }
     }
     val response = try {
-        sendTimedExpressiveRpc(key.account.slot, request, "网络没有响应，回应没有发出。", 15_000)
+        sendTimedExpressiveRpc(key.account.slot, request, ExChat.networkDidnTRespondReactionWasn, 15_000)
     } catch (failure: ExpressiveRpcException) {
         if (failure.rpcText != "MESSAGE_NOT_MODIFIED") throw failure
         return nativePollReactions(key, listOf(message)) // They are like that already, only not on this device.
@@ -196,8 +196,8 @@ internal suspend fun nativeReactionUsers(key: ChatKey, message: CachedMessage, o
         limit = 50
         if (offset != null) { this.offset = offset; flags = flags or 2 }
     }
-    val page = sendTimedExpressiveRpc(key.account.slot, request, "网络没有响应，请重试。") as? TLRPC.TL_messages_messageReactionsList
-        ?: error("回应列表格式异常，请重试。")
+    val page = sendTimedExpressiveRpc(key.account.slot, request, ExProfile.networkDidnTRespondPleaseTry) as? TLRPC.TL_messages_messageReactionsList
+        ?: error(ExChat.invalidReactionsResponsePleaseTryAgain)
     controller.putUsers(page.users, false)
     controller.putChats(page.chats, false)
     val users = withContext(Dispatchers.IO) {
@@ -225,7 +225,7 @@ internal fun ReactionChips(account: DialogAccount, chips: List<MessageReactionCh
         val shape = RoundedCornerShape(12.dp)
         // Stars are paid for, which this app does not do.
         val toggle = if (chip.paid || onToggle == null) Modifier else Modifier.clip(shape).clickable(
-            onClickLabel = if (chip.chosen) "取消回应" else "同样回应"
+            onClickLabel = if (chip.chosen) ExChat.removeReaction else ExChat.reactTheSame
         ) { onToggle(chip.reaction) }
         Surface(
             shape = shape,
@@ -256,7 +256,7 @@ internal fun QuickReactionBar(
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = if (own) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.clickable(onClickLabel = if (own) "取消回应" else "回应") { onPick(option) }.semantics { selected = own }
+                    modifier = Modifier.clickable(onClickLabel = if (own) ExChat.removeReaction else ExChat.react) { onPick(option) }.semantics { selected = own }
                 ) {
                     ReactionText(
                         account, listOf(option to ""), Modifier.padding(horizontal = 10.dp, vertical = 6.dp), MaterialTheme.typography.titleMedium
@@ -268,7 +268,7 @@ internal fun QuickReactionBar(
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.clickable(onClickLabel = "更多回应", onClick = onMore)
+                modifier = Modifier.clickable(onClickLabel = ExChat.moreReactions, onClick = onMore)
             ) {
                 Text("＋", Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = MaterialTheme.typography.titleMedium)
             }
@@ -292,16 +292,16 @@ internal fun ReactionUsersDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(last?.let { "回应的人（${it.total}）" } ?: "回应的人") },
+        title = { Text(last?.let { ExChat.reactedBy2(it.total) } ?: ExChat.reactedBy) },
         text = {
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 400.dp), position) {
                 items(list.rows.orEmpty()) { user ->
                     PeerRow(
-                        user.name.ifBlank { "用户 ${user.peerId}" }, user.peerId, user.kind, "", { onOpen?.invoke(user.peerId) }, enabled = onOpen != null,
+                        user.name.ifBlank { ExGroup.user(user.peerId) }, user.peerId, user.kind, "", { onOpen?.invoke(user.peerId) }, enabled = onOpen != null,
                         avatarFile = user.avatar, end = { user.reaction?.let { ReactionText(account, listOf(it to ""), style = MaterialTheme.typography.titleMedium) } }
                     )
                 }
-                rowListEnd(list, "没有人回应")
+                rowListEnd(list, ExChat.noReactionsYet)
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text(Ex.close) } }

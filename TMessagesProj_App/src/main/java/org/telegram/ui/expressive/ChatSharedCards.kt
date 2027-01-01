@@ -24,10 +24,10 @@ internal class SharedPlace(latitude: Double, longitude: Double, name: String) {
     private val point = String.format(Locale.ROOT, "%.6f,%.6f", latitude, longitude)
 
     /** For an app with maps. */
-    val mapUri: String = "geo:$point?q=$point" + if (name.isBlank()) "" else "(${Uri.encode(name)})"
+    val mapUri: String = "geo:${point}?q=${point}" + if (name.isBlank()) "" else "(${Uri.encode(name)})"
 
     /** For a browser, if there is no such app. */
-    val webUri: String = point.split(',').let { (lat, lon) -> "https://www.openstreetmap.org/?mlat=$lat&mlon=$lon#map=16/$lat/$lon" }
+    val webUri: String = point.split(',').let { (lat, lon) -> "https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=16/${lat}/${lon}" }
 }
 
 internal class SharedContact(val name: String, val phone: String, val userId: Long)
@@ -45,7 +45,7 @@ internal fun sharedContact(media: TLRPC.MessageMedia?): SharedContact? = (media 
 
 /** The number of a Telegram account comes without the plus that a phone needs to call it. One from an address book is as it was there. */
 internal fun contactPhone(number: String, ofAccount: Boolean): String =
-    number.trim().let { if (ofAccount && it.firstOrNull() in '1'..'9') "+$it" else it }
+    number.trim().let { if (ofAccount && it.firstOrNull() in '1'..'9') "+${it}" else it }
 
 /** Opens the place or the person in [message]. False if it has neither. */
 internal fun ChatScreenState.openShared(context: Context, message: CachedMessage): Boolean {
@@ -54,7 +54,7 @@ internal fun ChatScreenState.openShared(context: Context, message: CachedMessage
         MediaKind.Location -> {
             val place = sharedPlace(media)
             if (place == null || listOf(place.mapUri, place.webUri).none { context.open(Intent(Intent.ACTION_VIEW, Uri.parse(it))) }) {
-                feedback = if (place == null) "这条消息没有给出位置" else "没有可以显示地图的应用"
+                feedback = if (place == null) ExMedia.thisMessageHasNoLocation else ExMedia.noMapsAppAvailable
             }
         }
         MediaKind.Contact -> contactCard = sharedContact(media)
@@ -71,36 +71,36 @@ internal fun SharedContactDialog(contact: SharedContact, onOpenProfile: ((Long) 
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(24.dp),
-        title = { Text(contact.name.ifBlank { "联系人" }) },
+        title = { Text(contact.name.ifBlank { Ex.tabContacts }) },
         text = {
             Column {
                 if (contact.phone.isNotBlank()) Text(contact.phone, Modifier.padding(bottom = 8.dp), style = MaterialTheme.typography.bodyLarge)
-                if (contact.userId != 0L && onOpenProfile != null) ContactAction(ExpressiveIcons.Contacts, "查看资料") {
+                if (contact.userId != 0L && onOpenProfile != null) ContactAction(ExpressiveIcons.Contacts, ExMedia.viewProfile) {
                     onDismiss()
                     onOpenProfile(contact.userId)
                 }
                 if (contact.phone.isNotBlank()) {
-                    ContactAction(ExpressiveIcons.Phone, "拨打电话") {
+                    ContactAction(ExpressiveIcons.Phone, ExMedia.call) {
                         onDismiss()
                         val number = contact.phone.filter { it.isDigit() || it == '+' }
-                        if (!context.open(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$number")))) onFeedback("没有可以拨号的应用")
+                        if (!context.open(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${number}")))) onFeedback(ExMedia.noDialerAppAvailable)
                     }
-                    ContactAction(ExpressiveIcons.Add, "存到手机通讯录") {
+                    ContactAction(ExpressiveIcons.Add, ExMedia.saveToPhoneContacts) {
                         onDismiss()
                         val entry = Intent(Intent.ACTION_INSERT, ContactsContract.Contacts.CONTENT_URI)
                             .putExtra(ContactsContract.Intents.Insert.NAME, contact.name)
                             .putExtra(ContactsContract.Intents.Insert.PHONE, contact.phone)
-                        if (!context.open(entry)) onFeedback("没有可以保存联系人的应用")
+                        if (!context.open(entry)) onFeedback(ExMedia.noAppAvailableToSaveContacts)
                     }
-                    ContactAction(ExpressiveIcons.Copy, "复制号码") {
+                    ContactAction(ExpressiveIcons.Copy, ExMedia.copyNumber) {
                         onDismiss()
                         copyTextToClipboard(context, contact.phone)
-                        copiedNote("已复制号码")?.let(onFeedback)
+                        copiedNote(ExMedia.numberCopied)?.let(onFeedback)
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
+        confirmButton = { TextButton(onClick = onDismiss) { Text(Ex.close) } }
     )
 }
 

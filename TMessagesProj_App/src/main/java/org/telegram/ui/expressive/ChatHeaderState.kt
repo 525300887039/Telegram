@@ -26,16 +26,16 @@ internal fun formatChatHeaderSubtitle(
     return when (kind) {
         PeerKind.Self -> ChatHeaderSubtitle("")
         PeerKind.User -> ChatHeaderSubtitle(
-            if (isBot) "机器人" else userStatus?.takeIf { it.isNotBlank() } ?: "私聊"
+            if (isBot) ExChat.bot else userStatus?.takeIf { it.isNotBlank() } ?: ExSettings.privateChats
         )
         PeerKind.Channel -> ChatHeaderSubtitle(
-            if (membersCount > 0) "$membersCount 位订阅者" else "频道"
+            if (membersCount > 0) ExChat.subscribers(membersCount) else ExSettings.channel
         )
         PeerKind.Group -> ChatHeaderSubtitle(
             when {
-                membersCount > 0 && onlineCount > 0 -> "$membersCount 位成员 · $onlineCount 人在线"
-                membersCount > 0 -> "$membersCount 位成员"
-                else -> "群组"
+                membersCount > 0 && onlineCount > 0 -> ExChat.membersOnline(membersCount, onlineCount)
+                membersCount > 0 -> ExChat.members(membersCount)
+                else -> ExSettings.group
             }
         )
     }
@@ -57,10 +57,10 @@ internal fun isChatHeaderEvent(id: Int, args: Array<out Any?>, dialogId: Long): 
 
 /** Says why nothing new arrives, or null while the app is connected. */
 internal fun connectionNote(state: Int): String? = when (state) {
-    ConnectionsManager.ConnectionStateWaitingForNetwork -> "等待网络…"
-    ConnectionsManager.ConnectionStateConnecting -> "连接中…"
-    ConnectionsManager.ConnectionStateConnectingToProxy -> "正在连接代理…"
-    ConnectionsManager.ConnectionStateUpdating -> "正在更新…"
+    ConnectionsManager.ConnectionStateWaitingForNetwork -> ExChat.waitingForNetwork3
+    ConnectionsManager.ConnectionStateConnecting -> ExSettings.connecting
+    ConnectionsManager.ConnectionStateConnectingToProxy -> ExChat.connectingToProxy
+    ConnectionsManager.ConnectionStateUpdating -> ExChat.updating
     else -> null
 }
 
@@ -100,7 +100,7 @@ internal fun rememberChatHeaderSubtitle(selection: ChatSelection, topicId: Long 
     ) { id, args -> isChatHeaderEvent(id, args, dialogId) }
     return remember(selection, topicId, generation) {
         if (!selection.account.isCurrent()) {
-            ChatHeaderSubtitle("会话")
+            ChatHeaderSubtitle(ExProfile.chat)
         } else {
             val controller = MessagesController.getInstance(selection.account.slot)
             val printing = runCatching {
@@ -112,10 +112,10 @@ internal fun rememberChatHeaderSubtitle(selection: ChatSelection, topicId: Long 
                 val baseStatus = when (val st = secretChatState(enc)) {
                     SecretChatState.Ready -> user?.let {
                         runCatching { LocaleController.formatUserStatus(selection.account.slot, it) }.getOrNull()
-                    }.takeIf { !it.isNullOrBlank() } ?: "端到端加密"
-                    SecretChatState.Waiting -> "等待对方完成密钥交换"
-                    SecretChatState.Discarded -> "私密聊天已结束"
-                    SecretChatState.Missing -> "私密聊天"
+                    }.takeIf { !it.isNullOrBlank() } ?: ExProfile.endToEndEncrypted
+                    SecretChatState.Waiting -> ExProfile.waitingForKeyExchange
+                    SecretChatState.Discarded -> ExProfile.secretChatEnded
+                    SecretChatState.Missing -> Ex.secretChat
                 }
                 ChatHeaderSubtitle(
                     text = printing?.trim()?.takeIf { it.isNotEmpty() } ?: baseStatus,

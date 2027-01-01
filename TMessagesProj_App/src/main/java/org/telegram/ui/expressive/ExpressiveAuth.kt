@@ -102,17 +102,17 @@ internal suspend fun sendAuthRpcWithMigrate(accountSlot: Int, maxHops: Int = 3, 
 }
 
 internal fun formatAuthError(error: Throwable): String {
-    val raw = (error as? AuthRpcException)?.rpcText ?: return failureText(error, "登录请求没有成功")
+    val raw = (error as? AuthRpcException)?.rpcText ?: return failureText(error, ExAuth.loginRequestFailed2)
     return when {
-        raw.contains("PHONE_NUMBER_INVALID") -> "手机号格式无效，请检查国家区号与号码。"
+        raw.contains("PHONE_NUMBER_INVALID") -> ExAuth.invalidPhoneNumberCheckCountryCode
         // A code from a letter is refused by another name than one from a text message.
-        raw.contains("CODE_INVALID") -> "验证码不正确，请重新输入。"
-        raw.contains("CODE_EXPIRED") || raw.contains("EMAIL_VERIFY_EXPIRED") -> "验证码已过期，请重新获取。"
-        raw.contains("PASSWORD_HASH_INVALID") -> "两步验证密码错误，请重试。"
-        raw.contains("API_ID_PUBLISHED_FLOOD") -> "当前构建使用了公开 APP_ID，请在 local.properties 配置个人 TELEGRAM_API_ID / HASH。"
+        raw.contains("CODE_INVALID") -> ExAuth.incorrectCodePleaseReEnter
+        raw.contains("CODE_EXPIRED") || raw.contains("EMAIL_VERIFY_EXPIRED") -> ExCommon.verificationCodeExpiredPleaseRequestA
+        raw.contains("PASSWORD_HASH_INVALID") -> ExAuth.incorrectTwoStepVerificationPasswordPlease
+        raw.contains("API_ID_PUBLISHED_FLOOD") -> ExAuth.thisBuildUsesAPublicApp
         waitAskedFor(raw) != null -> tooOftenText(waitAskedFor(raw)!!)
-        raw.isBlank() -> "网络请求失败，请检查代理或网络连接。"
-        else -> "登录请求失败：$raw"
+        raw.isBlank() -> ExAuth.networkRequestFailedCheckYourProxy
+        else -> ExAuth.loginRequestFailed(raw)
     }
 }
 
@@ -120,17 +120,17 @@ private fun describeCodeDelivery(sent: TLRPC.auth_SentCode): Pair<String, Int> =
 
 /** P1-10: user-facing hint + code length for every auth.SentCodeType. */
 internal fun describeSentCodeType(type: TLRPC.auth_SentCodeType?): Pair<String, Int> = when (val t = type) {
-    is TLRPC.TL_auth_sentCodeTypeApp -> "验证码已发送至你另一台已登录的 Telegram 客户端" to t.length.coerceIn(4, 8)
-    is TLRPC.TL_auth_sentCodeTypeSms -> "短信验证码已发送至你的手机" to t.length.coerceIn(4, 8)
-    is TLRPC.TL_auth_sentCodeTypeCall -> "正在通过语音电话播报验证码" to t.length.coerceIn(4, 8)
-    is TLRPC.TL_auth_sentCodeTypeEmailCode -> "验证码已发送至绑定邮箱 ${t.email_pattern.orEmpty()}" to t.length.coerceIn(4, 8)
-    is TLRPC.TL_auth_sentCodeTypeFragmentSms -> "验证码已发送至 Fragment 匿名号码，请在 fragment.com 查看" to t.length.coerceIn(4, 8)
-    is TLRPC.TL_auth_sentCodeTypeFirebaseSms -> "短信验证码已发送（如未收到，请点击「重新发送」切换通道）" to t.length.coerceIn(4, 8)
-    is TLRPC.TL_auth_sentCodeTypeMissedCall -> "你将收到一通未接来电，请输入来电号码的最后 ${t.length} 位" to t.length.coerceIn(1, 8)
-    is TLRPC.TL_auth_sentCodeTypeFlashCall -> "服务器选择了闪呼验证，本客户端不支持；请点击「重新发送」改用短信" to 5
-    is TLRPC.TL_auth_sentCodeTypeSetUpEmailRequired -> "该账号需要先绑定登录邮箱，请在官方客户端完成邮箱设置后再登录" to 6
-    is TLRPC.TL_auth_sentCodeTypeSmsWord, is TLRPC.TL_auth_sentCodeTypeSmsPhrase -> "短信已发送，请输入短信中的单词或短语" to 1
-    else -> "请输入收到的登录验证码" to 5
+    is TLRPC.TL_auth_sentCodeTypeApp -> ExAuth.codeSentToYourOtherLogged to t.length.coerceIn(4, 8)
+    is TLRPC.TL_auth_sentCodeTypeSms -> ExAuth.smsVerificationCodeSentToYour to t.length.coerceIn(4, 8)
+    is TLRPC.TL_auth_sentCodeTypeCall -> ExAuth.voiceCallIsReadingYourVerification to t.length.coerceIn(4, 8)
+    is TLRPC.TL_auth_sentCodeTypeEmailCode -> ExAuth.codeSentToRecoveryEmail(t.email_pattern.orEmpty()) to t.length.coerceIn(4, 8)
+    is TLRPC.TL_auth_sentCodeTypeFragmentSms -> ExAuth.codeSentToFragmentAnonymousNumber to t.length.coerceIn(4, 8)
+    is TLRPC.TL_auth_sentCodeTypeFirebaseSms -> ExAuth.smsCodeSentIfNotReceived to t.length.coerceIn(4, 8)
+    is TLRPC.TL_auth_sentCodeTypeMissedCall -> ExAuth.youWillReceiveAMissedCall(t.length) to t.length.coerceIn(1, 8)
+    is TLRPC.TL_auth_sentCodeTypeFlashCall -> ExAuth.serverChoseFlashCallVerificationWhich to 5
+    is TLRPC.TL_auth_sentCodeTypeSetUpEmailRequired -> ExAuth.thisAccountRequiresBindingALogin to 6
+    is TLRPC.TL_auth_sentCodeTypeSmsWord, is TLRPC.TL_auth_sentCodeTypeSmsPhrase -> ExAuth.smsSentEnterTheWordOr to 1
+    else -> ExAuth.enterTheLoginVerificationCodeYou to 5
 }
 
 internal fun isEmailSentCode(sent: TLRPC.auth_SentCode): Boolean = sent.type is TLRPC.TL_auth_sentCodeTypeEmailCode
@@ -206,9 +206,9 @@ internal fun ExpressiveAuthScreen(
         // Defensive guard: never cleanup() an activated account's session from the login flow.
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("该账号槽位已登录，无法在此重新登录。", style = MaterialTheme.typography.titleMedium)
+                Text(ExAuth.thisAccountSlotIsAlreadyLogged3, style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "客户端最多支持 ${UserConfig.MAX_ACCOUNT_COUNT} 个账号；请先退出一个账号后再添加。",
+                    ExAuth.upToAccountsAreSupportedLog(UserConfig.MAX_ACCOUNT_COUNT),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -242,12 +242,12 @@ internal fun ExpressiveAuthScreen(
     LaunchedEffect(accountSlot) {
         if (phone.text.isNotEmpty()) return@LaunchedEffect
         val code = withContext(Dispatchers.IO) { dialCodeHere() }
-        if (phone.text.isEmpty() && code.isNotEmpty()) phone = "$code ".let { TextFieldValue(it, TextRange(it.length)) }
+        if (phone.text.isEmpty() && code.isNotEmpty()) phone = "${code} ".let { TextFieldValue(it, TextRange(it.length)) }
     }
 
     suspend fun requestCodeWithMigrate(rawPhone: String): TLRPC.auth_SentCode {
         val manager = ConnectionsManager.getInstance(accountSlot)
-        check(!isAuthSlotOccupied(accountSlot)) { "该账号槽位已登录，已取消以保护现有会话。" }
+        check(!isAuthSlotOccupied(accountSlot)) { ExAuth.thisAccountSlotIsAlreadyLogged2 }
         manager.cleanup(false)
         fun buildReq() = TLRPC.TL_auth_sendCode().apply {
             api_id = BuildVars.APP_ID
@@ -273,7 +273,7 @@ internal fun ExpressiveAuthScreen(
         if (busy) return
         val digits = phone.text.filter(Char::isDigit)
         if (digits.length < MIN_PHONE_DIGITS) {
-            error = "请输入完整区号与手机号码。"
+            error = ExAuth.enterFullCountryCodeAndPhone
             return
         }
         busy = true; error = null; statusNote = null
@@ -331,7 +331,7 @@ internal fun ExpressiveAuthScreen(
                     emailSetupRequired = setup
                 )
                 codeInput = ""
-                statusNote = if (setup) null else "已重新发送验证码"
+                statusNote = if (setup) null else ExAuth.verificationCodeResent
             }.onFailure { error = formatAuthError(it) }
             busy = false
         }
@@ -341,7 +341,7 @@ internal fun ExpressiveAuthScreen(
         if (busy) return
         val code = codeInput.trim()
         if (code.length < minCodeLength(current)) {
-            error = "请输入收到的验证码。"
+            error = ExAuth.enterTheVerificationCodeYouReceived
             return
         }
         busy = true; error = null; statusNote = null
@@ -367,7 +367,7 @@ internal fun ExpressiveAuthScreen(
                         is TLRPC.TL_auth_authorizationSignUpRequired -> {
                             step = ExpressiveAuthStep.SignUp(current.phoneFormatted, current.phoneCodeHash)
                         }
-                        else -> error = "收到未知登录响应，请重试。"
+                        else -> error = ExAuth.receivedUnknownLoginResponsePleaseTry
                     }
                 }
                 .onFailure { err ->
@@ -390,7 +390,7 @@ internal fun ExpressiveAuthScreen(
         if (busy) return
         val pwdText = passwordInput
         if (pwdText.isEmpty()) {
-            error = "请输入两步验证密码。"
+            error = ExAuth.enterYourTwoStepVerificationPassword
             return
         }
         busy = true; error = null
@@ -398,7 +398,7 @@ internal fun ExpressiveAuthScreen(
             runCatching {
                 suspend fun submitWith(info: TL_account.Password): TLRPC.TL_auth_authorization {
                     val algo = info.current_algo as? TLRPC.TL_passwordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow
-                        ?: error("不支持的密码加密算法")
+                        ?: error(ExAuth.unsupportedPasswordEncryptionAlgorithm)
                     val srp = withContext(Dispatchers.Default) {
                         val x = SRPHelper.getX(AndroidUtilities.getStringBytes(pwdText), algo)
                         SRPHelper.startCheck(x, info.srp_id, info.srp_B, algo)
@@ -426,7 +426,7 @@ internal fun ExpressiveAuthScreen(
     fun signUp(current: ExpressiveAuthStep.SignUp, first: String, last: String) {
         if (busy) return
         if (first.isEmpty()) {
-            error = "请输入名字。"
+            error = ExAuth.enterYourFirstName
             return
         }
         busy = true; error = null
@@ -462,10 +462,10 @@ internal fun ExpressiveAuthScreen(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         when (step) {
-                            is ExpressiveAuthStep.Phone -> if (canCancel) "添加账号" else "登录 Telegram"
-                            is ExpressiveAuthStep.Code -> "输入验证码"
-                            is ExpressiveAuthStep.Password -> "两步验证密码"
-                            is ExpressiveAuthStep.SignUp -> "填写你的名字"
+                            is ExpressiveAuthStep.Phone -> if (canCancel) ExSettings.addAccount else ExAuth.logInToTelegram
+                            is ExpressiveAuthStep.Code -> ExAuth.enterCode
+                            is ExpressiveAuthStep.Password -> ExSettings.twoStepVerificationPassword
+                            is ExpressiveAuthStep.SignUp -> ExAuth.enterYourName
                         },
                         Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall
                     )
@@ -481,14 +481,14 @@ internal fun ExpressiveAuthScreen(
                                 onRequire2faPassword = { pwd ->
                                     passwordInput = ""
                                     error = null
-                                    step = ExpressiveAuthStep.Password("扫码登录", pwd)
+                                    step = ExpressiveAuthStep.Password(ExAuth.logInWithQrCode, pwd)
                                 }
                             )
                             news()
                         } else PhoneField(phone, busy, news, { phone = it; error = null }, ::requestCode)
                         Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
-                            TextButton({ qrMode = !qrMode; error = null }, enabled = !busy) { Text(if (qrMode) "用手机号登录" else "扫码登录") }
-                            TextButton({ proxyDialogOpen = true }) { Text(if (proxyEnabled) "代理（已启用）" else "代理") }
+                            TextButton({ qrMode = !qrMode; error = null }, enabled = !busy) { Text(if (qrMode) ExAuth.logInByPhoneNumber else ExAuth.logInWithQrCode) }
+                            TextButton({ proxyDialogOpen = true }) { Text(if (proxyEnabled) ExAuth.proxyEnabled else ExSettings.proxy) }
                         }
                     }
                     is ExpressiveAuthStep.Code -> CodeFields(
@@ -523,7 +523,7 @@ internal fun ExpressiveAuthScreen(
                 activateExpressiveAccount(accountSlot, auth)
                 onAuthenticated(accountSlot)
             } else {
-                error = "重置成功，请重新登录。"
+                error = ExAuth.resetSucceededPleaseLogInAgain
             }
         },
         onDismiss = { passwordRecoveryOpen = false }
@@ -559,12 +559,12 @@ private fun PhoneField(phone: TextFieldValue, busy: Boolean, news: @Composable (
             // A pasted number can bring what does not belong here. What is left stands in full, and typing goes on after it.
             if (!busy) onChange(if (text == typed.text) typed else TextFieldValue(text, TextRange(text.length)))
         },
-        Modifier.fillMaxWidth().focusRequester(rememberTypingFocus()), label = { Text("手机号") }, prefix = { Text("+") }, singleLine = true,
+        Modifier.fillMaxWidth().focusRequester(rememberTypingFocus()), label = { Text(ExGroup.phoneNumber) }, prefix = { Text("+") }, singleLine = true,
         shape = RoundedCornerShape(16.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { onSubmit() })
     )
     news()
-    AuthButton(if (busy) "正在发送验证码…" else "获取验证码", enabled = !busy && phone.text.count(Char::isDigit) >= MIN_PHONE_DIGITS, onSubmit)
+    AuthButton(if (busy) ExAuth.sendingVerificationCode else ExAuth.getCode, enabled = !busy && phone.text.count(Char::isDigit) >= MIN_PHONE_DIGITS, onSubmit)
 }
 
 @Composable
@@ -575,15 +575,15 @@ private fun CodeFields(
     Text("+${step.phoneFormatted} · ${step.deliveryHint}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (!step.emailSetupRequired) OutlinedTextField(
         code, onCode, Modifier.fillMaxWidth().focusRequester(rememberTypingFocus(step.phoneCodeHash, wrongCodes)),
-        label = { Text(if (step.alphanumeric) "短信单词或短语" else "${step.codeLength} 位验证码") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+        label = { Text(if (step.alphanumeric) ExAuth.smsWordOrPhrase else ExAuth.digitCode(step.codeLength)) }, singleLine = true, shape = RoundedCornerShape(16.dp),
         keyboardOptions = KeyboardOptions(keyboardType = if (step.alphanumeric) KeyboardType.Text else KeyboardType.Number, imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { onSubmit() })
     )
     news()
-    if (!step.emailSetupRequired) AuthButton(if (busy) "验证中…" else "登录", enabled = !busy && code.trim().length >= minCodeLength(step), onSubmit)
+    if (!step.emailSetupRequired) AuthButton(if (busy) ExAuth.verifying2 else ExAuth.logIn, enabled = !busy && code.trim().length >= minCodeLength(step), onSubmit)
     Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
-        TextButton(onResend, enabled = !busy) { Text("重新发送") }
-        TextButton(onOtherNumber, enabled = !busy) { Text("换手机号") }
+        TextButton(onResend, enabled = !busy) { Text(ExAuth.resend) }
+        TextButton(onOtherNumber, enabled = !busy) { Text(ExAuth.changeNumber) }
     }
 }
 
@@ -593,18 +593,18 @@ private fun PasswordField(
     onPassword: (String) -> Unit, onSubmit: () -> Unit, onBack: () -> Unit, onForgot: () -> Unit
 ) {
     var visible by remember { mutableStateOf(false) }
-    info.hint?.takeIf { it.isNotBlank() }?.let { Text("提示：$it", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    info.hint?.takeIf { it.isNotBlank() }?.let { Text(ExSettings.hint(it), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     OutlinedTextField(
-        password, onPassword, Modifier.fillMaxWidth().focusRequester(rememberTypingFocus()), label = { Text("密码") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+        password, onPassword, Modifier.fillMaxWidth().focusRequester(rememberTypingFocus()), label = { Text(ExSettings.password) }, singleLine = true, shape = RoundedCornerShape(16.dp),
         visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
-        trailingIcon = { TextButton({ visible = !visible }) { Text(if (visible) "隐藏" else "显示", style = MaterialTheme.typography.labelSmall) } },
+        trailingIcon = { TextButton({ visible = !visible }) { Text(if (visible) ExChat.hide else ExChat.show, style = MaterialTheme.typography.labelSmall) } },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done), keyboardActions = KeyboardActions(onDone = { onSubmit() })
     )
     news()
-    AuthButton(if (busy) "校验中…" else "登录", enabled = !busy && password.isNotEmpty(), onSubmit)
+    AuthButton(if (busy) ExAuth.verifying else ExAuth.logIn, enabled = !busy && password.isNotEmpty(), onSubmit)
     Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
         TextButton(onBack, enabled = !busy) { Text(Ex.back) }
-        if (info.has_recovery) TextButton(onForgot, enabled = !busy) { Text("忘记密码") }
+        if (info.has_recovery) TextButton(onForgot, enabled = !busy) { Text(ExAuth.forgotPassword) }
     }
 }
 
@@ -614,15 +614,15 @@ private fun NameFields(busy: Boolean, news: @Composable () -> Unit, onSubmit: (S
     var last by rememberSaveable { mutableStateOf("") }
     fun submit() = onSubmit(first.trim(), last.trim())
     OutlinedTextField(
-        first, { first = it.take(64) }, Modifier.fillMaxWidth().focusRequester(rememberTypingFocus()), label = { Text("名字（必填）") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+        first, { first = it.take(64) }, Modifier.fillMaxWidth().focusRequester(rememberTypingFocus()), label = { Text(ExAuth.firstNameRequired) }, singleLine = true, shape = RoundedCornerShape(16.dp),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next)
     )
     OutlinedTextField(
-        last, { last = it.take(64) }, Modifier.fillMaxWidth(), label = { Text("姓氏（可选）") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+        last, { last = it.take(64) }, Modifier.fillMaxWidth(), label = { Text(ExProfile.lastNameOptional) }, singleLine = true, shape = RoundedCornerShape(16.dp),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), keyboardActions = KeyboardActions(onDone = { submit() })
     )
     news()
-    AuthButton(if (busy) "注册中…" else "完成注册并登录", enabled = !busy && first.isNotBlank(), ::submit)
+    AuthButton(if (busy) ExAuth.signingUp else ExAuth.finishSignUpLogIn, enabled = !busy && first.isNotBlank(), ::submit)
 }
 
 private const val MIN_PHONE_DIGITS = 6
@@ -658,17 +658,17 @@ private fun ExpressiveQuickProxyDialog(onDismiss: () -> Unit, onApplied: (Boolea
 
     AlertDialog(
         onDismissRequest = leave,
-        title = { Text("代理（SOCKS5）") },
+        title = { Text(ExAuth.proxySocks5) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(host, { host = it.trim() }, label = { Text("服务器地址") }, singleLine = true, shape = RoundedCornerShape(16.dp))
+                OutlinedTextField(host, { host = it.trim() }, label = { Text(ExSettings.serverAddress) }, singleLine = true, shape = RoundedCornerShape(16.dp))
                 OutlinedTextField(
-                    port, { port = it.filter(Char::isDigit).take(5) }, label = { Text("端口") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+                    port, { port = it.filter(Char::isDigit).take(5) }, label = { Text(ExSettings.port) }, singleLine = true, shape = RoundedCornerShape(16.dp),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                 )
-                OutlinedTextField(username, { username = it }, label = { Text("用户名（可选）") }, singleLine = true, shape = RoundedCornerShape(16.dp))
+                OutlinedTextField(username, { username = it }, label = { Text(ExSettings.usernameOptional) }, singleLine = true, shape = RoundedCornerShape(16.dp))
                 OutlinedTextField(
-                    password, { password = it }, label = { Text("密码（可选）") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+                    password, { password = it }, label = { Text(ExSettings.passwordOptional) }, singleLine = true, shape = RoundedCornerShape(16.dp),
                     visualTransformation = PasswordVisualTransformation()
                 )
             }
@@ -693,7 +693,7 @@ private fun ExpressiveQuickProxyDialog(onDismiss: () -> Unit, onApplied: (Boolea
                     ConnectionsManager.setProxySettings(true, info.settings)
                     onApplied(true)
                 }
-            }) { Text("启用代理") }
+            }) { Text(ExSettings.enableProxy) }
         },
         dismissButton = {
             Row {
@@ -702,7 +702,7 @@ private fun ExpressiveQuickProxyDialog(onDismiss: () -> Unit, onApplied: (Boolea
                         MessagesController.getGlobalMainSettings().edit().putBoolean("proxy_enabled", false).apply()
                         ConnectionsManager.setProxySettings(false, org.telegram.utils.proxy.ProxySettings.EMPTY)
                         onApplied(false)
-                    }) { Text("关闭代理") }
+                    }) { Text(ExAuth.disableProxy) }
                 }
                 TextButton(onClick = leave) { Text(Ex.cancel) }
             }

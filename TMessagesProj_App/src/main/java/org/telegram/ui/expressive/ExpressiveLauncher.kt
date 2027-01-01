@@ -64,7 +64,7 @@ object ExpressiveLauncher {
             AndroidUtilities.runOnUIThread {
                 Toast.makeText(
                     context.applicationContext,
-                    "检测到界面状态异常，已自动重置 Expressive 视图偏好",
+                    ExCommon.detectedAbnormalUiStateExpressiveView,
                     Toast.LENGTH_LONG
                 ).show()
             }

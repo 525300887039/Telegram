@@ -6,9 +6,9 @@ import java.io.File
 internal fun cacheScopeProblem(
     owner: DialogAccount, selectedSlot: Int, current: DialogAccount, otherAccount: Boolean, locked: Boolean
 ): String? = when {
-    locked -> "请先解锁，再清理缓存。"
-    owner.userId <= 0L || selectedSlot != owner.slot || current != owner -> "账号已变化，请重新打开存储设置。"
-    otherAccount -> "多个账号共用媒体目录，无法单独清理当前账号。已暂停清理，以免影响其他账号。"
+    locked -> ExMedia.unlockFirstBeforeClearingCache
+    owner.userId <= 0L || selectedSlot != owner.slot || current != owner -> ExMedia.accountChangedPleaseReopenStorageSettings
+    otherAccount -> ExMedia.multipleAccountsShareTheMediaFolder
     else -> null
 }
 

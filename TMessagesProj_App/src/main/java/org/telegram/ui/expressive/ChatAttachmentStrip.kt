@@ -44,7 +44,7 @@ internal fun AttachmentStrip(
     val voice = all.singleOrNull()?.takeIf { it.kind == MediaKind.Voice }
     if (voice != null) Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         LocalPlayback(File(voice.path), waveform = voice.waveform, isVoice = true, modifier = Modifier.weight(1f))
-        if (!fixed) BarButton(ExpressiveIcons.Close, "移除录音") { keep(emptyList()) }
+        if (!fixed) BarButton(ExpressiveIcons.Close, ExMedia.removeRecording) { keep(emptyList()) }
     } else if (all.isNotEmpty() || picker.selecting) Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
         Arrangement.spacedBy(8.dp), Alignment.CenterVertically
@@ -63,7 +63,7 @@ internal fun AttachmentStrip(
             }
         }
         if (picker.selecting) CircularProgressIndicator(
-            Modifier.padding(horizontal = 12.dp).size(24.dp).semantics { contentDescription = "正在读取所选文件" }, strokeWidth = 2.5.dp
+            Modifier.padding(horizontal = 12.dp).size(24.dp).semantics { contentDescription = ExMedia.readingSelectedFile }, strokeWidth = 2.5.dp
         )
     }
     val problem = review.blockingReason
@@ -93,7 +93,7 @@ private fun AttachmentTile(
     Box(
         Modifier.height(TILE).widthIn(min = TILE, max = if (pictured) TILE else 220.dp).clip(RoundedCornerShape(12.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .semantics { contentDescription = "预览 ${file.name}" }
+            .semantics { contentDescription = ExMedia.preview2(file.name) }
             .combinedClickable(onLongClick = { menuOpen = true }, onClick = onOpen)
     ) {
         if (pictured) TilePicture(file, quality, Modifier.fillMaxSize())
@@ -105,7 +105,7 @@ private fun AttachmentTile(
             }
         }
         if (onRemove != null) Box(
-            Modifier.align(Alignment.TopEnd).size(32.dp).semantics { contentDescription = "移除 ${file.name}" }.clickable(onClick = onRemove),
+            Modifier.align(Alignment.TopEnd).size(32.dp).semantics { contentDescription = ExMedia.remove(file.name) }.clickable(onClick = onRemove),
             Alignment.TopEnd
         ) {
             Icon(
@@ -113,7 +113,7 @@ private fun AttachmentTile(
                 Modifier.padding(4.dp).size(20.dp).background(Color.Black.copy(alpha = .55f), CircleShape).padding(4.dp), tint = Color.White
             )
         }
-        val ways = listOfNotNull(onForward?.let { "前移" to it }, onRemoveAll?.let { "全部移除" to it })
+        val ways = listOfNotNull(onForward?.let { ExMedia.moveLeft to it }, onRemoveAll?.let { ExMedia.removeAll to it })
         PageMenu(menuOpen && ways.isNotEmpty(), { menuOpen = false }) {
             ways.forEach { (label, run) -> DropdownMenuItem(text = { Text(label) }, onClick = { menuOpen = false; run() }) }
         }
@@ -140,8 +140,8 @@ private fun TilePicture(file: DraftAttachment, quality: PhotoQuality?, modifier:
     ) else if (shown == null) Icon(ExpressiveIcons.Image, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     val label = when {
         file.kind == MediaKind.Gif -> "GIF"
-        quality == PhotoQuality.Sharp -> "高清"
-        quality == PhotoQuality.Original -> "原图"
+        quality == PhotoQuality.Sharp -> ExMedia.hd
+        quality == PhotoQuality.Original -> ExMedia.original
         else -> null
     }
     if (label != null) Text(

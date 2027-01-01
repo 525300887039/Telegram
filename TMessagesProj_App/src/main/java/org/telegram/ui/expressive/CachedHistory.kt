@@ -28,7 +28,7 @@ internal fun isNewerMessage(id: Int, than: Int, secret: Boolean): Boolean = if (
 
 /** What a message says in a line about it, such as a reply to it. What is hidden in it stays hidden. */
 internal val CachedMessage.preview: String
-    get() = (if (hasTextSpoiler) maskSpoilerText(text, entities) else text).ifBlank { "媒体消息" }.take(180)
+    get() = (if (hasTextSpoiler) maskSpoilerText(text, entities) else text).ifBlank { ExChat.mediaMessage }.take(180)
 
 internal fun formatSpecialReplyPreview(
     header: TLRPC.MessageReplyHeader?,
@@ -39,15 +39,15 @@ internal fun formatSpecialReplyPreview(
         maskSpoilerText(it, header.quote_entities)
     }
     val prefix = when {
-        header?.reply_to_scheduled == true -> "定时消息："
-        header?.reply_to_ephemeral == true -> "限时消息："
+        header?.reply_to_scheduled == true -> ExChat.scheduledMessages
+        header?.reply_to_ephemeral == true -> ExChat.timedMessage2
         else -> ""
     }
     if (quote != null) return (prefix + quote).take(180)
-    if (header?.reply_to_scheduled == true) return "定时消息 #$replyId"
-    if (cachedPreview != null) return (prefix + cachedPreview.ifBlank { "媒体消息" }).take(180)
-    if (header?.reply_to_ephemeral == true) return "限时消息 #$replyId"
-    return describeMediaFallback(header?.reply_media).ifBlank { "原消息未加载" }
+    if (header?.reply_to_scheduled == true) return ExChat.scheduledMessage2(replyId)
+    if (cachedPreview != null) return (prefix + cachedPreview.ifBlank { ExChat.mediaMessage }).take(180)
+    if (header?.reply_to_ephemeral == true) return ExChat.timedMessage(replyId)
+    return describeMediaFallback(header?.reply_media).ifBlank { ExChat.originalMessageNotLoaded }
 }
 
 /**
@@ -122,10 +122,10 @@ internal fun cachedMessagesSqlSpec(key: ChatKey): CachedMessagesSqlSpec {
 private val tableColumnCache = java.util.WeakHashMap<SQLiteDatabase, MutableMap<String, Boolean>>()
 
 private fun hasTableColumn(database: SQLiteDatabase, table: String, column: String): Boolean {
-    val cacheKey = "$table.$column"
+    val cacheKey = "${table}.${column}"
     synchronized(tableColumnCache) { tableColumnCache[database]?.get(cacheKey) }?.let { return it }
     val found = runCatching {
-        val cursor = database.queryFinalized("PRAGMA table_info($table)")
+        val cursor = database.queryFinalized("PRAGMA table_info(${table})")
         try {
             var hit = false
             while (!hit && cursor.next()) hit = column.equals(cursor.stringValue(1), ignoreCase = true)
@@ -195,7 +195,7 @@ private fun cachedQuote(database: SQLiteDatabase, spec: CachedMessagesSqlSpec, i
     val cursor = database.queryFinalized("SELECT data, ttl FROM ${spec.replyTable} WHERE ${spec.replyScope} AND mid = ?", *(spec.replyArgsPrefix + id).toTypedArray())
     try {
         if (!cursor.next()) return null
-        val source = cursor.message(0) ?: return QuotedMessage("原消息无法读取", 0L)
+        val source = cursor.message(0) ?: return QuotedMessage(ExChat.couldnTReadOriginalMessage, 0L)
         return QuotedMessage(cachedMessage(source, id, source.date, source.out, cursor.intValue(1), ignoredRestrictions).preview, DialogObject.getPeerDialogId(source.from_id))
     } finally { cursor.dispose() }
 }
@@ -217,7 +217,7 @@ private fun fetchedMessage(database: SQLiteDatabase, spec: CachedMessagesSqlSpec
         *(spec.args + id + replyId).toTypedArray())
     try {
         val source = (if (cursor.next()) cursor.message(0) else null) ?: return null
-        return if (source is TLRPC.TL_messageEmpty) QuotedMessage("原消息已删除", 0L)
+        return if (source is TLRPC.TL_messageEmpty) QuotedMessage(ExChat.originalMessageWasDeleted, 0L)
         else QuotedMessage(cachedMessage(source, replyId, source.date, source.out, 0, ignoredRestrictions).preview, DialogObject.getPeerDialogId(source.from_id))
     } finally { cursor.dispose() }
 }
@@ -237,7 +237,7 @@ private fun boundedRows(database: SQLiteDatabase, spec: CachedMessagesSqlSpec, q
         if (cursor == null) return
         // P2-B6: secret chat local negative IDs decrease as newer messages arrive.
         val midOp = if (spec.encrypted) (if (operator == "<") ">" else "<") else operator
-        where.append(" AND (date $operator ? OR (date = ? AND mid $midOp${if (inclusive) "=" else ""} ?))")
+        where.append(" AND (date ${operator} ? OR (date = ? AND mid ${midOp}${if (inclusive) "=" else ""} ?))")
         args.add(cursor.date); args.add(cursor.date); args.add(cursor.id)
     }
     bound(before, "<"); bound(query.after, ">")
@@ -249,7 +249,7 @@ private fun boundedRows(database: SQLiteDatabase, spec: CachedMessagesSqlSpec, q
 internal fun hasCachedMessages(database: SQLiteDatabase, key: ChatKey, query: CacheQuery): Boolean {
     val spec = cachedMessagesSqlSpec(key)
     val (where, args) = boundedRows(database, spec, query)
-    return database.hasRow("SELECT 1 FROM ${spec.table} WHERE $where LIMIT 1", args)
+    return database.hasRow("SELECT 1 FROM ${spec.table} WHERE ${where} LIMIT 1", args)
 }
 
 /** All SQL is confined to the selected account's storage queue and dialog/topic. */
@@ -278,7 +278,7 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
     fun column(name: String, other: String = "0") = if (hasTableColumn(database, table, name)) name else other
     val cursor = database.queryFinalized(
         "SELECT mid, data, date, out, ttl, send_state, ${column("read_state")}, ${column("media")}, ${column("forwards")}, ${column("replies_data", "NULL")} " +
-            "FROM $table WHERE $where ORDER BY date $order, mid $midOrder$limit", *args.toTypedArray())
+            "FROM ${table} WHERE ${where} ORDER BY date ${order}, mid ${midOrder}${limit}", *args.toTypedArray())
     val ignoredRestrictions = ignoredRestrictionReasonsForAccount(key.account.slot)
     val messages = ArrayList<CachedMessage>()
     try {
@@ -314,7 +314,7 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
         }
     } finally { cursor.dispose() }
     val holesTable = spec.holesTable
-    val holesCursor = database.queryFinalized("SELECT start, end FROM $holesTable WHERE ${spec.holesScope} AND end > start + 1", *spec.holesArgs.toTypedArray())
+    val holesCursor = database.queryFinalized("SELECT start, end FROM ${holesTable} WHERE ${spec.holesScope} AND end > start + 1", *spec.holesArgs.toTypedArray())
     val holes = ArrayList<Pair<Int, Int>>()
     try { while (holesCursor.next()) holes.add(holesCursor.intValue(0) to holesCursor.intValue(1)) }
     finally { holesCursor.dispose() }
@@ -323,7 +323,7 @@ internal fun readCachedMessages(database: SQLiteDatabase, key: ChatKey, query: C
     val ordered = sortCachedNewestFirst(messages, encrypted = spec.encrypted).filter { it.id > 0 }
     // The oldest row is compared with the one that the next page starts with.
     val next = ordered.lastOrNull()?.let { row ->
-        val older = database.queryFinalized("SELECT mid FROM $table WHERE $scope AND mid > 0 AND (date < ? OR (date = ? AND mid < ?)) ORDER BY date DESC, mid DESC LIMIT 1",
+        val older = database.queryFinalized("SELECT mid FROM ${table} WHERE ${scope} AND mid > 0 AND (date < ? OR (date = ? AND mid < ?)) ORDER BY date DESC, mid DESC LIMIT 1",
             *spec.args.toTypedArray(), row.date, row.date, row.id)
         try { if (older.next()) older.intValue(0) else null } finally { older.dispose() }
     }
@@ -541,7 +541,7 @@ internal class CachedHistory(
         val newer = rows.firstOrNull()?.let { exists(CacheQuery(after = it.cursor, limit = 1)) } ?: false
         val shown = rows.take(100).let { if (fill == null) it else it.untilGap() }
         currentCoroutineContext().ensureActive()
-        if (exact) check(shown.any { it.id == anchorId }) { "未找到目标消息。" }
+        if (exact) check(shown.any { it.id == anchorId }) { ExChat.targetMessageNotFound }
         if (canCommit()) commitWindow(shown, older = rows.size > shown.size, newer = newer)
     }
     /** Failed or cancelled search windows must never become the general refresh button's retry target. */

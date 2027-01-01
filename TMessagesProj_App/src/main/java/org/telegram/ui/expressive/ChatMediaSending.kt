@@ -24,11 +24,11 @@ private const val LONGEST_PHOTO = 10
 /** What becomes of a picture that is picked to be sent as a photo. */
 internal enum class PhotoQuality(val label: String) {
     /** No more than 1280 pixels along its longer side, as usual. */
-    Standard("压缩图片"),
+    Standard(ExMedia.compressedPhoto),
     /** Up to 2560 pixels. */
-    Sharp("高清图片"),
+    Sharp(ExMedia.hdPhoto),
     /** A file, with every pixel that it has. */
-    Original("原图文件")
+    Original(ExMedia.originalFile)
 }
 
 /**
@@ -66,13 +66,13 @@ internal fun DraftAttachment.photoQuality(files: Boolean = true): PhotoQuality? 
 
 /** Both the preview and the actual preparation use the same rule. */
 internal fun photoSendProblem(quality: PhotoQuality?, files: Boolean): String? = when {
-    quality == null -> "无法读取图片，请重新选择。"
+    quality == null -> ExMedia.couldnTReadImagePleaseSelect
     !files && quality == PhotoQuality.Original ->
-        "图片长宽比超过 10，只能作为原图文件发送。当前会话暂不能发文件，请裁剪图片或移除附件。"
+        ExMedia.imageAspectRatioExceeds10And
     else -> null
 }
 
-internal const val CHECKING_PHOTOS = "正在核对图片发送格式…"
+internal val CHECKING_PHOTOS: String get() = ExMedia.checkingPhotoFormat
 
 /** Only fall back to a sharp photo if photos are available. A shared failure (connection,
  * metadata, slow mode) supplies no evidence of a file ban. The actual kind is always checked. */
@@ -89,7 +89,7 @@ internal class PhotoReview(val qualities: Map<String, PhotoQuality>, val files: 
         blockingReason?.let { return it }
         for (item in attachments) {
             val kind = if (item.kind == MediaKind.Photo) {
-                this[item.path]?.outgoingKind ?: return "附件已变化，请重新核对。"
+                this[item.path]?.outgoingKind ?: return ExChat.attachmentsChangedPleaseCheckAgain
             } else item.kind
             permission(kind)?.let { return it }
         }
@@ -107,7 +107,7 @@ internal fun reviewPhotos(attachments: List<DraftAttachment>, files: Boolean, qu
     for ((index, item) in attachments.withIndex()) {
         if (item.kind != MediaKind.Photo) continue
         val reason = photoSendProblem(qualities[item.path], files) ?: continue
-        val prefix = if (attachments.size > 1) "第 ${index + 1} 个附件的" else ""
+        val prefix = if (attachments.size > 1) ExMedia.attachment(index + 1) else ""
         return PhotoReview(qualities, files, prefix + reason)
     }
     return PhotoReview(qualities, files)
@@ -163,10 +163,10 @@ internal fun attachmentNote(attachments: List<DraftAttachment>, review: PhotoRev
     val formats = attachments.filter { it.kind == MediaKind.Photo }.mapNotNull { review[it.path] }
     if (formats.isEmpty()) return note
     val summary = formats.groupingBy { it }.eachCount().entries.joinToString("、") { (quality, count) ->
-        "${count} 张${quality.label}"
+        ExMedia.str(count, quality.label)
     }
     val split = if (attachments.size > 1 && attachments.any { it.standsAlone(review[it.path]) }) note.orEmpty() else ""
-    return "将发送$summary。$split"
+    return ExMedia.willSend(summary, split)
 }
 
 /** Says what is not sent the way that photos usually are. */
@@ -174,9 +174,9 @@ internal fun attachmentNote(attachments: List<DraftAttachment>, qualities: Map<S
     val parts = albumParts(attachments) { it.standsAlone(qualities[it.path]) }
     return when {
         // Nobody expects files in an album.
-        parts.size > 1 && attachments.any { it.kind != MediaKind.Document } -> "动图和很长的图片不能放进相册，会分成 ${parts.size} 条消息发送。"
-        attachments.any { qualities[it.path] == PhotoQuality.Original } -> "图片很长，缩小后看不清文字，会作为原图文件发送。"
-        attachments.any { qualities[it.path] == PhotoQuality.Sharp } -> "长图会以高清发送，文字可以看清。"
+        parts.size > 1 && attachments.any { it.kind != MediaKind.Document } -> ExMedia.gifsAndVeryTallImagesCannot(parts.size)
+        attachments.any { qualities[it.path] == PhotoQuality.Original } -> ExMedia.thisImageIsVeryTallAnd
+        attachments.any { qualities[it.path] == PhotoQuality.Sharp } -> ExMedia.tallImagesWillBeSentIn
         else -> null
     }
 }
@@ -194,7 +194,7 @@ internal fun pickedKind(wanted: MediaKind, type: String?): MediaKind {
 
 /** Makes this a GIF that plays on its own, and not a file that has to be opened. */
 internal fun TLRPC.Document.describeGif(file: File, encrypted: Boolean) {
-    val picture = ImageLoader.loadBitmap(file.absolutePath, null, 90f, 90f, true) ?: error("动图无法读取，请作为文件发送。")
+    val picture = ImageLoader.loadBitmap(file.absolutePath, null, 90f, 90f, true) ?: error(ExMedia.couldnTReadGifPleaseSend)
     mime_type = "image/gif"
     attributes.add(TLRPC.TL_documentAttributeFilename().apply { file_name = "animation.gif" })
     attributes.add(TLRPC.TL_documentAttributeAnimated())

@@ -52,12 +52,12 @@ internal class CloudHistoryLoader(
                 false
             }
         } catch (timeout: TimeoutCancellationException) {
-            if (!closed && current()) error = "云端历史拉取超时，请检查网络后重试。"
+            if (!closed && current()) error = ExChat.loadingCloudHistoryTimedOutCheck
             false
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            if (!closed && current()) error = failureText(failure, "更早的消息没有加载出来")
+            if (!closed && current()) error = failureText(failure, ExChat.couldnTLoadOlderMessages)
             false
         } finally {
             loading = false
@@ -137,15 +137,15 @@ internal suspend fun fetchNativeCloudHistory(key: ChatKey, from: Int = 0, limit:
     require(limit in 1..100)
     // P2-B6: secret chat history only exists on the devices; there is no cloud copy to fetch.
     if (isSecretDialog(key.dialogId)) return CloudFetchPage(0, true)
-    fun checkCurrent() { check(permissionIdentityValid(key)) { "账号或锁定状态已变化，请重新打开会话。" } }
+    fun checkCurrent() { check(permissionIdentityValid(key)) { ExChat.accountOrLockStateChangedPlease } }
     checkCurrent()
     val controller = MessagesController.getInstance(key.account.slot)
     val peer = controller.inputPeerOrNull(key.dialogId)
     if (peer == null) {
-        error("会话地址尚未就绪，请返回列表后重试。")
+        error(ExChat.chatPeerIsNotReadyYet)
     }
     if (ConnectionsManager.getInstance(key.account.slot).connectionState == ConnectionsManager.ConnectionStateWaitingForNetwork) {
-        error("当前没有网络，请联网后重试。")
+        error(ExChat.noInternetConnectionPleaseTryAgain)
     }
     // The server counts from the first message below offset_id. A negative offset moves the page toward the present.
     val newest = page == HistoryPage.Latest || page == HistoryPage.Older && from <= 0
@@ -187,8 +187,8 @@ internal suspend fun fetchNativeCloudHistory(key: ChatKey, from: Int = 0, limit:
                     if (!permissionIdentityValid(key)) {
                         continuation.cancel()
                     } else if (err != null || res !is TLRPC.messages_Messages) {
-                        val detail = err?.text?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                        continuation.resumeWithException(IllegalStateException("云端历史拉取失败$detail，请重试。"))
+                        val detail = err?.text?.takeIf { it.isNotBlank() }?.let { "（${it}）" }.orEmpty()
+                        continuation.resumeWithException(IllegalStateException(ExChat.failedToLoadCloudHistoryPlease(detail)))
                     } else {
                         continuation.resume(res)
                     }
@@ -244,7 +244,7 @@ private class FetchedOriginal(val id: Int, val originalId: Int, val data: Native
 private fun fetchedOriginals(database: SQLiteDatabase, dialogId: Long, messages: List<TLRPC.Message>): List<FetchedOriginal> {
     val replies = messages.filter { it.reply_to != null }.joinToString(",") { it.id.toString() }
     if (replies.isEmpty()) return emptyList()
-    val cursor = database.queryFinalized("SELECT mid, reply_to_message_id, replydata FROM messages_v2 WHERE uid = ? AND mid IN($replies) AND replydata IS NOT NULL", dialogId)
+    val cursor = database.queryFinalized("SELECT mid, reply_to_message_id, replydata FROM messages_v2 WHERE uid = ? AND mid IN(${replies}) AND replydata IS NOT NULL", dialogId)
     return try {
         buildList { while (cursor.next()) cursor.byteBufferValue(2)?.let { add(FetchedOriginal(cursor.intValue(0), cursor.intValue(1), it)) } }
     } finally { cursor.dispose() }
@@ -254,7 +254,7 @@ private fun restoreOriginals(database: SQLiteDatabase, dialogId: Long, originals
     if (originals.isEmpty()) return
     try {
         for (table in listOf("messages_v2", "messages_topics")) {
-            val state = database.executeFast("UPDATE $table SET replydata = ?, reply_to_message_id = ? WHERE mid = ? AND uid = ?")
+            val state = database.executeFast("UPDATE ${table} SET replydata = ?, reply_to_message_id = ? WHERE mid = ? AND uid = ?")
             try {
                 for (original in originals) {
                     state.requery()

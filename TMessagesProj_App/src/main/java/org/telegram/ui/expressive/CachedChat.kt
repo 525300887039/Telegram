@@ -278,13 +278,13 @@ private class FollowState {
 @Composable internal fun TopicSelector(topics: List<CachedTopic>, selected: Long, onMore: (() -> Unit)? = null, onSelect: (Long) -> Unit) {
     if (topics.isEmpty()) return
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        (listOf(CachedTopic(0, "全部消息")) + topics).forEach { topic ->
+        (listOf(CachedTopic(0, ExChat.allMessages)) + topics).forEach { topic ->
             FilterChip(
                 selected == topic.id, { onSelect(topic.id) },
                 label = { Text(if (topic.unread > 0) "${topic.title} · ${topic.unread}" else topic.title, maxLines = 1) }
             )
         }
-        if (onMore != null) AssistChip(onMore, label = { Text("更多话题") })
+        if (onMore != null) AssistChip(onMore, label = { Text(ExChat.moreTopics) })
     }
 }
 
@@ -336,17 +336,17 @@ private fun ChatUrlAuthDialog(
         var authBusy by remember(ask) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { if (!authBusy) screen.urlAuthPrompt = null },
-            title = { Text("登录 ${ask.domain}？") },
+            title = { Text(ExChat.logInTo(ask.domain)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("${ask.botName.ifBlank { "该机器人" }} 请求使用你的 Telegram 账号登录 ${ask.domain}。对方将获得你的名字、用户名和头像。")
+                    Text(ExChat.wantsToLogInToWith(ask.botName.ifBlank { ExChat.thisBot }, ask.domain))
                     if (ask.requestWrite) {
                         Row(
                             Modifier.fillMaxWidth().clickable { allowWrite = !allowWrite },
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Checkbox(checked = allowWrite, onCheckedChange = { allowWrite = it })
-                            Text("允许 ${ask.botName.ifBlank { "机器人" }} 给我发消息", style = MaterialTheme.typography.bodySmall)
+                            Text(ExChat.allowToMessageMe(ask.botName.ifBlank { ExChat.bot }), style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -356,17 +356,17 @@ private fun ChatUrlAuthDialog(
                     authBusy = true
                     scope.launch {
                         val finalUrl = runCatching { nativeAcceptUrlAuth(target, authMsgId, ask, allowWrite) }
-                            .onFailure { screen.actionError = failureText(it, "授权登录失败") }
+                            .onFailure { screen.actionError = failureText(it, ExChat.authorizationFailed) }
                             .getOrNull()
                         authBusy = false
                         screen.urlAuthPrompt = null
                         if (finalUrl != null) openUrl?.invoke(finalUrl)
                     }
-                }) { Text(if (authBusy) "登录中…" else "登录并打开") }
+                }) { Text(if (authBusy) ExChat.loggingIn else ExChat.logInOpen) }
             },
             dismissButton = {
                 Row {
-                    TextButton(enabled = !authBusy, onClick = { screen.urlAuthPrompt = null; openUrl?.invoke(ask.url) }) { Text("仅打开链接") }
+                    TextButton(enabled = !authBusy, onClick = { screen.urlAuthPrompt = null; openUrl?.invoke(ask.url) }) { Text(ExChat.openLinkOnly) }
                     TextButton(enabled = !authBusy, onClick = { screen.urlAuthPrompt = null }) { Text(Ex.cancel) }
                 }
             }
@@ -382,15 +382,15 @@ private fun KeyboardConfirmDialog(
     screen.keyboardConfirm?.let { (keyboard, text) ->
         val destination = remember(keyboard, text) { business?.destination?.invoke() }
         val reply = remember(keyboard, text) { replyId() }
-        AskDialog("发送这条消息？", Ex.send, onAction = {
+        AskDialog(ExChat.sendThisMessage, Ex.send, onAction = {
             screen.keyboardConfirm = null
             if (reply == replyId() && destination == business?.destination?.invoke()) onSend(keyboard, text)
-            else screen.actionError = "回复目标或发言身份已变化，请重新核对。"
+            else screen.actionError = ExChat.replyTargetOrSendAsIdentity
         }, onDismiss = { screen.keyboardConfirm = null }) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 destination?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 Text(text, maxLines = 6, overflow = TextOverflow.Ellipsis)
-                if (reply != 0) Text("作为回复发送", style = MaterialTheme.typography.bodySmall)
+                if (reply != 0) Text(ExChat.sendAsReply, style = MaterialTheme.typography.bodySmall)
             }
         }
     }
@@ -403,10 +403,10 @@ private fun InlineTargetDialog(screen: ChatScreenState, messageActions: ChatMess
         var pickFilter by remember(queryText) { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { screen.switchInlinePick = null },
-            title = { Text("选择要发送行内查询的会话") },
+            title = { Text(ExChat.chooseChatToSendInlineQuery) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(pickFilter, { pickFilter = it }, singleLine = true, label = { Text("搜索会话") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(pickFilter, { pickFilter = it }, singleLine = true, label = { Text(ExSettings.searchChats) }, modifier = Modifier.fillMaxWidth())
                     val shown = pickTargets.filter { pickFilter.isBlank() || it.name.contains(pickFilter.trim(), ignoreCase = true) }.take(60)
                     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
                         items(shown.size) { idx ->
@@ -422,7 +422,7 @@ private fun InlineTargetDialog(screen: ChatScreenState, messageActions: ChatMess
                             )
                         }
                     }
-                    if (pickTargets.isEmpty()) Text("暂无可选会话", style = MaterialTheme.typography.bodySmall)
+                    if (pickTargets.isEmpty()) Text(ExChat.noSelectableChats, style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = { TextButton(onClick = { screen.switchInlinePick = null }) { Text(Ex.cancel) } }
@@ -442,21 +442,21 @@ private fun ChatSelectionBar(
     }
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 3.dp) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            Action("退出多选", ExpressiveIcons.Close) { screen.selectedIds = emptySet() }
-            Text("已选 ${selectedMessages.size} 条消息", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (onReply != null) Action("回复", ExpressiveIcons.Reply, onClick = onReply)
-            Action("复制", ExpressiveIcons.Copy, enabled = selectedMessages.any { messageActions.canCopy(it) }) {
+            Action(ExChat.exitMultiSelect, ExpressiveIcons.Close) { screen.selectedIds = emptySet() }
+            Text(ExChat.messagesSelected(selectedMessages.size), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (onReply != null) Action(Ex.reply, ExpressiveIcons.Reply, onClick = onReply)
+            Action(ExChat.copy, ExpressiveIcons.Copy, enabled = selectedMessages.any { messageActions.canCopy(it) }) {
                 runCatching { messageActions.copyBatch(selectedMessages) }
-                    .onSuccess { screen.feedback = copiedNote("已复制 ${selectedMessages.size} 条消息"); screen.selectedIds = emptySet(); screen.actionError = null }
-                    .onFailure { screen.actionError = failureText(it, "没有复制") }
+                    .onSuccess { screen.feedback = copiedNote(ExChat.copiedMessages(selectedMessages.size)); screen.selectedIds = emptySet(); screen.actionError = null }
+                    .onFailure { screen.actionError = failureText(it, ExChat.couldnTCopy) }
             }
-            Action("转发", ExpressiveIcons.Forward, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canForward(it) }) { screen.batchForwardOpen = true }
-            Action("标记广告", ExpressiveIcons.Block, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { !it.service && it.sendState == 0 }) {
+            Action(Ex.forward, ExpressiveIcons.Forward, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canForward(it) }) { screen.batchForwardOpen = true }
+            Action(ExChat.markAd, ExpressiveIcons.Block, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { !it.service && it.sendState == 0 }) {
                 screen.markAdTarget = selectedMessages
                 screen.selectedIds = emptySet()
             }
-            Action("删除", ExpressiveIcons.Delete, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canDelete(it) }) { screen.batchDeleteOpen = true }
-            if (chosen != null) Action("更多操作", ExpressiveIcons.MoreVert) { screen.actionTarget = chosen; screen.selectedIds = emptySet() }
+            Action(Ex.delete, ExpressiveIcons.Delete, enabled = selectedMessages.isNotEmpty() && selectedMessages.all { messageActions.canDelete(it) }) { screen.batchDeleteOpen = true }
+            if (chosen != null) Action(ExProfile.moreActions, ExpressiveIcons.MoreVert) { screen.actionTarget = chosen; screen.selectedIds = emptySet() }
         }
     }
 }
@@ -478,7 +478,7 @@ private fun ChatMembershipBar(
                 scope.launch {
                     runCatching { joinFn() }
                         .onSuccess { msg -> screen.specialBarNotice = msg; screen.feedback = msg; screen.actionError = null }
-                        .onFailure { screen.specialBarNotice = failureText(it, "没有加入成功") }
+                        .onFailure { screen.specialBarNotice = failureText(it, ExCommon.couldnTJoin) }
                     screen.specialBarBusy = false
                 }
             }
@@ -491,7 +491,7 @@ private fun ChatMembershipBar(
                 scope.launch {
                     runCatching { startFn() }
                         .onSuccess { screen.specialBarNotice = null; screen.actionError = null }
-                        .onFailure { screen.specialBarNotice = failureText(it, "没有启动成功") }
+                        .onFailure { screen.specialBarNotice = failureText(it, ExChat.couldnTStart) }
                     screen.specialBarBusy = false
                 }
             }
@@ -508,8 +508,8 @@ private fun ChatCacheFailure(onRetry: () -> Unit) {
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
     ) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("缓存读取失败，草稿已保留。", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = onRetry) { Text("重试加载") }
+            Text(ExChat.failedToReadCacheDraftKept, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = onRetry) { Text(ExChat.retryLoading) }
         }
     }
 }
@@ -680,7 +680,7 @@ private class ChatBodyInputs(
 private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     val restored = remember(target) { runCatching { store.read(target) } }
     if (restored.isFailure) {
-        Text("本机草稿读取失败，已保留原数据。请返回后重试。", Modifier.padding(16.dp))
+        Text(ExChat.failedToReadLocalDraftOriginal, Modifier.padding(16.dp))
         return
     }
     val screen = remember(target) { ChatScreenState() }
@@ -745,7 +745,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                screen.actionError = failureText(failure, "没有发送")
+                screen.actionError = failureText(failure, ExChat.notSent)
             } finally {
                 screen.keyboardSending = false
             }
@@ -880,7 +880,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     var lastAutoMarkedKey by remember(target) { mutableStateOf("") }
     LaunchedEffect(autoMarkReadEnabled, chatInView, effectiveRead?.id, seenLatest, unreadCount, unreadMark, readUpTo) {
         val message = effectiveRead ?: return@LaunchedEffect
-        val markKey = "${message.id}:$seenLatest:$unreadCount:$unreadMark"
+        val markKey = "${message.id}:${seenLatest}:${unreadCount}:${unreadMark}"
         if (!autoMarkReadEnabled || !chatInView || markKey == lastAutoMarkedKey) return@LaunchedEffect
         if (shouldMarkRead(ChatReadState(unreadCount, unreadMark, readUpTo), message.id, seenLatest, secretDialog)) {
             // The count is ahead of the list when messages arrive. Where this one brings nothing new, they may be on the way.
@@ -982,7 +982,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             val next = store.read(target)
             if (next.composerText != draft.composerText) composerCursor.pendingSelection = TextRange(next.composerText.length)
             draft = next
-        }.onFailure { screen.actionError = "未能核对本机提交记录。请保留原稿并查看会话。" }
+        }.onFailure { screen.actionError = ExChat.couldnTVerifyLocalSendLog }
     }
 
     val jump = screen.jump
@@ -994,7 +994,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         delay(12_000)
         if (screen.jump === jump) {
             screen.replaceJump()
-            screen.feedback = "目标消息已被删除或无法访问。"
+            screen.feedback = ExChat.targetMessageWasDeletedOrIs
         }
     }
     // A new window can move the target row. Restart only the scroll, never the lookup.
@@ -1032,7 +1032,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
         if (displayItems.any { it.containsMessage(msgId) } || messages.any { it.id == msgId && !it.gone }) return
         if (onJumpToMessage == null) {
             screen.replaceJump()
-            screen.feedback = "原消息未缓存，可先拉取云端历史"
+            screen.feedback = ExChat.originalMessageIsnTCachedFetch
             return
         }
         // Keep both the lookup and the database read in this job so closing search cancels both.
@@ -1047,13 +1047,13 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     onJumpToMessage(msgId)
                     return@launch
                 }
-                if (hidden != null) screen.hiddenAd = hidden else screen.feedback = "目标消息已被删除或无法访问。"
+                if (hidden != null) screen.hiddenAd = hidden else screen.feedback = ExChat.targetMessageWasDeletedOrIs
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 if (!isActive || screen.jump !== request) throw cancelled
-                screen.feedback = "这条消息没有加载出来，请重试。"
+                screen.feedback = ExChat.couldnTLoadThisMessagePlease
             } catch (_: Exception) {
                 if (screen.jump !== request) return@launch
-                screen.feedback = "无法定位消息，请检查网络后重试。"
+                screen.feedback = ExChat.couldnTLocateMessageCheckYour
             }
             if (screen.jump === request) screen.replaceJump()
         }
@@ -1086,27 +1086,27 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             }
             is MessageEntityClick.Username -> {
                 if (onOpenUsername != null) { leaveSearch(); onOpenUsername(click.username) }
-                else screen.feedback = "已点击 @${click.username}"
+                else screen.feedback = ExChat.tapped(click.username)
             }
             is MessageEntityClick.Url -> {
                 if (openUrl != null) openUrl(click.url)
-                else screen.feedback = "链接：${click.url}"
+                else screen.feedback = ExChat.link2(click.url)
             }
             is MessageEntityClick.Email -> runCatching {
                 composeContext.startActivity(android.content.Intent(android.content.Intent.ACTION_SENDTO, android.net.Uri.parse("mailto:${click.address}"))
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-            }.onFailure { screen.feedback = "没有可处理邮件的应用：${click.address}" }
+            }.onFailure { screen.feedback = ExChat.noEmailAppAvailable(click.address) }
             is MessageEntityClick.Phone -> runCatching {
                 composeContext.startActivity(android.content.Intent(android.content.Intent.ACTION_DIAL, android.net.Uri.parse("tel:${click.number.filter { it.isDigit() || it == '+' }}"))
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-            }.onFailure { screen.feedback = "无法打开拨号：${click.number}" }
+            }.onFailure { screen.feedback = ExChat.couldnTOpenDialer(click.number) }
             is MessageEntityClick.MentionUser -> {
                 if (openPeer != null) openPeer(click.userId, 0)
-                else screen.feedback = "用户 ${click.userId}"
+                else screen.feedback = ExGroup.user(click.userId)
             }
             is MessageEntityClick.CopyCode -> {
                 runCatching { copyTextToClipboard(composeContext, click.code) }
-                screen.feedback = copiedNote("已复制代码")
+                screen.feedback = copiedNote(ExChat.codeCopied)
             }
         }
     }
@@ -1298,7 +1298,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
     screen.botCallbackAlert?.let { alertMsg ->
         AlertDialog(
             onDismissRequest = { screen.botCallbackAlert = null },
-            title = { Text("机器人提示") },
+            title = { Text(ExChat.botNotice) },
             text = { Text(alertMsg) },
             confirmButton = { TextButton(onClick = { screen.botCallbackAlert = null }) { Text(Ex.ok) } }
         )
@@ -1411,8 +1411,8 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             unread = unreadCount,
             onMarkRead = if (onMarkRead == null || unreadCount == 0 && !unreadMark) null else ({
                 runCatching { onMarkRead() }
-                    .onSuccess { screen.feedback = "已标记为已读"; screen.actionError = null }
-                    .onFailure { screen.actionError = failureText(it, "没有标为已读") }
+                    .onSuccess { screen.feedback = ExChat.markedAsRead; screen.actionError = null }
+                    .onFailure { screen.actionError = failureText(it, ExChat.couldnTMarkAsRead) }
             }),
             onPins = if (pinnedMessageId > 0 && !secretDialog && onJumpToMessage != null) ::showPins else null,
             onReactions = onOpenReactionRank?.let { open -> { leaveSearch(); open() } },
@@ -1458,8 +1458,8 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     Modifier.fillMaxWidth().padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text(if (messages.isEmpty()) "还没有消息" else HIDDEN_PAGE_NOTE, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (onLoadCloudLatest != null) TextButton(enabled = cloudHistory?.loading != true, onClick = onLoadCloudLatest) { Text("重新加载") }
+                    Text(if (messages.isEmpty()) ExChat.noMessagesYet else HIDDEN_PAGE_NOTE, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (onLoadCloudLatest != null) TextButton(enabled = cloudHistory?.loading != true, onClick = onLoadCloudLatest) { Text(ExChat.reload) }
                 }
             }
             itemsIndexed(
@@ -1538,7 +1538,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                         ) {
                             if (isSelected) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    Icon(ExpressiveIcons.Check, contentDescription = "已选中", tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(14.dp))
+                                    Icon(ExpressiveIcons.Check, contentDescription = ExDialogs.selected, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(14.dp))
                                 }
                             }
                         }
@@ -1549,19 +1549,19 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     val bubbleActions = remember(item, canReply, messageActions, isSelected) {
                         buildList {
                             if (canReply) {
-                                add(CustomAccessibilityAction("回复此消息") {
+                                add(CustomAccessibilityAction(ExChat.replyToThisMessage) {
                                     save(draft.withReply(message.id))
                                     true
                                 })
                             }
                             if (messageActions != null) {
-                                add(CustomAccessibilityAction("打开消息操作") {
+                                add(CustomAccessibilityAction(ExChat.openMessageActions) {
                                     screen.actionTarget = message
                                     true
                                 })
                             }
                             if (selectable) {
-                                add(CustomAccessibilityAction(if (isSelected) "取消选中消息" else "选中消息") {
+                                add(CustomAccessibilityAction(if (isSelected) ExChat.deselectMessage else ExChat.selectedMessage) {
                                     toggleSelection()
                                     true
                                 })
@@ -1602,7 +1602,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                 scope.launch {
                                     try { business.retry(failed) }
                                     catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                                    catch (failure: Exception) { screen.actionError = failureText(failure, "没有重新发送") }
+                                    catch (failure: Exception) { screen.actionError = failureText(failure, ExChat.couldnTResend) }
                                     finally { screen.retrying = null; onRefresh() }
                                 }
                             }
@@ -1659,7 +1659,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                 .clip(bubbleShape)
                                 .then(
                                     if (openActions == null) Modifier else Modifier.combinedClickable(
-                                        onClickLabel = if (multiSelectMode) null else "打开消息操作",
+                                        onClickLabel = if (multiSelectMode) null else ExChat.openMessageActions,
                                         onLongClick = { if (selectable) toggleSelection() else openActions() },
                                         onClick = { if (!multiSelectMode) openActions() else if (selectable) toggleSelection() }
                                     )
@@ -1681,7 +1681,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                                 set != null -> screen.stickerSetInput = set
                                                 item !is ChatDisplayItem.Album && screen.openShared(composeContext, message) -> Unit
                                                 message.media?.opensElsewhere == true && messageActions?.openExternal != null -> scope.launch {
-                                                    runCatching { messageActions.openExternal.invoke(message) }.onFailure { screen.actionError = failureText(it, "没有打开这个文件") }
+                                                    runCatching { messageActions.openExternal.invoke(message) }.onFailure { screen.actionError = failureText(it, ExChat.couldnTOpenThisFile) }
                                                 }
                                                 else -> showViewer(opened)
                                             }
@@ -1693,11 +1693,11 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                                 else scope.launch {
                                                     runCatching { vote(message, optionBytes) }
                                                         .onSuccess {
-                                                            screen.feedback = if (optionBytes.isEmpty()) "已撤回投票" else "已提交投票"
+                                                            screen.feedback = if (optionBytes.isEmpty()) ExChat.voteRetracted else ExChat.voteSubmitted
                                                             screen.actionError = null
                                                             onRefresh()
                                                         }
-                                                        .onFailure { screen.actionError = failureText(it, "投票没有提交") }
+                                                        .onFailure { screen.actionError = failureText(it, ExChat.voteNotSubmitted) }
                                                 }
                                             }
                                         },
@@ -1719,9 +1719,9 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                     when (val action = itemBtn.action) {
                                         is InlineButtonAction.Callback -> {
                                             if (action.requiresPassword) {
-                                                screen.feedback = "该按钮需要两步验证密码确认，当前暂不支持。"
+                                                screen.feedback = ExChat.thisButtonRequiresTwoStepPassword
                                             } else if (onBotCallback != null) {
-                                                val btnKey = "${message.id}:$rowIdx:$colIdx"
+                                                val btnKey = "${message.id}:${rowIdx}:${colIdx}"
                                                 screen.pendingBotCallbackKey = btnKey
                                                 scope.launch {
                                                     runCatching { onBotCallback(message, action.data) }
@@ -1733,28 +1733,28 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                                             }
                                                             res.url?.let { targetUrl ->
                                                                 if (openUrl != null) openUrl(targetUrl)
-                                                                else screen.feedback = "链接：$targetUrl"
+                                                                else screen.feedback = ExChat.link2(targetUrl)
                                                             }
                                                             onRefresh()
                                                         }
-                                                        .onFailure { screen.actionError = failureText(it, "按钮没有回应") }
+                                                        .onFailure { screen.actionError = failureText(it, ExChat.buttonDidnTRespond) }
                                                     screen.pendingBotCallbackKey = null
                                                 }
                                             } else {
-                                                screen.feedback = "当前环境不支持回调按钮"
+                                                screen.feedback = ExChat.callbackButtonsArenTSupportedIn
                                             }
                                         }
                                         is InlineButtonAction.Url -> {
                                             if (openUrl != null && action.url.isNotBlank()) openUrl(action.url)
-                                            else screen.feedback = "链接：${action.url}"
+                                            else screen.feedback = ExChat.link2(action.url)
                                         }
                                         is InlineButtonAction.UrlAuth -> {
-                                            val btnKey = "${message.id}:$rowIdx:$colIdx"
+                                            val btnKey = "${message.id}:${rowIdx}:${colIdx}"
                                             screen.pendingBotCallbackKey = btnKey
                                             scope.launch {
                                                 when (val outcome = runCatching { nativeRequestUrlAuth(target, message.id, action.buttonId, action.url) }
                                                     .getOrElse { UrlAuthOutcome.Open(action.url) }) {
-                                                    is UrlAuthOutcome.Open -> openUrl?.invoke(outcome.url) ?: run { screen.feedback = "链接：${outcome.url}" }
+                                                    is UrlAuthOutcome.Open -> openUrl?.invoke(outcome.url) ?: run { screen.feedback = ExChat.link2(outcome.url) }
                                                     is UrlAuthOutcome.Ask -> screen.urlAuthPrompt = message.id to outcome
                                                 }
                                                 screen.pendingBotCallbackKey = null
@@ -1763,7 +1763,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                         is InlineButtonAction.CopyText -> {
                                             runCatching { copyTextToClipboard(composeContext, action.copyText) }
                                                 .onSuccess { screen.feedback = copiedNote() }
-                                                .onFailure { screen.actionError = failureText(it, "没有复制") }
+                                                .onFailure { screen.actionError = failureText(it, ExChat.couldnTCopy) }
                                         }
                                         is InlineButtonAction.SwitchInline -> {
                                             val botUser = runCatching {
@@ -1781,11 +1781,11 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                                                 screen.switchInlinePick = queryText
                                             } else if (action.samePeer) {
                                                 screen.inlineQuery = InlineQueryRequest(null, queryText)
-                                            } else screen.feedback = "当前页面不支持选择其他会话。"
+                                            } else screen.feedback = ExChat.selectingOtherChatsIsnTSupported
                                         }
                                         is InlineButtonAction.UserProfile -> {
                                             if (openPeer != null && action.userId > 0L) openPeer(action.userId, 0)
-                                            else screen.feedback = "用户 ID：${action.userId}"
+                                            else screen.feedback = ExChat.userId(action.userId)
                                         }
                                         is InlineButtonAction.Unsupported -> {
                                             screen.feedback = action.reason
@@ -1802,7 +1802,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
             if (hasOlder && messages.isNotEmpty()) item("older") {
                 Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
                     if (filling == HistoryPage.Older) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                    else TextButton(onClick = onOlder) { Text("加载更早消息") }
+                    else TextButton(onClick = onOlder) { Text(ExChat.loadOlderMessages) }
                 }
             }
         }
@@ -1842,7 +1842,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                         contentColor = MaterialTheme.colorScheme.onSurface
                     ) {
-                        Icon(ExpressiveIcons.ArrowDown, contentDescription = "滚动到底部", modifier = Modifier.size(20.dp))
+                        Icon(ExpressiveIcons.ArrowDown, contentDescription = ExChat.scrollToBottom, modifier = Modifier.size(20.dp))
                     }
                 }
             }
@@ -1919,21 +1919,21 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                             style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            if (gone) "原消息不在这一页" else if (quote != null) "「$quote」" else source!!.preview,
+                            if (gone) ExChat.originalMessageIsnTOnThis else if (quote != null) "「${quote}」" else source!!.preview,
                             Modifier.weight(1f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
-                        IconButton(onClick = { save(draft.withReply(0)) }, Modifier.size(32.dp)) { Icon(ExpressiveIcons.Close, contentDescription = "取消回复", modifier = Modifier.size(16.dp)) }
+                        IconButton(onClick = { save(draft.withReply(0)) }, Modifier.size(32.dp)) { Icon(ExpressiveIcons.Close, contentDescription = ExChat.cancelReply, modifier = Modifier.size(16.dp)) }
                     }
                 }
             }
-            if (store.writeFailed) TextButton(onClick = { store.flush() }, modifier = Modifier.padding(horizontal = 12.dp)) { Text("草稿保存失败，点此重试") }
+            if (store.writeFailed) TextButton(onClick = { store.flush() }, modifier = Modifier.padding(horizontal = 12.dp)) { Text(ExChat.failedToSaveDraftTapTo) }
             if (screen.tooLong) {
                 val activeLimit = composerTextLimit(target.account.slot, draft.hasAttachments)
-                Text("草稿最多 $activeLimit 字符，原内容已保留", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                Text(ExChat.draftCanBeAtMostCharacters(activeLimit), Modifier.padding(horizontal = 16.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
             screen.actionError?.let {
                 Text(it, Modifier.padding(horizontal = 12.dp, vertical = 2.dp), maxLines = 3, overflow = TextOverflow.Ellipsis,
@@ -1954,14 +1954,14 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     onRefresh = onRefresh
                 )
             } else {
-                Text("本机草稿 · 不发送或同步", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(ExChat.localDraftNotSentOrSynced, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 OutlinedTextField(
                     value = draft.text,
                     onValueChange = { screen.tooLong = it.length > 4096; if (!screen.tooLong) save(draft.copy(text = it)) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 6.dp),
-                    placeholder = { Text(if (draft.hasAttachments) "添加媒体说明…" else "写点什么…") },
+                    placeholder = { Text(if (draft.hasAttachments) ExChat.addACaption else ExCommon.writeSomething) },
                     enabled = draft.submission.isEmpty(),
                     maxLines = 3,
                     shape = RoundedCornerShape(26.dp),
@@ -1969,7 +1969,7 @@ private fun ChatBodyInputs.ChatContent(historyModifier: Modifier) {
                     leadingIcon = if (stickerProvider != null) ({
                         PanelButton(
                             screen, ComposerPanel.Emoji, draft.submission.isEmpty(), ExpressiveIcons.Emoji,
-                            open = "打开表情与贴纸面板", close = "收起表情面板"
+                            open = ExChat.openEmojiAndStickers, close = ExChat.hideEmojiPanel
                         )
                     }) else null,
                     colors = OutlinedTextFieldDefaults.colors(

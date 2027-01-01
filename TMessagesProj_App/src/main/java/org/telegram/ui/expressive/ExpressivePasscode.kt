@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.os.CancellationSignal
 import android.os.SystemClock
+import androidx.biometric.BiometricManager
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -62,8 +63,7 @@ private fun opensByBiometrics(context: Context): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !SharedConfig.useFingerprintLock) return false
     // Before there was a way to ask, trying is the only way to know.
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
-    @Suppress("DEPRECATION")
-    return context.getSystemService(android.hardware.biometrics.BiometricManager::class.java)?.canAuthenticate() == android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS
+    return BiometricManager.from(context).canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) == BiometricManager.BIOMETRIC_SUCCESS
 }
 
 @Composable

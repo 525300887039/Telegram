@@ -91,13 +91,15 @@ internal fun ReadOnlyDialogsCheck.checkVideoOpens(activity: Activity, folder: Fi
         }
     }
     await("it plays") { videoPlays() }
-    val words = listOf("视频说明", "0:06")
-    await("only the caption and the time are to be read") {
+    val words = listOf("视频说明", "0:06", "1x")
+    await("only the caption, speed, and the time are to be read") {
         pressMissingControls()
         val shown = nodes().mapNotNull { it.text?.toString()?.ifBlank { null } }
         shown.containsAll(words) && shown.all { it in words || Regex("0:0\\d").matches(it) }
     }
-    check(listOf(CLOSE_VIEWER, "保存", "更多", "暂停播放", "播放进度").all(::hasDescription)) { "Controls: ${nodes().mapNotNull { it.contentDescription }}" }
+    check(listOf(CLOSE_VIEWER, "保存", "更多", "暂停播放", "快退 10 秒", "快进 10 秒", "播放进度", "静音", "播放速度 1x").all(::hasDescription)) {
+        "Controls: ${nodes().mapNotNull { it.contentDescription }}"
+    }
     await("the controls leave by themselves") { videoPlays() && nodes().none { it.contentDescription?.toString() in listOf(CLOSE_VIEWER, "播放进度", "暂停播放") } && !has("视频说明") }
     val swipes = Settings.Secure.getInt(targetContext.contentResolver, "navigation_mode", 0) == 2
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) await("so do the bars of the system, but for the one that a swipe back needs") {
@@ -113,30 +115,32 @@ internal fun ReadOnlyDialogsCheck.checkVideoOpens(activity: Activity, folder: Fi
     check(hasDescription(CLOSE_VIEWER) && hasDescription("继续播放")) { "The controls left a video that does not play" }
     keepShot("video")
 
-    pressDescription("更多")
-    await("the menu") { has("播放速度 1x") && has("静音") && has("用其他应用打开") && has("片段 1.mp4") }
-    keepShot("video-menu")
-    press("播放速度 1x")
-    await("the next speed, and the menu is still there") { has("播放速度 1.5x") }
-    if (has("横屏观看")) { // A phone that is held upright.
+    pressDescription("播放速度 1x")
+    await("the next speed inline") { hasDescription("播放速度 1.5x") && has("1.5x") }
+    if (hasDescription("横屏观看")) { // A phone that is held upright.
         fun lies() = activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        press("横屏观看")
+        pressDescription("横屏观看")
         await("the phone turns, the film stays where it was") { lies() && hasDescription("继续播放") && playbackPosition() > 0.3f }
         keepShot("video-turned")
-        pressDescription("更多")
-        await("a way back") { has("恢复竖屏") }
-        press("恢复竖屏")
+        pressDescription("恢复竖屏")
         await("upright again") { !lies() && hasDescription("继续播放") && playbackPosition() > 0.3f }
-        pressDescription("更多")
-        await("the menu again") { has("播放速度 1.5x") && has("横屏观看") }
+        await("inline controls stay intact") { hasDescription("播放速度 1.5x") && hasDescription("横屏观看") }
     }
-    press("静音")
-    await("the menu closes") { hasDescription(VIDEO) && !has("静音") && !has("播放速度 1.5x") }
+    pressDescription("静音")
+    await("muted inline") { hasDescription("取消静音") }
+
+    pressDescription("更多")
+    await("the menu has only secondary actions and file metadata") { has("用其他应用打开") && has("片段 1.mp4") && !has("静音") && !has("播放速度 1.5x") }
+    keepShot("video-menu")
+    sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+    await("the menu closes") { hasDescription(VIDEO) && !has("用其他应用打开") }
 
     turnPage()
     await("the next one plays") { videoPlays() }
+    pressMissingControls()
+    await("it is played the same way") { hasDescription("播放速度 1.5x") && hasDescription("取消静音") }
     pressControl("更多")
-    await("it is played the same way") { has("播放速度 1.5x") && has("取消静音") }
+    await("open external action in menu") { has("用其他应用打开") }
     press("用其他应用打开")
     await("the file is handed over") { files.toList() == listOf(2) }
     pressControl("保存")

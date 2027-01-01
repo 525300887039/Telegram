@@ -12,6 +12,11 @@ public class BaseController {
         currentAccount = num;
     }
 
+    protected BaseController(AccountInstance accountInstance) {
+        parentAccountInstance = accountInstance;
+        currentAccount = accountInstance.getCurrentAccount();
+    }
+
     protected final AccountInstance getAccountInstance() {
         return parentAccountInstance;
     }

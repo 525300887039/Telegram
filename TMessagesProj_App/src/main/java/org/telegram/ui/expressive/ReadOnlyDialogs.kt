@@ -477,6 +477,22 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
     }
 }
 
+internal fun dialogSearchEmptyMessage(
+    trimmedQuery: String,
+    cloudSearchAvailable: Boolean,
+    cloudOffered: Boolean,
+    unread: Boolean,
+    hasRows: Boolean,
+    selectedFolderId: Int
+): String = when {
+    trimmedQuery.isNotEmpty() && cloudSearchAvailable && !cloudOffered ->
+        "没有匹配会话\n云端搜索需要至少两个字符或一个中日韩字符"
+    trimmedQuery.isNotEmpty() -> "没有匹配会话"
+    unread && hasRows -> "没有未读会话"
+    selectedFolderId != 0 -> "这里还没有会话"
+    else -> "暂无会话，点击右下角开始聊天"
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun ReadOnlyDialogRows(
     rows: List<DialogRow>,
@@ -650,20 +666,6 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
         }
     }
 
-    actionError?.let { err ->
-        Surface(
-            color = MaterialTheme.colorScheme.errorContainer,
-            contentColor = MaterialTheme.colorScheme.onErrorContainer,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
-        ) {
-            Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { actionError = null }) { Text(Ex.close) }
-            }
-        }
-    }
-
     val loadedIds = remember(rows, trimmedQuery.isNotEmpty()) {
         if (trimmedQuery.isEmpty()) emptySet<Long>() else rows.mapTo(HashSet()) { it.id }
     }
@@ -673,12 +675,31 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
     val offlineOpenScope = key(offline, activeDialogId, multiSelectMode, view.searchTab) { rememberCoroutineScope() }
     fun openRow(row: DialogRow) {
         if (latestOffline !== offline || view.query.trim() != trimmedQuery || onOpen == null) return
+        actionError = null
         if (trimmedQuery.isEmpty()) view.stopSearch() // Nothing was searched for, so there is nothing to come back to.
         if (trimmedQuery.isEmpty() || offlineSearch == null) {
             latestOnOpen?.invoke(row)
         } else {
             offline.open(offlineOpenScope, offlineSearch, view, row, onError = { actionError = it }) {
                 latestOnOpen?.invoke(it)
+            }
+        }
+    }
+
+    actionError?.let { err ->
+        val retryRow = offline.failedOpenRow
+        Surface(
+            color = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
+        ) {
+            Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(err, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                if (retryRow != null) {
+                    TextButton(onClick = { actionError = null; openRow(retryRow) }) { Text(Ex.retry) }
+                }
+                TextButton(onClick = { actionError = null; offline.clearFailedOpen() }) { Text(Ex.close) }
             }
         }
     }
@@ -782,14 +803,17 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                             modifier = Modifier.size(36.dp)
                         )
                         Text(
-                            when {
-                                trimmedQuery.isNotEmpty() -> "没有匹配会话"
-                                unread && rows.isNotEmpty() -> "没有未读会话"
-                                selectedFolderId != 0 -> "这里还没有会话"
-                                else -> "暂无会话，点击右下角开始聊天"
-                            },
+                            dialogSearchEmptyMessage(
+                                trimmedQuery = trimmedQuery,
+                                cloudSearchAvailable = globalSearch != null,
+                                cloudOffered = showGlobalSection,
+                                unread = unread,
+                                hasRows = rows.isNotEmpty(),
+                                selectedFolderId = selectedFolderId
+                            ),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
                         )
                     }
                 }
@@ -820,7 +844,13 @@ private fun DialogFilters(unread: Boolean, onUnread: (Boolean) -> Unit, archive:
                         onOpen != null -> Modifier.clickable(onClickLabel = "打开会话") { openRow(row) }
                         else -> Modifier
                     }
-                    DialogListRow(row, chosen, open = activeDialogId == row.id && !multiSelectMode, Modifier.semantics { if (offered.isNotEmpty()) customActions = offered }.then(press))
+                    DialogListRow(
+                        row,
+                        chosen,
+                        open = activeDialogId == row.id && !multiSelectMode,
+                        Modifier.semantics { if (offered.isNotEmpty()) customActions = offered }.then(press),
+                        loading = offline.openingDialogId == row.id
+                    )
                 }
                 if (listed.size == filtered.size && !multiSelectMode && (offline.loading || offline.failed || offline.next != null)) {
                     item("offline-search-more") {

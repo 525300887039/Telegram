@@ -78,7 +78,7 @@ internal fun BoxScope.RowAvatar(
 
 /** A chat in the list. What waits to be read stands at the end of its second line, so that the times are in one column. */
 @Composable
-internal fun DialogListRow(row: DialogRow, selected: Boolean, open: Boolean, modifier: Modifier = Modifier) {
+internal fun DialogListRow(row: DialogRow, selected: Boolean, open: Boolean, modifier: Modifier = Modifier, loading: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     // A surface, so that every colour in the row can be read on it with any palette of the system.
     val behind = if (selected || open) colors.surfaceContainerHighest else Color.Unspecified
@@ -97,7 +97,13 @@ internal fun DialogListRow(row: DialogRow, selected: Boolean, open: Boolean, mod
                 DialogOutState.Failed -> RowBadge("!", "发送失败", colors.error, colors.onError)
                 DialogOutState.None -> Unit
             }
-        }
+        },
+        end = if (loading) ({
+            CircularProgressIndicator(
+                Modifier.size(18.dp).semantics { contentDescription = "正在打开会话" },
+                strokeWidth = 2.dp
+            )
+        }) else null
     ) {
         val subtitle = buildDialogSubtitle(row)
         Text(

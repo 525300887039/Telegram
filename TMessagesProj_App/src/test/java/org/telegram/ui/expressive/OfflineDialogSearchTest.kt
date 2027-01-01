@@ -1,10 +1,17 @@
 package org.telegram.ui.expressive
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.telegram.messenger.DialogObject
@@ -14,13 +21,43 @@ import org.telegram.tgnet.TLRPC
 
 class OfflineDialogSearchTest {
     @Test
-    fun oneHanCharacterStaysLocalAndWildcardsAreLiteral() {
+    fun cjkSingleCharacterQueriesAllowedAndWildcardsAreLiteral() {
         assertEquals("%猫%", likePattern(" 猫 "))
         assertEquals("%a\\_b\\%\\\\%", likePattern("@A_B%\\"))
         assertEquals("%%", likePattern(" @ "))
-        assertFalse(cloudDialogQueryAllowed(" 猫 "))
-        assertFalse(cloudDialogQueryAllowed("𠮷"))
+        assertTrue(cloudDialogQueryAllowed(" 猫 "))
+        assertTrue(cloudDialogQueryAllowed("𠮷"))
+        assertTrue(cloudDialogQueryAllowed("あ"))
+        assertTrue(cloudDialogQueryAllowed("ア"))
+        assertTrue(cloudDialogQueryAllowed("한"))
         assertTrue(cloudDialogQueryAllowed("猫咪"))
+        assertTrue(cloudDialogQueryAllowed("ab"))
+        assertFalse(cloudDialogQueryAllowed(""))
+        assertFalse(cloudDialogQueryAllowed("   "))
+        assertFalse(cloudDialogQueryAllowed("a"))
+        assertFalse(cloudDialogQueryAllowed("1"))
+        assertFalse(cloudDialogQueryAllowed("@"))
+        assertFalse(cloudDialogQueryAllowed("😀"))
+
+        val view = DialogListView()
+        val provider = GlobalSearchProvider()
+        assertTrue(CloudSearch(view, provider, "猫").offered)
+        assertTrue(CloudSearch(view, provider, "𠮷").offered)
+        assertFalse(CloudSearch(view, provider, "a").offered)
+
+        val hint = dialogSearchEmptyMessage(
+            trimmedQuery = "a",
+            cloudSearchAvailable = true,
+            cloudOffered = false,
+            unread = false,
+            hasRows = true,
+            selectedFolderId = 0
+        )
+        assertTrue(hint.contains("没有匹配会话") && hint.contains("两个字符"))
+        assertEquals(
+            "没有匹配会话",
+            dialogSearchEmptyMessage("a", cloudSearchAvailable = false, cloudOffered = false, unread = false, hasRows = true, selectedFolderId = 0)
+        )
     }
 
     @Test
@@ -227,5 +264,209 @@ class OfflineDialogSearchTest {
         val stored = listOf(alias.copy(preview = "@telegram"), DialogRow(-7, "旧的 Telegram 群", 0, false, kind = PeerKind.Group))
         assertEquals(listOf(exact, news, alias, stored[1], said, alsoSaid), matchingDialogRows(rows, stored, "telegram", unread = false, selecting = false))
         assertEquals(rows, matchingDialogRows(rows, stored, "", unread = false, selecting = false))
+    }
+
+    @Test
+    fun cloudSearchRunsPeersAndMessagesInParallelAndIsolatesPeerFailure() = runBlocking {
+        val view = DialogListView(query = "猫")
+        val peersStarted = CompletableDeferred<Unit>()
+        val releasePeers = CompletableDeferred<Unit>()
+        val messagesDone = CompletableDeferred<Unit>()
+        var peerCalls = 0
+        var messageCalls = 0
+        var failPeers = true
+        val provider = GlobalSearchProvider(
+            searchPeers = { q ->
+                peerCalls++
+                if (peerCalls == 1) {
+                    peersStarted.complete(Unit)
+                    releasePeers.await()
+                }
+                check(!failPeers) { "联系人搜索超时" }
+                listOf(GlobalSearchPeer(-10, "猫频道 $q"))
+            },
+            searchMessages = { q, _, _ ->
+                messageCalls++
+                GlobalMessagesPage(
+                    items = listOf(GlobalSearchMessage(-1, "群", messageId = 42, snippet = q)),
+                    reachedEnd = true
+                ).also { messagesDone.complete(Unit) }
+            }
+        )
+        val search = CloudSearch(view, provider, "猫")
+        assertTrue(search.offered)
+        val job = launch { search.look(GlobalSearchTab.Messages) }
+        withTimeout(5_000) {
+            peersStarted.await()
+            messagesDone.await()
+        }
+        // Messages must already be populated while peers is still blocked.
+        assertEquals(1, search.messages(GlobalSearchTab.Messages)?.items?.size)
+        assertTrue(search.peersLoading)
+        assertFalse(search.peersLoaded)
+
+        releasePeers.complete(Unit)
+        job.join()
+
+        assertFalse(search.peersLoading)
+        assertFalse(search.peersLoaded)
+        assertEquals("联系人搜索超时", search.peerError)
+        assertNull(search.messageError(GlobalSearchTab.Messages))
+        assertEquals(1, search.messages(GlobalSearchTab.Messages)?.items?.size)
+
+        failPeers = false
+        search.retryPeers()
+        search.look(GlobalSearchTab.Messages)
+        assertNull(search.peerError)
+        assertTrue(search.peersLoaded)
+        assertEquals(listOf(-10L), search.found?.peers?.map { it.dialogId })
+        assertEquals(2, peerCalls)
+        assertEquals("retrying peers must not re-fetch messages", 1, messageCalls)
+    }
+
+    @Test
+    fun cloudSearchIsolatesMessageFailureAndRetriesTabOnly() = runBlocking {
+        val view = DialogListView(query = "𠮷")
+        var peerCalls = 0
+        var messageCalls = 0
+        var failMessages = true
+        val provider = GlobalSearchProvider(
+            searchPeers = { q ->
+                peerCalls++
+                listOf(GlobalSearchPeer(-20, "频道 $q"))
+            },
+            searchMessages = { q, _, _ ->
+                messageCalls++
+                check(!failMessages) { "消息搜索失败" }
+                GlobalMessagesPage(listOf(GlobalSearchMessage(-2, "群", messageId = 7, snippet = q)), reachedEnd = true)
+            }
+        )
+        val search = CloudSearch(view, provider, "𠮷")
+        assertTrue(search.offered)
+        search.look(GlobalSearchTab.Messages)
+
+        assertTrue(search.peersLoaded)
+        assertNull(search.peerError)
+        assertEquals(listOf(-20L), search.found?.peers?.map { it.dialogId })
+        assertEquals("消息搜索失败", search.messageError(GlobalSearchTab.Messages))
+        assertNull(search.messages(GlobalSearchTab.Messages))
+
+        failMessages = false
+        search.retryMessages(GlobalSearchTab.Messages)
+        search.look(GlobalSearchTab.Messages)
+
+        assertNull(search.messageError(GlobalSearchTab.Messages))
+        assertEquals(1, search.messages(GlobalSearchTab.Messages)?.items?.size)
+        assertEquals("retrying messages must not re-fetch peers", 1, peerCalls)
+        assertEquals(2, messageCalls)
+    }
+
+    @Test
+    fun offlineOpenTracksOpeningDialogIdHandlesSwitchCancelAndRetryOnFailure() = runBlocking {
+        val account = DialogAccount(0, 123, 4)
+        val view = DialogListView(query = "猫")
+        val rowA = DialogRow(-101, "猫群 A", 0, false)
+        val rowB = DialogRow(-102, "猫群 B", 0, false)
+        val results = OfflineDialogResults(OfflineDialogQuery(account, "猫", false)).apply {
+            rows = listOf(rowA, rowB)
+        }
+        val opened = mutableListOf<DialogRow>()
+        val errors = mutableListOf<String>()
+
+        val startedA = CompletableDeferred<Unit>()
+        val releaseA = CompletableDeferred<Unit>()
+        val startedB = CompletableDeferred<Unit>()
+        val releaseB = CompletableDeferred<Unit>()
+        var failA = false
+
+        val search = OfflineDialogSearch(account, { true }, recheck = { _, row ->
+            when (row.id) {
+                rowA.id -> {
+                    if (failA) error("sqlite busy")
+                    startedA.complete(Unit)
+                    releaseA.await()
+                    row
+                }
+                rowB.id -> {
+                    startedB.complete(Unit)
+                    releaseB.await()
+                    row
+                }
+                else -> row
+            }
+        }) { _, _ -> error("not used") }
+
+        val openScope = CoroutineScope(coroutineContext + Job())
+        try {
+            // 1. Tap rowA: openingDialogId moves to rowA.id.
+            results.open(openScope, search, view, rowA, { errors.add(it) }, { opened.add(it) })
+            withTimeout(5_000) { startedA.await() }
+            assertEquals(rowA.id, results.openingDialogId)
+
+            // 2. Tap rowB before rowA finishes: cancels rowA and moves indicator to rowB immediately.
+            results.open(openScope, search, view, rowB, { errors.add(it) }, { opened.add(it) })
+            assertEquals(rowB.id, results.openingDialogId)
+            releaseA.complete(Unit)
+            withTimeout(5_000) { startedB.await() }
+            assertEquals(rowB.id, results.openingDialogId)
+
+            // 3. Complete rowB: indicator clears and rowB opens.
+            releaseB.complete(Unit)
+            withTimeout(5_000) {
+                while (results.openingDialogId != null) kotlinx.coroutines.delay(5)
+            }
+            assertEquals(listOf(rowB), opened)
+            assertNull(results.failedOpenRow)
+
+            // 4. Recheck throws exception: failedOpenRow is recorded and openingDialogId clears.
+            failA = true
+            results.open(openScope, search, view, rowA, { errors.add(it) }, { opened.add(it) })
+            withTimeout(5_000) {
+                while (results.openingDialogId != null) kotlinx.coroutines.delay(5)
+            }
+            assertEquals(rowA, results.failedOpenRow)
+            assertEquals(1, errors.size)
+
+            // 5. Clear failed open (Close button) clears failedOpenRow.
+            results.clearFailedOpen()
+            assertNull(results.failedOpenRow)
+
+            // 6. Fail again then retry succeeds and clears failedOpenRow.
+            results.open(openScope, search, view, rowA, { errors.add(it) }, { opened.add(it) })
+            withTimeout(5_000) {
+                while (results.openingDialogId != null) kotlinx.coroutines.delay(5)
+            }
+            assertEquals(rowA, results.failedOpenRow)
+
+            failA = false
+            val retryRow = checkNotNull(results.failedOpenRow)
+            val immediateSearch = OfflineDialogSearch(account, { true }, recheck = { _, r -> r }) { _, _ -> error("not used") }
+            results.open(openScope, immediateSearch, view, retryRow, { errors.add(it) }, { opened.add(it) })
+            withTimeout(5_000) {
+                while (results.openingDialogId != null) kotlinx.coroutines.delay(5)
+            }
+            assertNull(results.failedOpenRow)
+            assertEquals(listOf(rowB, rowA), opened)
+        } finally {
+            openScope.cancel()
+        }
+
+        // 7. Cancelling the scope clears openingDialogId without setting failedOpenRow.
+        val cancelScope = CoroutineScope(Dispatchers.Default + Job())
+        val cancelStarted = CompletableDeferred<Unit>()
+        val blockingSearch = OfflineDialogSearch(account, { true }, recheck = { _, r ->
+            cancelStarted.complete(Unit)
+            CompletableDeferred<DialogRow>().await()
+            r
+        }) { _, _ -> error("not used") }
+        results.open(cancelScope, blockingSearch, view, rowA, { errors.add(it) }, { opened.add(it) })
+        withTimeout(5_000) { cancelStarted.await() }
+        assertEquals(rowA.id, results.openingDialogId)
+        cancelScope.cancel()
+        withTimeout(5_000) {
+            while (results.openingDialogId != null) kotlinx.coroutines.delay(5)
+        }
+        assertNull(results.openingDialogId)
+        assertNull(results.failedOpenRow)
     }
 }

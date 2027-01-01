@@ -13,6 +13,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -56,54 +58,117 @@ internal class CloudSearch(private val view: DialogListView, private val server:
     val offered = server != null && cloudDialogQueryAllowed(query)
     var offline by mutableStateOf(false)
         private set
-    var error by mutableStateOf<String?>(null)
+    var peersLoading by mutableStateOf(false)
+        private set
+    var peerError by mutableStateOf<String?>(null)
+        private set
+    var messageErrors by mutableStateOf<Map<GlobalSearchTab, String>>(emptyMap())
         private set
     /** Counts how often it was tried again. */
     var tries by mutableIntStateOf(0)
         private set
     private var lookingFor by mutableStateOf<GlobalSearchTab?>(null)
+    private var lastTab by mutableStateOf<GlobalSearchTab?>(null)
+    private var debounced = false
 
     val found: CloudSearchResults? get() = view.found?.takeIf { it.query == query }
+    val peersLoaded: Boolean get() = found?.peersLoaded == true
     fun messages(tab: GlobalSearchTab): GlobalMessagesPage? = found?.messages?.get(tab)
+    fun messageError(tab: GlobalSearchTab): String? = messageErrors[tab]
+    val error: String? get() = lastTab?.let { messageErrors[it] } ?: messageErrors.values.firstOrNull() ?: peerError
     fun looks(tab: GlobalSearchTab) = lookingFor == tab
     /** Whether a tap still means what is on the screen. */
     fun isCurrent() = view.query.trim() == query
 
     fun retry() {
-        error = null
+        offline = false
+        peerError = null
+        messageErrors = emptyMap()
+        tries++
+    }
+
+    fun retryPeers() {
+        offline = false
+        peerError = null
+        tries++
+    }
+
+    fun retryMessages(tab: GlobalSearchTab) {
+        offline = false
+        messageErrors = messageErrors - tab
         tries++
     }
 
     /** Looks for what is not there yet: who and what there is of that name, and the first messages of this kind. */
     suspend fun look(tab: GlobalSearchTab) {
+        lastTab = tab
         offline = false
-        error = null
-        if (server == null || !offered || messages(tab) != null) {
+        if (server == null || !offered) {
             if (found == null) view.found = null
             return
         }
-        lookingFor = tab
+        val needPeers = !peersLoaded && peerError == null
+        val needMessages = messages(tab) == null && messageErrors[tab] == null
+        if (!needPeers && !needMessages) {
+            if (found == null && peerError == null && messageErrors.isEmpty()) view.found = null
+            return
+        }
+        if (needPeers) peersLoading = true
+        if (needMessages) lookingFor = tab
         try {
-            if (found == null) {
+            if (found == null && !debounced) {
                 view.found = null
                 delay(350)
+                debounced = true
             }
             if (!server.isOnline()) {
                 offline = true
                 return
             }
-            if (found == null) {
-                val peers = server.searchPeers(query)
-                currentCoroutineContext().ensureActive()
-                if (!isCurrent()) return
-                view.found = CloudSearchResults(query, peers)
+            coroutineScope {
+                if (needPeers) {
+                    async {
+                        try {
+                            val peers = server.searchPeers(query)
+                            currentCoroutineContext().ensureActive()
+                            if (isCurrent()) {
+                                val current = found ?: CloudSearchResults(query)
+                                view.found = current.copy(peers = peers, peersLoaded = true)
+                                peerError = null
+                            }
+                        } catch (gone: CancellationException) {
+                            throw gone
+                        } catch (failure: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            if (isCurrent()) peerError = failureText(failure, "搜索没有成功")
+                        } finally {
+                            peersLoading = false
+                        }
+                    }
+                }
+                if (needMessages) {
+                    async {
+                        try {
+                            val page = server.searchMessages(query, tab, null)
+                            currentCoroutineContext().ensureActive()
+                            if (isCurrent()) {
+                                val current = found ?: CloudSearchResults(query)
+                                view.found = current.copy(messages = current.messages + (tab to page))
+                                messageErrors = messageErrors - tab
+                            }
+                        } catch (gone: CancellationException) {
+                            throw gone
+                        } catch (failure: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            if (isCurrent()) messageErrors = messageErrors + (tab to failureText(failure, "搜索没有成功"))
+                        } finally {
+                            if (lookingFor == tab) lookingFor = null
+                        }
+                    }
+                }
             }
-            keep(tab, server.searchMessages(query, tab, null))
-        } catch (gone: CancellationException) {
-            throw gone
-        } catch (failure: Exception) {
-            error = failureText(failure, "搜索没有成功")
         } finally {
+            if (needPeers) peersLoading = false
             if (lookingFor == tab) lookingFor = null
         }
     }
@@ -112,19 +177,27 @@ internal class CloudSearch(private val view: DialogListView, private val server:
     suspend fun more(tab: GlobalSearchTab) {
         val page = messages(tab) ?: return
         val cursor = page.nextCursor ?: return
+        lastTab = tab
         try {
             val next = checkNotNull(server).searchMessages(query, tab, cursor)
-            if (messages(tab) === page) keep(tab, next.copy(items = (page.items + next.items).distinctBy { it.dialogId to it.messageId }))
+            if (messages(tab) === page) {
+                keep(tab, next.copy(items = (page.items + next.items).distinctBy { it.dialogId to it.messageId }))
+                messageErrors = messageErrors - tab
+            }
         } catch (gone: CancellationException) {
             throw gone
         } catch (failure: Exception) {
-            error = failureText(failure, "搜索没有成功")
+            currentCoroutineContext().ensureActive()
+            if (isCurrent()) messageErrors = messageErrors + (tab to failureText(failure, "搜索没有成功"))
         }
     }
 
     private suspend fun keep(tab: GlobalSearchTab, page: GlobalMessagesPage) {
         currentCoroutineContext().ensureActive()
-        if (isCurrent()) found?.let { view.found = it.copy(messages = it.messages + (tab to page)) }
+        if (isCurrent()) {
+            val current = found ?: CloudSearchResults(query)
+            view.found = current.copy(messages = current.messages + (tab to page))
+        }
     }
 }
 
@@ -177,6 +250,9 @@ internal fun LazyListScope.cloudResults(
         return
     }
     foundPeers("公开频道与其他人", others, few, view.allOthersFor == query, { view.allOthersFor = query }) { if (search.isCurrent()) onPeer(it) }
+    search.peerError?.let { peerErr ->
+        item("global-peers-error") { PageNote(peerErr, onRetry = search::retryPeers) }
+    }
     val tab = view.searchTab
     val page = search.messages(tab)
     item("section-cloud-messages") {
@@ -190,9 +266,9 @@ internal fun LazyListScope.cloudResults(
         val snippet = remember(hit.snippet, query) { snippetOf(hit.snippet, query) }
         FoundRow(hit.dialogName, hit.time, snippet, hit.dialogId, hit.kind, hit.avatarFile, lines = 2) { if (search.isCurrent()) onMessage(hit) }
     }
-    val error = search.error
+    val msgError = search.messageError(tab)
     when {
-        error != null -> item("global-error") { PageNote(error, onRetry = search::retry) }
+        msgError != null -> item("global-error") { PageNote(msgError, onRetry = { search.retryMessages(tab) }) }
         page == null -> if (search.looks(tab)) item("global-loading") { PageLoading() }
         page.items.isEmpty() -> item("global-messages-empty") { PageNote("没有匹配的${tab.label}") }
         page.nextCursor != null -> item("global-more") {

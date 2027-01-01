@@ -14,8 +14,67 @@ import java.io.File
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-/** A single character, including a supplementary Han character, stays on the device. */
-internal fun cloudDialogQueryAllowed(query: String): Boolean = query.trim().let { Character.codePointCount(it, 0, it.length) >= 2 }
+/** Two or more characters, or a single CJK character (including supplementary Han), may search the cloud. */
+internal fun cloudDialogQueryAllowed(query: String): Boolean {
+    val trimmed = query.trim()
+    if (trimmed.isEmpty()) return false
+    val count = Character.codePointCount(trimmed, 0, trimmed.length)
+    return count >= 2 || (count == 1 && isCjkCodePoint(trimmed.codePointAt(0)))
+}
+
+/** Matches Unicode scripts HAN, HIRAGANA, KATAKANA, and HANGUL without requiring API 24+ Character.UnicodeScript. */
+private fun isCjkCodePoint(codePoint: Int): Boolean = when (codePoint) {
+    // Han (BMP + Supplementary Planes B..I + Compatibility & Radicals)
+    in 0x2E80..0x2EFF,
+    in 0x2F00..0x2FDF,
+    0x3005,
+    0x3007,
+    in 0x3021..0x3029,
+    in 0x3038..0x303B,
+    in 0x3400..0x4DBF,
+    in 0x4E00..0x9FFF,
+    in 0xF900..0xFAFF,
+    in 0x20000..0x2A6DF,
+    in 0x2A700..0x2B73F,
+    in 0x2B740..0x2B81F,
+    in 0x2B820..0x2CEAF,
+    in 0x2CEB0..0x2EBEF,
+    in 0x2EBF0..0x2EE5F,
+    in 0x2F800..0x2FA1F,
+    in 0x30000..0x3134F,
+    in 0x31350..0x323AF -> true
+    // Hiragana
+    in 0x3041..0x3096,
+    in 0x309D..0x309F,
+    in 0x1B001..0x1B11F,
+    0x1B132,
+    in 0x1B150..0x1B152,
+    0x1F200 -> true
+    // Katakana
+    in 0x30A1..0x30FA,
+    in 0x30FD..0x30FF,
+    in 0x31F0..0x31FF,
+    in 0x32D0..0x32FE,
+    in 0x3300..0x3357,
+    in 0xFF66..0xFF6F,
+    in 0xFF71..0xFF9D,
+    in 0x1AFF0..0x1AFFE,
+    0x1B000,
+    in 0x1B120..0x1B122,
+    0x1B155,
+    in 0x1B164..0x1B167 -> true
+    // Hangul
+    in 0x1100..0x11FF,
+    in 0x302E..0x302F,
+    in 0x3131..0x318E,
+    in 0x3200..0x321E,
+    in 0x3260..0x327E,
+    in 0xA960..0xA97C,
+    in 0xAC00..0xD7A3,
+    in 0xD7B0..0xD7FB,
+    in 0xFFA0..0xFFDC -> true
+    else -> false
+}
 
 internal enum class GlobalSearchTab(val label: String) {
     Messages("消息"),

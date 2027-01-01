@@ -34,20 +34,14 @@ RUN sdkmanager \
     "cmake;3.22.1"
 
 CMD mkdir -p /home/source/TMessagesProj/build/outputs/apk && \
-    mkdir -p /home/gradle/TMessagesProj/build/outputs/bundle && \
+    mkdir -p /home/source/TMessagesProj/build/outputs/bundle && \
     mkdir -p /home/source/TMessagesProj/build/outputs/native-debug-symbols && \
-    mkdir -p /home/source/TMessagesProj/build/outputs/mapping/TMessagesProj_App \
-             /home/source/TMessagesProj/build/outputs/mapping/TMessagesProj_AppHuawei \
-             /home/source/TMessagesProj/build/outputs/mapping/TMessagesProj_AppStandalone && \
+    mkdir -p /home/source/TMessagesProj/build/outputs/mapping/TMessagesProj_App && \
     cp -R /home/source/. /home/gradle && \
     cd /home/gradle && \
     gradle --parallel \
         :TMessagesProj_App:bundleBundleAfatRelease \
-        :TMessagesProj_AppStandalone:assembleAfatStandalone \
-        :TMessagesProj_AppHuawei:assembleAfatRelease --stacktrace && \
-    cp -R /home/gradle/TMessagesProj_AppHuawei/build/outputs/apk/. /home/source/TMessagesProj/build/outputs/apk && \
-    cp -R /home/gradle/TMessagesProj_AppStandalone/build/outputs/apk/. /home/source/TMessagesProj/build/outputs/apk && \
+        :TMessagesProj_App:assembleAfatRelease --stacktrace && \
+    cp -R /home/gradle/TMessagesProj_App/build/outputs/apk/. /home/source/TMessagesProj/build/outputs/apk && \
     cp -R /home/gradle/TMessagesProj_App/build/outputs/bundle/. /home/source/TMessagesProj/build/outputs/bundle && \
-    cp -R /home/gradle/TMessagesProj_App/build/outputs/mapping/. /home/source/TMessagesProj/build/outputs/mapping/TMessagesProj_App && \
-    cp -R /home/gradle/TMessagesProj_AppHuawei/build/outputs/mapping/. /home/source/TMessagesProj/build/outputs/mapping/TMessagesProj_AppHuawei && \
-    cp -R /home/gradle/TMessagesProj_AppStandalone/build/outputs/mapping/. /home/source/TMessagesProj/build/outputs/mapping/TMessagesProj_AppStandalone
+    cp -R /home/gradle/TMessagesProj_App/build/outputs/mapping/. /home/source/TMessagesProj/build/outputs/mapping/TMessagesProj_App
